@@ -1,3 +1,5 @@
+import { trackError, trackEvent } from "./telemetry";
+
 export type AIProvider = "openai" | "anthropic" | "google" | "volcengine";
 export type UILanguage = "zh-CN" | "en";
 
@@ -28,6 +30,10 @@ export interface InspirationListItem {
   analysis_error: string | null;
   analysis_tags_en: string[];
   analysis_tags_zh: string[];
+  analysis_colors?: string[];
+  analysis_summary?: string | null;
+  analysis_prompt_en?: string | null;
+  analysis_prompt_zh?: string | null;
 }
 
 export interface InspirationDetail extends InspirationListItem {
@@ -159,6 +165,15 @@ export function getApiOrigin() {
   return new URL(getApiBaseUrl()).origin;
 }
 
+export function resolveApiUrl(path: string | null | undefined): string {
+  if (!path) {
+    return "";
+  }
+  return path.startsWith("http://") || path.startsWith("https://")
+    ? path
+    : `${getApiOrigin()}${path.startsWith("/") ? path : `/${path}`}`;
+}
+
 function dispatchAuthStateEvent() {
   if (typeof window === "undefined") {
     return;
@@ -168,10 +183,31 @@ function dispatchAuthStateEvent() {
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${getApiBaseUrl()}${path}`, {
-    ...init,
-    cache: "no-store",
-  });
+  const isClient = typeof window !== "undefined";
+  const shouldTrack = isClient && !path.startsWith("/system/logs/ingest");
+  const startedAt = shouldTrack && typeof performance !== "undefined" ? performance.now() : 0;
+  const method = (init?.method ?? "GET").toUpperCase();
+
+  let response: Response;
+  try {
+    response = await fetch(`${getApiBaseUrl()}${path}`, {
+      ...init,
+      cache: "no-store",
+    });
+  } catch (networkError) {
+    if (shouldTrack) {
+      const durationMs = typeof performance !== "undefined" ? Math.round(performance.now() - startedAt) : undefined;
+      trackError("api.network", networkError, {
+        durationMs,
+        context: { method, path },
+      });
+    }
+    throw networkError;
+  }
+
+  const durationMs = shouldTrack && typeof performance !== "undefined"
+    ? Math.round(performance.now() - startedAt)
+    : undefined;
 
   if (!response.ok) {
     let payload: ApiErrorEnvelope | null = null;
@@ -182,11 +218,33 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
       payload = null;
     }
 
-    throw new ApiError(
+    const apiError = new ApiError(
       response.status,
       payload?.error.code ?? "REQUEST_FAILED",
       payload?.error.message ?? `Request failed with status ${response.status}`,
     );
+
+    if (shouldTrack) {
+      trackError("api.response", apiError, {
+        durationMs,
+        context: {
+          method,
+          path,
+          status: response.status,
+          code: apiError.code,
+        },
+      });
+    }
+
+    throw apiError;
+  }
+
+  if (shouldTrack && !path.startsWith("/system/logs/entries")) {
+    trackEvent("api.request", `${method} ${path} -> ${response.status}`, {
+      level: "debug",
+      durationMs,
+      context: { method, path, status: response.status },
+    });
   }
 
   if (response.status === 204) {
@@ -471,4 +529,238 @@ export async function deleteAccount() {
 
 export function logoutAccount() {
   clearAuthToken();
+}
+
+export type ExtensionBrowser = "chrome" | "edge";
+
+export interface ExtensionInfo {
+  name: string;
+  version: string;
+  description?: string;
+  unpacked_dir: string;
+  zip_filename?: string;
+  zip_path?: string;
+  download_url_chrome: string;
+  download_url_edge: string;
+  chrome_extensions_url: string;
+  edge_extensions_url: string;
+  files: string[];
+}
+
+export interface OpenBrowserExtensionsResult {
+  browser: ExtensionBrowser;
+  launched_browser: boolean;
+  opened_folder: boolean;
+  extension_dir: string;
+  zip_filename: string;
+  extensions_url: string;
+  steps: string[];
+}
+
+export interface SeededBoardInfo {
+  id: string;
+  name: string;
+  slug: string;
+}
+
+export interface SeedDemoResult {
+  seeded: number;
+  skipped: boolean;
+  total_active: number;
+  boards?: SeededBoardInfo[] | null;
+  inspiration_ids?: string[] | null;
+}
+
+export async function getExtensionInfo() {
+  return apiFetch<{ data: ExtensionInfo }>("/system/extension-info");
+}
+
+export function getExtensionDownloadUrl(browser: ExtensionBrowser): string {
+  return `${getApiBaseUrl()}/system/extension-download?browser=${encodeURIComponent(browser)}`;
+}
+
+export async function openBrowserExtensions(browser: ExtensionBrowser, revealFolder = true) {
+  return apiFetch<{ data: OpenBrowserExtensionsResult }>("/system/open-browser-extensions", {
+    body: JSON.stringify({ browser, reveal_folder: revealFolder }),
+    headers: { "content-type": "application/json" },
+    method: "POST",
+  });
+}
+
+export async function seedDemoInspirations(force = false) {
+  return apiFetch<{ data: SeedDemoResult }>("/system/seed-demo", {
+    body: JSON.stringify({ force }),
+    headers: { "content-type": "application/json" },
+    method: "POST",
+  });
+}
+
+export type LogLevel = "off" | "error" | "warn" | "info" | "debug" | "trace";
+export type LogSource = "frontend" | "extension" | "desktop" | "backend";
+export type DiagnosticEventLevel = "trace" | "debug" | "info" | "warn" | "error" | "fatal";
+export type DiagnosticBundleType = "full" | "normal" | "crash";
+export type DiagnosticsFolderTarget = "logs" | "crashes" | "bundles";
+export type DiagnosticsClearTarget = "logs" | "crashes" | "all";
+
+export interface DiagnosticsStorage {
+  logs_dir: string;
+  crashes_dir: string;
+  bundles_dir: string;
+  logs_size_bytes: number;
+  crashes_size_bytes: number;
+  bundles_size_bytes: number;
+  total_size_bytes: number;
+  total_size_mb: number;
+  log_file_count: number;
+  crash_count: number;
+  latest_crash_at: string | null;
+}
+
+export interface DiagnosticsSettings {
+  log_level: LogLevel;
+  max_size_mb: number;
+  record_diagnostics: boolean;
+  auto_save_crash_logs: boolean;
+  updated_at: string;
+  storage: DiagnosticsStorage;
+}
+
+export interface UpdateDiagnosticsSettingsPayload {
+  log_level?: LogLevel;
+  max_size_mb?: number;
+  record_diagnostics?: boolean;
+  auto_save_crash_logs?: boolean;
+}
+
+export interface ClientLogEventInput {
+  timestamp?: string;
+  source: LogSource;
+  level: DiagnosticEventLevel;
+  category?: string;
+  message: string;
+  context?: Record<string, unknown>;
+  stack_trace?: string | null;
+  duration_ms?: number | null;
+  is_crash?: boolean;
+}
+
+export interface IngestClientLogsResult {
+  accepted: number;
+  dropped_by_level: number;
+  crash_snapshots_created: number;
+}
+
+export interface DiagnosticLogEntry {
+  id: string;
+  timestamp: string;
+  source: LogSource | string;
+  level: DiagnosticEventLevel | string;
+  category: string | null;
+  message: string;
+  context: Record<string, unknown> | null;
+  duration_ms: number | null;
+  stack_trace: string | null;
+  request_id: string | null;
+}
+
+export interface CrashSnapshotRecord {
+  crash_id: string;
+  file_name: string;
+  zip_file_name: string | null;
+  source: string;
+  severity: string;
+  exception_type: string | null;
+  message: string;
+  created_at: string;
+  size_bytes: number;
+  stack_trace: string | null;
+}
+
+export interface DiagnosticLogEntriesResponse {
+  entries: DiagnosticLogEntry[];
+  crashes: CrashSnapshotRecord[];
+}
+
+export interface TestCrashSnapshotResult {
+  crash_id: string;
+  file_name: string;
+  zip_file_name: string | null;
+  crashes_dir: string;
+}
+
+export interface OpenDiagnosticsFolderResult {
+  target: DiagnosticsFolderTarget;
+  path: string;
+  opened: boolean;
+}
+
+export async function getDiagnosticsSettings() {
+  return apiFetch<{ data: DiagnosticsSettings }>("/system/logs/settings");
+}
+
+export async function updateDiagnosticsSettings(payload: UpdateDiagnosticsSettingsPayload) {
+  return apiFetch<{ data: DiagnosticsSettings }>("/system/logs/settings", {
+    body: JSON.stringify(payload),
+    headers: { "content-type": "application/json" },
+    method: "PUT",
+  });
+}
+
+export async function ingestClientLogs(events: ClientLogEventInput[]) {
+  return apiFetch<{ data: IngestClientLogsResult }>("/system/logs/ingest", {
+    body: JSON.stringify({ events }),
+    headers: { "content-type": "application/json" },
+    method: "POST",
+  });
+}
+
+export async function getDiagnosticLogEntries(params?: {
+  source?: string;
+  level?: string;
+  limit?: number;
+}) {
+  const search = new URLSearchParams();
+  if (params?.source) {
+    search.set("source", params.source);
+  }
+  if (params?.level) {
+    search.set("level", params.level);
+  }
+  if (typeof params?.limit === "number") {
+    search.set("limit", String(params.limit));
+  }
+  const suffix = search.toString();
+  return apiFetch<{ data: DiagnosticLogEntriesResponse }>(
+    suffix ? `/system/logs/entries?${suffix}` : "/system/logs/entries",
+  );
+}
+
+export async function triggerTestCrashSnapshot(payload?: {
+  source?: LogSource;
+  message?: string;
+}) {
+  return apiFetch<{ data: TestCrashSnapshotResult }>("/system/logs/crash-test", {
+    body: JSON.stringify(payload ?? {}),
+    headers: { "content-type": "application/json" },
+    method: "POST",
+  });
+}
+
+export async function openDiagnosticsFolder(target: DiagnosticsFolderTarget) {
+  return apiFetch<{ data: OpenDiagnosticsFolderResult }>("/system/logs/open-folder", {
+    body: JSON.stringify({ target }),
+    headers: { "content-type": "application/json" },
+    method: "POST",
+  });
+}
+
+export async function clearDiagnosticLogs(target: DiagnosticsClearTarget) {
+  const search = new URLSearchParams({ target });
+  return apiFetch<{ data: DiagnosticsSettings }>(`/system/logs/clear?${search.toString()}`, {
+    method: "DELETE",
+  });
+}
+
+export function getDiagnosticBundleDownloadUrl(bundleType: DiagnosticBundleType = "full"): string {
+  return `${getApiBaseUrl()}/system/logs/export?bundle_type=${encodeURIComponent(bundleType)}`;
 }

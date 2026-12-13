@@ -1,130 +1,115 @@
 "use client";
 
-import Link from "next/link";
 import Image from "next/image";
-import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
-import { Menu, Search, Camera, LogIn, Settings2 } from "lucide-react";
-import { AUTH_STATE_EVENT, getAccountStatus, type AccountStatus } from "@/lib/api";
+import Link from "next/link";
+import {
+  Moon,
+  PanelLeft,
+  Plus,
+  Search,
+  Sun,
+} from "lucide-react";
 import type { CopyDictionary } from "@/lib/i18n";
 
 export function TopNav({
   copy,
+  theme,
+  onToggleTheme,
+  onOpenCommandPalette,
   onSearchClick,
   onUploadClick,
   isSidebarOpen,
   onSidebarToggle,
 }: {
   copy: CopyDictionary;
+  theme: "light" | "dark";
+  onToggleTheme: () => void;
+  onOpenCommandPalette: () => void;
   onSearchClick?: () => void;
   onUploadClick?: () => void;
   isSidebarOpen: boolean;
   onSidebarToggle: () => void;
 }) {
-  const pathname = usePathname();
-  const [accountStatus, setAccountStatus] = useState<AccountStatus | null>(null);
-
-  useEffect(() => {
-    async function loadAccountStatus() {
-      try {
-        const result = await getAccountStatus();
-        setAccountStatus(result.data);
-      } catch {
-        setAccountStatus({ logged_in: false, profile: null });
-      }
-    }
-
-    function handleAuthStateChange() {
-      void loadAccountStatus();
-    }
-
-    void loadAccountStatus();
-    window.addEventListener("storage", handleAuthStateChange);
-    window.addEventListener(AUTH_STATE_EVENT, handleAuthStateChange);
-
-    return () => {
-      window.removeEventListener("storage", handleAuthStateChange);
-      window.removeEventListener(AUTH_STATE_EVENT, handleAuthStateChange);
-    };
-  }, []);
-
   return (
-    <nav className="sticky top-0 z-40 flex h-[60px] items-center justify-between border-b border-border bg-background/88 px-4 backdrop-blur-xl lg:h-[72px] lg:px-8">
-      <div className="flex items-center gap-3">
+    <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-border bg-background/92 px-4 backdrop-blur-md sm:px-6 lg:px-8">
+      {/* Left: Borderless Sidebar Toggle + Mobile Brand */}
+      <div className="flex min-w-0 items-center gap-2">
         <button
           type="button"
           onClick={onSidebarToggle}
-          className="hidden text-primary/70 transition-colors hover:text-primary lg:inline-flex"
-          aria-label={isSidebarOpen ? "Hide sidebar" : "Show sidebar"}
+          aria-label={isSidebarOpen ? copy.hideSidebar : copy.showSidebar}
+          title={isSidebarOpen ? copy.hideSidebar : copy.showSidebar}
+          className="hidden size-8.5 cursor-pointer items-center justify-center rounded-xl border-0 bg-transparent text-muted-foreground shadow-none transition-colors duration-150 hover:bg-foreground/6 hover:text-foreground lg:inline-flex"
         >
-          <Menu size={18} strokeWidth={1.6} />
+          <PanelLeft size={16} strokeWidth={1.8} />
         </button>
-        <Link href="/inspirations" className="flex items-center gap-3 lg:hidden">
+
+        <Link href="/inspirations" className="flex items-center gap-2 lg:hidden">
           <Image
             src="/BowerLogo.png"
             alt="Bower"
             width={28}
             height={28}
-            className="rounded-full"
+            className="rounded-lg border border-border"
           />
-          <div className="min-w-0">
-            <span className="font-headline text-lg uppercase tracking-[0.2em] text-primary lg:text-xl">
-              Bower
-            </span>
-            <p className="font-label text-[9px] uppercase tracking-[0.28em] text-primary/40">
-              {pathname.startsWith("/settings") ? copy.settings : copy.footerBrand}
-            </p>
-          </div>
+          <span className="font-headline text-[15px] font-semibold tracking-tight text-foreground">
+            {copy.appTitle}
+          </span>
         </Link>
       </div>
 
-      <div className="flex items-center gap-2 sm:gap-3">
-        {onSearchClick ? (
-          <button
-            type="button"
-            onClick={onSearchClick}
-            className="text-primary/60 hover:text-primary transition-colors"
-            aria-label={copy.searchPlaceholder}
-          >
-            <Search size={18} strokeWidth={1.5} />
-          </button>
-        ) : null}
+      {/* Right: Search/Command + Theme Toggle + Import */}
+      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        <button
+          type="button"
+          onClick={onSearchClick ?? onOpenCommandPalette}
+          aria-label={copy.commandPaletteTrigger}
+          className="hidden h-8.5 cursor-pointer items-center gap-2 rounded-full border border-border bg-card px-3 text-[12.5px] text-muted-foreground transition-colors duration-150 hover:border-border-strong hover:text-foreground sm:inline-flex"
+        >
+          <Search size={14} strokeWidth={1.9} />
+          <span className="hidden max-w-[11rem] truncate md:inline">
+            {copy.commandPaletteTrigger}
+          </span>
+          <kbd className="rounded-md border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground">
+            Ctrl K
+          </kbd>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          aria-label={copy.themeToggle}
+          title={theme === "dark" ? copy.themeLight : copy.themeDark}
+          className="flex size-8.5 cursor-pointer items-center justify-center rounded-full border border-border bg-card text-foreground transition-colors duration-150 hover:border-border-strong hover:bg-muted"
+        >
+          {theme === "dark" ? (
+            <Sun size={15} className="text-[#FFD60A]" />
+          ) : (
+            <Moon size={15} className="text-[#5856D6]" />
+          )}
+        </button>
+
         {onUploadClick ? (
           <button
             type="button"
             onClick={onUploadClick}
-            className="text-primary/60 hover:text-primary transition-colors"
             aria-label={copy.importShot}
+            className="inline-flex h-8.5 cursor-pointer items-center gap-1.5 rounded-full bg-primary px-3 text-[12.5px] font-medium text-primary-foreground shadow-xs transition-colors duration-150 hover:bg-primary/90"
           >
-            <Camera size={18} strokeWidth={1.5} />
+            <Plus size={14} strokeWidth={2.2} />
+            <span className="hidden sm:inline">{copy.importShot}</span>
           </button>
         ) : (
           <Link
             href="/upload"
-            className="text-primary/60 hover:text-primary transition-colors"
             aria-label={copy.importShot}
+            className="inline-flex h-8.5 items-center gap-1.5 rounded-full bg-primary px-3 text-[12.5px] font-medium text-primary-foreground shadow-xs transition-colors duration-150 hover:bg-primary/90"
           >
-            <Camera size={18} strokeWidth={1.5} />
+            <Plus size={14} strokeWidth={2.2} />
+            <span className="hidden sm:inline">{copy.importShot}</span>
           </Link>
         )}
-        <Link
-          href="/settings"
-          className="text-primary/60 transition-colors hover:text-primary lg:hidden"
-          aria-label={copy.settings}
-        >
-          <Settings2 size={18} strokeWidth={1.5} />
-        </Link>
-        <Link
-          href="/login"
-          aria-label={accountStatus?.profile?.display_name ?? copy.signIn}
-          className="inline-flex min-h-10 items-center gap-2 rounded-full border border-border px-4.5 py-2 text-[13px] uppercase tracking-[0.14em] text-primary/70 transition-colors hover:text-primary"
-        >
-          <LogIn size={14} strokeWidth={1.6} className="shrink-0" />
-          <span className="hidden max-w-[10rem] truncate font-label text-[14px] leading-none tracking-[0.1em] sm:block">
-            {accountStatus?.profile?.display_name ?? copy.signIn}
-          </span>
-        </Link>
       </div>
-    </nav>
+    </header>
   );
 }

@@ -1,18 +1,26 @@
 const CONTEXT_MENU_ID = "bower-analyze-image";
+const CONTEXT_MENU_OPEN_BOWER_ID = "bower-open-workspace";
 const LANGUAGE_STORAGE_KEY = "uiLanguage";
 const ANALYSIS_CACHE_STORAGE_KEY = "analysisCache";
 const ANALYSIS_CACHE_LIMIT = 5;
 const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
+const DEFAULT_WEB_BASE_URL = "http://localhost:3000";
 const ANALYZE_ENDPOINT = "/api/v1/image-analysis/analyze";
 const CLIP_ENDPOINT = "/api/v1/image-analysis/clip";
+const LOGS_INGEST_ENDPOINT = "/api/v1/system/logs/ingest";
 
 function createContextMenu() {
-  chrome.contextMenus.remove(CONTEXT_MENU_ID, () => {
+  chrome.contextMenus.removeAll(() => {
     void chrome.runtime.lastError;
     chrome.contextMenus.create({
       id: CONTEXT_MENU_ID,
       title: "分析图片 / Analyze Image",
       contexts: ["image"],
+    });
+    chrome.contextMenus.create({
+      id: CONTEXT_MENU_OPEN_BOWER_ID,
+      title: "打开 Bower 工作台 / Open Bower Workspace",
+      contexts: ["page", "image"],
     });
   });
 }
@@ -37,6 +45,18 @@ function setStorage(values) {
         return;
       }
       resolve();
+    });
+  });
+}
+
+function openExtensionTab(url) {
+  return new Promise((resolve, reject) => {
+    chrome.tabs.create({ url }, (tab) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+      resolve(tab || null);
     });
   });
 }
@@ -124,11 +144,11 @@ function requestContentImage(tabId, srcUrl, frameId) {
   return new Promise((resolve, reject) => {
     dispatchToContent(tabId, { type: "analysis:extract-image", srcUrl }, frameId)
       .then((response) => {
-      if (!response?.ok) {
-        reject(new Error(response?.error || "Unable to access the selected image"));
-        return;
-      }
-      resolve(response);
+        if (!response?.ok) {
+          reject(new Error(response?.error || "Unable to access the selected image"));
+          return;
+        }
+        resolve(response);
       })
       .catch(reject);
   });
@@ -150,6 +170,24 @@ async function getApiBaseUrl() {
     return bowerApiBaseUrl.trim().replace(/\/+$/, "");
   }
   return DEFAULT_API_BASE_URL;
+}
+
+async function getWebBaseUrl() {
+  const { bowerWebBaseUrl } = await getStorage(["bowerWebBaseUrl"]);
+  if (typeof bowerWebBaseUrl === "string" && bowerWebBaseUrl.trim()) {
+    return bowerWebBaseUrl.trim().replace(/\/+$/, "");
+  }
+  return DEFAULT_WEB_BASE_URL;
+}
+
+function buildWorkspaceUrl(baseUrl, path = "/inspirations", inspirationId = "") {
+  const safeBase = String(baseUrl || DEFAULT_WEB_BASE_URL).trim().replace(/\/+$/, "");
+  const safePath = typeof path === "string" && path.startsWith("/") ? path : "/inspirations";
+  if (typeof inspirationId === "string" && inspirationId.trim()) {
+    const separator = safePath.includes("?") ? "&" : "?";
+    return `${safeBase}${safePath}${separator}selected=${encodeURIComponent(inspirationId.trim())}`;
+  }
+  return `${safeBase}${safePath}`;
 }
 
 async function readCacheEntries() {
@@ -386,6 +424,68 @@ async function sendAnalysisError(tabId, payload) {
   }
 }
 
+function sanitizeTelemetryUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    return "";
+  }
+  if (rawUrl.startsWith("data:")) {
+    return "[data-uri]";
+  }
+  if (rawUrl.startsWith("blob:")) {
+    return "[blob-uri]";
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch (_error) {
+    void _error;
+    return rawUrl.slice(0, 180);
+  }
+}
+
+function emitExtensionTelemetry(level, category, message, extra = {}) {
+  void (async () => {
+    let timeoutId = null;
+    try {
+      const apiBaseUrl = await getApiBaseUrl();
+      const controller = new AbortController();
+      timeoutId = setTimeout(() => controller.abort(), 2000);
+      const event = {
+        timestamp: new Date().toISOString(),
+        source: "extension",
+        level,
+        category,
+        message: String(message || "").slice(0, 800),
+      };
+      if (extra.context && typeof extra.context === "object") {
+        event.context = extra.context;
+      }
+      if (typeof extra.duration_ms === "number" && Number.isFinite(extra.duration_ms)) {
+        event.duration_ms = Math.max(0, Math.round(extra.duration_ms));
+      }
+      if (typeof extra.stack_trace === "string" && extra.stack_trace) {
+        event.stack_trace = extra.stack_trace.slice(0, 6000);
+      }
+      if (extra.is_crash === true) {
+        event.is_crash = true;
+      }
+
+      await fetch(`${apiBaseUrl}${LOGS_INGEST_ENDPOINT}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ events: [event] }),
+        signal: controller.signal,
+      });
+    } catch (_error) {
+      void _error;
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
+    }
+  })();
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   createContextMenu();
 });
@@ -397,6 +497,29 @@ chrome.runtime.onStartup.addListener(() => {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") {
     return false;
+  }
+
+  if (message.type === "analysis:open-bower") {
+    getWebBaseUrl()
+      .then((webBaseUrl) => {
+        const targetUrl = buildWorkspaceUrl(
+          webBaseUrl,
+          typeof message.path === "string" ? message.path : "/inspirations",
+          typeof message.inspirationId === "string" ? message.inspirationId : ""
+        );
+        return openExtensionTab(targetUrl).then(() => targetUrl);
+      })
+      .then((url) => {
+        sendResponse({ ok: true, url });
+      })
+      .catch((error) => {
+        sendResponse({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+
+    return true;
   }
 
   if (message.type !== "analysis:clip-save") {
@@ -413,6 +536,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  const clipStartedAt = Date.now();
+  const safeSource = sanitizeTelemetryUrl(sourceUrl);
+  emitExtensionTelemetry("info", "extension.clip.start", "Clipping analyzed image to Bower", {
+    context: { source: safeSource },
+  });
+
   resolveImageFile(tabId, sourceUrl, frameId)
     .then((filePayload) =>
       saveAnalysisClip(filePayload, {
@@ -423,12 +552,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       })
     )
     .then((data) => {
+      emitExtensionTelemetry("info", "extension.clip.complete", "Clipped image to Bower", {
+        duration_ms: Date.now() - clipStartedAt,
+        context: { source: safeSource, inspirationId: data?.id || null },
+      });
       sendResponse({ ok: true, data });
     })
     .catch((error) => {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      emitExtensionTelemetry("error", "extension.clip.error", errorMessage, {
+        duration_ms: Date.now() - clipStartedAt,
+        stack_trace: error instanceof Error ? error.stack || "" : "",
+        context: { source: safeSource },
+      });
       sendResponse({
         ok: false,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage,
       });
     });
 
@@ -436,6 +575,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === CONTEXT_MENU_OPEN_BOWER_ID) {
+    const webBaseUrl = await getWebBaseUrl();
+    const targetUrl = buildWorkspaceUrl(webBaseUrl, "/inspirations");
+    await openExtensionTab(targetUrl);
+    return;
+  }
+
   if (info.menuItemId !== CONTEXT_MENU_ID || !info.srcUrl || !tab?.id) {
     return;
   }
@@ -444,6 +590,12 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const language = await getPreferredLanguage();
   const sourceKey = normalizeSourceKey(info.srcUrl);
   const frameId = typeof info.frameId === "number" ? info.frameId : 0;
+  const analyzeStartedAt = Date.now();
+  const safeSource = sanitizeTelemetryUrl(info.srcUrl);
+
+  emitExtensionTelemetry("info", "extension.analyze.start", "Started web image analysis", {
+    context: { requestId, language, source: safeSource },
+  });
 
   try {
     await sendAnalysisStart(tab.id, {
@@ -463,6 +615,10 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         cached: true,
         result: cachedBySource.result,
         frameId,
+      });
+      emitExtensionTelemetry("info", "extension.analyze.complete", "Completed web image analysis (source cache hit)", {
+        duration_ms: Date.now() - analyzeStartedAt,
+        context: { requestId, cached: true, source: safeSource },
       });
       return;
     }
@@ -488,6 +644,10 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         result: cachedByHash.result,
         frameId,
       });
+      emitExtensionTelemetry("info", "extension.analyze.complete", "Completed web image analysis (SHA-256 cache hit)", {
+        duration_ms: Date.now() - analyzeStartedAt,
+        context: { requestId, cached: true, source: safeSource },
+      });
       return;
     }
 
@@ -509,11 +669,21 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       result,
       frameId,
     });
+    emitExtensionTelemetry("info", "extension.analyze.complete", "Completed web image analysis (live AI)", {
+      duration_ms: Date.now() - analyzeStartedAt,
+      context: { requestId, cached: false, source: safeSource },
+    });
   } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    emitExtensionTelemetry("error", "extension.analyze.error", errorMessage, {
+      duration_ms: Date.now() - analyzeStartedAt,
+      stack_trace: error instanceof Error ? error.stack || "" : "",
+      context: { requestId, source: safeSource },
+    });
     await sendAnalysisError(tab.id, {
       requestId,
       language,
-      detail: error instanceof Error ? error.message : String(error),
+      detail: errorMessage,
       frameId,
     });
   }

@@ -1,11 +1,16 @@
+import os
 import sqlite3
 from pathlib import Path
 
 from app.utils import utc_now
 
-BASE_DIR = Path(__file__).resolve().parents[4]
-DATA_DIR = BASE_DIR / "data"
+_FILE_PATH = Path(__file__).resolve()
+BASE_DIR = _FILE_PATH.parents[4] if len(_FILE_PATH.parents) > 4 else _FILE_PATH.parent
+_INITIAL_ENV_DATA_DIR = os.environ.get("BOWER_DATA_DIR", "").strip()
+DATA_DIR = Path(_INITIAL_ENV_DATA_DIR).expanduser() if _INITIAL_ENV_DATA_DIR else (BASE_DIR / "data")
 DATABASE_PATH = DATA_DIR / "meta.db"
+_INITIAL_DATA_DIR = DATA_DIR
+_INITIAL_DATABASE_PATH = DATABASE_PATH
 
 DEFAULT_BOARDS = (
     ("board_app_ui", "App UI 参考", "app-ui-reference"),
@@ -14,9 +19,32 @@ DEFAULT_BOARDS = (
 DEFAULT_UI_LANGUAGE = "zh-CN"
 
 
+def resolve_data_dir() -> Path:
+    if DATA_DIR != _INITIAL_DATA_DIR:
+        return Path(DATA_DIR)
+    env_data_dir = os.environ.get("BOWER_DATA_DIR", "").strip()
+    if env_data_dir:
+        return Path(env_data_dir).expanduser()
+    return Path(DATA_DIR)
+
+
+def resolve_database_path() -> Path:
+    if DATABASE_PATH != _INITIAL_DATABASE_PATH:
+        return Path(DATABASE_PATH)
+    if DATA_DIR != _INITIAL_DATA_DIR:
+        return Path(DATA_DIR) / "meta.db"
+    env_data_dir = os.environ.get("BOWER_DATA_DIR", "").strip()
+    if env_data_dir:
+        return Path(env_data_dir).expanduser() / "meta.db"
+    return Path(DATABASE_PATH)
+
+
 def get_connection() -> sqlite3.Connection:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(DATABASE_PATH)
+    data_dir = resolve_data_dir()
+    database_path = resolve_database_path()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    database_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(database_path)
     connection.execute("PRAGMA foreign_keys = ON")
     connection.row_factory = sqlite3.Row
     return connection
@@ -109,6 +137,18 @@ def initialize_database() -> None:
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS diagnostics_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                log_level TEXT NOT NULL DEFAULT 'info',
+                max_size_mb INTEGER NOT NULL DEFAULT 1024,
+                record_diagnostics INTEGER NOT NULL DEFAULT 1,
+                auto_save_crash_logs INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
 
         pref_columns = {row["name"] for row in connection.execute("PRAGMA table_info(app_preferences)").fetchall()}
         if "jwt_secret" not in pref_columns:
@@ -170,6 +210,16 @@ def initialize_database() -> None:
             ON CONFLICT(id) DO NOTHING
             """,
             (DEFAULT_UI_LANGUAGE, seeded_at),
+        )
+        connection.execute(
+            """
+            INSERT INTO diagnostics_settings (
+                id, log_level, max_size_mb, record_diagnostics, auto_save_crash_logs, updated_at
+            )
+            VALUES (1, 'info', 1024, 1, 1, ?)
+            ON CONFLICT(id) DO NOTHING
+            """,
+            (seeded_at,),
         )
 
         default_board_id = DEFAULT_BOARDS[0][0]

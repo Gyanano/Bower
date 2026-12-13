@@ -1,11 +1,13 @@
 import base64
 import json
 import socket
+from time import perf_counter
 from urllib import error, request
 
 from app.errors import AppError
 from app.schemas.ai_settings import AIProvider
 from app.services.ai_settings import resolve_ai_provider_settings
+from app.services.diagnostics import record_backend_log, redact_sensitive_text
 
 OPENAI_BASE_URL = "https://api.openai.com"
 ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
@@ -503,41 +505,86 @@ def _analyze_with_volcengine(*, payload: bytes, mime_type: str, api_key: str, mo
 
 
 def analyze_image(*, payload: bytes, mime_type: str) -> dict[str, object]:
+    started = perf_counter()
     resolved = resolve_ai_provider_settings()
     if resolved is None or not resolved.api_key or not resolved.model_id:
+        record_backend_log(
+            "warn",
+            "ai_analysis",
+            "AI analysis skipped because provider settings are incomplete",
+            context={"mime_type": mime_type, "payload_bytes": len(payload)},
+            duration_ms=(perf_counter() - started) * 1000.0,
+            force_backend_file=True,
+        )
         raise _error(503, "AI_PROVIDER_NOT_CONFIGURED", "AI analysis provider is not configured")
 
-    if resolved.provider == "openai":
-        return _analyze_with_openai(
-            payload=payload,
-            mime_type=mime_type,
-            api_key=resolved.api_key,
-            model_id=resolved.model_id,
-            base_url=resolved.legacy_openai_base_url or OPENAI_BASE_URL,
+    try:
+        if resolved.provider == "openai":
+            result = _analyze_with_openai(
+                payload=payload,
+                mime_type=mime_type,
+                api_key=resolved.api_key,
+                model_id=resolved.model_id,
+                base_url=resolved.legacy_openai_base_url or OPENAI_BASE_URL,
+            )
+        elif resolved.provider == "anthropic":
+            result = _analyze_with_anthropic(
+                payload=payload,
+                mime_type=mime_type,
+                api_key=resolved.api_key,
+                model_id=resolved.model_id,
+            )
+        elif resolved.provider == "google":
+            result = _analyze_with_google(
+                payload=payload,
+                mime_type=mime_type,
+                api_key=resolved.api_key,
+                model_id=resolved.model_id,
+            )
+        elif resolved.provider == "volcengine":
+            result = _analyze_with_volcengine(
+                payload=payload,
+                mime_type=mime_type,
+                api_key=resolved.api_key,
+                model_id=resolved.model_id,
+            )
+        else:
+            raise _error(503, "AI_PROVIDER_NOT_CONFIGURED", "AI analysis provider is not configured")
+    except AppError as exc:
+        masked_error = redact_sensitive_text(exc.message)
+        record_backend_log(
+            "error",
+            "ai_analysis",
+            f"AI analysis failed ({resolved.provider}): {masked_error}",
+            context={
+                "provider": resolved.provider,
+                "model_id": resolved.model_id,
+                "mime_type": mime_type,
+                "payload_bytes": len(payload),
+                "error_code": exc.code,
+                "status_code": exc.status_code,
+                "error": masked_error,
+            },
+            duration_ms=(perf_counter() - started) * 1000.0,
+            force_backend_file=True,
         )
-    if resolved.provider == "anthropic":
-        return _analyze_with_anthropic(
-            payload=payload,
-            mime_type=mime_type,
-            api_key=resolved.api_key,
-            model_id=resolved.model_id,
-        )
-    if resolved.provider == "google":
-        return _analyze_with_google(
-            payload=payload,
-            mime_type=mime_type,
-            api_key=resolved.api_key,
-            model_id=resolved.model_id,
-        )
-    if resolved.provider == "volcengine":
-        return _analyze_with_volcengine(
-            payload=payload,
-            mime_type=mime_type,
-            api_key=resolved.api_key,
-            model_id=resolved.model_id,
-        )
+        raise
 
-    raise _error(503, "AI_PROVIDER_NOT_CONFIGURED", "AI analysis provider is not configured")
+    record_backend_log(
+        "info",
+        "ai_analysis",
+        f"AI analysis completed via {resolved.provider}",
+        context={
+            "provider": resolved.provider,
+            "model_id": resolved.model_id,
+            "mime_type": mime_type,
+            "payload_bytes": len(payload),
+            "tag_count": len(result.get("tags_en", [])) if isinstance(result.get("tags_en"), list) else 0,
+        },
+        duration_ms=(perf_counter() - started) * 1000.0,
+        force_backend_file=True,
+    )
+    return result
 
 
 def test_provider_connection(
@@ -547,49 +594,77 @@ def test_provider_connection(
     api_key: str,
     legacy_openai_base_url: str | None = None,
 ) -> str:
+    started = perf_counter()
     resolved_model_id = (model_id or "").strip()
     if not resolved_model_id:
         raise _error(422, "MODEL_ID_REQUIRED", "Model / endpoint ID is required")
 
-    if provider == "openai":
-        _post_json(
-            url=_responses_url(legacy_openai_base_url or OPENAI_BASE_URL),
-            request_body={"model": resolved_model_id, "input": "Reply with OK", "max_output_tokens": 4},
-            headers={"authorization": f"Bearer {api_key}", "content-type": "application/json"},
-        )
-        return "OpenAI connection successful"
-    if provider == "anthropic":
-        _post_json(
-            url=ANTHROPIC_MESSAGES_URL,
-            request_body={
-                "model": resolved_model_id,
-                "max_tokens": 8,
-                "messages": [{"role": "user", "content": [{"type": "text", "text": "Reply with OK"}]}],
+    try:
+        if provider == "openai":
+            _post_json(
+                url=_responses_url(legacy_openai_base_url or OPENAI_BASE_URL),
+                request_body={"model": resolved_model_id, "input": "Reply with OK", "max_output_tokens": 4},
+                headers={"authorization": f"Bearer {api_key}", "content-type": "application/json"},
+            )
+            message = "OpenAI connection successful"
+        elif provider == "anthropic":
+            _post_json(
+                url=ANTHROPIC_MESSAGES_URL,
+                request_body={
+                    "model": resolved_model_id,
+                    "max_tokens": 8,
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "Reply with OK"}]}],
+                },
+                headers={
+                    "content-type": "application/json",
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                },
+            )
+            message = "Anthropic connection successful"
+        elif provider == "google":
+            _post_json(
+                url=_google_generate_content_url(resolved_model_id),
+                request_body={"contents": [{"parts": [{"text": "Reply with OK"}]}]},
+                headers={"content-type": "application/json", "x-goog-api-key": api_key},
+            )
+            message = "Google AI Studio connection successful"
+        elif provider == "volcengine":
+            _post_json(
+                url=VOLCENGINE_CHAT_COMPLETIONS_URL,
+                request_body={
+                    "model": resolved_model_id,
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "Reply with OK"}]}],
+                    "max_tokens": 8,
+                },
+                headers={"authorization": f"Bearer {api_key}", "content-type": "application/json"},
+            )
+            message = "ByteDance Volcano / Ark connection successful"
+        else:
+            raise _error(503, "AI_PROVIDER_NOT_CONFIGURED", "AI analysis provider is not configured")
+    except AppError as exc:
+        masked_error = redact_sensitive_text(exc.message)
+        record_backend_log(
+            "warn",
+            "ai_connection_test",
+            f"AI connection test failed ({provider}): {masked_error}",
+            context={
+                "provider": provider,
+                "model_id": resolved_model_id,
+                "error_code": exc.code,
+                "error": masked_error,
             },
-            headers={
-                "content-type": "application/json",
-                "x-api-key": api_key,
-                "anthropic-version": "2023-06-01",
-            },
+            duration_ms=(perf_counter() - started) * 1000.0,
+            force_backend_file=True,
         )
-        return "Anthropic connection successful"
-    if provider == "google":
-        _post_json(
-            url=_google_generate_content_url(resolved_model_id),
-            request_body={"contents": [{"parts": [{"text": "Reply with OK"}]}]},
-            headers={"content-type": "application/json", "x-goog-api-key": api_key},
-        )
-        return "Google AI Studio connection successful"
-    if provider == "volcengine":
-        _post_json(
-            url=VOLCENGINE_CHAT_COMPLETIONS_URL,
-            request_body={
-                "model": resolved_model_id,
-                "messages": [{"role": "user", "content": [{"type": "text", "text": "Reply with OK"}]}],
-                "max_tokens": 8,
-            },
-            headers={"authorization": f"Bearer {api_key}", "content-type": "application/json"},
-        )
-        return "ByteDance Volcano / Ark connection successful"
+        raise
 
-    raise _error(503, "AI_PROVIDER_NOT_CONFIGURED", "AI analysis provider is not configured")
+    record_backend_log(
+        "info",
+        "ai_connection_test",
+        f"AI connection test succeeded ({provider})",
+        context={"provider": provider, "model_id": resolved_model_id},
+        duration_ms=(perf_counter() - started) * 1000.0,
+        force_backend_file=True,
+    )
+    return message

@@ -1,236 +1,107 @@
-# Bower Design System
+# Bower 2.0 Design System
 
-> Editorial-archive aesthetic for a local-first design asset management tool.
+> Apple Studio Light & Pro Display Dark enterprise aesthetic for a Windows-first local design archive (`Windows 10/11`, `Ctrl+V` / `Ctrl+K` / `Space`) — powered by **Tailwind CSS v4**, **Radix UI**, **SmoothUI**, and **KokonutUI**.
 
 ---
 
 ## Design Philosophy
 
-Bower's visual language is **minimal, professional, and typographically driven**. The interface emphasises whitespace, serif headlines, and a restrained navy-blue palette — an editorial feel that lets the user's uploaded imagery remain the visual focus.
+Bower 2.0 replaces editorial-web chrome with a crisp, disciplined **Apple Studio** enterprise workspace designed first for Windows 10/11 desktop workflows:
+- **Clarity & Deference**: Subtle `#F5F5F7` / `#0A0A0C` studio canvases let uploaded visual references breathe edge-to-edge on elevated `#FFFFFF` / `#141417` cards, while modals and command dialogs use solid `bg-card` surfaces so underlying text never bleeds through.
+- **Restrained Enterprise Motion**: Powered by `motion/react` and CSS transitions, UI state changes stay crisp (`150ms–180ms` fades/transitions and tight high-damping `stiffness: 500, damping: 40` segmented control indicators) — avoiding cursor-chasing buttons, blur transitions, infinite idle pulsing rings, layout flying, or card hover bounces.
+- **Zero-Friction AI Ergonomics**: Built-in `CopyPromptButton` variants (`prompt`, `claude`, `codex`, `compact`), a compact header `DynamicIsland` capsule with floating popover details, `Ctrl + K` Spotlight Command Palette, and `Space`-bar `QuickLookModal`.
 
 ---
 
-## 1. Color Palette
+## 1. Color System & Theme Switching
 
-### Primary
+Theme state is controlled via the `.dark` class on `<html>` (`@custom-variant dark (&:where(.dark, .dark *));` in `apps/web/app/globals.css`), initialized before first paint in `apps/web/app/layout.tsx` using `localStorage` key **`bower-theme`** (`"light"` | `"dark"`), with system `prefers-color-scheme` fallback.
 
-| Token | Value | Usage |
-|---|---|---|
-| `--color-primary` | `#002b6b` | Buttons, active states, links |
-| `--color-primary-foreground` | `#ffffff` | Text on primary backgrounds |
-| `--color-primary-light` | `#002b6b0f` | Hover tints, light primary fill (6 % opacity) |
-| `--color-accent` | `#1a428a` | Secondary interactive elements |
-| `--color-accent-foreground` | `#ffffff` | Text on accent |
+### Apple Studio Light (`:root`) & Pro Display Dark (`.dark`)
 
-### Surface & Background
-
-| Token | Value | Usage |
-|---|---|---|
-| `--color-background` | `#f9f9f7` | Page background (warm off-white) |
-| `--color-foreground` | `#1a1c1b` | Default body text |
-| `--color-card` | `#ffffff` | Card backgrounds |
-| `--color-card-foreground` | `#1a1c1b` | Card body text |
-| `--color-surface` | `#f4f4f2` | Slightly elevated surfaces |
-| `--color-surface-high` | `#e8e8e6` | Higher-elevation surface |
-
-### Neutral / Muted
-
-| Token | Value | Usage |
-|---|---|---|
-| `--color-muted` | `#eeeeec` | Subtle backgrounds, tags |
-| `--color-muted-foreground` | `#747782` | Secondary / de-emphasised text |
-| `--color-outline` | `#747782` | Outline strokes |
-| `--color-outline-variant` | `#c4c6d2` | Lighter outlines |
-
-### Border & Input
-
-| Token | Value | Usage |
-|---|---|---|
-| `--color-border` | `#002b6b1a` | Borders (primary-tinted, 10 % opacity) |
-| `--color-input` | `#e2e3e1` | Input field borders |
-| `--color-ring` | `#002b6b33` | Focus rings (20 % opacity) |
-
-### Semantic
-
-| Token | Value | Usage |
-|---|---|---|
-| `--color-destructive` | `#ba1a1a` | Error / delete actions |
-| `--color-destructive-foreground` | `#ffffff` | Text on destructive |
-| `--color-success` | `#0a9f63` | Success indicators |
+| CSS Variable / Tailwind Token | Light (`:root`) | Dark (`.dark`) | Usage |
+|---|---|---|---|
+| `--background` (`bg-background`) | `#F5F5F7` | `#0A0A0C` | Main studio canvas |
+| `--foreground` (`text-foreground`) | `#1D1D1F` | `#F5F5F7` | Primary typography & ink |
+| `--card` (`bg-card`) | `#FFFFFF` | `#141417` | Elevated cards & panels |
+| `--popover` (`bg-popover`) | `#FFFFFF` | `#1C1C20` | Dropdowns, menus, overlays |
+| `--surface` (`bg-surface`) | `#FAFAFC` | `#111114` | Subtle recessed wells |
+| `--surface-elevated` | `#FFFFFF` | `#1C1C20` | Active segmented pills, raised controls |
+| `--surface-high` | `#EBEBF0` | `#242429` | Nested interactive chips |
+| `--primary` (`bg-primary`, `text-primary`) | `#0071E3` | `#2997FF` | Apple Blue interactive accent |
+| `--primary-foreground` | `#FFFFFF` | `#FFFFFF` | Text on primary accent |
+| `--primary-light` | `rgba(0, 113, 227, 0.09)` | `rgba(41, 151, 255, 0.14)` | Selection & soft blue tint |
+| `--secondary` (`bg-secondary`) | `#E8E8ED` | `#1E1E22` | Secondary pills & surfaces |
+| `--muted` (`bg-muted`) | `#ECECF0` | `#1C1C20` | Segmented tracks & subtle fills |
+| `--muted-foreground` | `#6E6E73` | `#98989D` | Secondary / metadata labels |
+| `--accent` (`bg-accent`) | `#E8E8ED` | `#25252A` | Radix hover/focus surface tint |
+| `--apple-blue` | `#0071E3` | `#2997FF` | Direct Apple blue token |
+| `--apple-indigo` | `#5856D6` | `#5E5CE6` | Extension / AI highlight accent |
+| `--apple-teal` | `#32ADE6` | `#64D2FF` | Analyzing waveform & ring sheen |
+| `--border` (`border-border`) | `rgba(0, 0, 0, 0.08)` | `rgba(255, 255, 255, 0.10)` | Hairline borders |
+| `--border-strong` | `rgba(0, 0, 0, 0.14)` | `rgba(255, 255, 255, 0.18)` | Hover & modal borders |
+| `--ring` (`ring-ring`) | `rgba(0, 113, 227, 0.35)` | `rgba(41, 151, 255, 0.42)` | Focus ring glow |
+| `--success` | `#34C759` | `#30D158` | Copy confirmations, completed state |
+| `--warning` | `#FF9F0A` | `#FFD60A` | Theme / caution indicators |
+| `--destructive` | `#FF3B30` | `#FF453A` | Error / destructive actions |
 
 ---
 
 ## 2. Typography
 
-### Font Stack
+Native Windows 11 & Apple UI system font stacks are mapped directly in `apps/web/app/globals.css` (`@theme inline`) with **zero external font downloads**, keeping `next build` and offline Windows desktop packaging 100% deterministic:
 
-| Token | Family | Fallback | Role |
-|---|---|---|---|
-| `--font-headline` | **Newsreader** | Georgia, serif | Page titles, card headers, hero copy |
-| `--font-label` | **Space Grotesk** | Arial, sans-serif | Nav labels, badges, small uppercase text |
-| `--font-body` | **Manrope** | Helvetica Neue, sans-serif | Body paragraphs, form content |
-
-All three families are loaded from Google Fonts with a wide weight range (200 – 800). Newsreader also loads italic styles.
-
-### Type Scale & Patterns
-
-| Context | Class Pattern | Notes |
+| Token | Font Stack | Role |
 |---|---|---|
-| Page title (h1) | `font-headline text-4xl uppercase tracking-[0.15em]` | Serif, wide letter-spacing |
-| Section heading (h2) | `font-headline text-2xl` | |
-| Card title (h3) | `font-headline text-sm lg:text-base uppercase tracking-[0.1em]` | |
-| Navigation item | `font-label text-[10px] uppercase tracking-[0.4em]` | Very wide tracking |
-| Form label | `font-label text-[10px] font-semibold uppercase tracking-[0.3em]` | |
-| Tag / meta | `font-label text-[9px] uppercase tracking-[0.3em]` | |
-| Body text | `font-body text-sm` or `text-base` | |
+| `--font-display` / `--font-headline` | `"Segoe UI Variable Display", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", sans-serif` | Page titles, modal headers, display callouts |
+| `--font-sans` / `--font-body` / `--font-label` | `"Segoe UI Variable Text", "Segoe UI Variable Display", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif` | Body text, controls, inspector copy, pills, navigation |
+| `--font-mono` | `"Cascadia Mono", "SF Mono", "Consolas", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace` | Hex color swatches, keyboard shortcuts, reverse prompts |
 
-Font smoothing: `-webkit-font-smoothing: antialiased` / `-moz-osx-font-smoothing: grayscale` applied globally.
+Font smoothing (`-webkit-font-smoothing: antialiased`) and optical OpenType features (`cv02`, `cv03`, `cv04`, `cv11`) are enabled globally.
 
 ---
 
-## 3. Spacing & Radius
+## 3. Surfaces, Overflow Containment & Motion Utilities
 
-### Border Radius Tokens
+Defined in `apps/web/app/globals.css` and `apps/web/components/ui/dialog.tsx`:
 
-| Token | Value | Usage |
+- **Solid Modal & Overlay Surfaces (`bg-card`)**: `DialogContent`, `CommandPalette`, and inspector dialogs use opaque `bg-card` with `border-border-strong`, `rounded-2xl`, and `shadow-2xl` so underlying archive text stays masked cleanly.
+- **Flex-Column Overflow Containment (`min-w-0`)**: `DialogContent` uses `flex flex-col min-w-0 w-[calc(100vw-2rem)] max-w-[540px] max-h-[calc(100vh-3rem)] overflow-y-auto overflow-x-hidden` (instead of CSS `grid`, whose implicit track sizing expands to unbreakable path strings). Child wrappers use `min-w-0 w-full overflow-hidden` and `truncate` so long file paths and URLs never clip action buttons.
+- **Enterprise Layout Bounds**: Docked `220px` left sidebar (`lg:flex`), `h-14` sticky header (`bg-background/92 backdrop-blur-md`), `max-w-[1600px]` workspace content container, and docked `360px`/`380px` Inspector Drawer.
+- **`.apple-glass`** / **`.apple-glass-dark`**: Frosted utility classes (`backdrop-filter: saturate(180%) blur(20px)`) reserved for subtle chrome (such as Quick Look HUD overlays) rather than form/settings modals.
+- **`.apple-ring`**: Focus-visible 3 px Apple blue halo (`box-shadow: 0 0 0 3px var(--ring)`).
+- **`.apple-shadow-card`** / **`shadow-card`**, **`.apple-shadow-float`** / **`shadow-float`**, **`.apple-shadow-elevated`** / **`shadow-elevated`**: Ambient multi-layer elevation tokens.
+- **Reduced Motion**: `@media (prefers-reduced-motion: reduce)` collapses CSS transitions/animations, while React motion primitives inspect `useReducedMotion()`.
+
+---
+
+## 4. SmoothUI & KokonutUI Component Primitives
+
+### SmoothUI (`apps/web/components/smoothui/`)
+
+| File | Exported Symbols | Purpose |
 |---|---|---|
-| `--radius-sm` | `0.25rem` (4 px) | Small chips, inline elements |
-| `--radius-md` | `0.5rem` (8 px) | Buttons, inputs |
-| `--radius-lg` | `0.75rem` (12 px) | Cards |
-| `--radius-xl` | `1.5rem` (24 px) | Modals, large panels |
-| `--radius-full` | `9999px` | Pills, avatars |
+| `dynamic-island.tsx` | `DynamicIsland`, `DynamicIslandState`, `DynamicIslandStatus`, `DynamicIslandProps` | Compact top-bar status pill (`h-8 max-w-[320px]`, states: `idle`, `uploading`, `analyzing`, `copied`, `extension`, `error`) with static status dot, `Ctrl+K` hint, and an `absolute` floating popover (`w-[min(22rem,calc(100vw-2rem))]`) so header height never shifts |
+| `magnetic-button.tsx` | `MagneticButton`, `MagneticButtonProps`, `MagneticButtonVariant`, `MagneticButtonSize` | Restrained enterprise button (`rounded-xl`, `min-w-0`, `transition-colors duration-150 active:scale-[0.99]`) preserving `MagneticButtonProps` compatibility without cursor-chasing translation |
+| `copy-prompt-button.tsx` | `CopyPromptButton`, `formatPromptForVariant`, `CopyPromptVariant`, `CopyPromptData`, `CopyPromptButtonProps` | DesignBookmark-inspired copy button (`prompt`, `claude`, `codex`, `compact`) with structured Markdown formatting and crisp `Copy` ↔ `Check` feedback |
+| `segmented-control.tsx` | `SegmentedControl`, `SegmentedControlOption`, `SegmentedControlProps` | Generic `<SegmentedControl<T>>` with tight shared `layoutId` pill transition (`stiffness: 500, damping: 40`) and accessible `radiogroup` semantics |
+| `quick-look-modal.tsx` | `QuickLookModal`, `QuickLookItem`, `QuickLookLabels`, `QuickLookModalProps` | `Space`-bar Quick Look lightbox with zoom toggle, `ArrowLeft`/`ArrowRight`/`Escape` navigation, clickable hex color copy pills, and prompt copy actions |
+| `command-palette.tsx` | `CommandPalette`, `getBowerTheme`, `setBowerTheme`, `toggleBowerTheme`, `CommandPaletteProps`, `CommandPaletteInspiration`, `CommandPaletteBoard`, `CommandPaletteLabels` | `Ctrl + K` (macOS `⌘K`) solid `bg-card` Spotlight overlay (`140ms` fade/scale) searching inspirations, boards, colors, navigation routes (`/inspirations`, `?view=collections`, `?view=timeline`, `/settings`), paste upload, theme toggle, and extension installer |
 
-### Common Spacing Patterns
+### KokonutUI (`apps/web/components/kokonutui/`)
 
-- Button padding: `px-3 py-1.5`
-- Card inner padding: `p-6 lg:p-8`
-- Section gap: `gap-8` or `gap-12`
-- Standard margin: `mt-4` / `mt-6`
-
----
-
-## 4. Elevation & Shadows
-
-| Token | Value | Usage |
+| File | Exported Symbols | Purpose |
 |---|---|---|
-| `--shadow-card` | `0 10px 24px rgba(0,0,0,0.06)` | Default card shadow |
-| `--shadow-elevated` | `0 25px 60px rgba(0,0,0,0.12)` | Modals, popovers |
-| `--shadow-hover` | `0 40px 60px -15px rgba(0,43,107,0.1)` | Card hover (primary-tinted) |
+| `file-dropzone.tsx` | `FileDropzone`, `FileDropzoneProps`, `FileDropzoneLabels` | Drag-and-drop and clipboard paste dropzone with `150ms–180ms` state transitions, MIME/size validation, memory-safe preview card, file metadata pill, and clear/replace controls |
+| `ai-status-ring.tsx` | `AiStatusRing`, `AiAnalysisStatus`, `AiStatusRingProps` | SVG Activity Ring (`idle`, `processing`, `completed`, `failed`) with crisp progress arc and structured `#tag` pill reveal |
 
 ---
 
-## 5. Animation
-
-### Keyframes
-
-| Name | Effect | Duration / Easing |
-|---|---|---|
-| `fade-in` | Opacity 0 → 1 | 0.4 s ease-out |
-| `slide-up` | Opacity 0 + translateY(12 px) → visible | 0.5 s cubic-bezier(0.16, 1, 0.3, 1) |
-| `shimmer` | Background position sweep | 1.2 s linear infinite |
-| `spin` | 360 deg rotation | 1 s linear infinite |
-
-### Interaction Transitions
-
-- Card image hover: `transition-transform duration-700` with `group-hover:scale-105`
-- Colour transitions: `transition-colors`
-- General smooth transitions: `transition-all duration-500`
-- Radix UI enter/exit: `data-[state=open]:animate-in` / `data-[state=closed]:animate-out` with zoom-in-95 / zoom-out-95
-
----
-
-## 6. Layout System
-
-### Fixed Chrome
-
-| Element | Position | Dimensions |
-|---|---|---|
-| TopNav | `fixed top-0 w-full z-50` | Height ~60 px (mobile) / ~68 px (desktop) |
-| SideNav | `fixed left-0 top-0 h-full` | Width 72 px, visible at `lg:` breakpoint |
-| MobileTabBar | Fixed bottom | Visible below `lg:` breakpoint |
-
-Main content area: `pt-[60px] lg:pt-[68px] lg:pl-[72px] pb-24 lg:pb-0`
-
-### Responsive Breakpoints
-
-| Breakpoint | Threshold | Key Changes |
-|---|---|---|
-| Default | < 768 px | Single-column, bottom tab bar, stacked layout |
-| `md:` | 768 px | 2-column grids begin |
-| `lg:` | 1024 px | Side nav appears, tab bar hidden, wider grids |
-
-### Grid Patterns
-
-- Masonry layout: CSS columns with `break-inside-avoid`
-- Inspiration cards: `aspect-[4/5]` image containers
-- Board cards: `aspect-square`
-
----
-
-## 7. Component Library
-
-### Primitives (`components/ui/`)
-
-Built on **Radix UI** primitives, styled with **Tailwind CSS v4** and **class-variance-authority** (CVA).
-
-| Component | Variants |
-|---|---|
-| Button | default, destructive, outline, secondary, ghost, link × sizes xs/sm/default/lg/icon |
-| Badge | default, secondary, destructive, outline, ghost, link |
-| Input | Standard with focus-ring pattern |
-| Dialog | Overlay + content with zoom animations |
-| Tabs | Default and line style |
-| Select | Radix select with trigger/content/item |
-| DropdownMenu | Radix dropdown with items, separators |
-| Tooltip | 300 ms open delay |
-| Separator | Horizontal / vertical divider |
-| ScrollArea | Custom scrollbar styling |
-
-### Feature Components
-
-| Component | Description |
-|---|---|
-| `page-hero.tsx` | Reusable hero section with title + subtitle slots |
-| `inspiration-card.tsx` | Masonry card with image zoom on hover |
-| `board-card.tsx` | Square collection thumbnail |
-| `filter-bar.tsx` | Horizontal tag/filter strip |
-| `upload-form.tsx` | File upload with drag-and-drop |
-| `login-panel.tsx` | Authentication UI |
-
-### Utility
-
-- `cn()` — merges Tailwind classes via `clsx` + `tailwind-merge` (`lib/utils.ts`)
-- `.hide-scrollbar` — hides scrollbars while preserving scroll
-- `.text-balance` — `text-wrap: balance`
-
----
-
-## 8. Dark Mode
-
-Components include `dark:` variant classes (e.g. `dark:bg-input/30`, `dark:border-input`), but the current colour palette is **light-mode only**. A dark palette has not yet been defined in the `@theme` block. The architecture is ready for dark mode when tokens are added.
-
----
-
-## 9. Key Dependencies
+## 5. Key Frontend Dependencies
 
 | Package | Version | Role |
 |---|---|---|
-| Tailwind CSS | 4.2.2 | Utility-first styling |
-| @tailwindcss/postcss | 4.2.2 | PostCSS integration |
-| class-variance-authority | 0.7.1 | Component variant management |
-| clsx | 2.1.1 | Conditional class names |
-| tailwind-merge | 3.5.0 | Intelligent class deduplication |
-| @radix-ui/* | 1.4.x | Accessible unstyled primitives |
-
----
-
-## 10. Configuration Files
-
-| File | Purpose |
-|---|---|
-| `app/globals.css` | All design tokens (`@theme` block), keyframes, base styles |
-| `app/layout.tsx` | Google Fonts imports (Newsreader, Space Grotesk, Manrope) |
-| `components/ui/` | CVA-based primitive components |
-| `lib/utils.ts` | `cn()` helper |
-
-No separate `tailwind.config.js` — Tailwind v4 `@theme` inline config is used.
+| `motion` | `^14.14.0` | Spring physics, `layoutId` shared transitions, `AnimatePresence`, `useReducedMotion` (`import from "motion/react"`) |
+| `tailwindcss` | `^4.2.2` | CSS-first `@theme inline` & `.dark` custom variant |
+| `lucide-react` | `^1.7.0` | Crisp stroke iconography |
+| `radix-ui` | `^1.4.3` | Accessible dialog, dropdown, select, and tooltip primitives |

@@ -3,24 +3,23 @@ import type { CopyDictionary } from "@/lib/i18n";
 
 export function Footer({ copy }: { copy: CopyDictionary }) {
   return (
-    <footer className="w-full px-6 py-14 lg:px-12 lg:py-16">
-      <div className="flex items-center justify-between gap-6 border-t border-border pt-8">
-        <div className="min-w-0">
-          <p className="font-headline text-base leading-relaxed text-primary lg:text-lg">
-            {copy.footerBrand} &copy; 2026
-          </p>
-          <p className="mt-1 font-body text-sm leading-relaxed text-muted-foreground lg:text-base">
-            {copy.footerTagline}
-          </p>
+    <footer className="mx-auto mt-8 w-full max-w-[1600px] min-w-0 px-4 py-5 sm:px-6 lg:px-8">
+      <div className="flex flex-col items-start justify-between gap-3 border-t border-border/70 pt-4 sm:flex-row sm:items-center">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <Image
+            src="/BowerLogo.png"
+            alt="Bower"
+            width={20}
+            height={20}
+            className="shrink-0 rounded-md opacity-85"
+          />
+          <span className="text-[12px] font-semibold tracking-tight text-foreground/85">
+            {copy.footerBrand}
+          </span>
+          <span className="hidden text-[12px] text-muted-foreground md:inline">
+            · {copy.footerTagline}
+          </span>
         </div>
-
-        <Image
-          src="/BowerLogo.png"
-          alt="Bower"
-          width={64}
-          height={64}
-          className="mr-6 shrink-0 rounded-full opacity-60 lg:mr-8"
-        />
       </div>
     </footer>
   );

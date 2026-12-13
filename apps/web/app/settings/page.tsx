@@ -5,13 +5,15 @@ import { SettingsClient } from "@/components/settings-client";
 import {
   getAiSettings,
   getAppPreferences,
+  getDiagnosticsSettings,
 } from "@/lib/api";
 import { getDictionary } from "@/lib/i18n";
 
 export default async function SettingsPage() {
-  const [preferencesResult, settingsResult] = await Promise.allSettled([
+  const [preferencesResult, settingsResult, diagnosticsResult] = await Promise.allSettled([
     getAppPreferences(),
     getAiSettings(),
+    getDiagnosticsSettings(),
   ]);
 
   const preferences = preferencesResult.status === "fulfilled"
@@ -21,10 +23,15 @@ export default async function SettingsPage() {
 
   return (
     <AppShell copy={copy}>
-      <PageHero title={copy.settings} subtitle={copy.providerSectionDescription} />
+      <PageHero
+        title={copy.settings}
+        subtitle={copy.providerSectionDescription}
+        className="mx-auto w-full max-w-4xl"
+      />
       <SettingsClient
         copy={copy}
         preferences={preferences}
+        diagnosticsSettings={diagnosticsResult.status === "fulfilled" ? diagnosticsResult.value.data : null}
         settings={settingsResult.status === "fulfilled"
           ? settingsResult.value.data
           : {

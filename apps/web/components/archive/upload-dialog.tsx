@@ -3,12 +3,12 @@
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
-  DialogDescription,
 } from "@/components/ui/dialog";
-import { UploadForm } from "./upload-form";
 import type { CopyDictionary } from "@/lib/i18n";
+import { UploadForm } from "./upload-form";
 
 export function UploadDialog({
   open,
@@ -23,12 +23,12 @@ export function UploadDialog({
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[520px] bg-background border-border">
-        <DialogHeader>
-          <DialogTitle className="font-headline text-2xl uppercase tracking-[0.1em] text-primary">
+      <DialogContent className="w-full overflow-hidden rounded-2xl border border-border-strong bg-card p-6 shadow-2xl sm:max-w-[540px]">
+        <DialogHeader className="space-y-1 text-left">
+          <DialogTitle className="font-headline text-xl font-semibold tracking-tight text-foreground">
             {copy.uploadTitle}
           </DialogTitle>
-          <DialogDescription className="font-body text-sm text-muted-foreground">
+          <DialogDescription className="text-[13px] leading-relaxed text-muted-foreground">
             {copy.uploadHint}
           </DialogDescription>
         </DialogHeader>

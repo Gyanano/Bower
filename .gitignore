@@ -4,6 +4,13 @@ node_modules/
 /apps/web/package-lock.json
 .next/
 dist/
+release/
+/apps/desktop/package-lock.json
+apps/desktop/dist/
+apps/server/build/
+apps/server/dist/
+*.spec
+/Bower.exe
 .turbo/
 *.pyc
 __pycache__/

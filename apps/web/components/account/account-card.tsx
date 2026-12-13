@@ -2,6 +2,11 @@
 
 import Link from "next/link";
 import { useEffect, useState, type FormEvent } from "react";
+import { UserCheck, UserPlus } from "lucide-react";
+import { MagneticButton } from "@/components/smoothui/magnetic-button";
+import { SegmentedControl } from "@/components/smoothui/segmented-control";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   AUTH_STATE_EVENT,
   deleteAccount,
@@ -14,8 +19,6 @@ import {
   type AccountStatus,
 } from "@/lib/api";
 import type { CopyDictionary } from "@/lib/i18n";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 
 export function AccountCard({
   copy,
@@ -175,63 +178,105 @@ export function AccountCard({
 
   if (loggedInProfile) {
     return (
-      <section className="space-y-5 rounded-[1.5rem] border border-border bg-card p-5 shadow-card lg:p-6">
-        <div className="space-y-1">
-          <h2 className="font-headline text-2xl text-primary">{copy.accountLabel}</h2>
-          <p className="text-sm leading-relaxed text-muted-foreground">{copy.accountDescription}</p>
-        </div>
-
-        <div className="rounded-xl bg-surface px-4 py-3">
-          <p className="font-headline text-lg text-primary">{loggedInProfile.display_name}</p>
-          <p className="mt-1 text-sm text-muted-foreground">{loggedInProfile.email}</p>
+      <section className="space-y-5 rounded-[1.5rem] border border-border bg-card p-5 apple-shadow-card sm:p-6">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="flex size-10 shrink-0 items-center justify-center rounded-2xl bg-primary/12 text-primary">
+              <UserCheck size={19} strokeWidth={1.8} />
+            </div>
+            <div className="space-y-0.5">
+              <h2 className="font-headline text-[17px] font-semibold tracking-tight text-foreground">
+                {loggedInProfile.display_name}
+              </h2>
+              <p className="text-[13px] text-muted-foreground">{loggedInProfile.email}</p>
+            </div>
+          </div>
+          <span className="rounded-full bg-success/12 px-2.5 py-0.5 text-[11px] font-medium text-success">
+            {copy.accountLabel}
+          </span>
         </div>
 
         <form className="space-y-4" onSubmit={handleProfileSave}>
           <div className="grid gap-4 md:grid-cols-2">
             <label className="space-y-1.5">
-              <span className="font-label text-[10px] font-semibold uppercase tracking-[0.3em] text-foreground">
+              <span className="text-[11.5px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
                 {copy.displayName}
               </span>
-              <Input value={profileName} onChange={(event) => setProfileName(event.target.value)} />
+              <Input
+                value={profileName}
+                onChange={(event) => setProfileName(event.target.value)}
+                className="h-10 rounded-xl bg-surface"
+              />
             </label>
             <label className="space-y-1.5">
-              <span className="font-label text-[10px] font-semibold uppercase tracking-[0.3em] text-foreground">
+              <span className="text-[11.5px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
                 {copy.emailAddress}
               </span>
-              <Input type="email" value={profileEmail} onChange={(event) => setProfileEmail(event.target.value)} />
+              <Input
+                type="email"
+                value={profileEmail}
+                onChange={(event) => setProfileEmail(event.target.value)}
+                className="h-10 rounded-xl bg-surface"
+              />
             </label>
           </div>
 
           <div className="grid gap-4 md:grid-cols-2">
             <label className="space-y-1.5">
-              <span className="font-label text-[10px] font-semibold uppercase tracking-[0.3em] text-foreground">
+              <span className="text-[11.5px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
                 {copy.currentPassword}
               </span>
               <Input
                 type="password"
                 value={currentPassword}
                 onChange={(event) => setCurrentPassword(event.target.value)}
+                className="h-10 rounded-xl bg-surface"
               />
             </label>
             <label className="space-y-1.5">
-              <span className="font-label text-[10px] font-semibold uppercase tracking-[0.3em] text-foreground">
+              <span className="text-[11.5px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
                 {copy.newPassword}
               </span>
-              <Input type="password" value={newPassword} onChange={(event) => setNewPassword(event.target.value)} />
+              <Input
+                type="password"
+                value={newPassword}
+                onChange={(event) => setNewPassword(event.target.value)}
+                className="h-10 rounded-xl bg-surface"
+              />
             </label>
           </div>
 
-          {feedback ? <p className="text-sm text-success">{feedback}</p> : null}
-          {error ? <p className="text-sm text-destructive">{error}</p> : null}
+          {feedback ? (
+            <p className="rounded-xl border border-success/25 bg-success/10 px-3 py-2 text-[12.5px] text-success">
+              {feedback}
+            </p>
+          ) : null}
+          {error ? (
+            <p className="rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12.5px] text-destructive">
+              {error}
+            </p>
+          ) : null}
 
-          <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap">
-            <Button type="submit" disabled={isBusy} className="bg-primary text-primary-foreground">
+          <div className="flex flex-wrap gap-2.5">
+            <MagneticButton type="submit" variant="primary" size="md" disabled={isBusy}>
               {isBusy ? copy.saving : copy.saveProfile}
-            </Button>
-            <Button type="button" variant="outline" disabled={isBusy} onClick={handleLogout}>
+            </MagneticButton>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={isBusy}
+              onClick={handleLogout}
+              className="rounded-full"
+            >
               {copy.logoutButton}
             </Button>
-            <Button type="button" variant="outline" disabled={isBusy} onClick={() => void handleDeleteAccount()}>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={isBusy}
+              onClick={() => void handleDeleteAccount()}
+              className="rounded-full text-destructive hover:text-destructive"
+            >
               {copy.deleteAccountButton}
             </Button>
           </div>
@@ -242,47 +287,57 @@ export function AccountCard({
 
   if (authMode === "manageOnly") {
     return (
-      <section className="space-y-5 rounded-[1.5rem] border border-border bg-card p-5 shadow-card lg:p-6">
-        <div className="space-y-1">
-          <h2 className="font-headline text-2xl text-primary">{copy.accountLabel}</h2>
-          <p className="text-sm leading-relaxed text-muted-foreground">{copy.accountGuestHint}</p>
+      <section className="flex flex-col gap-4 rounded-[1.5rem] border border-border bg-card p-5 apple-shadow-card sm:flex-row sm:items-center sm:justify-between sm:p-6">
+        <div className="flex items-start gap-3">
+          <div className="flex size-10 shrink-0 items-center justify-center rounded-2xl bg-primary/12 text-primary">
+            <UserPlus size={19} strokeWidth={1.8} />
+          </div>
+          <div className="space-y-0.5">
+            <h2 className="font-headline text-[17px] font-semibold tracking-tight text-foreground">
+              {copy.accountLabel}
+            </h2>
+            <p className="text-[13px] leading-relaxed text-muted-foreground">
+              {copy.accountGuestHint}
+            </p>
+          </div>
         </div>
 
-        <Button asChild className="bg-primary text-primary-foreground">
+        <MagneticButton variant="primary" size="md" className="shrink-0">
           <Link href="/login">{copy.signIn}</Link>
-        </Button>
+        </MagneticButton>
       </section>
     );
   }
 
   return (
-    <section className="space-y-5 rounded-[1.5rem] border border-border bg-card p-5 shadow-card lg:p-6">
-      <div className="space-y-1">
-        <h2 className="font-headline text-2xl text-primary">{copy.accountLabel}</h2>
-        <p className="text-sm leading-relaxed text-muted-foreground">{copy.accountGuestHint}</p>
-      </div>
+    <section className="space-y-5 rounded-[1.5rem] border border-border bg-card p-5 apple-shadow-card sm:p-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="space-y-0.5">
+          <h2 className="font-headline text-[17px] font-semibold tracking-tight text-foreground">
+            {copy.accountLabel}
+          </h2>
+          <p className="text-[13px] leading-relaxed text-muted-foreground">
+            {copy.accountGuestHint}
+          </p>
+        </div>
 
-      <div className="inline-flex rounded-full border border-border p-1">
-        <button
-          type="button"
-          onClick={() => setMode("register")}
-          className={`rounded-full px-4 py-2 text-sm transition-colors ${mode === "register" ? "bg-primary text-primary-foreground" : "text-muted-foreground"}`}
-        >
-          {copy.registerButton}
-        </button>
-        <button
-          type="button"
-          onClick={() => setMode("login")}
-          className={`rounded-full px-4 py-2 text-sm transition-colors ${mode === "login" ? "bg-primary text-primary-foreground" : "text-muted-foreground"}`}
-        >
-          {copy.loginButton}
-        </button>
+        <SegmentedControl<"register" | "login">
+          layoutId="account-card-auth-mode"
+          size="sm"
+          ariaLabel={copy.accountLabel}
+          value={mode}
+          onValueChange={setMode}
+          options={[
+            { value: "register", label: copy.registerButton },
+            { value: "login", label: copy.loginButton },
+          ]}
+        />
       </div>
 
       <form className="space-y-4" onSubmit={mode === "register" ? handleRegister : handleLogin}>
         {mode === "register" ? (
-          <label className="space-y-1.5">
-            <span className="font-label text-[10px] font-semibold uppercase tracking-[0.3em] text-foreground">
+          <label className="block space-y-1.5">
+            <span className="text-[11.5px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
               {copy.displayName}
             </span>
             <Input
@@ -290,12 +345,13 @@ export function AccountCard({
               onChange={(event) => setDisplayName(event.target.value)}
               placeholder={copy.displayNamePlaceholder}
               required
+              className="h-10 rounded-xl bg-surface"
             />
           </label>
         ) : null}
 
-        <label className="space-y-1.5">
-          <span className="font-label text-[10px] font-semibold uppercase tracking-[0.3em] text-foreground">
+        <label className="block space-y-1.5">
+          <span className="text-[11.5px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
             {copy.emailAddress}
           </span>
           <Input
@@ -304,11 +360,12 @@ export function AccountCard({
             onChange={(event) => setEmail(event.target.value)}
             placeholder={copy.emailPlaceholder}
             required
+            className="h-10 rounded-xl bg-surface"
           />
         </label>
 
-        <label className="space-y-1.5">
-          <span className="font-label text-[10px] font-semibold uppercase tracking-[0.3em] text-foreground">
+        <label className="block space-y-1.5">
+          <span className="text-[11.5px] font-semibold uppercase tracking-[0.04em] text-muted-foreground">
             {copy.passwordField}
           </span>
           <Input
@@ -317,15 +374,30 @@ export function AccountCard({
             onChange={(event) => setPassword(event.target.value)}
             placeholder={copy.passwordPlaceholder}
             required
+            className="h-10 rounded-xl bg-surface"
           />
         </label>
 
-        {feedback ? <p className="text-sm text-success">{feedback}</p> : null}
-        {error ? <p className="text-sm text-destructive">{error}</p> : null}
+        {feedback ? (
+          <p className="rounded-xl border border-success/25 bg-success/10 px-3 py-2 text-[12.5px] text-success">
+            {feedback}
+          </p>
+        ) : null}
+        {error ? (
+          <p className="rounded-xl border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12.5px] text-destructive">
+            {error}
+          </p>
+        ) : null}
 
-        <Button type="submit" disabled={isBusy} className="bg-primary text-primary-foreground">
-          {isBusy ? (mode === "register" ? copy.registering : copy.loggingIn) : (mode === "register" ? copy.registerButton : copy.loginButton)}
-        </Button>
+        <MagneticButton type="submit" variant="primary" size="md" disabled={isBusy}>
+          {isBusy
+            ? mode === "register"
+              ? copy.registering
+              : copy.loggingIn
+            : mode === "register"
+              ? copy.registerButton
+              : copy.loginButton}
+        </MagneticButton>
       </form>
     </section>
   );

@@ -1,5 +1,6 @@
 {
   "name": "bower",
+  "version": "0.2.0",
   "private": true,
   "packageManager": "pnpm@10.17.1",
   "scripts": {
@@ -9,7 +10,11 @@
     "test:server": "uv run --directory apps/server pytest",
     "install:web": "npm install --prefix apps/web",
     "dev:web": "npm --prefix apps/web run dev",
-    "build:web": "npm --prefix apps/web run build"
+    "typecheck:web": "npm --prefix apps/web run typecheck",
+    "build:web": "npm --prefix apps/web run build",
+    "build": "node scripts/build-release.mjs --web-only",
+    "build:release": "node scripts/build-release.mjs",
+    "desktop": "node scripts/bower-desktop.mjs"
   },
   "devDependencies": {
     "turbo": "^2.5.4"

@@ -1,0 +1,17 @@
+{
+  "name": "@bower/desktop",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Bower standalone Windows desktop application",
+  "author": "Bower",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "pack:dir": "electron-builder --win --x64 --dir --config electron-builder.yml",
+    "pack:win": "electron-builder --win --x64 --config electron-builder.yml"
+  },
+  "devDependencies": {
+    "electron": "^45.3.2",
+    "electron-builder": "^26.18.0"
+  }
+}

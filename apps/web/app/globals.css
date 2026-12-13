@@ -1,71 +1,219 @@
 @import "tailwindcss";
 
-@theme {
-  /* ── Color Palette ── */
-  --color-background: #f8f5ef;
-  --color-foreground: #1a1c1b;
-  --color-primary: #002b6b;
-  --color-primary-foreground: #ffffff;
-  --color-primary-light: #002b6b0f;
-  --color-accent: #1a428a;
-  --color-accent-foreground: #ffffff;
-  --color-muted: #f0ece5;
-  --color-muted-foreground: #78726d;
-  --color-card: #ffffff;
-  --color-card-foreground: #1a1c1b;
-  --color-border: #002b6b1a;
-  --color-input: #e2ddd6;
-  --color-ring: #002b6b33;
-  --color-destructive: #ba1a1a;
-  --color-destructive-foreground: #ffffff;
-  --color-success: #0a9f63;
-  --color-surface: #f5f2ec;
-  --color-surface-high: #ebe5dc;
-  --color-outline: #7d7872;
-  --color-outline-variant: #d2cbc1;
+@custom-variant dark (&:where(.dark, .dark *));
 
-  /* ── Typography ── */
-  --font-headline: var(--font-headline-latin), var(--font-headline-cjk), "Songti SC", "STSong", serif;
-  --font-label: "Space Grotesk", "Arial", sans-serif;
-  --font-body: var(--font-body-latin), var(--font-body-cjk), "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
+/* ── Apple Studio Light (Default) & Pro Display Dark (.dark) ── */
+:root {
+  color-scheme: light;
 
-  /* ── Radius ── */
-  --radius-sm: 0.25rem;
+  --background: #F5F5F7;
+  --foreground: #1D1D1F;
+  --card: #FFFFFF;
+  --card-foreground: #1D1D1F;
+  --popover: #FFFFFF;
+  --popover-foreground: #1D1D1F;
+
+  --surface: #FAFAFC;
+  --surface-elevated: #FFFFFF;
+  --surface-high: #EBEBF0;
+
+  --primary: #0071E3;
+  --primary-foreground: #FFFFFF;
+  --primary-light: rgba(0, 113, 227, 0.09);
+
+  --secondary: #E8E8ED;
+  --secondary-foreground: #1D1D1F;
+
+  --muted: #ECECF0;
+  --muted-foreground: #6E6E73;
+
+  --accent: #E8E8ED;
+  --accent-foreground: #1D1D1F;
+
+  --apple-blue: #0071E3;
+  --apple-indigo: #5856D6;
+  --apple-teal: #32ADE6;
+
+  --border: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.14);
+  --input: rgba(0, 0, 0, 0.12);
+  --ring: rgba(0, 113, 227, 0.35);
+  --outline: #86868B;
+  --outline-variant: #D2D2D7;
+
+  --destructive: #FF3B30;
+  --destructive-foreground: #FFFFFF;
+  --success: #34C759;
+  --warning: #FF9F0A;
+
+  --glass-bg: rgba(255, 255, 255, 0.90);
+  --glass-border: rgba(255, 255, 255, 0.72);
+  --glass-hairline: rgba(0, 0, 0, 0.08);
+  --glass-highlight: rgba(255, 255, 255, 0.9);
+  --island-bg: #141417;
+  --island-fg: #F5F5F7;
+
+  --shadow-card-val: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 12px rgba(0, 0, 0, 0.04);
+  --shadow-float-val: 0 8px 24px rgba(0, 0, 0, 0.08), 0 2px 6px rgba(0, 0, 0, 0.04);
+  --shadow-elevated-val: 0 20px 48px rgba(0, 0, 0, 0.14), 0 4px 12px rgba(0, 0, 0, 0.06);
+  --shadow-hover-val: 0 10px 24px rgba(0, 113, 227, 0.08), 0 2px 8px rgba(0, 0, 0, 0.04);
+}
+
+.dark {
+  color-scheme: dark;
+
+  --background: #0A0A0C;
+  --foreground: #F5F5F7;
+  --card: #141417;
+  --card-foreground: #F5F5F7;
+  --popover: #1C1C20;
+  --popover-foreground: #F5F5F7;
+
+  --surface: #111114;
+  --surface-elevated: #1C1C20;
+  --surface-high: #242429;
+
+  --primary: #2997FF;
+  --primary-foreground: #FFFFFF;
+  --primary-light: rgba(41, 151, 255, 0.14);
+
+  --secondary: #1E1E22;
+  --secondary-foreground: #F5F5F7;
+
+  --muted: #1C1C20;
+  --muted-foreground: #98989D;
+
+  --accent: #25252A;
+  --accent-foreground: #F5F5F7;
+
+  --apple-blue: #2997FF;
+  --apple-indigo: #5E5CE6;
+  --apple-teal: #64D2FF;
+
+  --border: rgba(255, 255, 255, 0.10);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --input: rgba(255, 255, 255, 0.14);
+  --ring: rgba(41, 151, 255, 0.42);
+  --outline: #8E8E93;
+  --outline-variant: #38383A;
+
+  --destructive: #FF453A;
+  --destructive-foreground: #FFFFFF;
+  --success: #30D158;
+  --warning: #FFD60A;
+
+  --glass-bg: rgba(22, 22, 26, 0.92);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-hairline: rgba(255, 255, 255, 0.10);
+  --glass-highlight: rgba(255, 255, 255, 0.06);
+  --island-bg: #141417;
+  --island-fg: #F5F5F7;
+
+  --shadow-card-val: 0 1px 2px rgba(0, 0, 0, 0.35), 0 4px 14px rgba(0, 0, 0, 0.36);
+  --shadow-float-val: 0 10px 28px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.32);
+  --shadow-elevated-val: 0 24px 52px rgba(0, 0, 0, 0.62), 0 4px 14px rgba(0, 0, 0, 0.4);
+  --shadow-hover-val: 0 12px 28px rgba(41, 151, 255, 0.12), 0 4px 12px rgba(0, 0, 0, 0.45);
+}
+
+@theme inline {
+  /* ── Semantic Colors ── */
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-surface: var(--surface);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-surface-high: var(--surface-high);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary-light: var(--primary-light);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-apple-blue: var(--apple-blue);
+  --color-apple-indigo: var(--apple-indigo);
+  --color-apple-teal: var(--apple-teal);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-outline: var(--outline);
+  --color-outline-variant: var(--outline-variant);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+
+  /* ── Native Windows 11 & Apple UI Typography (Zero-Network Build Safe) ── */
+  --font-display: "Segoe UI Variable Display", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", sans-serif;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI Variable Display", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif;
+  --font-headline: "Segoe UI Variable Display", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", sans-serif;
+  --font-label: "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif;
+  --font-body: "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif;
+  --font-mono: "Cascadia Mono", "SF Mono", "Consolas", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* ── Radius (Crisp Squircle System: 6px–16px) ── */
+  --radius-sm: 0.375rem;
   --radius-md: 0.5rem;
-  --radius-lg: 0.75rem;
-  --radius-xl: 1.5rem;
+  --radius-lg: 0.625rem;
+  --radius-xl: 0.75rem;
+  --radius-2xl: 1rem;
   --radius-full: 9999px;
 
   /* ── Shadows ── */
-  --shadow-card: 0 10px 24px rgba(0, 0, 0, 0.06);
-  --shadow-elevated: 0 25px 60px rgba(0, 0, 0, 0.12);
-  --shadow-hover: 0 40px 60px -15px rgba(0, 43, 107, 0.1);
+  --shadow-card: var(--shadow-card-val);
+  --shadow-float: var(--shadow-float-val);
+  --shadow-elevated: var(--shadow-elevated-val);
+  --shadow-hover: var(--shadow-hover-val);
 
-  /* ── Animations ── */
-  --animate-fade-in: fade-in 0.4s ease-out;
-  --animate-slide-up: slide-up 0.5s cubic-bezier(0.16, 1, 0.3, 1);
-  --animate-shimmer: shimmer 1.2s linear infinite;
-  --animate-spin: spin 1s linear infinite;
+  /* ── Animations (Restrained 150ms–180ms Enterprise Motion) ── */
+  --animate-fade-in: fade-in 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-slide-up: slide-up 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-shimmer: shimmer 1.4s linear infinite;
+  --animate-spin: spin 0.9s linear infinite;
 }
 
 @keyframes fade-in {
-  from { opacity: 0; }
-  to { opacity: 1; }
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }
 
 @keyframes slide-up {
-  from { opacity: 0; transform: translateY(12px); }
-  to { opacity: 1; transform: translateY(0); }
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
 }
 
 @keyframes shimmer {
-  from { background-position: 200% 0; }
-  to { background-position: -200% 0; }
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
 }
 
 @keyframes spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 /* ── Base Layer ── */
@@ -74,22 +222,26 @@
   *::before,
   *::after {
     box-sizing: border-box;
-    border-color: var(--color-border);
+    border-color: var(--border);
   }
 
   html {
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
     overscroll-behavior-y: none;
   }
 
   body {
     margin: 0;
     min-height: 100vh;
-    background-color: var(--color-background);
-    color: var(--color-foreground);
+    background-color: var(--background);
+    color: var(--foreground);
     font-family: var(--font-body);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     overscroll-behavior-y: none;
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 160ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   a {
@@ -101,10 +253,96 @@
     display: block;
     max-width: 100%;
   }
+
+  ::selection {
+    background-color: var(--primary-light);
+    color: var(--foreground);
+  }
 }
 
-/* ── Utility Classes ── */
+/* ── Apple Studio Glassmorphism & Tactile Surface Utilities ── */
 @layer utilities {
+  .smooth-card {
+    background-color: var(--card);
+    border: 1px solid var(--border);
+    box-shadow:
+      inset 0 1px 0 0 var(--glass-highlight),
+      var(--shadow-card-val);
+  }
+
+  .smooth-well {
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.045);
+  }
+
+  .dark .smooth-well {
+    background-color: var(--surface);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.36);
+  }
+
+  .smooth-button-primary {
+    background-image: linear-gradient(180deg, #1a88f8 0%, #0071e3 100%);
+    color: #ffffff;
+    border: 1px solid rgba(0, 91, 187, 0.35);
+    box-shadow:
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.28),
+      0 1px 2px rgba(0, 113, 227, 0.22);
+  }
+
+  .dark .smooth-button-primary {
+    background-image: linear-gradient(180deg, #3ba3ff 0%, #1d84ec 100%);
+    border-color: rgba(41, 151, 255, 0.45);
+    box-shadow:
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.24),
+      0 1px 3px rgba(0, 0, 0, 0.45);
+  }
+
+  .smooth-button-primary:hover:not(:disabled) {
+    filter: brightness(1.04);
+  }
+
+  .apple-glass {
+    background-color: var(--glass-bg);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    border: 1px solid var(--glass-hairline);
+    box-shadow: inset 0 1px 0 0 var(--glass-highlight);
+  }
+
+  .apple-glass-dark {
+    background-color: rgba(20, 20, 23, 0.86);
+    color: #F5F5F7;
+    backdrop-filter: saturate(180%) blur(24px);
+    -webkit-backdrop-filter: saturate(180%) blur(24px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow:
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.14),
+      0 14px 36px rgba(0, 0, 0, 0.32);
+  }
+
+  .apple-ring {
+    outline: none;
+    box-shadow: 0 0 0 3px var(--ring);
+  }
+
+  .apple-shadow-card {
+    box-shadow: var(--shadow-card-val);
+  }
+
+  .apple-shadow-float {
+    box-shadow: var(--shadow-float-val);
+  }
+
+  .apple-shadow-elevated {
+    box-shadow: var(--shadow-elevated-val);
+  }
+
+  .gpu-accelerated {
+    transform: translateZ(0);
+    will-change: transform, opacity;
+  }
+
   .hide-scrollbar::-webkit-scrollbar {
     display: none;
   }
@@ -116,5 +354,17 @@
 
   .text-balance {
     text-wrap: balance;
+  }
+}
+
+/* ── Reduced Motion Compliance ── */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

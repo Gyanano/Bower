@@ -3,6 +3,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+from time import perf_counter
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ from app.schemas.inspiration import (
     InspirationMetadataPatch,
     PaginationMeta,
 )
+from app.services.diagnostics import record_backend_log
 from app.services.image_analysis import SUPPORTED_IMAGE_MIME_TYPES, analyze_image, detect_supported_image_mime_type
 from app.storage.local_files import MAX_FILE_SIZE_BYTES, STORE_DIR, persist_upload
 from app.utils import utc_now
@@ -213,6 +215,7 @@ async def create_inspiration(
     title: str | None,
     notes: str | None,
 ) -> InspirationDetailEnvelope:
+    started = perf_counter()
     if file is None:
         raise _error(400, "MISSING_FILE", "Image file is required")
 
@@ -236,6 +239,18 @@ async def create_inspiration(
     try:
         persisted = persist_upload(payload=payload, storage_key=storage_key)
     except OSError as exc:
+        record_backend_log(
+            "error",
+            "upload",
+            f"Failed to persist uploaded image file: {exc}",
+            context={
+                "mime_type": detected_mime_type,
+                "file_size_bytes": len(payload),
+                "storage_key": storage_key,
+            },
+            duration_ms=(perf_counter() - started) * 1000.0,
+            force_backend_file=True,
+        )
         raise _error(500, "SAVE_FAILED", f"Failed to store file locally: {exc}") from exc
 
     record = InspirationRecord(
@@ -329,8 +344,34 @@ async def create_inspiration(
                 os.remove(stored_path)
             except OSError:
                 pass
+        record_backend_log(
+            "error",
+            "upload",
+            f"Failed to persist inspiration metadata: {exc}",
+            context={
+                "inspiration_id": record.id,
+                "mime_type": record.mime_type,
+                "file_size_bytes": record.file_size_bytes,
+                "storage_key": record.storage_key,
+            },
+            duration_ms=(perf_counter() - started) * 1000.0,
+            force_backend_file=True,
+        )
         raise _error(500, "SAVE_FAILED", f"Failed to write metadata: {exc}") from exc
 
+    record_backend_log(
+        "info",
+        "upload",
+        "Saved uploaded inspiration image",
+        context={
+            "inspiration_id": record.id,
+            "mime_type": record.mime_type,
+            "file_size_bytes": record.file_size_bytes,
+            "storage_key": record.storage_key,
+        },
+        duration_ms=(perf_counter() - started) * 1000.0,
+        force_backend_file=True,
+    )
     return get_inspiration_by_id(record.id)
 
 
@@ -341,6 +382,7 @@ async def create_browser_extension_clip(
     notes: str | None,
     analysis: dict[str, object],
 ) -> InspirationDetailEnvelope:
+    started = perf_counter()
     if file is None:
         raise _error(400, "MISSING_FILE", "Image file is required")
 
@@ -348,6 +390,19 @@ async def create_browser_extension_clip(
     if normalized_source_url:
         existing_record = _find_record_by_source_url(normalized_source_url)
         if existing_record is not None:
+            record_backend_log(
+                "debug",
+                "extension_clip",
+                "Deduplicated browser extension clip",
+                context={
+                    "inspiration_id": existing_record.id,
+                    "mime_type": existing_record.mime_type,
+                    "file_size_bytes": existing_record.file_size_bytes,
+                    "storage_key": existing_record.storage_key,
+                },
+                duration_ms=(perf_counter() - started) * 1000.0,
+                force_backend_file=True,
+            )
             return get_inspiration_by_id(existing_record.id)
 
     payload = await file.read()
@@ -375,6 +430,18 @@ async def create_browser_extension_clip(
     try:
         persisted = persist_upload(payload=payload, storage_key=storage_key)
     except OSError as exc:
+        record_backend_log(
+            "error",
+            "extension_clip",
+            f"Failed to store extension clip image: {exc}",
+            context={
+                "mime_type": detected_mime_type,
+                "file_size_bytes": len(payload),
+                "storage_key": storage_key,
+            },
+            duration_ms=(perf_counter() - started) * 1000.0,
+            force_backend_file=True,
+        )
         raise _error(500, "SAVE_FAILED", f"Failed to store file locally: {exc}") from exc
 
     record = InspirationRecord(
@@ -468,8 +535,34 @@ async def create_browser_extension_clip(
                 os.remove(stored_path)
             except OSError:
                 pass
+        record_backend_log(
+            "error",
+            "extension_clip",
+            f"Failed to persist extension clip metadata: {exc}",
+            context={
+                "inspiration_id": record.id,
+                "mime_type": record.mime_type,
+                "file_size_bytes": record.file_size_bytes,
+                "storage_key": record.storage_key,
+            },
+            duration_ms=(perf_counter() - started) * 1000.0,
+            force_backend_file=True,
+        )
         raise _error(500, "SAVE_FAILED", f"Failed to write metadata: {exc}") from exc
 
+    record_backend_log(
+        "info",
+        "extension_clip",
+        "Saved browser extension clip",
+        context={
+            "inspiration_id": record.id,
+            "mime_type": record.mime_type,
+            "file_size_bytes": record.file_size_bytes,
+            "storage_key": record.storage_key,
+        },
+        duration_ms=(perf_counter() - started) * 1000.0,
+        force_backend_file=True,
+    )
     return get_inspiration_by_id(record.id)
 
 
@@ -632,6 +725,7 @@ def archive_inspiration(inspiration_id: str) -> InspirationDetailEnvelope:
 
 
 def analyze_inspiration(inspiration_id: str) -> InspirationDetailEnvelope:
+    started = perf_counter()
     record = _fetch_record(inspiration_id)
     stored_path = STORE_DIR / Path(record.storage_key).relative_to("store")
 
@@ -659,6 +753,18 @@ def analyze_inspiration(inspiration_id: str) -> InspirationDetailEnvelope:
                 (message, utc_now(), inspiration_id),
             )
             connection.commit()
+        record_backend_log(
+            "error",
+            "inspiration_analysis",
+            message,
+            context={
+                "inspiration_id": inspiration_id,
+                "mime_type": record.mime_type,
+                "storage_key": record.storage_key,
+            },
+            duration_ms=(perf_counter() - started) * 1000.0,
+            force_backend_file=True,
+        )
         raise _error(500, "SAVE_FAILED", message)
 
     try:
@@ -675,6 +781,18 @@ def analyze_inspiration(inspiration_id: str) -> InspirationDetailEnvelope:
                 (message, utc_now(), inspiration_id),
             )
             connection.commit()
+        record_backend_log(
+            "error",
+            "inspiration_analysis",
+            message,
+            context={
+                "inspiration_id": inspiration_id,
+                "mime_type": record.mime_type,
+                "storage_key": record.storage_key,
+            },
+            duration_ms=(perf_counter() - started) * 1000.0,
+            force_backend_file=True,
+        )
         raise _error(500, "SAVE_FAILED", message) from exc
 
     try:
@@ -728,6 +846,19 @@ def analyze_inspiration(inspiration_id: str) -> InspirationDetailEnvelope:
         )
         connection.commit()
 
+    record_backend_log(
+        "info",
+        "inspiration_analysis",
+        "Persisted inspiration analysis result",
+        context={
+            "inspiration_id": inspiration_id,
+            "mime_type": record.mime_type,
+            "file_size_bytes": record.file_size_bytes,
+            "storage_key": record.storage_key,
+        },
+        duration_ms=(perf_counter() - started) * 1000.0,
+        force_backend_file=True,
+    )
     return get_inspiration_by_id(inspiration_id)
 
 

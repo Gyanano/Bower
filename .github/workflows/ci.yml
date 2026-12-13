@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server-test:
+    name: Backend Tests (FastAPI)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: apps/server/uv.lock
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync server dependencies
+        run: uv sync --directory apps/server
+
+      - name: Run pytest
+        run: uv run --directory apps/server --with pytest --with httpx pytest -v
+
+  web-build:
+    name: Frontend Typecheck & Build (Next.js)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        run: npm install --prefix apps/web
+
+      - name: Typecheck frontend
+        run: npm --prefix apps/web run typecheck
+
+      - name: Build frontend
+        run: npm run build
+
+  desktop-check:
+    name: Electron & Packaging Check (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: apps/server/uv.lock
+
+      - name: Verify desktop & release scripts syntax
+        run: |
+          node --check apps/desktop/main.cjs
+          node --check apps/desktop/preload.cjs
+          node --check scripts/bower-desktop.mjs
+          node --check scripts/build-release.mjs
+
+      - name: Verify PyInstaller backend entrypoint import
+        run: |
+          uv sync --directory apps/server
+          uv run --directory apps/server python -c "import pyinstaller_entry; print(pyinstaller_entry.app.title)"
+
+      - name: Verify icon generation & extension zip staging
+        run: node scripts/build-release.mjs --skip-web-build --skip-pyinstaller --skip-electron

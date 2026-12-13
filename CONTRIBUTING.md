@@ -2,57 +2,49 @@
 
 > Like a bowerbird curating its collection — Bower captures design inspiration, extracts style DNA with AI, and weaves it into reusable code components. Local-first, agent-ready.
 
-## Branch Management (Git Flow)
+## Branch Management (Trunk-Based Development)
 
-This repository follows the **Git Flow** branching model.
+This repository uses **Trunk-Based Development** for fast iteration and clean automated GitHub Releases (replacing the legacy two-branch Git Flow setup).
 
-### Persistent Branches
+### Trunk & Short-Lived Branches
 
-| Branch | Purpose | Direct Push |
-|--------|---------|-------------|
-| `main` | Production-ready releases only | ❌ Protected |
-| `develop` | Integration branch for ongoing development | ❌ Protected |
-
-### Temporary Branches
-
-| Branch Prefix | Branched From | Merges Into | Naming Example |
-|---------------|---------------|-------------|----------------|
-| `feature/` | `develop` | `develop` | `feature/ai-style-extraction` |
-| `release/` | `develop` | `main` + `develop` | `release/1.0.0` |
-| `hotfix/` | `main` | `main` + `develop` | `hotfix/fix-crash-on-upload` |
+| Branch | Purpose | Lifetime |
+|--------|---------|----------|
+| `main` | Always-buildable primary trunk (`CI` protected) | Permanent |
+| `feat/<name>` | Short-lived feature branch off `main` | Merged & deleted |
+| `fix/<name>` | Short-lived bugfix branch off `main` | Merged & deleted |
+| `chore/<name>` | Tooling, dependency, or CI maintenance | Merged & deleted |
+| `docs/<name>` | Documentation updates | Merged & deleted |
 
 ---
 
 ## Development Workflow
 
-### Starting a new feature
+### Starting a new change
 
 ```bash
-git checkout develop
-git pull origin develop
-git flow feature start <feature-name>
-# e.g. git flow feature start ai-style-extraction
+git checkout main
+git pull origin main
+git checkout -b feat/ai-style-extraction
 ```
 
-Work on your changes, then open a Pull Request from `feature/<name>` → `develop`.
+Keep branches small and focused, verify tests and builds locally, then open a Pull Request into `main`. Every PR runs `.github/workflows/ci.yml` (FastAPI `pytest`, Next.js `lint`/`tsc`/`build`, and Windows `Bower.exe` staging check).
 
-### Preparing a release
+### Publishing a Release (GitHub Releases)
+
+Releases are automated via `.github/workflows/release.yml`:
 
 ```bash
-git flow release start <version>
-# e.g. git flow release start 1.0.0
+git checkout main
+git pull origin main
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
-Merge into both `main` and `develop` via Pull Requests when ready.
-
-### Hotfixing production
-
-```bash
-git flow hotfix start <fix-name>
-# e.g. git flow hotfix start fix-crash-on-upload
-```
-
-Merge into both `main` and `develop` via Pull Requests when done.
+Pushing a `v*` tag triggers a Windows CI runner that:
+1. Runs backend tests and frontend typechecks
+2. Runs `node scripts/build-release.mjs --with-pyinstaller` to build the Next.js standalone server, freeze the FastAPI backend into `bower-server.exe` via PyInstaller, and package the standalone Electron desktop app via `electron-builder`
+3. Publishes `Bower-Setup-Windows-x64-v*.exe`, `Bower-Portable-Windows-x64-v*.zip`, and `bower-extension-chrome-edge-v*.zip` directly to **GitHub Releases**
 
 ---
 
@@ -66,22 +58,22 @@ Follow the [Conventional Commits](https://www.conventionalcommits.org/) specific
 [optional body]
 ```
 
-**Types:** `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`
+**Types:** `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`, `ci`
 
 **Examples:**
 ```
 feat(ai): add color palette extraction from uploaded images
-fix(preview): resolve Sandpack iframe not rendering on Safari
-docs(api): update OpenAPI schema for /styles endpoint
-chore(deps): upgrade Pydantic to v2.8
+fix(desktop): prevent console flash when launching Bower.exe
+ci(release): automate Windows Inno Setup builds on v* tags
+docs(contributing): adopt trunk-based development workflow
 ```
 
 ---
 
 ## Pull Request Guidelines
 
-- All PRs must target `develop` (or `main` for hotfixes via `hotfix/` branches)
+- Target `main` with short-lived feature/fix branches
 - Keep PRs focused — one feature or fix per PR
-- Ensure the branch is up to date with its base before requesting review
+- Ensure CI passes (`pytest`, `tsc --noEmit`, `build`, and Electron/PyInstaller packaging check)
 - At least **one approving review** is required before merging
-- Delete the branch after merging
+- Delete the short-lived branch after merging

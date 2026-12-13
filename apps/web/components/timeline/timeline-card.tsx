@@ -1,15 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { getApiOrigin, type InspirationListItem, type UILanguage } from "@/lib/api";
+import { resolveApiUrl, type InspirationListItem, type UILanguage } from "@/lib/api";
 import type { CopyDictionary } from "@/lib/i18n";
-
-function resolveFileUrl(fileUrl: string) {
-  if (!fileUrl) return "";
-  return fileUrl.startsWith("http://") || fileUrl.startsWith("https://")
-    ? fileUrl
-    : `${getApiOrigin()}${fileUrl}`;
-}
 
 export function TimelineCard({
   item,
@@ -24,44 +17,44 @@ export function TimelineCard({
   const title = item.title || item.original_filename || copy.unknown;
 
   return (
-    <Link
-      href={`/inspirations?selected=${item.id}`}
-      className="group relative block"
-    >
-      <div className="aspect-[4/5] overflow-hidden rounded-xl bg-muted transition-all duration-500 group-hover:-translate-y-1 group-hover:shadow-hover">
-        <img
-          alt={title}
-          src={resolveFileUrl(item.file_url)}
-          className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
-        />
+    <Link href={`/inspirations?selected=${item.id}`} className="group block min-w-0 outline-none">
+      <div className="overflow-hidden rounded-xl border border-border bg-card shadow-xs transition-[border-color,box-shadow] duration-150 group-hover:border-border-strong group-hover:shadow-md group-focus-visible:apple-ring">
+        <div className="relative aspect-[4/3] overflow-hidden bg-muted/60">
+          <img
+            alt={title}
+            src={resolveApiUrl(item.file_url)}
+            loading="lazy"
+            className="h-full w-full object-cover"
+          />
 
-        {tags.length > 0 && (
-          <div className="pointer-events-none absolute inset-x-3 bottom-3 translate-y-3 rounded-[1.1rem] border border-white/35 bg-white/18 p-3 opacity-0 shadow-[0_18px_45px_rgba(15,23,42,0.12)] backdrop-blur-xl transition-all duration-500 group-hover:translate-y-0 group-hover:opacity-100">
-            <div className="flex gap-1.5 flex-wrap">
-              {tags.map((tag) => (
-                <span
-                  key={tag}
-                  className="rounded-full border border-white/30 px-2.5 py-1 font-label text-[8px] uppercase tracking-[0.18em] text-primary/80"
-                >
-                  #{tag}
-                </span>
-              ))}
+          {tags.length > 0 && (
+            <div className="pointer-events-none absolute inset-x-2.5 bottom-2.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+              <div className="apple-glass-dark flex flex-wrap gap-1 rounded-xl p-2">
+                {tags.slice(0, 4).map((tag) => (
+                  <span
+                    key={tag}
+                    className="rounded-full bg-white/12 px-2 py-0.5 text-[10.5px] font-medium text-white/90"
+                  >
+                    #{tag}
+                  </span>
+                ))}
+              </div>
             </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
 
-      <div className="mt-3 px-1">
-        <h3 className="font-headline text-base uppercase tracking-[0.08em] text-primary leading-tight lg:text-lg">
-          {title}
-        </h3>
-        <p className="mt-1 font-headline text-sm text-muted-foreground italic">
-          {item.board_name
-            ? `${item.board_name}`
-            : tags.length > 0
-              ? tags[0]
-              : copy.analyzeReady}
-        </p>
+        <div className="min-w-0 px-3.5 py-2.5">
+          <h3 className="truncate font-headline text-[13.5px] font-semibold tracking-tight text-foreground">
+            {title}
+          </h3>
+          <p className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
+            {item.board_name
+              ? item.board_name
+              : tags.length > 0
+                ? `#${tags[0]}`
+                : copy.analyzeReady}
+          </p>
+        </div>
       </div>
     </Link>
   );

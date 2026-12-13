@@ -1,0 +1,57 @@
+appId: app.bower.desktop
+productName: Bower
+copyright: Copyright © Bower
+artifactName: Bower-Portable-Windows-x64-v${version}.${ext}
+
+directories:
+  output: ../../release
+  buildResources: ../../packaging
+
+asar: true
+compression: normal
+
+files:
+  - package.json
+  - main.cjs
+  - preload.cjs
+
+extraResources:
+  - from: ../../release/staging/server
+    to: server
+    filter:
+      - "**/*"
+  - from: ../../release/staging/web
+    to: web
+    filter:
+      - "**/*"
+  - from: ../../browser-extension
+    to: browser-extension
+    filter:
+      - "**/*"
+      - "!**/.DS_Store"
+      - "!**/Thumbs.db"
+      - "!**/desktop.ini"
+  - from: ../../packaging/BowerLogo.ico
+    to: BowerLogo.ico
+
+win:
+  icon: ../../packaging/BowerLogo.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Bower
+  installerIcon: ../../packaging/BowerLogo.ico
+  uninstallerIcon: ../../packaging/BowerLogo.ico
+  installerHeaderIcon: ../../packaging/BowerLogo.ico
+  artifactName: Bower-Setup-Windows-x64-v${version}.${ext}

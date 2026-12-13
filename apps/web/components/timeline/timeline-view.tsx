@@ -4,15 +4,15 @@ import { useMemo } from "react";
 import { AppShell } from "@/components/layout/app-shell";
 import { Footer } from "@/components/layout/footer";
 import { PageHero } from "@/components/layout/page-hero";
-import { TimelineSection } from "./timeline-section";
+import type { CommandPaletteInspiration } from "@/components/smoothui/command-palette";
+import { resolveApiUrl, type InspirationListItem, type UILanguage } from "@/lib/api";
 import { formatCalendarDate } from "@/lib/format";
-import type { InspirationListItem, UILanguage } from "@/lib/api";
 import type { CopyDictionary } from "@/lib/i18n";
+import { TimelineSection } from "./timeline-section";
 
 function groupByDate(items: InspirationListItem[], language: UILanguage) {
   const groups = new Map<string, { label: string; items: InspirationListItem[] }>();
 
-  // Sort by created_at descending
   const sorted = [...items].sort(
     (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at),
   );
@@ -45,17 +45,34 @@ export function TimelineView({
 }) {
   const dateGroups = useMemo(() => groupByDate(items, language), [items, language]);
 
-  return (
-    <AppShell copy={copy}>
-      <PageHero title={copy.heroTimelineTitle} subtitle={copy.heroTimelineSubtitle} className="pb-10 lg:pb-14" />
+  const paletteInspirations = useMemo<CommandPaletteInspiration[]>(
+    () =>
+      items.map((item) => ({
+        id: item.id,
+        title: item.title || item.original_filename || copy.unknown,
+        boardName: item.board_name,
+        imageUrl: resolveApiUrl(item.file_url),
+        tags: language === "en" ? item.analysis_tags_en : item.analysis_tags_zh,
+      })),
+    [copy.unknown, items, language],
+  );
 
-      {/* Timeline sections */}
-      <div className="mx-auto max-w-[1480px] px-4 lg:px-12">
+  return (
+    <AppShell copy={copy} language={language} inspirations={paletteInspirations}>
+      <PageHero
+        title={copy.heroTimelineTitle}
+        subtitle={copy.heroTimelineSubtitle}
+        actions={
+          <span className="inline-flex items-center rounded-full border border-border bg-card px-3 py-1 font-mono text-[11.5px] text-muted-foreground">
+            {items.length} {copy.itemsCountLabel}
+          </span>
+        }
+      />
+
+      <div className="mx-auto w-full max-w-[1600px] min-w-0 px-4 py-4 sm:px-6 lg:px-8">
         {dateGroups.length === 0 ? (
-          <div className="text-center py-20">
-            <p className="font-label text-sm uppercase tracking-widest text-muted-foreground">
-              {copy.emptyState}
-            </p>
+          <div className="rounded-[1.5rem] border border-border bg-card p-12 text-center apple-shadow-card">
+            <p className="text-[13.5px] text-muted-foreground">{copy.emptyState}</p>
           </div>
         ) : (
           dateGroups.map((group) => (
