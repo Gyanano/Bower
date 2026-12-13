@@ -1,17 +1,25 @@
 {
   "name": "bower",
   "private": true,
+  "type": "module",
   "packageManager": "pnpm@10.17.1",
+  "engines": {
+    "node": ">=22.14.0"
+  },
   "scripts": {
-    "dev": "node scripts/dev.mjs",
-    "dev:server": "uv run --directory apps/server uvicorn app.main:app --reload",
-    "sync:server": "uv sync --directory apps/server",
-    "test:server": "uv run --directory apps/server pytest",
-    "install:web": "npm install --prefix apps/web",
-    "dev:web": "npm --prefix apps/web run dev",
-    "build:web": "npm --prefix apps/web run build"
+    "dev": "corepack pnpm --filter @bower/shared build && corepack pnpm --filter @bower/core build && corepack pnpm --filter @bower/desktop dev",
+    "build": "corepack pnpm --filter @bower/shared build && corepack pnpm --filter @bower/core build && corepack pnpm --filter @bower/desktop build",
+    "typecheck": "corepack pnpm --filter @bower/shared build && corepack pnpm --filter @bower/shared typecheck && corepack pnpm --filter @bower/core build && corepack pnpm --filter @bower/core typecheck && corepack pnpm --filter @bower/desktop typecheck",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "test": "vitest run",
+    "build:desktop:dir": "corepack pnpm run build && corepack pnpm --filter @bower/desktop pack:dir",
+    "build:desktop": "corepack pnpm run build && corepack pnpm --filter @bower/desktop pack"
   },
   "devDependencies": {
-    "turbo": "^2.5.4"
+    "@biomejs/biome": "^2.6.11",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.3",
+    "vitest": "^5.1.2"
   }
 }

@@ -1,0 +1,70 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Apple Studio Light (Default) & Pro Display Dark (.dark) starter tokens */
+:root {
+  color-scheme: light;
+  --background: #f5f5f7;
+  --foreground: #1d1d1f;
+  --card: #ffffff;
+  --card-foreground: #1d1d1f;
+  --surface: #fafafc;
+  --primary: #0071e3;
+  --primary-foreground: #ffffff;
+  --muted: #ececf0;
+  --muted-foreground: #6e6e73;
+  --border: rgba(0, 0, 0, 0.08);
+  --success: #34c759;
+  --warning: #ff9f0a;
+  --destructive: #ff3b30;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #0a0a0c;
+  --foreground: #f5f5f7;
+  --card: #141417;
+  --card-foreground: #f5f5f7;
+  --surface: #111114;
+  --primary: #2997ff;
+  --primary-foreground: #ffffff;
+  --muted: #1c1c20;
+  --muted-foreground: #98989d;
+  --border: rgba(255, 255, 255, 0.1);
+  --success: #30d158;
+  --warning: #ffd60a;
+  --destructive: #ff453a;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-surface: var(--surface);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-destructive: var(--destructive);
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family:
+    "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", -apple-system,
+    BlinkMacSystemFont, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}

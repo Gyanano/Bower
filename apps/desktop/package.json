@@ -1,0 +1,44 @@
+{
+  "name": "@bower/desktop",
+  "version": "3.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "description": "Bower v3 local-first design vault desktop application",
+  "author": "Bower",
+  "main": "dist/main/index.cjs",
+  "scripts": {
+    "build:renderer": "vite build",
+    "build:electron": "node scripts/build-electron.mjs",
+    "build": "corepack pnpm run build:renderer && corepack pnpm run build:electron",
+    "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.preload.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "dev": "node scripts/dev.mjs",
+    "start": "electron .",
+    "pack:dir": "electron-builder --dir --config electron-builder.yml",
+    "pack": "electron-builder --config electron-builder.yml"
+  },
+  "dependencies": {
+    "@bower/core": "workspace:*",
+    "@bower/shared": "workspace:*",
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.91.0",
+    "motion": "^15.0.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "sharp": "^0.35.6",
+    "tailwind-merge": "^3.7.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.8.3",
+    "vite": "^8.4.2"
+  }
+}
