@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Electron unpacked packaging must never fail because a signing identity is absent in CI.
+  CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Biome enforces LF. Windows runners check out with core.autocrlf=true by default,
+      # so re-materialize the working tree from the LF blobs before any check runs.
+      - name: Normalize line endings to LF
+        shell: bash
+        run: |
+          git config core.autocrlf false
+          git config core.eol lf
+          git rm --cached -r -q .
+          git reset --hard -q
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Install dependencies
+        run: corepack pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: corepack pnpm typecheck
+
+      - name: Lint
+        run: corepack pnpm lint
+
+      - name: Unit tests
+        run: corepack pnpm test
+
+      - name: Build shared, core, renderer and Electron main
+        run: corepack pnpm build
+
+      - name: Package unpacked Electron app (unsigned)
+        run: corepack pnpm build:desktop:dir
