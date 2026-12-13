@@ -800,6 +800,35 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     const validClearRes = await h.invoke(IPC_CHANNELS.vault.clearDemoBoard, { session });
     expect(validClearRes.ok).toBe(true);
 
+    // [R2-N1] IPC restoreDemoBoard requires expectedSession and rejects missing/stale session
+    const missingRestoreRes = await h.invoke(IPC_CHANNELS.vault.restoreDemoBoard);
+    expect(missingRestoreRes.ok).toBe(false);
+    if (!missingRestoreRes.ok) {
+      expect(missingRestoreRes.error.code).toBe("VALIDATION_ERROR");
+    }
+
+    const emptyRestoreRes = await h.invoke(IPC_CHANNELS.vault.restoreDemoBoard, {});
+    expect(emptyRestoreRes.ok).toBe(false);
+    if (!emptyRestoreRes.ok) {
+      expect(emptyRestoreRes.error.code).toBe("VALIDATION_ERROR");
+    }
+
+    const staleRestoreRes = await h.invoke(IPC_CHANNELS.vault.restoreDemoBoard, {
+      expectedSession: {
+        vaultInstanceKey: session.vaultInstanceKey,
+        vaultEpoch: session.vaultEpoch + 10,
+      },
+    });
+    expect(staleRestoreRes.ok).toBe(false);
+    if (!staleRestoreRes.ok) {
+      expect(staleRestoreRes.error.code).toBe("VAULT_TARGET_MISMATCH");
+    }
+
+    const validRestoreRes = await h.invoke(IPC_CHANNELS.vault.restoreDemoBoard, {
+      expectedSession: session,
+    });
+    expect(validRestoreRes.ok).toBe(true);
+
     // [A-N5] Direct close() (without switching to another vault) emits vault:closed and aborts AI job
     await h.vaultManager.close();
     expect(closeSignals[0]?.aborted).toBe(true);

@@ -861,25 +861,24 @@ export function App() {
 
   const handleRestoreDemoBoard = useCallback(
     async (undoContext?: DemoUndoToastState) => {
-      if (!hasHostBridge()) return;
+      const restoreInput = undoContext
+        ? {
+            expectedSession: {
+              vaultInstanceKey: undoContext.vaultInstanceKey,
+              vaultEpoch: undoContext.vaultEpoch,
+            },
+            expectedClearGeneration: undoContext.clearGeneration,
+          }
+        : currentSession
+          ? { expectedSession: currentSession }
+          : null;
+      if (!hasHostBridge() || !restoreInput) return;
       setBusyAction("restore-demo");
       if (undoContext) {
         setUndoDemoToast((prev) => (prev ? { ...prev, busy: true } : null));
       }
       try {
-        const res = await getHostBridge().vault.restoreDemoBoard(
-          undoContext
-            ? {
-                expectedSession: {
-                  vaultInstanceKey: undoContext.vaultInstanceKey,
-                  vaultEpoch: undoContext.vaultEpoch,
-                },
-                expectedClearGeneration: undoContext.clearGeneration,
-              }
-            : currentSession
-              ? { expectedSession: currentSession }
-              : undefined,
-        );
+        const res = await getHostBridge().vault.restoreDemoBoard(restoreInput);
         setUndoDemoToast(null);
         await refreshWorkspaceData();
         if (res.restored) {

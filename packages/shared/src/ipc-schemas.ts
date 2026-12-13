@@ -131,7 +131,7 @@ export interface ClearDemoBoardResult {
 }
 
 export const RestoreDemoBoardInputSchema = z.strictObject({
-  expectedSession: VaultSessionRefSchema.optional(),
+  expectedSession: VaultSessionRefSchema,
   expectedClearGeneration: z.number().int().nonnegative().optional(),
 });
 export type RestoreDemoBoardInput = z.input<typeof RestoreDemoBoardInputSchema>;

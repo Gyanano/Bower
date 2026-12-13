@@ -18,6 +18,7 @@ import {
   type ApplyTasteAiProposalInput,
   type BatchUpdateInspirationDimensionsInput,
   type ClearDemoBoardInput,
+  ClearDemoBoardInputSchema,
   type ClearDemoBoardResult,
   type ColorFilteredInspirationItem,
   type ComponentDetail,
@@ -31,6 +32,7 @@ import {
   type ListInspirationsQuery,
   normalizeBowerPlatform,
   type RestoreDemoBoardInput,
+  RestoreDemoBoardInputSchema,
   type RestoreDemoBoardResult,
   type SearchInspirationsInput,
   type StartImageAnalysisInput,
@@ -346,7 +348,8 @@ export function createMockBowerHostBridge(options?: {
         counts: buildStatus().counts,
       }),
       clearDemoBoard: async (input: ClearDemoBoardInput): Promise<ClearDemoBoardResult> => {
-        assertSession(input.session);
+        const parsed = ClearDemoBoardInputSchema.parse(input);
+        assertSession(parsed.session);
         const removedBoardSlugs: string[] = [];
         const removedInspirationIds: string[] = [];
         const removedTasteSlugs: string[] = [];
@@ -403,13 +406,12 @@ export function createMockBowerHostBridge(options?: {
           clearGeneration: demoClearGeneration,
         };
       },
-      restoreDemoBoard: async (input?: RestoreDemoBoardInput): Promise<RestoreDemoBoardResult> => {
-        if (input?.expectedSession) {
-          assertSession(input.expectedSession);
-        }
+      restoreDemoBoard: async (input: RestoreDemoBoardInput): Promise<RestoreDemoBoardResult> => {
+        const parsed = RestoreDemoBoardInputSchema.parse(input);
+        assertSession(parsed.expectedSession);
         if (
-          input?.expectedClearGeneration !== undefined &&
-          input.expectedClearGeneration !== demoClearGeneration
+          parsed.expectedClearGeneration !== undefined &&
+          parsed.expectedClearGeneration !== demoClearGeneration
         ) {
           throw new BowerError("VAULT_TARGET_MISMATCH", "Stale demo clear generation");
         }

@@ -258,7 +258,7 @@ describe("Starter demo WebP loader and fresh vault bootstrap seeding", () => {
       ).toEqual([...STARTER_DEMO_COMPONENT_SLUGS].sort());
 
       // Clearing demo board persists starterDemoSeeded: true, so reboot never re-seeds
-      await vaultManager.clearDemoBoard();
+      await vaultManager.clearDemoBoard({ session: vaultManager.getSessionRef() });
       vaultManager.close();
 
       const rebootVault = new VaultManager({ cacheRootOverride: cacheRoot, credentialsDir });

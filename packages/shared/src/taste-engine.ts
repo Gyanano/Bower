@@ -60,7 +60,10 @@ const WARMTH_PROFILES: Record<NeutralWarmth, { hue: number; chroma: number }> = 
   warm: { hue: 70, chroma: 0.012 },
 };
 
-const RADIUS_TABLE: Record<RadiusScale, { sm: string; md: string; lg: string; pill: string }> = {
+export const RADIUS_TABLE: Record<
+  RadiusScale,
+  { sm: string; md: string; lg: string; pill: string }
+> = {
   sharp: { sm: "2px", md: "4px", lg: "6px", pill: "9999px" },
   restrained: { sm: "6px", md: "10px", lg: "14px", pill: "9999px" },
   soft: { sm: "10px", md: "16px", lg: "22px", pill: "9999px" },

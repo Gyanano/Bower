@@ -459,7 +459,21 @@ describe("[B5] starter demo seed occupancy guard, idempotent double-clear, inter
       path.join(workspace.vaultDir, "boards", `${STARTER_DEMO_BOARD_SLUG}.json`),
     );
 
-    const skipped = await vault.restoreDemoBoard();
+    const session = vault.getSessionRef();
+    await expect(vault.clearDemoBoard(undefined as never)).rejects.toThrow();
+    await expect(vault.clearDemoBoard({} as never)).rejects.toThrow();
+    await expect(vault.restoreDemoBoard(undefined as never)).rejects.toThrow();
+    await expect(vault.restoreDemoBoard({} as never)).rejects.toThrow();
+    await expect(
+      vault.restoreDemoBoard({
+        expectedSession: {
+          vaultInstanceKey: session.vaultInstanceKey,
+          vaultEpoch: session.vaultEpoch + 99,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+
+    const skipped = await vault.restoreDemoBoard({ expectedSession: session });
     expect(skipped.restored).toBe(false);
     if (!skipped.restored) {
       expect(skipped.skippedReason).toBe("DEMO_SEED_OCCUPIED");
@@ -482,7 +496,7 @@ describe("[B5] starter demo seed occupancy guard, idempotent double-clear, inter
 
     // Remove user's board so demo can restore cleanly
     await vault.deleteBoard(STARTER_DEMO_BOARD_SLUG);
-    const restored = await vault.restoreDemoBoard();
+    const restored = await vault.restoreDemoBoard({ expectedSession: vault.getSessionRef() });
     expect(restored.restored).toBe(true);
     if (restored.restored) {
       expect(restored.restoredBoardSlugs).toEqual([STARTER_DEMO_BOARD_SLUG]);
@@ -505,7 +519,6 @@ describe("[B5] starter demo seed occupancy guard, idempotent double-clear, inter
     expect(personal.deduplicated).toBe(true);
 
     // [B-1] clearDemoBoard rejects stale/wrong session before clearing demo entities
-    const session = vault.getSessionRef();
     await expect(
       vault.clearDemoBoard({
         session: {
@@ -534,7 +547,7 @@ describe("[B5] starter demo seed occupancy guard, idempotent double-clear, inter
     expect(vaultManifest.starterDemoSeeded).toBe(true);
 
     // Double clear is an idempotent no-op
-    const clear2 = await vault.clearDemoBoard();
+    const clear2 = await vault.clearDemoBoard({ session });
     expect(clear2.clearedCount).toBe(0);
     expect(clear2.removedBlobCount).toBe(0);
 
@@ -554,7 +567,7 @@ describe("[B5] starter demo seed occupancy guard, idempotent double-clear, inter
     expect(undoOk.restored).toBe(true);
 
     // Reopen with seedStarterDemo: true after clearing -> never re-seeds when starterDemoSeeded === true
-    await vault.clearDemoBoard();
+    await vault.clearDemoBoard({ session });
     vault.close();
     const reopened = new VaultManager({ cacheRootOverride: workspace.cacheRoot });
     await reopened.open(workspace.vaultDir, { createIfMissing: false, seedStarterDemo: true });
@@ -580,14 +593,16 @@ describe("[B5] starter demo seed occupancy guard, idempotent double-clear, inter
       },
     });
     await firstMgr.open(workspace.vaultDir, { createIfMissing: true, seedStarterDemo: true });
-    await expect(firstMgr.clearDemoBoard()).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+    await expect(
+      firstMgr.clearDemoBoard({ session: firstMgr.getSessionRef() }),
+    ).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
     expect(fs.existsSync(path.join(workspace.vaultDir, "boards", "starter-demo.json"))).toBe(true);
     firstMgr.close();
 
     failOnDeleteIndex = null;
     const secondMgr = new VaultManager({ cacheRootOverride: workspace.cacheRoot });
     await secondMgr.open(workspace.vaultDir, { createIfMissing: false, seedStarterDemo: true });
-    const cleared = await secondMgr.clearDemoBoard();
+    const cleared = await secondMgr.clearDemoBoard({ session: secondMgr.getSessionRef() });
     expect(cleared.removedBoardSlugs).toEqual([STARTER_DEMO_BOARD_SLUG]);
     expect(secondMgr.getStatus().counts).toEqual({
       inspirations: 0,

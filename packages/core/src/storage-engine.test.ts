@@ -286,7 +286,7 @@ describe("@bower/core three-layer storage engine", () => {
     expect((await vault.getComponent("studio-card"))?.code).toContain("StudioCard");
 
     // Clear demo board + GC demo-only blob
-    const demoResult = await vault.clearDemoBoard();
+    const demoResult = await vault.clearDemoBoard({ session: vault.getSessionRef() });
     expect(demoResult.removedBoardSlugs).toEqual(["demo-showcase"]);
     expect(demoResult.removedInspirationIds).toEqual([demoImport.inspiration.id]);
     expect(demoResult.removedBlobCount).toBe(1);

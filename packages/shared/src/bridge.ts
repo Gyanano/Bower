@@ -64,7 +64,7 @@ export interface BowerHostBridge {
     selectVaultDirectory(): Promise<SelectVaultDirectoryResult>;
     rebuildIndex(): Promise<RebuildIndexResult>;
     clearDemoBoard(input: ClearDemoBoardInput): Promise<ClearDemoBoardResult>;
-    restoreDemoBoard(input?: RestoreDemoBoardInput): Promise<RestoreDemoBoardResult>;
+    restoreDemoBoard(input: RestoreDemoBoardInput): Promise<RestoreDemoBoardResult>;
   };
   inspirations: {
     list(query?: ListInspirationsQuery): Promise<InspirationMeta[]>;

@@ -5,6 +5,7 @@ import {
   type ElevationScale,
   type InspirationMeta,
   type NeutralWarmth,
+  RADIUS_TABLE,
   type RadiusScale,
   renderTasteCssVariables,
   type SpacingScale,
@@ -91,11 +92,11 @@ const SPACING_OPTIONS: ReadonlyArray<{ value: SpacingScale; label: string }> = [
   { value: "airy", label: "呼吸 1.2x" },
 ];
 
-const RADIUS_OPTIONS: ReadonlyArray<{ value: RadiusScale; label: string }> = [
-  { value: "sharp", label: "锐利 2px" },
-  { value: "restrained", label: "克制 6px" },
-  { value: "soft", label: "柔和 12px" },
-  { value: "rounded", label: "圆润 20px" },
+export const RADIUS_OPTIONS: ReadonlyArray<{ value: RadiusScale; label: string }> = [
+  { value: "sharp", label: `尖锐 ${RADIUS_TABLE.sharp.md}` },
+  { value: "restrained", label: `克制 ${RADIUS_TABLE.restrained.md}` },
+  { value: "soft", label: `柔和 ${RADIUS_TABLE.soft.md}` },
+  { value: "rounded", label: `圆润 ${RADIUS_TABLE.rounded.md}` },
 ];
 
 const ELEVATION_OPTIONS: ReadonlyArray<{ value: ElevationScale; label: string }> = [
@@ -138,6 +139,7 @@ export function TasteWorkbench({
   const [showContrastDetail, setShowContrastDetail] = React.useState(false);
   const [doDraft, setDoDraft] = React.useState("");
   const [dontDraft, setDontDraft] = React.useState("");
+  const saveSeqRef = React.useRef(0);
   const [optimisticPatch, setOptimisticPatch] = React.useState<{
     slug: string;
     spacingScale?: SpacingScale;
@@ -224,7 +226,7 @@ export function TasteWorkbench({
     [activePalette, elevationScale, neutralWarmth, radiusScale, spacingScale, swatchOverrides],
   );
 
-  const displayTokens = activeTaste ? derived.tokens : derived.tokens;
+  const displayTokens = derived.tokens;
   const contrastSummary = React.useMemo(() => summarizeContrastAudit(derived), [derived]);
 
   const designMdText = activeTaste?.designMd ?? "";
@@ -245,6 +247,7 @@ export function TasteWorkbench({
     swatchOverrides?: TasteSwatchOverrides;
     customNotes?: string;
   }): Promise<boolean> => {
+    const saveSeq = ++saveSeqRef.current;
     const targetSlug = currentTargetSlug;
     const targetName = activeTaste?.manifest.name ?? DEFAULT_PERSONAL_TASTE_NAME;
     const nextSpacing = patch.spacingScale ?? spacingScale;
@@ -289,7 +292,12 @@ export function TasteWorkbench({
           expectedInstanceUid: activeTaste?.manifest.instanceUid,
           expectedVersion: activeTaste?.manifest.version,
         }),
-      rollback: () => setOptimisticPatch((prev) => (prev?.slug === targetSlug ? null : prev)),
+      rollback: () => {
+        if (saveSeq !== saveSeqRef.current) {
+          return;
+        }
+        setOptimisticPatch((prev) => (prev?.slug === targetSlug ? null : prev));
+      },
       onErrorToast: (title, subtitle) => onShowStatusToast("error", title, subtitle),
     });
   };

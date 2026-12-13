@@ -1522,13 +1522,14 @@ export class ExtensionBridgeServer {
       const syncedAt = new Date().toISOString();
       this.lastClipAt = syncedAt;
       const isCreated = !result.idempotentHit && result.outcome === "created";
+      const isDeletedReplay = result.idempotentHit && result.inspiration === null;
       this.broadcastSseEvent({
         type: "clip:synced",
         vaultOpen: true,
         syncedCountDelta: isCreated ? 1 : 0,
         ts: syncedAt,
       });
-      if (this.onVaultEvent) {
+      if (this.onVaultEvent && !isDeletedReplay) {
         this.onVaultEvent({
           type: "extension:activity",
           vaultInstanceKey: currentStatus.vaultInstanceKey,

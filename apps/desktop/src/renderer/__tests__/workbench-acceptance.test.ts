@@ -6,6 +6,7 @@ import {
   type BowerDeepLink,
   createMockBowerHostBridge,
   deriveTasteTokens,
+  RADIUS_TABLE,
   renderTasteCssVariables,
   type VaultEvent,
 } from "@bower/shared";
@@ -19,7 +20,7 @@ import {
 } from "@/components/smoothui/copy-prompt-button";
 import { openQuickLookExternalUrl, QuickLookModal } from "@/components/smoothui/quick-look-modal";
 import { PairingCardModal } from "@/components/workbench/pairing-card-modal";
-import { ContrastGuardBadge } from "@/components/workbench/taste-workbench";
+import { ContrastGuardBadge, RADIUS_OPTIONS } from "@/components/workbench/taste-workbench";
 import {
   resolveImportTarget,
   STARTER_DEMO_BOARD_SLUG,
@@ -462,6 +463,53 @@ describe("Stage 2c Renderer Acceptance", () => {
       }),
     );
     expect(btnHtml).toContain("Copy for AI Agent");
+
+    // [R2-N2] RADIUS_OPTIONS labels stay strictly aligned with RADIUS_TABLE[tier].md
+    for (const option of RADIUS_OPTIONS) {
+      expect(option.label).toContain(RADIUS_TABLE[option.value].md);
+    }
+
+    // [R2-N6] Monotonic saveSeq guard prevents an older slower save from clearing a newer optimistic patch
+    let saveSeq = 0;
+    let optimisticPreview: string | null = "balanced";
+    let releaseFirstSave!: () => void;
+    let releaseSecondSave!: () => void;
+    const seq1 = ++saveSeq;
+    const firstSave = commitTasteSaveWithRollback({
+      applyOptimistic: () => {
+        optimisticPreview = "airy";
+      },
+      save: () =>
+        new Promise<void>((resolve) => {
+          releaseFirstSave = resolve;
+        }),
+      rollback: () => {
+        if (seq1 !== saveSeq) return;
+        optimisticPreview = null;
+      },
+      onErrorToast: () => undefined,
+    });
+    const seq2 = ++saveSeq;
+    const secondSave = commitTasteSaveWithRollback({
+      applyOptimistic: () => {
+        optimisticPreview = "compact";
+      },
+      save: () =>
+        new Promise<void>((resolve) => {
+          releaseSecondSave = resolve;
+        }),
+      rollback: () => {
+        if (seq2 !== saveSeq) return;
+        optimisticPreview = null;
+      },
+      onErrorToast: () => undefined,
+    });
+    releaseFirstSave();
+    await firstSave;
+    expect(optimisticPreview).toBe("compact");
+    releaseSecondSave();
+    await secondSave;
+    expect(optimisticPreview).toBeNull();
   });
 
   it("5. Starter demo WebP assets exist, have valid RIFF+WEBP headers, total < 400 KB, and renderer stays isolated", async () => {

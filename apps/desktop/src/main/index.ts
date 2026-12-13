@@ -186,10 +186,51 @@ if (!singleInstanceLock) {
     }
   });
 
-  app.on("before-quit", () => {
-    aiJobManager?.dispose();
-    extensionBridge?.forceCloseSync();
-    void vaultManager.close();
+  let shutdownStarted = false;
+  let shutdownCompleted = false;
+
+  async function performGracefulShutdown(): Promise<void> {
+    try {
+      if (extensionBridge) {
+        extensionBridge.forceCloseSync();
+        await extensionBridge.stop();
+      }
+    } catch (err) {
+      console.error("[Bower] Failed to stop extension bridge during shutdown:", err);
+    }
+    try {
+      aiJobManager?.dispose();
+    } catch (err) {
+      console.error("[Bower] Failed to dispose AI job manager during shutdown:", err);
+    }
+    try {
+      await vaultManager.close();
+    } catch (err) {
+      console.error("[Bower] Failed to close vault manager during shutdown:", err);
+    }
+  }
+
+  app.on("before-quit", (event) => {
+    if (shutdownCompleted) {
+      return;
+    }
+    event.preventDefault();
+    if (shutdownStarted) {
+      return;
+    }
+    shutdownStarted = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, 3000);
+      timer.unref?.();
+    });
+    void Promise.race([performGracefulShutdown(), timeout]).finally(() => {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      shutdownCompleted = true;
+      app.quit();
+    });
   });
 
   app.whenReady().then(async () => {

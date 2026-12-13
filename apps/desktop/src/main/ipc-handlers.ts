@@ -261,8 +261,7 @@ export function registerIpcHandlers(deps: {
     getMainWindow,
     allowedEntry,
     async (_event, rawInput) => {
-      const input =
-        rawInput === undefined ? undefined : RestoreDemoBoardInputSchema.parse(rawInput);
+      const input = RestoreDemoBoardInputSchema.parse(rawInput);
       const demoImages = loadDemoImages ? await loadDemoImages() : undefined;
       return vaultManager.restoreDemoBoard(input, demoImages ? { demoImages } : undefined);
     },

@@ -22,6 +22,7 @@ import {
   parseColorToOklch,
   parseOklchString,
   parsePersonalRulesFromDesignMd,
+  RestoreDemoBoardInputSchema,
   renderTasteCssVariables,
   srgbToOklch,
   TasteManifestSchema,
@@ -339,5 +340,29 @@ describe("Phase 1 shared schemas, platform normalizer, bridge protocol, and mock
       session: { vaultInstanceKey: status.vaultInstanceKey, vaultEpoch: status.vaultEpoch },
     });
     expect(clearedMock.clearedCount).toBeGreaterThan(0);
+
+    // [R2-N1] RestoreDemoBoardInputSchema and mock bridge enforce required expectedSession
+    expect(RestoreDemoBoardInputSchema.safeParse(undefined).success).toBe(false);
+    expect(RestoreDemoBoardInputSchema.safeParse({}).success).toBe(false);
+    await expect(
+      mock.bridge.vault.restoreDemoBoard(
+        undefined as unknown as Parameters<typeof mock.bridge.vault.restoreDemoBoard>[0],
+      ),
+    ).rejects.toThrow();
+    await expect(
+      mock.bridge.vault.restoreDemoBoard({
+        expectedSession: {
+          vaultInstanceKey: status.vaultInstanceKey,
+          vaultEpoch: status.vaultEpoch + 1,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+    const restoredMock = await mock.bridge.vault.restoreDemoBoard({
+      expectedSession: {
+        vaultInstanceKey: status.vaultInstanceKey,
+        vaultEpoch: status.vaultEpoch,
+      },
+    });
+    expect(restoredMock.restored).toBe(true);
   });
 });

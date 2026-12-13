@@ -20,6 +20,8 @@ import {
   BowerDeepLinkActionSchema,
   BowerDeepLinkSchema,
   BowerError,
+  type ClearDemoBoardInput,
+  ClearDemoBoardInputSchema,
   type ClearDemoBoardResult,
   type ClipReceipt,
   ClipReceiptSchema,
@@ -63,7 +65,6 @@ import {
   type VaultManifest,
   VaultManifestSchema,
   type VaultSessionRef,
-  VaultSessionRefSchema,
   type VaultStatus,
 } from "@bower/shared";
 import { AsyncMutex } from "./async-mutex.js";
@@ -418,6 +419,7 @@ export class VaultManager {
   private readonly vaultEventListeners = new Set<(event: VaultEvent) => void>();
   private activeContext: VaultContext | null = null;
   private vaultEpochCounter = 0;
+  private closingCount = 0;
 
   constructor(options?: VaultManagerOptions) {
     this.options = options ?? {};
@@ -1109,7 +1111,13 @@ export class VaultManager {
    * switches keeps previous context/connection intact until candidate COMMIT succeeds.
    */
   async open(vaultDir: string, openOptions?: OpenVaultOptions): Promise<VaultStatus> {
+    if (this.closingCount > 0) {
+      throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
+    }
     return this.lifecycleMutex.runExclusive(async () => {
+      if (this.closingCount > 0) {
+        throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
+      }
       const resolvedVault = resolveCanonicalPath(vaultDir);
       const credentialsDir = openOptions?.credentialsDir ?? this.options.credentialsDir;
       if (credentialsDir) {
@@ -1180,10 +1188,12 @@ export class VaultManager {
       if (sharesCacheWithPrevious) {
         const status = await previousCtx.mutex.runExclusive(
           async () => {
-            if (previousCtx.closed || this.activeContext !== previousCtx) {
+            if (previousCtx.closed || this.activeContext !== previousCtx || this.closingCount > 0) {
               throw new BowerError(
                 "VAULT_NOT_OPEN",
-                "Previous vault closed before switch completed",
+                this.closingCount > 0
+                  ? "Vault is closing"
+                  : "Previous vault closed before switch completed",
               );
             }
             if (credentialsDir) {
@@ -1193,6 +1203,9 @@ export class VaultManager {
             assertCacheOutsideVault(resolvedVault, cacheDir);
 
             const snapshot = await SqliteIndexManager.readValidatedVaultSnapshot(resolvedVault);
+            if (this.closingCount > 0) {
+              throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
+            }
 
             await this.ensureVaultDirectories(resolvedVault);
             if (shouldWriteNewManifest) {
@@ -1204,6 +1217,9 @@ export class VaultManager {
             }
             this.validateVaultLayoutPaths(resolvedVault);
             assertCacheOutsideVault(resolvedVault, cacheDir);
+            if (this.closingCount > 0) {
+              throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
+            }
 
             const candidateCasStore = new CasStore(resolvedVault);
             const candidateIndex = new SqliteIndexManager(resolvedVault, cacheDir, {
@@ -1216,6 +1232,11 @@ export class VaultManager {
             } catch (err) {
               candidateIndex.close();
               throw BowerError.isBowerError(err) ? err : BowerError.fromUnknown(err, "INDEX_ERROR");
+            }
+
+            if (this.closingCount > 0) {
+              candidateIndex.close();
+              throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
             }
 
             this.vaultEpochCounter += 1;
@@ -1259,11 +1280,18 @@ export class VaultManager {
             },
           },
         );
+        if (this.closingCount > 0) {
+          throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
+        }
         if (openOptions?.seedStarterDemo) {
           await this.seedStarterDemoIfNeeded({ demoImages: openOptions.demoImages });
           return this.getStatus();
         }
         return status;
+      }
+
+      if (this.closingCount > 0) {
+        throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
       }
 
       await this.ensureVaultDirectories(resolvedVault);
@@ -1287,6 +1315,11 @@ export class VaultManager {
         throw err;
       }
 
+      if (this.closingCount > 0) {
+        indexManager.close();
+        throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
+      }
+
       this.vaultEpochCounter += 1;
       const candidateEpoch = this.vaultEpochCounter;
       const candidateCtx: VaultContext = {
@@ -1306,6 +1339,10 @@ export class VaultManager {
       if (previousCtx && !previousCtx.closed) {
         await previousCtx.mutex.runExclusive(
           async () => {
+            if (this.closingCount > 0) {
+              candidateCtx.indexManager.close();
+              throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
+            }
             try {
               openOptions?.onCommit?.(candidateCtx.vaultDir);
             } catch (err) {
@@ -1319,6 +1356,13 @@ export class VaultManager {
             } catch {
               // Best-effort close of superseded index handle after atomic publish.
             }
+            this.emitVaultEvent(candidateCtx, {
+              type: "vault:switched",
+              ...this.createEventBase(candidateCtx),
+              vaultDir: candidateCtx.vaultDir,
+              vaultId: candidateCtx.manifest.vaultId,
+              demoClearGeneration: candidateCtx.demoOpGen,
+            });
           },
           {
             onWait: () => {
@@ -1330,6 +1374,10 @@ export class VaultManager {
           },
         );
       } else {
+        if (this.closingCount > 0) {
+          candidateCtx.indexManager.close();
+          throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
+        }
         try {
           openOptions?.onCommit?.(candidateCtx.vaultDir);
         } catch (err) {
@@ -1337,15 +1385,18 @@ export class VaultManager {
           throw err;
         }
         this.activeContext = candidateCtx;
+        this.emitVaultEvent(candidateCtx, {
+          type: "vault:switched",
+          ...this.createEventBase(candidateCtx),
+          vaultDir: candidateCtx.vaultDir,
+          vaultId: candidateCtx.manifest.vaultId,
+          demoClearGeneration: candidateCtx.demoOpGen,
+        });
       }
 
-      this.emitVaultEvent(candidateCtx, {
-        type: "vault:switched",
-        ...this.createEventBase(candidateCtx),
-        vaultDir: candidateCtx.vaultDir,
-        vaultId: candidateCtx.manifest.vaultId,
-        demoClearGeneration: candidateCtx.demoOpGen,
-      });
+      if (this.closingCount > 0) {
+        throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
+      }
 
       if (openOptions?.seedStarterDemo) {
         await this.seedStarterDemoIfNeeded({ demoImages: openOptions.demoImages });
@@ -1394,19 +1445,24 @@ export class VaultManager {
    * Drains active lifecycle/context write locks, emits `vault:closed`, and closes SQLite cleanly.
    */
   close(): Promise<void> {
+    this.closingCount += 1;
     const currentCtx = this.activeContext;
     if (!this.lifecycleMutex.isLocked() && !currentCtx?.mutex.isLocked()) {
-      if (!currentCtx) {
+      try {
+        if (!currentCtx) {
+          return Promise.resolve();
+        }
+        currentCtx.closed = true;
+        this.activeContext = null;
+        this.notifyVaultEventListeners({
+          type: "vault:closed",
+          ...this.createEventBase(currentCtx),
+        });
+        currentCtx.indexManager.close();
         return Promise.resolve();
+      } finally {
+        this.closingCount -= 1;
       }
-      currentCtx.closed = true;
-      this.activeContext = null;
-      this.notifyVaultEventListeners({
-        type: "vault:closed",
-        ...this.createEventBase(currentCtx),
-      });
-      currentCtx.indexManager.close();
-      return Promise.resolve();
     }
 
     if (currentCtx && !currentCtx.closed) {
@@ -1418,25 +1474,31 @@ export class VaultManager {
       });
     }
 
-    return this.lifecycleMutex.runExclusive(async () => {
-      if (currentCtx) {
-        await currentCtx.mutex.runExclusive(() => {
-          currentCtx.indexManager.close();
+    return (async () => {
+      try {
+        await this.lifecycleMutex.runExclusive(async () => {
+          if (currentCtx) {
+            await currentCtx.mutex.runExclusive(() => {
+              currentCtx.indexManager.close();
+            });
+          }
+          const lateCtx = this.activeContext;
+          if (lateCtx && lateCtx !== currentCtx) {
+            lateCtx.closed = true;
+            this.activeContext = null;
+            this.notifyVaultEventListeners({
+              type: "vault:closed",
+              ...this.createEventBase(lateCtx),
+            });
+            await lateCtx.mutex.runExclusive(() => {
+              lateCtx.indexManager.close();
+            });
+          }
         });
+      } finally {
+        this.closingCount -= 1;
       }
-      const lateCtx = this.activeContext;
-      if (lateCtx && lateCtx !== currentCtx) {
-        lateCtx.closed = true;
-        this.activeContext = null;
-        this.notifyVaultEventListeners({
-          type: "vault:closed",
-          ...this.createEventBase(lateCtx),
-        });
-        await lateCtx.mutex.runExclusive(() => {
-          lateCtx.indexManager.close();
-        });
-      }
-    });
+    })();
   }
 
   getStatus(): VaultStatus {
@@ -1778,13 +1840,15 @@ export class VaultManager {
         }
         const existingInsp = await this.getInspirationOnContext(ctx, existingReceipt.inspirationId);
         await ctx.indexManager.syncClipReceiptFile(existingReceipt, receiptPath);
-        this.emitVaultEvent(ctx, {
-          type: "extension:activity",
-          ...this.createEventBase(ctx),
-          kind: "clip:deduped",
-          inspirationId: existingReceipt.inspirationId,
-          clientClipId,
-        });
+        if (existingInsp) {
+          this.emitVaultEvent(ctx, {
+            type: "extension:activity",
+            ...this.createEventBase(ctx),
+            kind: "clip:deduped",
+            inspirationId: existingReceipt.inspirationId,
+            clientClipId,
+          });
+        }
         return {
           inspiration: existingInsp,
           inspirationId: existingReceipt.inspirationId,
@@ -2661,13 +2725,10 @@ export class VaultManager {
    * 5. Runs ref-counted GC (preserving blobs shared with personal inspirations)
    * 6. Deletes verified `isDemo === true` board files LAST, then increments `demoOpGen`
    */
-  async clearDemoBoard(input?: { session?: VaultSessionRef }): Promise<ClearDemoBoardResult> {
-    const validatedSession =
-      input?.session !== undefined ? VaultSessionRefSchema.parse(input.session) : undefined;
+  async clearDemoBoard(rawInput: ClearDemoBoardInput): Promise<ClearDemoBoardResult> {
+    const input = ClearDemoBoardInputSchema.parse(rawInput);
     return this.runWithContextLock(async (ctx) => {
-      if (validatedSession) {
-        this.assertSessionMatches(ctx, validatedSession);
-      }
+      this.assertSessionMatches(ctx, input.session);
       if (ctx.needsReconcile) {
         await this.reconcileAuthoritativeState(ctx);
       }
@@ -2845,14 +2906,12 @@ export class VaultManager {
    * occupied by user-created (`isDemo !== true`) assets. Supports Undo session + clearGeneration checks.
    */
   async restoreDemoBoard(
-    rawInput?: RestoreDemoBoardInput,
+    rawInput: RestoreDemoBoardInput,
     options?: { demoImages?: StarterDemoImagesMap },
   ): Promise<RestoreDemoBoardResult> {
-    const input = RestoreDemoBoardInputSchema.parse(rawInput ?? {});
-    return this.runWriteWithContextLock(async (ctx) => {
-      if (input.expectedSession) {
-        this.assertSessionMatches(ctx, input.expectedSession);
-      }
+    const input = RestoreDemoBoardInputSchema.parse(rawInput);
+    return this.runWithContextLock(async (ctx) => {
+      this.assertSessionMatches(ctx, input.expectedSession);
       if (
         input.expectedClearGeneration !== undefined &&
         input.expectedClearGeneration !== ctx.demoOpGen
@@ -2865,6 +2924,9 @@ export class VaultManager {
             actualClearGeneration: ctx.demoOpGen,
           },
         );
+      }
+      if (ctx.needsReconcile) {
+        await this.reconcileAuthoritativeState(ctx);
       }
 
       const occupiedTargets = await this.collectOccupiedDemoSeedTargets(ctx);

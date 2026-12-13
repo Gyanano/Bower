@@ -421,12 +421,19 @@ describe("[Stage 3] Real Loopback ExtensionBridgeServer <-> extension/lib/bridge
       bridgeClient: new BridgeClient({ fetchImpl: createExtensionFetch() }),
       nowFn: () => 2000,
     });
+    const activityEventsBeforeDeleteReplay = stack.vaultEvents.filter(
+      (ev) => ev.type === "extension:activity",
+    ).length;
     const flushAfterDelete = await sw.flushOutbox();
     expect(flushAfterDelete.authFailed).toBe(false);
     expect(flushAfterDelete.offline).toBe(false);
     expect(await outbox.listItems()).toHaveLength(0);
     expect(await stack.vaultManager.getInspiration(receipt1.inspirationId)).toBeNull();
     expect(fs.existsSync(receiptFilePath)).toBe(true);
+    // [R2-N9] Deleted-clip replay returns HTTP 200 for outbox purge WITHOUT firing misleading inbox toast event
+    expect(stack.vaultEvents.filter((ev) => ev.type === "extension:activity")).toHaveLength(
+      activityEventsBeforeDeleteReplay,
+    );
   });
 
   it("returns encrypted 409 VAULT_TARGET_MISMATCH and writes zero files to Vault B (even when Vault B shares identical vaultId)", async () => {

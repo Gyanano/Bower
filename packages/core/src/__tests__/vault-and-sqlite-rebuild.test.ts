@@ -350,7 +350,7 @@ describe("clearDemoBoard", () => {
 
     expect(listBlobRelativePaths(workspace.vaultDir)).toHaveLength(4);
 
-    const result = await vault.clearDemoBoard();
+    const result = await vault.clearDemoBoard({ session: vault.getSessionRef() });
 
     expect(result.removedBoardSlugs).toEqual(["demo-showcase"]);
     expect(result.removedInspirationIds.sort()).toEqual(
@@ -805,7 +805,7 @@ describe("unbounded SSOT sweeps (>500 inspirations)", () => {
       expect(meta.boardSlugs).toEqual(["keep-board"]);
     }
 
-    const clearResult = await reopened.clearDemoBoard();
+    const clearResult = await reopened.clearDemoBoard({ session: reopened.getSessionRef() });
     expect(clearResult.removedBoardSlugs).toEqual(["demo-bulk"]);
     expect(clearResult.removedInspirationIds).toHaveLength(demoIds.length);
     expect(clearResult.removedInspirationIds.sort()).toEqual([...demoIds].sort());
