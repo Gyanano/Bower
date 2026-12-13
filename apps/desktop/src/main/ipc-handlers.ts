@@ -1,7 +1,9 @@
 import {
+  assertSafeOpenAiCompatibleEndpoint,
   type EncryptedFileSecretStore,
   normalizePathForComparison,
   resolveCanonicalPath,
+  type StarterDemoImagesMap,
   type VaultManager,
 } from "@bower/core";
 import {
@@ -44,9 +46,14 @@ import {
 } from "@bower/shared";
 import { app, type BrowserWindow, dialog, type IpcMainInvokeEvent, ipcMain, shell } from "electron";
 import { ZodError } from "zod";
+import type { AiJobManager } from "./ai-job-manager.js";
 import type { DesktopStartupState } from "./bootstrap.js";
+import type { BridgeCredentialsStore } from "./bridge-credentials.js";
+import type { ExtensionBridgeServer } from "./extension-bridge.js";
 import type { DeepLinkRouter } from "./protocol.js";
+import type { AiKeyOriginBindingStore } from "./safe-storage.js";
 import { type AllowedRendererEntry, assertTrustedIpcEvent } from "./security.js";
+import { type AppSettingsStore, DEFAULT_BRIDGE_PORT } from "./settings-store.js";
 
 function toBowerError(err: unknown): BowerError {
   if (BowerError.isBowerError(err)) {
@@ -105,23 +112,48 @@ export function registerIpcHandlers(deps: {
   getMainWindow: () => BrowserWindow | null;
   allowedEntry: AllowedRendererEntry;
   deepLinkRouter?: DeepLinkRouter;
+  settingsStore?: AppSettingsStore;
+  aiKeyOriginStore?: AiKeyOriginBindingStore;
+  bridgeCredentialsStore?: BridgeCredentialsStore;
+  aiJobManager?: AiJobManager;
+  extensionBridge?: ExtensionBridgeServer;
+  loadDemoImages?: () => Promise<StarterDemoImagesMap>;
 }): void {
-  const { vaultManager, secretStore, startupState, getMainWindow, allowedEntry, deepLinkRouter } =
-    deps;
+  const {
+    vaultManager,
+    secretStore,
+    startupState,
+    getMainWindow,
+    allowedEntry,
+    deepLinkRouter,
+    settingsStore,
+    aiKeyOriginStore,
+    bridgeCredentialsStore,
+    aiJobManager,
+    extensionBridge,
+    loadDemoImages,
+  } = deps;
 
-  let stubAiSettings: AiSettings = AiSettingsSchema.parse({});
-  let stubBridgePort = 39482;
+  let fallbackAiSettings: AiSettings = AiSettingsSchema.parse({});
+  let fallbackBridgePort = DEFAULT_BRIDGE_PORT;
 
-  const getStubBridgeStatus = (): ExtensionBridgeStatus => ({
+  const getFallbackBridgeStatus = (): ExtensionBridgeStatus => ({
     running: false,
     host: "127.0.0.1",
-    port: stubBridgePort,
-    serverId: "srv_stage1_stub",
+    port: fallbackBridgePort,
+    serverId: "00000000-0000-4000-8000-000000000000",
     activeClientCount: 0,
     vaultOpen: vaultManager.getStatus().isOpen,
     lastClipAt: null,
     lastError: null,
   });
+
+  const updateVaultGuards = (committedVaultDir: string): void => {
+    secretStore.setVaultDirGuard(committedVaultDir);
+    settingsStore?.setVaultDirGuard(committedVaultDir);
+    aiKeyOriginStore?.setVaultDirGuard(committedVaultDir);
+    bridgeCredentialsStore?.setVaultDirGuard(committedVaultDir);
+  };
 
   registerIpc(IPC_CHANNELS.app.getInfo, getMainWindow, allowedEntry, () => ({
     name: app.getName(),
@@ -144,7 +176,7 @@ export function registerIpcHandlers(deps: {
   );
 
   registerIpc(IPC_CHANNELS.app.signalDeepLinkReady, getMainWindow, allowedEntry, () => {
-    deepLinkRouter?.markRendererReady();
+    deepLinkRouter?.markHandshakeReady();
   });
 
   registerIpc(IPC_CHANNELS.vault.getStatus, getMainWindow, allowedEntry, () =>
@@ -162,13 +194,14 @@ export function registerIpcHandlers(deps: {
     async (_event, rawInput) => {
       const input = OpenVaultInputSchema.parse(rawInput);
       try {
+        const demoImages = loadDemoImages ? await loadDemoImages() : undefined;
         const status = await vaultManager.open(input.vaultDir, {
           createIfMissing: input.createIfMissing,
           name: input.name,
           credentialsDir: secretStore.credentialsDir,
-          onCommit: (committedVaultDir) => {
-            secretStore.setVaultDirGuard(committedVaultDir);
-          },
+          seedStarterDemo: true,
+          demoImages,
+          onCommit: updateVaultGuards,
         });
         startupState.clearError();
         return status;
@@ -220,10 +253,11 @@ export function registerIpcHandlers(deps: {
     IPC_CHANNELS.vault.restoreDemoBoard,
     getMainWindow,
     allowedEntry,
-    (_event, rawInput) => {
+    async (_event, rawInput) => {
       const input =
         rawInput === undefined ? undefined : RestoreDemoBoardInputSchema.parse(rawInput);
-      return vaultManager.restoreDemoBoard(input);
+      const demoImages = loadDemoImages ? await loadDemoImages() : undefined;
+      return vaultManager.restoreDemoBoard(input, demoImages ? { demoImages } : undefined);
     },
   );
 
@@ -354,48 +388,92 @@ export function registerIpcHandlers(deps: {
     },
   );
 
-  registerIpc(IPC_CHANNELS.secrets.setAiApiKey, getMainWindow, allowedEntry, (_event, rawInput) => {
-    assertVaultOpenForSecretMutation(vaultManager);
-    const { provider, apiKey } = SetAiApiKeyInputSchema.parse(rawInput);
-    return secretStore.setAiApiKey(provider, apiKey);
-  });
+  registerIpc(
+    IPC_CHANNELS.secrets.setAiApiKey,
+    getMainWindow,
+    allowedEntry,
+    async (_event, rawInput) => {
+      assertVaultOpenForSecretMutation(vaultManager);
+      const { provider, apiKey } = SetAiApiKeyInputSchema.parse(rawInput);
+      if (provider === "openai-compatible" && settingsStore && aiKeyOriginStore) {
+        const aiSettings = await settingsStore.getAiSettings();
+        const safeEndpoint = assertSafeOpenAiCompatibleEndpoint(
+          aiSettings.openaiCompatible.baseUrl,
+          { allowLocalLoopback: aiSettings.openaiCompatible.allowLocalLoopback },
+        );
+        const result = await secretStore.setAiApiKey(provider, apiKey);
+        await aiKeyOriginStore.setBoundOrigin("openai-compatible", safeEndpoint.origin);
+        return result;
+      }
+      return secretStore.setAiApiKey(provider, apiKey);
+    },
+  );
 
   registerIpc(
     IPC_CHANNELS.secrets.deleteAiApiKey,
     getMainWindow,
     allowedEntry,
-    (_event, rawInput) => {
+    async (_event, rawInput) => {
       assertVaultOpenForSecretMutation(vaultManager);
       const { provider } = DeleteAiApiKeyInputSchema.parse(rawInput);
-      return secretStore.deleteAiApiKey(provider);
+      const result = await secretStore.deleteAiApiKey(provider);
+      await aiKeyOriginStore?.deleteBoundOrigin(provider);
+      return result;
     },
   );
 
-  registerIpc(IPC_CHANNELS.ai.getSettings, getMainWindow, allowedEntry, () => stubAiSettings);
-
-  registerIpc(IPC_CHANNELS.ai.updateSettings, getMainWindow, allowedEntry, (_event, rawInput) => {
-    const input = UpdateAiSettingsInputSchema.parse(rawInput);
-    stubAiSettings = AiSettingsSchema.parse({
-      activeProvider: input.activeProvider ?? stubAiSettings.activeProvider,
-      openaiCompatible: {
-        ...stubAiSettings.openaiCompatible,
-        ...input.openaiCompatible,
-      },
-      gemini: {
-        ...stubAiSettings.gemini,
-        ...input.gemini,
-      },
-    });
-    return stubAiSettings;
+  registerIpc(IPC_CHANNELS.ai.getSettings, getMainWindow, allowedEntry, () => {
+    if (settingsStore) {
+      return settingsStore.getAiSettings();
+    }
+    return fallbackAiSettings;
   });
+
+  registerIpc(
+    IPC_CHANNELS.ai.updateSettings,
+    getMainWindow,
+    allowedEntry,
+    async (_event, rawInput) => {
+      const input = UpdateAiSettingsInputSchema.parse(rawInput);
+      if (!settingsStore) {
+        fallbackAiSettings = AiSettingsSchema.parse({
+          activeProvider: input.activeProvider ?? fallbackAiSettings.activeProvider,
+          openaiCompatible: {
+            ...fallbackAiSettings.openaiCompatible,
+            ...input.openaiCompatible,
+          },
+          gemini: {
+            ...fallbackAiSettings.gemini,
+            ...input.gemini,
+          },
+        });
+        return fallbackAiSettings;
+      }
+
+      if (input.openaiCompatible?.baseUrl !== undefined && aiKeyOriginStore) {
+        const currentSettings = await settingsStore.getAiSettings();
+        const keyStatus = await secretStore.getAiKeyStatus("openai-compatible");
+        const existingBoundOrigin = await aiKeyOriginStore.getBoundOrigin("openai-compatible");
+        if (keyStatus.configured && !existingBoundOrigin) {
+          const previousOrigin = new URL(currentSettings.openaiCompatible.baseUrl).origin;
+          await aiKeyOriginStore.setBoundOrigin("openai-compatible", previousOrigin);
+        }
+      }
+
+      return settingsStore.updateAiSettings(input);
+    },
+  );
 
   registerIpc(
     IPC_CHANNELS.ai.startImageAnalysis,
     getMainWindow,
     allowedEntry,
     (_event, rawInput) => {
-      StartImageAnalysisInputSchema.parse(rawInput);
-      throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is not wired until Stage 2a");
+      const input = StartImageAnalysisInputSchema.parse(rawInput);
+      if (!aiJobManager) {
+        throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is unavailable");
+      }
+      return aiJobManager.startImageAnalysis(input);
     },
   );
 
@@ -404,32 +482,42 @@ export function registerIpcHandlers(deps: {
     getMainWindow,
     allowedEntry,
     (_event, rawInput) => {
-      StartTasteDistillationInputSchema.parse(rawInput);
-      throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is not wired until Stage 2a");
+      const input = StartTasteDistillationInputSchema.parse(rawInput);
+      if (!aiJobManager) {
+        throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is unavailable");
+      }
+      return aiJobManager.startTasteDistillation(input);
     },
   );
 
   registerIpc(IPC_CHANNELS.ai.cancelJob, getMainWindow, allowedEntry, (_event, rawInput) => {
     const { jobId } = CancelAiJobInputSchema.parse(rawInput);
-    throw new BowerError("NOT_FOUND", `AI job not found: ${jobId}`);
+    if (!aiJobManager) {
+      throw new BowerError("NOT_FOUND", `AI job not found: ${jobId}`);
+    }
+    return aiJobManager.cancelJob(jobId);
   });
 
   registerIpc(IPC_CHANNELS.ai.listJobs, getMainWindow, allowedEntry, (_event, rawInput) => {
-    if (rawInput !== undefined) {
-      ListAiJobsInputSchema.parse(rawInput);
+    const input = rawInput === undefined ? undefined : ListAiJobsInputSchema.parse(rawInput);
+    if (!aiJobManager) {
+      return [];
     }
-    return [];
+    return aiJobManager.listJobs(input);
   });
 
-  registerIpc(IPC_CHANNELS.extensionBridge.getStatus, getMainWindow, allowedEntry, () =>
-    getStubBridgeStatus(),
-  );
+  registerIpc(IPC_CHANNELS.extensionBridge.getStatus, getMainWindow, allowedEntry, () => {
+    if (extensionBridge) {
+      return extensionBridge.getStatus();
+    }
+    return getFallbackBridgeStatus();
+  });
 
   registerIpc(IPC_CHANNELS.extensionBridge.getPairingCode, getMainWindow, allowedEntry, () => {
-    throw new BowerError(
-      "BRIDGE_AUTH_FAILED",
-      "Extension bridge server is not started until Stage 2b",
-    );
+    if (!extensionBridge) {
+      throw new BowerError("BRIDGE_AUTH_FAILED", "Extension bridge server is not started");
+    }
+    return extensionBridge.getPairingCode();
   });
 
   registerIpc(
@@ -438,15 +526,18 @@ export function registerIpcHandlers(deps: {
     allowedEntry,
     (_event, rawInput) => {
       const { port } = SetExtensionBridgePortInputSchema.parse(rawInput);
-      stubBridgePort = port;
-      return getStubBridgeStatus();
+      if (extensionBridge) {
+        return extensionBridge.setPort(port);
+      }
+      fallbackBridgePort = port;
+      return getFallbackBridgeStatus();
     },
   );
 
   registerIpc(IPC_CHANNELS.extensionBridge.rotatePairingToken, getMainWindow, allowedEntry, () => {
-    throw new BowerError(
-      "BRIDGE_AUTH_FAILED",
-      "Extension bridge server is not started until Stage 2b",
-    );
+    if (!extensionBridge) {
+      throw new BowerError("BRIDGE_AUTH_FAILED", "Extension bridge server is not started");
+    }
+    return extensionBridge.rotatePairingToken();
   });
 }

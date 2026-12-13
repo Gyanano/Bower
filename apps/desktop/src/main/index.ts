@@ -1,17 +1,22 @@
 import path from "node:path";
 import { VaultManager } from "@bower/core";
-import { BOWER_MEDIA_SCHEME, IPC_CHANNELS } from "@bower/shared";
+import { BOWER_MEDIA_SCHEME, IPC_CHANNELS, type VaultEvent } from "@bower/shared";
 import { app, BrowserWindow, session } from "electron";
+import { AiJobManager } from "./ai-job-manager.js";
 import { bootstrapDesktopVault, DesktopStartupState } from "./bootstrap.js";
+import { createElectronBridgeCredentialsStore } from "./bridge-credentials.js";
+import { ExtensionBridgeServer } from "./extension-bridge.js";
 import { registerIpcHandlers } from "./ipc-handlers.js";
 import { registerMediaProtocolHandler, registerMediaSchemePrivileges } from "./media-protocol.js";
-import { DeepLinkRouter, extractDeepLinkFromArgv, registerDeepLinkProtocol } from "./protocol.js";
-import { createElectronSecretStore } from "./safe-storage.js";
+import { DeepLinkRouter, extractDeepLinksFromArgv, registerDeepLinkProtocol } from "./protocol.js";
+import { createElectronAiKeyOriginStore, createElectronSecretStore } from "./safe-storage.js";
 import {
   type AllowedRendererEntry,
   isAllowedNavigationUrl,
   resolveAllowedRendererEntry,
 } from "./security.js";
+import { AppSettingsStore } from "./settings-store.js";
+import { loadStarterDemoImages } from "./starter-demo-loader.js";
 
 registerMediaSchemePrivileges();
 
@@ -29,9 +34,10 @@ const vaultManager = new VaultManager({
 });
 const deepLinkRouter = new DeepLinkRouter();
 let mainWindow: BrowserWindow | null = null;
+let aiJobManager: AiJobManager | null = null;
+let extensionBridge: ExtensionBridgeServer | null = null;
 
-const initialDeepLink = extractDeepLinkFromArgv(process.argv);
-if (initialDeepLink) {
+for (const initialDeepLink of extractDeepLinksFromArgv(process.argv)) {
   deepLinkRouter.enqueue(initialDeepLink);
 }
 
@@ -109,8 +115,12 @@ function createMainWindow(): BrowserWindow {
     }
   });
 
+  win.webContents.on("did-start-loading", () => {
+    deepLinkRouter.resetReadiness();
+  });
+
   win.webContents.on("did-finish-load", () => {
-    deepLinkRouter.markRendererReady();
+    deepLinkRouter.markDidFinishLoad();
     if (SMOKE_EXIT_MS > 0) {
       setTimeout(() => {
         app.quit();
@@ -135,25 +145,34 @@ function createMainWindow(): BrowserWindow {
 }
 
 const singleInstanceLock = app.requestSingleInstanceLock();
+
+app.on("open-url", (event, url) => {
+  event.preventDefault();
+  if (!singleInstanceLock) {
+    return;
+  }
+  deepLinkRouter.enqueue(url);
+  if (app.isReady()) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      deepLinkRouter.focusMainWindow();
+    } else if (BrowserWindow.getAllWindows().length === 0) {
+      createMainWindow();
+    }
+  }
+});
+
 if (!singleInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", (_event, argv) => {
-    const deepLink = extractDeepLinkFromArgv(argv);
-    if (deepLink) {
+    for (const deepLink of extractDeepLinksFromArgv(argv)) {
       deepLinkRouter.enqueue(deepLink);
     }
     if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) {
-        mainWindow.restore();
-      }
-      mainWindow.focus();
+      deepLinkRouter.focusMainWindow();
+    } else if (app.isReady() && BrowserWindow.getAllWindows().length === 0) {
+      createMainWindow();
     }
-  });
-
-  app.on("open-url", (event, url) => {
-    event.preventDefault();
-    deepLinkRouter.enqueue(url);
   });
 
   app.on("window-all-closed", () => {
@@ -163,6 +182,8 @@ if (!singleInstanceLock) {
   });
 
   app.on("before-quit", () => {
+    aiJobManager?.dispose();
+    extensionBridge?.forceCloseSync();
     vaultManager.close();
   });
 
@@ -170,23 +191,69 @@ if (!singleInstanceLock) {
     registerDeepLinkProtocol(app);
     installSecurityPolicies(ALLOWED_ENTRY);
 
-    const vaultDir = resolveDefaultVaultDir();
-    const secretStore = createElectronSecretStore(app.getPath("userData"));
+    const userDataDir = app.getPath("userData");
+    const defaultVaultDir = resolveDefaultVaultDir();
+    const settingsStore = new AppSettingsStore(userDataDir, defaultVaultDir);
+    const secretStore = createElectronSecretStore(userDataDir, defaultVaultDir);
+    const aiKeyOriginStore = createElectronAiKeyOriginStore(userDataDir, defaultVaultDir);
+    const bridgeCredentialsStore = createElectronBridgeCredentialsStore(
+      userDataDir,
+      defaultVaultDir,
+    );
     const startupState = new DesktopStartupState();
+
+    const updateAllGuards = (committedVaultDir: string): void => {
+      secretStore.setVaultDirGuard(committedVaultDir);
+      settingsStore.setVaultDirGuard(committedVaultDir);
+      aiKeyOriginStore.setVaultDirGuard(committedVaultDir);
+      bridgeCredentialsStore.setVaultDirGuard(committedVaultDir);
+    };
+
+    const loadDemoImages = () =>
+      loadStarterDemoImages({
+        isPackaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+        devBaseDir: __dirname,
+      });
+
+    const initialDemoImages = await loadDemoImages();
     await bootstrapDesktopVault({
       vaultManager,
       secretStore,
       startupState,
-      defaultVaultDir: vaultDir,
+      defaultVaultDir,
       name: "Bower Vault",
+      seedStarterDemo: true,
+      demoImages: initialDemoImages,
+      onVaultCommitted: updateAllGuards,
     });
 
     registerMediaProtocolHandler(vaultManager);
-    vaultManager.onVaultEvent((vaultEvent) => {
+
+    const broadcastVaultEvent = (vaultEvent: VaultEvent): void => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send(IPC_CHANNELS.events.vaultEvent, vaultEvent);
       }
+    };
+    vaultManager.onVaultEvent(broadcastVaultEvent);
+
+    aiJobManager = new AiJobManager({
+      vaultManager,
+      settingsStore,
+      secretStore,
+      aiKeyOriginStore,
+      onVaultEvent: broadcastVaultEvent,
     });
+
+    extensionBridge = new ExtensionBridgeServer({
+      vaultManager,
+      settingsStore,
+      credentialsStore: bridgeCredentialsStore,
+      appVersion: app.getVersion(),
+      onVaultEvent: broadcastVaultEvent,
+    });
+    await extensionBridge.start();
+
     registerIpcHandlers({
       vaultManager,
       secretStore,
@@ -194,6 +261,12 @@ if (!singleInstanceLock) {
       getMainWindow: () => mainWindow,
       allowedEntry: ALLOWED_ENTRY,
       deepLinkRouter,
+      settingsStore,
+      aiKeyOriginStore,
+      bridgeCredentialsStore,
+      aiJobManager,
+      extensionBridge,
+      loadDemoImages,
     });
 
     createMainWindow();

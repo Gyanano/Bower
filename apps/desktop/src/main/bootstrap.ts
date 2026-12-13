@@ -1,6 +1,10 @@
 import path from "node:path";
-import type { EncryptedFileSecretStore, VaultManager } from "@bower/core";
-import { resolveCanonicalPath } from "@bower/core";
+import {
+  type EncryptedFileSecretStore,
+  resolveCanonicalPath,
+  type StarterDemoImagesMap,
+  type VaultManager,
+} from "@bower/core";
 import { BowerError, type BowerErrorCode, type VaultStartupState } from "@bower/shared";
 
 export interface StartupVaultError {
@@ -71,6 +75,9 @@ export async function bootstrapDesktopVault(deps: {
   startupState: DesktopStartupState;
   defaultVaultDir: string;
   name?: string;
+  seedStarterDemo?: boolean;
+  demoImages?: StarterDemoImagesMap;
+  onVaultCommitted?: (committedVaultDir: string) => void;
 }): Promise<VaultStartupState> {
   const { vaultManager, secretStore, startupState, defaultVaultDir, name = "Bower Vault" } = deps;
   const recordedVaultDir = safeResolveVaultDir(defaultVaultDir);
@@ -83,8 +90,11 @@ export async function bootstrapDesktopVault(deps: {
       createIfMissing: true,
       name,
       credentialsDir: secretStore.credentialsDir,
+      seedStarterDemo: deps.seedStarterDemo ?? true,
+      demoImages: deps.demoImages,
       onCommit: (committedVaultDir) => {
         secretStore.setVaultDirGuard(committedVaultDir);
+        deps.onVaultCommitted?.(committedVaultDir);
       },
     });
     startupState.clearError();
