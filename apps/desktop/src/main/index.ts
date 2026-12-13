@@ -2,6 +2,7 @@ import path from "node:path";
 import { VaultManager } from "@bower/core";
 import { BOWER_MEDIA_SCHEME } from "@bower/shared";
 import { app, BrowserWindow, session } from "electron";
+import { bootstrapDesktopVault, DesktopStartupState } from "./bootstrap.js";
 import { registerIpcHandlers } from "./ipc-handlers.js";
 import { registerMediaProtocolHandler, registerMediaSchemePrivileges } from "./media-protocol.js";
 import { DeepLinkRouter, extractDeepLinkFromArgv, registerDeepLinkProtocol } from "./protocol.js";
@@ -171,19 +172,20 @@ if (!singleInstanceLock) {
 
     const vaultDir = resolveDefaultVaultDir();
     const secretStore = createElectronSecretStore(app.getPath("userData"));
-    await vaultManager.open(vaultDir, {
-      createIfMissing: true,
+    const startupState = new DesktopStartupState();
+    await bootstrapDesktopVault({
+      vaultManager,
+      secretStore,
+      startupState,
+      defaultVaultDir: vaultDir,
       name: "Bower Vault",
-      credentialsDir: secretStore.credentialsDir,
-      onCommit: (committedVaultDir) => {
-        secretStore.setVaultDirGuard(committedVaultDir);
-      },
     });
 
     registerMediaProtocolHandler(vaultManager);
     registerIpcHandlers({
       vaultManager,
       secretStore,
+      startupState,
       getMainWindow: () => mainWindow,
       allowedEntry: ALLOWED_ENTRY,
     });

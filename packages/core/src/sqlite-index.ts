@@ -38,13 +38,24 @@ interface IndexedFileRow {
   size_bytes: number;
 }
 
-interface ScannedEntityFile {
+export interface ScannedEntityFile {
   relPath: string;
   absPath: string;
   entityType: IndexedEntityType;
   entityId: string;
   mtimeMs: number;
   sizeBytes: number;
+}
+
+export type ValidatedVaultEntityPayload =
+  | { type: "inspiration"; data: InspirationMeta }
+  | { type: "board"; data: BoardEntity }
+  | { type: "taste"; data: TasteManifest }
+  | { type: "component"; data: ComponentMeta };
+
+export interface ValidatedVaultEntity {
+  item: ScannedEntityFile;
+  parsed: ValidatedVaultEntityPayload;
 }
 
 /**
@@ -75,14 +86,24 @@ export class SqliteIndexManager {
   readonly vaultDir: string;
   readonly cacheDir: string;
   readonly dbPath: string;
+  private readonly busyTimeoutMs: number;
   private db: DatabaseSync | null = null;
 
-  constructor(vaultDir: string, cacheDir: string, options?: { dbPathOverride?: string }) {
+  constructor(
+    vaultDir: string,
+    cacheDir: string,
+    options?: { dbPathOverride?: string; busyTimeoutMs?: number },
+  ) {
     this.vaultDir = resolveCanonicalPath(vaultDir);
     this.cacheDir = resolveCanonicalPath(cacheDir);
     assertCacheOutsideVault(this.vaultDir, this.cacheDir);
     const targetDb = options?.dbPathOverride ?? getIndexDbPath(this.cacheDir);
     this.dbPath = assertCanonicalPathInside(this.cacheDir, targetDb);
+    const rawTimeout = options?.busyTimeoutMs;
+    this.busyTimeoutMs =
+      typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout >= 0
+        ? Math.floor(rawTimeout)
+        : 5000;
   }
 
   open(): void {
@@ -104,8 +125,8 @@ export class SqliteIndexManager {
     const db = new DatabaseSync(canonicalDbPath);
     try {
       db.exec(`
+        PRAGMA busy_timeout = ${this.busyTimeoutMs};
         PRAGMA journal_mode = WAL;
-        PRAGMA busy_timeout = 5000;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
       `);
@@ -117,7 +138,7 @@ export class SqliteIndexManager {
       } catch {
         // Ignore close error on failed initialization.
       }
-      throw err;
+      throw BowerError.isBowerError(err) ? err : BowerError.fromUnknown(err, "INDEX_ERROR");
     }
   }
 
@@ -253,17 +274,17 @@ export class SqliteIndexManager {
 
   private runInTransaction(work: (db: DatabaseSync) => void): void {
     const db = this.requireDb();
-    db.exec("BEGIN IMMEDIATE");
     try {
+      db.exec("BEGIN IMMEDIATE");
       work(db);
       db.exec("COMMIT");
     } catch (err) {
       try {
         db.exec("ROLLBACK");
       } catch {
-        // Ignore rollback failure when already closed/aborted.
+        // Ignore rollback failure when already closed/aborted or lock never acquired.
       }
-      throw err;
+      throw BowerError.isBowerError(err) ? err : BowerError.fromUnknown(err, "INDEX_ERROR");
     }
   }
 
@@ -593,23 +614,24 @@ export class SqliteIndexManager {
     });
   }
 
-  private async scanVaultEntities(): Promise<ScannedEntityFile[]> {
+  static async scanVaultEntitiesForDir(vaultDir: string): Promise<ScannedEntityFile[]> {
+    const canonicalVaultDir = resolveCanonicalPath(vaultDir);
     const scanned: ScannedEntityFile[] = [];
 
-    const inspMetaDir = resolveSafeSubdir(this.vaultDir, ["inspirations", "meta"]);
+    const inspMetaDir = resolveSafeSubdir(canonicalVaultDir, ["inspirations", "meta"]);
     if (fs.existsSync(inspMetaDir)) {
       const entries = await fsp.readdir(inspMetaDir, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.name.endsWith(".json")) continue;
         if (!entry.isFile() && !entry.isSymbolicLink()) continue;
         const absPath = assertSafeDirectChildEntry(
-          this.vaultDir,
+          canonicalVaultDir,
           ["inspirations", "meta"],
           entry.name,
         );
         const stat = await fsp.stat(absPath);
         scanned.push({
-          relPath: normalizeRelPath(this.vaultDir, absPath),
+          relPath: normalizeRelPath(canonicalVaultDir, absPath),
           absPath,
           entityType: "inspiration",
           entityId: entry.name.slice(0, -".json".length),
@@ -619,16 +641,16 @@ export class SqliteIndexManager {
       }
     }
 
-    const boardsDir = resolveSafeSubdir(this.vaultDir, ["boards"]);
+    const boardsDir = resolveSafeSubdir(canonicalVaultDir, ["boards"]);
     if (fs.existsSync(boardsDir)) {
       const entries = await fsp.readdir(boardsDir, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.name.endsWith(".json")) continue;
         if (!entry.isFile() && !entry.isSymbolicLink()) continue;
-        const absPath = assertSafeDirectChildEntry(this.vaultDir, "boards", entry.name);
+        const absPath = assertSafeDirectChildEntry(canonicalVaultDir, "boards", entry.name);
         const stat = await fsp.stat(absPath);
         scanned.push({
-          relPath: normalizeRelPath(this.vaultDir, absPath),
+          relPath: normalizeRelPath(canonicalVaultDir, absPath),
           absPath,
           entityType: "board",
           entityId: entry.name.slice(0, -".json".length),
@@ -638,17 +660,17 @@ export class SqliteIndexManager {
       }
     }
 
-    const tastesDir = resolveSafeSubdir(this.vaultDir, ["tastes"]);
+    const tastesDir = resolveSafeSubdir(canonicalVaultDir, ["tastes"]);
     if (fs.existsSync(tastesDir)) {
       const entries = await fsp.readdir(tastesDir, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-        const tasteDir = assertSafeDirectChildEntry(this.vaultDir, "tastes", entry.name);
+        const tasteDir = assertSafeDirectChildEntry(canonicalVaultDir, "tastes", entry.name);
         const absPath = assertNoSymlinkAlongSegments(tasteDir, ["manifest.json"]);
         if (!fs.existsSync(absPath)) continue;
         const stat = await fsp.stat(absPath);
         scanned.push({
-          relPath: normalizeRelPath(this.vaultDir, absPath),
+          relPath: normalizeRelPath(canonicalVaultDir, absPath),
           absPath,
           entityType: "taste",
           entityId: entry.name,
@@ -658,17 +680,17 @@ export class SqliteIndexManager {
       }
     }
 
-    const componentsDir = resolveSafeSubdir(this.vaultDir, ["components"]);
+    const componentsDir = resolveSafeSubdir(canonicalVaultDir, ["components"]);
     if (fs.existsSync(componentsDir)) {
       const entries = await fsp.readdir(componentsDir, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-        const compDir = assertSafeDirectChildEntry(this.vaultDir, "components", entry.name);
+        const compDir = assertSafeDirectChildEntry(canonicalVaultDir, "components", entry.name);
         const absPath = assertNoSymlinkAlongSegments(compDir, ["meta.json"]);
         if (!fs.existsSync(absPath)) continue;
         const stat = await fsp.stat(absPath);
         scanned.push({
-          relPath: normalizeRelPath(this.vaultDir, absPath),
+          relPath: normalizeRelPath(canonicalVaultDir, absPath),
           absPath,
           entityType: "component",
           entityId: entry.name,
@@ -681,14 +703,13 @@ export class SqliteIndexManager {
     return scanned;
   }
 
-  private async readScannedEntity(
+  private async scanVaultEntities(): Promise<ScannedEntityFile[]> {
+    return SqliteIndexManager.scanVaultEntitiesForDir(this.vaultDir);
+  }
+
+  static async readScannedEntityFile(
     item: ScannedEntityFile,
-  ): Promise<
-    | { type: "inspiration"; data: InspirationMeta }
-    | { type: "board"; data: BoardEntity }
-    | { type: "taste"; data: TasteManifest }
-    | { type: "component"; data: ComponentMeta }
-  > {
+  ): Promise<ValidatedVaultEntityPayload> {
     const raw = await readJsonFile(item.absPath);
     switch (item.entityType) {
       case "inspiration": {
@@ -736,6 +757,41 @@ export class SqliteIndexManager {
         return { type: "component", data: parsed };
       }
     }
+  }
+
+  private async readScannedEntity(item: ScannedEntityFile): Promise<ValidatedVaultEntityPayload> {
+    return SqliteIndexManager.readScannedEntityFile(item);
+  }
+
+  static async readValidatedVaultSnapshot(vaultDir: string): Promise<ValidatedVaultEntity[]> {
+    const scanned = await SqliteIndexManager.scanVaultEntitiesForDir(vaultDir);
+    const seenByType = new Map<IndexedEntityType, Set<string>>();
+    const loaded: ValidatedVaultEntity[] = [];
+
+    for (const item of scanned) {
+      const parsed = await SqliteIndexManager.readScannedEntityFile(item);
+      let seen = seenByType.get(item.entityType);
+      if (!seen) {
+        seen = new Set<string>();
+        seenByType.set(item.entityType, seen);
+      }
+      const key = process.platform === "win32" ? item.entityId.toLowerCase() : item.entityId;
+      if (seen.has(key)) {
+        throw new BowerError(
+          "VAULT_CONFLICT_DETECTED",
+          `Duplicate ${item.entityType} identifier detected: "${item.entityId}"`,
+          { entityType: item.entityType, entityId: item.entityId },
+        );
+      }
+      seen.add(key);
+      loaded.push({ item, parsed });
+    }
+
+    return loaded;
+  }
+
+  async loadValidatedVaultSnapshot(): Promise<ValidatedVaultEntity[]> {
+    return SqliteIndexManager.readValidatedVaultSnapshot(this.vaultDir);
   }
 
   /**
@@ -814,17 +870,10 @@ export class SqliteIndexManager {
     };
   }
 
-  /**
-   * Drops and rebuilds all index tables from Vault SSOT files.
-   */
-  async rebuildFromVault(): Promise<{ rebuiltAt: string; counts: VaultCounts }> {
-    const scanned = await this.scanVaultEntities();
-    const loaded = await Promise.all(
-      scanned.map(async (item) => ({
-        item,
-        parsed: await this.readScannedEntity(item),
-      })),
-    );
+  replaceAllFromSnapshot(snapshot: readonly ValidatedVaultEntity[]): {
+    rebuiltAt: string;
+    counts: VaultCounts;
+  } {
     const rebuiltAt = new Date().toISOString();
 
     this.runInTransaction((db) => {
@@ -837,7 +886,7 @@ export class SqliteIndexManager {
         DELETE FROM search_fts;
       `);
 
-      for (const { item, parsed } of loaded) {
+      for (const { item, parsed } of snapshot) {
         const fileStat = {
           relPath: item.relPath,
           mtimeMs: item.mtimeMs,
@@ -869,6 +918,14 @@ export class SqliteIndexManager {
       rebuiltAt,
       counts: this.getCounts(),
     };
+  }
+
+  /**
+   * Drops and rebuilds all index tables from Vault SSOT files.
+   */
+  async rebuildFromVault(): Promise<{ rebuiltAt: string; counts: VaultCounts }> {
+    const snapshot = await this.loadValidatedVaultSnapshot();
+    return this.replaceAllFromSnapshot(snapshot);
   }
 
   listInspirations(rawQuery?: ListInspirationsQuery): InspirationMeta[] {

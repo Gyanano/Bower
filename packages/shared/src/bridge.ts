@@ -21,6 +21,7 @@ import type {
   UpsertBoardInput,
   UpsertComponentInput,
   UpsertTasteInput,
+  VaultStartupState,
   VaultStatus,
 } from "./ipc-schemas.js";
 import type { AiProviderId, BowerDeepLink } from "./schemas.js";
@@ -37,6 +38,7 @@ export interface BowerHostBridge {
   };
   vault: {
     getStatus(): Promise<VaultStatus>;
+    getStartupState(): Promise<VaultStartupState>;
     openVault(input: OpenVaultInput): Promise<VaultStatus>;
     selectVaultDirectory(): Promise<SelectVaultDirectoryResult>;
     rebuildIndex(): Promise<RebuildIndexResult>;

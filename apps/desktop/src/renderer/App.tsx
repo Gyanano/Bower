@@ -1,5 +1,13 @@
-import type { AiKeyStatus, AiProviderId, AppInfo, BowerDeepLink, VaultStatus } from "@bower/shared";
+import type {
+  AiKeyStatus,
+  AiProviderId,
+  AppInfo,
+  BowerDeepLink,
+  VaultStartupState,
+  VaultStatus,
+} from "@bower/shared";
 import {
+  AlertTriangle,
   Boxes,
   FolderOpen,
   Layers,
@@ -139,6 +147,7 @@ export function App() {
   const [theme, setTheme] = useState<Theme>(readInitialTheme);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [startupState, setStartupState] = useState<VaultStartupState | null>(null);
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -194,9 +203,13 @@ export function App() {
     }
     try {
       const bridge = getHostBridge();
-      const [info, status] = await Promise.all([bridge.app.getInfo(), bridge.vault.getStatus()]);
+      const [info, startup] = await Promise.all([
+        bridge.app.getInfo(),
+        bridge.vault.getStartupState(),
+      ]);
       setAppInfo(info);
-      setVaultStatus(status);
+      setStartupState(startup);
+      setVaultStatus(startup.status === "ready" ? startup.vault : null);
       setErrorMsg(null);
     } catch (error) {
       setErrorMsg(describeError(error));
@@ -233,8 +246,13 @@ export function App() {
 
   useEffect(() => {
     void loadVaultSnapshot();
-    void loadKeyStatuses();
-  }, [loadKeyStatuses, loadVaultSnapshot]);
+  }, [loadVaultSnapshot]);
+
+  useEffect(() => {
+    if (vaultStatus?.isOpen) {
+      void loadKeyStatuses();
+    }
+  }, [loadKeyStatuses, vaultStatus?.isOpen]);
 
   useEffect(() => {
     if (!hasHostBridge()) {
@@ -254,6 +272,34 @@ export function App() {
     });
   }, []);
 
+  const handleRetryStartupVault = async () => {
+    if (!hasHostBridge() || startupState?.status !== "error" || !startupState.vaultDir) {
+      return;
+    }
+    setBusyAction("vault");
+    try {
+      const bridge = getHostBridge();
+      const next = await bridge.vault.openVault({
+        vaultDir: startupState.vaultDir,
+        createIfMissing: true,
+      });
+      setVaultStatus(next);
+      setStartupState({ status: "ready", vault: next });
+      setErrorMsg(null);
+    } catch (error) {
+      setErrorMsg(describeError(error));
+      try {
+        const latest = await getHostBridge().vault.getStartupState();
+        setStartupState(latest);
+        setVaultStatus(latest.status === "ready" ? latest.vault : null);
+      } catch {
+        // Preserve existing UI snapshot if state query also fails.
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleOpenVault = async () => {
     if (!hasHostBridge()) {
       return;
@@ -268,12 +314,15 @@ export function App() {
           createIfMissing: true,
         });
         setVaultStatus(next);
+        setStartupState({ status: "ready", vault: next });
       }
       setErrorMsg(null);
     } catch (error) {
       setErrorMsg(describeError(error));
       try {
-        setVaultStatus(await getHostBridge().vault.getStatus());
+        const latest = await getHostBridge().vault.getStartupState();
+        setStartupState(latest);
+        setVaultStatus(latest.status === "ready" ? latest.vault : null);
       } catch {
         // Preserve existing UI snapshot if status query also fails.
       }
@@ -290,7 +339,9 @@ export function App() {
     try {
       const bridge = getHostBridge();
       await bridge.vault.rebuildIndex();
-      setVaultStatus(await bridge.vault.getStatus());
+      const nextStatus = await bridge.vault.getStatus();
+      setVaultStatus(nextStatus);
+      setStartupState({ status: "ready", vault: nextStatus });
       setErrorMsg(null);
     } catch (error) {
       setErrorMsg(describeError(error));
@@ -477,7 +528,66 @@ export function App() {
         ) : null}
 
         <main className="flex-1 px-5 py-6 md:px-8 md:py-8">
-          {view === "inspirations" ? (
+          {bridgeAvailable && startupState?.status === "error" ? (
+            <section
+              aria-label="Vault recovery"
+              className="smooth-card mx-auto max-w-2xl rounded-2xl p-6"
+            >
+              <div className="flex items-start gap-3">
+                <div className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-destructive/30 bg-destructive/10 text-destructive">
+                  <AlertTriangle className="size-5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-[15px] font-semibold">需要恢复 Vault 连接</h2>
+                    <span className="rounded-full border border-destructive/30 bg-destructive/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-destructive">
+                      {startupState.code}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
+                    {startupState.message}
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-4 rounded-xl border border-border bg-surface p-3.5 text-[12px]">
+                <div className="text-muted-foreground">受影响的 Vault 目录</div>
+                <div className="mt-1 break-all font-mono text-[11.5px] text-foreground">
+                  {startupState.vaultDir || "—"}
+                </div>
+                <p className="mt-2.5 text-[11.5px] leading-relaxed text-muted-foreground">
+                  {startupState.code === "VAULT_CONFLICT_DETECTED"
+                    ? "系统已原样保留 Vault 中的所有文件未作修改。请在清理同步冲突副本（如 *-conflict.json）后点击重试，或先选择其他健康的 Vault 目录。"
+                    : "在成功打开合法的 Vault 前，原目录文件保持只读未改动，且 AI 密钥写入处于锁定保护状态。"}
+                </p>
+              </div>
+
+              <div className="mt-5 flex flex-wrap items-center gap-3">
+                {startupState.vaultDir ? (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleRetryStartupVault()}
+                    className="smooth-button-primary inline-flex cursor-pointer items-center gap-2 rounded-lg px-4 py-2 text-[12.5px] font-medium disabled:pointer-events-none disabled:opacity-50"
+                  >
+                    <RefreshCw className="size-3.5" />
+                    重试打开当前库
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleOpenVault()}
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-4 py-2 text-[12.5px] font-medium transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-50"
+                >
+                  <FolderOpen className="size-3.5" />
+                  选择其他安全库…
+                </button>
+              </div>
+            </section>
+          ) : null}
+
+          {(!bridgeAvailable || startupState?.status !== "error") && view === "inspirations" ? (
             <div className="grid gap-5 lg:grid-cols-[1.15fr_0.85fr]">
               <section className="smooth-card rounded-2xl p-5">
                 <div className="flex items-center justify-between gap-3">
@@ -610,7 +720,7 @@ export function App() {
             </div>
           ) : null}
 
-          {view === "taste" ? (
+          {(!bridgeAvailable || startupState?.status !== "error") && view === "taste" ? (
             <div className="grid gap-5 md:grid-cols-2">
               <section className="smooth-card rounded-2xl p-5">
                 <h2 className="text-[14px] font-semibold">Taste Baseline</h2>
@@ -655,7 +765,7 @@ export function App() {
             </div>
           ) : null}
 
-          {view === "components" ? (
+          {(!bridgeAvailable || startupState?.status !== "error") && view === "components" ? (
             <section className="smooth-card rounded-2xl p-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -687,7 +797,7 @@ export function App() {
             </section>
           ) : null}
 
-          {view === "settings" ? (
+          {(!bridgeAvailable || startupState?.status !== "error") && view === "settings" ? (
             <div className="space-y-5">
               <section className="smooth-card rounded-2xl p-5">
                 <h2 className="text-[14px] font-semibold">AI Provider Keys</h2>
@@ -735,7 +845,7 @@ export function App() {
                               }))
                             }
                             placeholder={`Paste ${provider.label} API key`}
-                            disabled={!bridgeAvailable || busy}
+                            disabled={!bridgeAvailable || !vaultStatus?.isOpen || busy}
                             hasStoredKey={status?.configured ?? false}
                             onClear={() => void handleClearKey(provider.id)}
                             ariaLabel={`${provider.label} API key`}
@@ -744,7 +854,10 @@ export function App() {
                           <button
                             type="button"
                             disabled={
-                              !bridgeAvailable || busy || keyDrafts[provider.id].trim().length === 0
+                              !bridgeAvailable ||
+                              !vaultStatus?.isOpen ||
+                              busy ||
+                              keyDrafts[provider.id].trim().length === 0
                             }
                             onClick={() => void handleSaveKey(provider.id)}
                             className="smooth-button-primary inline-flex cursor-pointer items-center rounded-lg px-3 py-2 text-[12px] font-medium disabled:pointer-events-none disabled:opacity-45"
@@ -753,7 +866,12 @@ export function App() {
                           </button>
                           <button
                             type="button"
-                            disabled={!bridgeAvailable || busy || !status?.configured}
+                            disabled={
+                              !bridgeAvailable ||
+                              !vaultStatus?.isOpen ||
+                              busy ||
+                              !status?.configured
+                            }
                             onClick={() => void handleClearKey(provider.id)}
                             className="inline-flex cursor-pointer items-center rounded-lg border border-border bg-card px-3 py-2 text-[12px] font-medium transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-45"
                           >

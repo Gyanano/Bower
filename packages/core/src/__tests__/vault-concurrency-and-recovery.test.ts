@@ -2,9 +2,15 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { BowerError, InspirationMetaSchema } from "@bower/shared";
 import { afterEach, describe, expect, it } from "vitest";
-import { computeSha256, EncryptedFileSecretStore, VaultManager } from "../index.js";
+import {
+  computeSha256,
+  EncryptedFileSecretStore,
+  resolveCanonicalPath,
+  VaultManager,
+} from "../index.js";
 import {
   cleanupTestEnvironment,
   createSamplePng,
@@ -33,6 +39,7 @@ describe("[B1] importImage vs concurrent GC serialization", () => {
     const workspace = await createTempWorkspace();
     const hookEntered = createDeferred();
     const hookRelease = createDeferred();
+    const lockWaitEntered = createDeferred();
 
     const vault = new VaultManager({
       cacheRootOverride: workspace.cacheRoot,
@@ -40,6 +47,9 @@ describe("[B1] importImage vs concurrent GC serialization", () => {
         beforeImportMetaCommit: async () => {
           hookEntered.resolve();
           await hookRelease.promise;
+        },
+        onContextLockWait: () => {
+          lockWaitEntered.resolve();
         },
       },
     });
@@ -61,7 +71,7 @@ describe("[B1] importImage vs concurrent GC serialization", () => {
       return res;
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await lockWaitEntered.promise;
     expect(gcFinishedBeforeRelease).toBe(false);
 
     hookRelease.resolve();
@@ -142,12 +152,16 @@ describe("[B2] openVault switch vs in-flight Vault A compound mutation", () => {
 
       const hookEntered = createDeferred();
       const hookRelease = createDeferred();
+      const openWaitEntered = createDeferred();
       const manager = new VaultManager({
         cacheRootOverride: cacheRoot,
         testHooks: {
           beforeBoardRefUpdate: async () => {
             hookEntered.resolve();
             await hookRelease.promise;
+          },
+          onPreviousLockWait: () => {
+            openWaitEntered.resolve();
           },
         },
       });
@@ -157,7 +171,7 @@ describe("[B2] openVault switch vs in-flight Vault A compound mutation", () => {
       await hookEntered.promise;
 
       const openBPromise = manager.open(vaultBDir, { createIfMissing: false });
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await openWaitEntered.promise;
       hookRelease.resolve();
 
       await Promise.all([deletePromise, openBPromise]);
@@ -492,12 +506,16 @@ describe("[B2a] filePath import binds VaultContext before async readFile", () =>
 
       const readEntered = createDeferred();
       const readRelease = createDeferred();
+      const openWaitEntered = createDeferred();
       const manager = new VaultManager({
         cacheRootOverride: cacheRoot,
         testHooks: {
           beforeImportFileRead: async () => {
             readEntered.resolve();
             await readRelease.promise;
+          },
+          onPreviousLockWait: () => {
+            openWaitEntered.resolve();
           },
         },
       });
@@ -510,7 +528,7 @@ describe("[B2a] filePath import binds VaultContext before async readFile", () =>
       await readEntered.promise;
 
       const openBPromise = manager.open(vaultBDir, { createIfMissing: false });
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await openWaitEntered.promise;
       readRelease.resolve();
 
       const [imported] = await Promise.all([importPromise, openBPromise]);
@@ -558,12 +576,16 @@ describe("[B2b] same-vaultId copy switch prevents index contamination", () => {
 
       const hookEntered = createDeferred();
       const hookRelease = createDeferred();
+      const openWaitEntered = createDeferred();
       const manager = new VaultManager({
         cacheRootOverride: cacheRoot,
         testHooks: {
           beforeImportMetaCommit: async () => {
             hookEntered.resolve();
             await hookRelease.promise;
+          },
+          onPreviousLockWait: () => {
+            openWaitEntered.resolve();
           },
         },
       });
@@ -578,7 +600,7 @@ describe("[B2b] same-vaultId copy switch prevents index contamination", () => {
 
       await hookEntered.promise;
       const openBPromise = manager.open(vaultBDir, { createIfMissing: false });
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await openWaitEntered.promise;
       hookRelease.resolve();
 
       const [importedA] = await Promise.all([importAPromise, openBPromise]);
@@ -594,6 +616,133 @@ describe("[B2b] same-vaultId copy switch prevents index contamination", () => {
       expect(manager.getStatus().counts.inspirations).toBe(1);
       manager.close();
     } finally {
+      await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("preserves active Vault A session, reads, secret guard, and post-unlock writes when shared index.sqlite has sustained write lock", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-b2b-lock-"));
+    let lockerDb: DatabaseSync | null = null;
+    const managerCacheRoot = path.join(root, "cache");
+    const scratchCacheRoot = path.join(root, "scratch-cache");
+    const credentialsDir = path.join(root, "user-data", "credentials");
+    const vaultADir = path.join(root, "vault-a");
+    const vaultBDir = path.join(root, "vault-b");
+
+    const secretStore = new EncryptedFileSecretStore({
+      credentialsDir,
+      cipher: createTestCipher(),
+    });
+    const manager = new VaultManager({
+      cacheRootOverride: managerCacheRoot,
+      credentialsDir,
+      busyTimeoutMs: 150,
+    });
+
+    try {
+      // Seed Vault A with canonical content.
+      const setupA = new VaultManager({ cacheRootOverride: managerCacheRoot });
+      await setupA.open(vaultADir, { name: "Vault A", createIfMissing: true });
+      await setupA.upsertBoard({ slug: "keep-a", name: "Keep A" });
+      const pngA = await createSamplePng({ width: 180, height: 120, rgb: [20, 130, 210] });
+      await setupA.importImage({
+        bytesBase64: pngA.toString("base64"),
+        fileName: "a-canonical.png",
+        title: "Vault A Canonical",
+        boardSlugs: ["keep-a"],
+      });
+      setupA.close();
+
+      // Clone Vault A (same vault.json / vaultId) to Vault B, then populate Vault B-only items via scratch cache.
+      await fsp.cp(vaultADir, vaultBDir, { recursive: true });
+      const setupB = new VaultManager({ cacheRootOverride: scratchCacheRoot });
+      await setupB.open(vaultBDir, { createIfMissing: false });
+      await setupB.upsertBoard({ slug: "only-b", name: "Only B" });
+      const pngB = await createSamplePng({ width: 180, height: 120, rgb: [210, 40, 80] });
+      await setupB.importImage({
+        bytesBase64: pngB.toString("base64"),
+        fileName: "b-only.png",
+        title: "Vault B Only",
+        boardSlugs: ["only-b"],
+      });
+      setupB.close();
+
+      await manager.open(vaultADir, {
+        createIfMissing: false,
+        credentialsDir,
+        onCommit: (dir) => secretStore.setVaultDirGuard(dir),
+      });
+      await secretStore.setAiApiKey("openai-compatible", "sk-vault-a-key-1234");
+
+      const indexDbPath = manager.getStatus().indexDbPath;
+      if (!indexDbPath) {
+        throw new Error("Expected active indexDbPath on Vault A");
+      }
+
+      // Hold a sustained SQLite write lock across open(B)'s busyTimeoutMs budget.
+      lockerDb = new DatabaseSync(indexDbPath);
+      lockerDb.exec("BEGIN IMMEDIATE");
+
+      await expect(
+        manager.open(vaultBDir, {
+          createIfMissing: false,
+          credentialsDir,
+          onCommit: (dir) => secretStore.setVaultDirGuard(dir),
+        }),
+      ).rejects.toMatchObject({ code: "INDEX_ERROR" });
+
+      // While lock is still held: Vault A remains active, readable via list + FTS5, and guard stays Vault A.
+      expect(manager.getStatus().isOpen).toBe(true);
+      expect(manager.getStatus().vaultDir).toBe(resolveCanonicalPath(vaultADir));
+      expect(manager.listBoards().map((b) => b.slug)).toEqual(["keep-a"]);
+      expect(manager.listInspirations({ includeDemo: true }).map((i) => i.title)).toEqual([
+        "Vault A Canonical",
+      ]);
+      expect(manager.searchInspirations({ query: "Canonical" }).map((i) => i.title)).toEqual([
+        "Vault A Canonical",
+      ]);
+      expect(manager.searchInspirations({ query: "Vault B Only" })).toEqual([]);
+      expect(secretStore.getVaultDirGuard()).toBe(resolveCanonicalPath(vaultADir));
+
+      // Release external write lock and verify Vault A continues accepting new writes normally.
+      lockerDb.exec("ROLLBACK");
+      lockerDb.close();
+      lockerDb = null;
+
+      const newBoard = await manager.upsertBoard({
+        slug: "after-lock-board",
+        name: "After Lock Board",
+      });
+      expect(newBoard.slug).toBe("after-lock-board");
+
+      const pngAfter = await createSamplePng({ width: 160, height: 120, rgb: [50, 200, 110] });
+      const afterImport = await manager.importImage({
+        bytesBase64: pngAfter.toString("base64"),
+        fileName: "after-lock.png",
+        title: "After Lock Image",
+        boardSlugs: ["after-lock-board"],
+      });
+      expect(afterImport.inspiration.title).toBe("After Lock Image");
+      expect(manager.searchInspirations({ query: "After Lock Image" }).map((i) => i.id)).toEqual([
+        afterImport.inspiration.id,
+      ]);
+
+      const keyStatus = await secretStore.setAiApiKey("gemini", "AIza-after-lock-5678");
+      expect(keyStatus.configured).toBe(true);
+    } finally {
+      if (lockerDb) {
+        try {
+          lockerDb.exec("ROLLBACK");
+        } catch {
+          // Ignore rollback errors on teardown.
+        }
+        try {
+          lockerDb.close();
+        } catch {
+          // Ignore close errors on teardown.
+        }
+      }
+      manager.close();
       await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });

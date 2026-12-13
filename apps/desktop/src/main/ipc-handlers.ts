@@ -1,4 +1,9 @@
-import type { EncryptedFileSecretStore, VaultManager } from "@bower/core";
+import {
+  type EncryptedFileSecretStore,
+  normalizePathForComparison,
+  resolveCanonicalPath,
+  type VaultManager,
+} from "@bower/core";
 import {
   BowerError,
   DeleteAiApiKeyInputSchema,
@@ -25,6 +30,7 @@ import {
 } from "@bower/shared";
 import { app, type BrowserWindow, dialog, type IpcMainInvokeEvent, ipcMain, shell } from "electron";
 import { ZodError } from "zod";
+import type { DesktopStartupState } from "./bootstrap.js";
 import { type AllowedRendererEntry, assertTrustedIpcEvent } from "./security.js";
 
 function toBowerError(err: unknown): BowerError {
@@ -59,13 +65,32 @@ function registerIpc<T>(
   });
 }
 
+function normalizeVaultDirForCompare(dir: string): string {
+  try {
+    return normalizePathForComparison(resolveCanonicalPath(dir));
+  } catch {
+    return normalizePathForComparison(dir);
+  }
+}
+
+function assertVaultOpenForSecretMutation(vaultManager: VaultManager): void {
+  const status = vaultManager.getStatus();
+  if (!status.isOpen || !status.vaultDir) {
+    throw new BowerError(
+      "VAULT_NOT_OPEN",
+      "A valid Vault must be open before modifying AI credentials",
+    );
+  }
+}
+
 export function registerIpcHandlers(deps: {
   vaultManager: VaultManager;
   secretStore: EncryptedFileSecretStore;
+  startupState: DesktopStartupState;
   getMainWindow: () => BrowserWindow | null;
   allowedEntry: AllowedRendererEntry;
 }): void {
-  const { vaultManager, secretStore, getMainWindow, allowedEntry } = deps;
+  const { vaultManager, secretStore, startupState, getMainWindow, allowedEntry } = deps;
 
   registerIpc(IPC_CHANNELS.app.getInfo, getMainWindow, allowedEntry, () => ({
     name: app.getName(),
@@ -91,20 +116,44 @@ export function registerIpcHandlers(deps: {
     vaultManager.getStatus(),
   );
 
+  registerIpc(IPC_CHANNELS.vault.getStartupState, getMainWindow, allowedEntry, () =>
+    startupState.getState(vaultManager),
+  );
+
   registerIpc(
     IPC_CHANNELS.vault.openVault,
     getMainWindow,
     allowedEntry,
     async (_event, rawInput) => {
       const input = OpenVaultInputSchema.parse(rawInput);
-      return vaultManager.open(input.vaultDir, {
-        createIfMissing: input.createIfMissing,
-        name: input.name,
-        credentialsDir: secretStore.credentialsDir,
-        onCommit: (committedVaultDir) => {
-          secretStore.setVaultDirGuard(committedVaultDir);
-        },
-      });
+      try {
+        const status = await vaultManager.open(input.vaultDir, {
+          createIfMissing: input.createIfMissing,
+          name: input.name,
+          credentialsDir: secretStore.credentialsDir,
+          onCommit: (committedVaultDir) => {
+            secretStore.setVaultDirGuard(committedVaultDir);
+          },
+        });
+        startupState.clearError();
+        return status;
+      } catch (err) {
+        const currentErr = startupState.getError();
+        if (!vaultManager.getStatus().isOpen && currentErr) {
+          const sameVault =
+            normalizeVaultDirForCompare(input.vaultDir) ===
+            normalizeVaultDirForCompare(currentErr.vaultDir);
+          if (sameVault) {
+            const bowerErr = toBowerError(err);
+            startupState.setError({
+              vaultDir: currentErr.vaultDir,
+              code: bowerErr.code,
+              message: bowerErr.message,
+            });
+          }
+        }
+        throw err;
+      }
     },
   );
 
@@ -231,6 +280,7 @@ export function registerIpcHandlers(deps: {
   );
 
   registerIpc(IPC_CHANNELS.secrets.setAiApiKey, getMainWindow, allowedEntry, (_event, rawInput) => {
+    assertVaultOpenForSecretMutation(vaultManager);
     const { provider, apiKey } = SetAiApiKeyInputSchema.parse(rawInput);
     return secretStore.setAiApiKey(provider, apiKey);
   });
@@ -240,6 +290,7 @@ export function registerIpcHandlers(deps: {
     getMainWindow,
     allowedEntry,
     (_event, rawInput) => {
+      assertVaultOpenForSecretMutation(vaultManager);
       const { provider } = DeleteAiApiKeyInputSchema.parse(rawInput);
       return secretStore.deleteAiApiKey(provider);
     },

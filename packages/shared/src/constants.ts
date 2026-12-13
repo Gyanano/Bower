@@ -19,6 +19,7 @@ export const IPC_CHANNELS = {
   },
   vault: {
     getStatus: "bower:vault:getStatus",
+    getStartupState: "bower:vault:getStartupState",
     openVault: "bower:vault:openVault",
     selectVaultDirectory: "bower:vault:selectVaultDirectory",
     rebuildIndex: "bower:vault:rebuildIndex",

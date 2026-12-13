@@ -34,6 +34,7 @@ const bowerBridge: BowerHostBridge = {
   },
   vault: {
     getStatus: () => invokeIpc(IPC_CHANNELS.vault.getStatus),
+    getStartupState: () => invokeIpc(IPC_CHANNELS.vault.getStartupState),
     openVault: (input) => invokeIpc(IPC_CHANNELS.vault.openVault, input),
     selectVaultDirectory: () => invokeIpc(IPC_CHANNELS.vault.selectVaultDirectory),
     rebuildIndex: () => invokeIpc(IPC_CHANNELS.vault.rebuildIndex),

@@ -87,6 +87,8 @@ export interface VaultManagerTestHooks {
     inspirationId: string;
     index: number;
   }) => Promise<void> | void;
+  onContextLockWait?: (info: { vaultDir: string }) => void;
+  onPreviousLockWait?: (info: { previousVaultDir: string; nextVaultDir: string }) => void;
 }
 
 export interface OpenVaultOptions {
@@ -99,6 +101,7 @@ export interface OpenVaultOptions {
 export interface VaultManagerOptions {
   cacheRootOverride?: string;
   credentialsDir?: string;
+  busyTimeoutMs?: number;
   testHooks?: VaultManagerTestHooks;
 }
 
@@ -284,14 +287,6 @@ function ensureEndsWithNewline(text: string): string {
   return text.endsWith("\n") ? text : `${text}\n`;
 }
 
-async function cleanupTempSqliteArtifacts(tempDbPath: string): Promise<void> {
-  await Promise.all([
-    removeFileIfExists(tempDbPath),
-    removeFileIfExists(`${tempDbPath}-wal`),
-    removeFileIfExists(`${tempDbPath}-shm`),
-  ]);
-}
-
 function assertNotSymlinkDirectory(targetDir: string): void {
   const stats = fs.lstatSync(targetDir);
   if (stats.isSymbolicLink() || !stats.isDirectory()) {
@@ -323,12 +318,22 @@ export class VaultManager {
 
   private async runWithContextLock<T>(work: (ctx: VaultContext) => Promise<T> | T): Promise<T> {
     const ctx = this.requireActiveContext();
-    return ctx.mutex.runExclusive(async () => {
-      if (ctx.closed || this.activeContext !== ctx) {
-        throw new BowerError("VAULT_NOT_OPEN", "Vault was closed or switched before operation ran");
-      }
-      return work(ctx);
-    });
+    return ctx.mutex.runExclusive(
+      async () => {
+        if (ctx.closed || this.activeContext !== ctx) {
+          throw new BowerError(
+            "VAULT_NOT_OPEN",
+            "Vault was closed or switched before operation ran",
+          );
+        }
+        return work(ctx);
+      },
+      {
+        onWait: () => {
+          this.options.testHooks?.onContextLockWait?.({ vaultDir: ctx.vaultDir });
+        },
+      },
+    );
   }
 
   private buildStatus(ctx: VaultContext | null): VaultStatus {
@@ -450,8 +455,9 @@ export class VaultManager {
   }
 
   /**
-   * Two-phase vault opener: validates layout, boundaries, manifest, and index on a candidate
-   * context before draining the previous context and committing the switch.
+   * Two-phase vault opener: validates layout, boundaries, manifest, and SSOT snapshot
+   * before mutating filesystem or draining previous context, and for shared cache
+   * switches keeps previous context/connection intact until candidate COMMIT succeeds.
    */
   async open(vaultDir: string, openOptions?: OpenVaultOptions): Promise<VaultStatus> {
     return this.lifecycleMutex.runExclusive(async () => {
@@ -510,6 +516,95 @@ export class VaultManager {
       });
       assertCacheOutsideVault(resolvedVault, cacheDir);
 
+      // Read-only SSOT scan + conflict check BEFORE any disk or index mutation.
+      await SqliteIndexManager.readValidatedVaultSnapshot(resolvedVault);
+
+      const previousCtx = this.activeContext;
+      const sharesCacheWithPrevious =
+        previousCtx !== null &&
+        !previousCtx.closed &&
+        normalizePathForComparison(previousCtx.cacheDir) === normalizePathForComparison(cacheDir);
+
+      // [B2b / B3] When candidate shares the same cacheDir/vaultId as the active vault,
+      // drain previous writes under previousCtx.mutex while keeping previousCtx open and intact
+      // until the candidate index transaction commits. If BEGIN IMMEDIATE or COMMIT fails
+      // (e.g. external write lock), close only candidateIndex and leave previousCtx alive.
+      if (sharesCacheWithPrevious) {
+        return previousCtx.mutex.runExclusive(
+          async () => {
+            if (previousCtx.closed || this.activeContext !== previousCtx) {
+              throw new BowerError(
+                "VAULT_NOT_OPEN",
+                "Previous vault closed before switch completed",
+              );
+            }
+            if (credentialsDir) {
+              assertCredentialsOutsideVault(resolvedVault, credentialsDir);
+            }
+            this.validateVaultLayoutPaths(resolvedVault);
+            assertCacheOutsideVault(resolvedVault, cacheDir);
+
+            const snapshot = await SqliteIndexManager.readValidatedVaultSnapshot(resolvedVault);
+            const candidateIndex = new SqliteIndexManager(resolvedVault, cacheDir, {
+              busyTimeoutMs: this.options.busyTimeoutMs,
+            });
+            let committedIndex = false;
+
+            try {
+              candidateIndex.open();
+              candidateIndex.replaceAllFromSnapshot(snapshot);
+              committedIndex = true;
+
+              await fsp.mkdir(resolvedVault, { recursive: true });
+              await Promise.all([
+                fsp.mkdir(path.join(resolvedVault, "inspirations", "blobs"), { recursive: true }),
+                fsp.mkdir(path.join(resolvedVault, "inspirations", "meta"), { recursive: true }),
+                fsp.mkdir(path.join(resolvedVault, "boards"), { recursive: true }),
+                fsp.mkdir(path.join(resolvedVault, "tastes"), { recursive: true }),
+                fsp.mkdir(path.join(resolvedVault, "components"), { recursive: true }),
+              ]);
+              if (shouldWriteNewManifest) {
+                await writeJsonAtomic(manifestPath, manifest, { rootDir: resolvedVault });
+              }
+
+              openOptions?.onCommit?.(resolvedVault);
+            } catch (err) {
+              candidateIndex.close();
+              if (committedIndex) {
+                try {
+                  await previousCtx.indexManager.rebuildFromVault();
+                } catch {
+                  // Best-effort restore of previous SSOT index if post-commit hook failed.
+                }
+              }
+              throw BowerError.isBowerError(err) ? err : BowerError.fromUnknown(err, "INDEX_ERROR");
+            }
+
+            const candidateCtx: VaultContext = {
+              vaultDir: resolvedVault,
+              cacheDir,
+              manifest,
+              casStore: new CasStore(resolvedVault),
+              indexManager: candidateIndex,
+              mutex: new AsyncMutex(),
+              closed: false,
+            };
+            previousCtx.closed = true;
+            this.activeContext = candidateCtx;
+            previousCtx.indexManager.close();
+            return this.buildStatus(candidateCtx);
+          },
+          {
+            onWait: () => {
+              this.options.testHooks?.onPreviousLockWait?.({
+                previousVaultDir: previousCtx.vaultDir,
+                nextVaultDir: resolvedVault,
+              });
+            },
+          },
+        );
+      }
+
       await fsp.mkdir(resolvedVault, { recursive: true });
       await Promise.all([
         fsp.mkdir(path.join(resolvedVault, "inspirations", "blobs"), { recursive: true }),
@@ -523,76 +618,10 @@ export class VaultManager {
         await writeJsonAtomic(manifestPath, manifest, { rootDir: resolvedVault });
       }
 
-      const previousCtx = this.activeContext;
-      const sharesCacheWithPrevious =
-        previousCtx !== null &&
-        !previousCtx.closed &&
-        normalizePathForComparison(previousCtx.cacheDir) === normalizePathForComparison(cacheDir);
-
-      // [B2b] When candidate shares the same cacheDir/vaultId as the active vault, stage and
-      // validate on an isolated temp SQLite file first, then drain oldCtx and rebuild from B SSOT.
-      if (sharesCacheWithPrevious) {
-        await fsp.mkdir(cacheDir, { recursive: true });
-        assertCacheOutsideVault(resolvedVault, cacheDir);
-        const tempDbPath = path.join(
-          cacheDir,
-          `index.candidate.${process.pid}.${crypto.randomBytes(6).toString("hex")}.sqlite`,
-        );
-        const probeIndex = new SqliteIndexManager(resolvedVault, cacheDir, {
-          dbPathOverride: tempDbPath,
-        });
-        try {
-          probeIndex.open();
-          await probeIndex.reconcileFromVault();
-        } finally {
-          probeIndex.close();
-          await cleanupTempSqliteArtifacts(tempDbPath);
-        }
-
-        return previousCtx.mutex.runExclusive(async () => {
-          let committed = false;
-          let finalIndex: SqliteIndexManager | null = null;
-          try {
-            previousCtx.closed = true;
-            previousCtx.indexManager.close();
-
-            finalIndex = new SqliteIndexManager(resolvedVault, cacheDir);
-            finalIndex.open();
-            await finalIndex.rebuildFromVault();
-
-            openOptions?.onCommit?.(resolvedVault);
-
-            const candidateCtx: VaultContext = {
-              vaultDir: resolvedVault,
-              cacheDir,
-              manifest,
-              casStore: new CasStore(resolvedVault),
-              indexManager: finalIndex,
-              mutex: new AsyncMutex(),
-              closed: false,
-            };
-            this.activeContext = candidateCtx;
-            committed = true;
-            return this.buildStatus(candidateCtx);
-          } finally {
-            if (!committed) {
-              finalIndex?.close();
-              if (this.activeContext === previousCtx) {
-                try {
-                  previousCtx.indexManager.open();
-                  await previousCtx.indexManager.rebuildFromVault();
-                  previousCtx.closed = false;
-                } catch {
-                  this.activeContext = null;
-                }
-              }
-            }
-          }
-        });
-      }
-
       const casStore = new CasStore(resolvedVault);
-      const indexManager = new SqliteIndexManager(resolvedVault, cacheDir);
+      const indexManager = new SqliteIndexManager(resolvedVault, cacheDir, {
+        busyTimeoutMs: this.options.busyTimeoutMs,
+      });
       try {
         indexManager.open();
         await indexManager.reconcileFromVault();
@@ -612,17 +641,27 @@ export class VaultManager {
       };
 
       if (previousCtx && !previousCtx.closed) {
-        await previousCtx.mutex.runExclusive(async () => {
-          try {
-            openOptions?.onCommit?.(candidateCtx.vaultDir);
-          } catch (err) {
-            candidateCtx.indexManager.close();
-            throw err;
-          }
-          previousCtx.closed = true;
-          this.activeContext = candidateCtx;
-          previousCtx.indexManager.close();
-        });
+        await previousCtx.mutex.runExclusive(
+          async () => {
+            try {
+              openOptions?.onCommit?.(candidateCtx.vaultDir);
+            } catch (err) {
+              candidateCtx.indexManager.close();
+              throw err;
+            }
+            previousCtx.closed = true;
+            this.activeContext = candidateCtx;
+            previousCtx.indexManager.close();
+          },
+          {
+            onWait: () => {
+              this.options.testHooks?.onPreviousLockWait?.({
+                previousVaultDir: previousCtx.vaultDir,
+                nextVaultDir: resolvedVault,
+              });
+            },
+          },
+        );
       } else {
         try {
           openOptions?.onCommit?.(candidateCtx.vaultDir);

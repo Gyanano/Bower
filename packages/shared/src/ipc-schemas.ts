@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { BowerErrorCode } from "./errors.js";
 import {
   AiProviderIdSchema,
   type BoardEntity,
@@ -48,6 +49,18 @@ export interface VaultStatus {
   counts: VaultCounts;
   lastReconciledAt: string | null;
 }
+
+export type VaultStartupState =
+  | {
+      status: "ready";
+      vault: VaultStatus;
+    }
+  | {
+      status: "error";
+      vaultDir: string;
+      code: BowerErrorCode;
+      message: string;
+    };
 
 export const OpenVaultInputSchema = z.strictObject({
   vaultDir: z.string().min(1),

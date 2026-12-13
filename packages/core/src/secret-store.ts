@@ -157,6 +157,10 @@ export class EncryptedFileSecretStore implements SecretStore {
     this.guardVaultDir = nextGuard;
   }
 
+  getVaultDirGuard(): string | null {
+    return this.guardVaultDir;
+  }
+
   private assertOutsideGuard(): void {
     assertCanonicalPathInside(this.credentialsDir, this.filePath);
     if (this.guardVaultDir) {
