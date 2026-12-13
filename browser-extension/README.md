@@ -1,21 +1,16 @@
-# Bower Browser Extension (Phase 0, v0.2.0)
+# Bower Browser Extension (v0.3.0)
 
-This directory is a sanitized import of the Bower 2.0 browser extension. All
-remote diagnostic reporting and log-upload code has been removed, so the
-extension only talks to the local analysis and clip endpoints.
+MV3 companion extension for Bower v3 with zero telemetry and end-to-end encrypted local loopback syncing.
 
-Current files:
+## Files
 
-- `manifest.json` — Manifest V3 definition (context menus, content script, popup)
-- `background.js` — service worker: image analysis + clip requests, local cache
-- `content.js` — in-page overlay for analysis progress and results
-- `popup.html` / `popup.js` — extension popup and local preferences
-- `BowerLogo.png` — toolbar icon
-
-Phase 1 follow-up work:
-
-- Isolate the content-script UI in a Shadow DOM root to avoid host page CSS leaks
-- Capture and forward `pageUrl` alongside the analyzed image `sourceUrl`
-- Add an offline retry queue for clip requests when the local host is unreachable
-- Connect the "Open Bower Workspace" action to the `bower://open` deep link
-  protocol instead of the legacy `http://localhost:3000` web URL
+- `manifest.json` — Manifest V3 definition (`v0.3.0`)
+- `icons/icon-{16,32,48,128}.png` — Optimized toolbar icons (`< 30 KB` total)
+- `lib/protocol.js` — Binary clip framing, magic-byte inspection, URL allowlist, and AEAD AAD/IV builders
+- `lib/storage.js` — `TRUSTED_CONTEXTS`-scoped `chrome.storage.local` accessors
+- `lib/bridge-client.js` — WebCrypto mutual-auth (`HMAC-SHA256` + `HKDF-SHA256` + `AES-256-GCM`) and `fetch` SSE client
+- `lib/capture.js` — 3-level safe capture waterfall (`data:`, `blob:`, page credentialed fetch, per-URL serialized DNR Referer)
+- `lib/outbox.js` — IndexedDB (`bower_outbox_v1`) atomic-lease offline queue
+- `lib/popup-controller.js` / `popup.html` / `popup.js` — 1-step pairing, live encrypted SSE status, and mismatch resolution
+- `background.js` — MV3 Service Worker coordinator
+- `content.js` — Shadow DOM (`:host { all: initial; }`) overlay and 4+1 state toast feedback

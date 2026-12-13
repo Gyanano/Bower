@@ -1,15 +1,24 @@
 {
   "manifest_version": 3,
-  "name": "Bower Image Analyzer",
-  "version": "0.2.0",
-  "description": "Analyze, extract prompts/palettes, and clip any web image into Bower 2.0.",
-  "permissions": ["contextMenus", "storage", "scripting"],
+  "name": "Bower",
+  "version": "0.3.0",
+  "description": "Clip web images securely into your local Bower design vault.",
+  "permissions": [
+    "contextMenus",
+    "storage",
+    "scripting",
+    "alarms",
+    "declarativeNetRequestWithHostAccess"
+  ],
   "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
     "http://*/*",
     "https://*/*"
   ],
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "type": "module"
   },
   "content_scripts": [
     {
@@ -19,19 +28,19 @@
     }
   ],
   "icons": {
-    "16": "BowerLogo.png",
-    "32": "BowerLogo.png",
-    "48": "BowerLogo.png",
-    "128": "BowerLogo.png"
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
   },
   "action": {
-    "default_title": "Bower Image Analyzer",
+    "default_title": "Bower",
     "default_popup": "popup.html",
     "default_icon": {
-      "16": "BowerLogo.png",
-      "32": "BowerLogo.png",
-      "48": "BowerLogo.png",
-      "128": "BowerLogo.png"
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
     }
   },
   "options_ui": {
