@@ -316,9 +316,96 @@ export function assertSafeDirectChildEntry(
   return entryLiteral;
 }
 
+function assertLstatMatches(
+  targetPath: string,
+  expectedKind: "directory" | "file",
+  errorMessage: string,
+): void {
+  try {
+    const stats = fs.lstatSync(targetPath);
+    if (stats.isSymbolicLink()) {
+      throw new BowerError("PATH_TRAVERSAL", `Symlink or junction disallowed at: ${targetPath}`, {
+        path: targetPath,
+      });
+    }
+    if (expectedKind === "directory" ? !stats.isDirectory() : !stats.isFile()) {
+      throw new BowerError("VAULT_INVALID", errorMessage, {
+        path: targetPath,
+        expectedKind,
+      });
+    }
+  } catch (err) {
+    if (BowerError.isBowerError(err)) {
+      throw err;
+    }
+    if (getErrnoCode(err) !== "ENOENT") {
+      throw new BowerError("VAULT_INVALID", errorMessage, {
+        path: targetPath,
+        expectedKind,
+        cause: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+}
+
 /**
- * Resolves a subdirectory strictly inside `parentDir` with zero symlinks/junctions on any segment,
- * optionally asserting disjointness from other roots (e.g. Vault vs OS cache).
+ * Verifies that `rootDir` (or `rootDir/...segments`) has no symlinks/junctions along any segment
+ * and, for every segment that exists on disk, is a real directory rather than a regular file or FIFO.
+ */
+export function assertOptionalRealDirectory(rootDir: string, segments?: readonly string[]): string {
+  const canonRoot = resolveCanonicalPath(rootDir);
+  assertLstatMatches(
+    canonRoot,
+    "directory",
+    `Expected real directory at Vault layout path: ${canonRoot}`,
+  );
+
+  if (!segments || segments.length === 0) {
+    return canonRoot;
+  }
+
+  const safeSegments = parseSafeSegments(segments, false);
+  let current = canonRoot;
+  for (const seg of safeSegments) {
+    current = path.join(current, seg);
+    assertLstatMatches(
+      current,
+      "directory",
+      `Expected real directory at Vault layout path: ${current}`,
+    );
+  }
+  return assertCanonicalPathInside(canonRoot, current);
+}
+
+/**
+ * Verifies that `rootDir/...segments` has real directories for all existing parent segments,
+ * has no symlinks/junctions, and if the leaf exists, is a regular file (not a directory/FIFO).
+ */
+export function assertOptionalRegularFile(rootDir: string, segments: readonly string[]): string {
+  const safeSegments = parseSafeSegments(segments, false);
+  const canonRoot = assertOptionalRealDirectory(rootDir);
+  let current = canonRoot;
+  for (let i = 0; i < safeSegments.length; i += 1) {
+    const seg = safeSegments[i];
+    if (!seg) {
+      throw new BowerError("PATH_TRAVERSAL", "Path segment cannot be empty");
+    }
+    current = path.join(current, seg);
+    const isLeaf = i === safeSegments.length - 1;
+    assertLstatMatches(
+      current,
+      isLeaf ? "file" : "directory",
+      isLeaf
+        ? `Expected regular file at Vault path: ${current}`
+        : `Expected real directory at Vault layout path: ${current}`,
+    );
+  }
+  return assertCanonicalPathInside(canonRoot, current);
+}
+
+/**
+ * Resolves a subdirectory strictly inside `parentDir` with zero symlinks/junctions or non-directory
+ * entries on any segment, optionally asserting disjointness from other roots (e.g. Vault vs OS cache).
  */
 export function resolveSafeSubdir(
   parentDir: string,
@@ -326,9 +413,10 @@ export function resolveSafeSubdir(
   forbiddenDisjointDirs: readonly string[] = [],
 ): string {
   const segments = parseSafeSegments(relSubdir, false);
-  const canonParent = resolveCanonicalPath(parentDir);
+  const canonParent = assertOptionalRealDirectory(parentDir);
   const literalSubdir = assertNoSymlinkAlongSegments(canonParent, segments);
-  const canonSubdir = assertCanonicalPathInside(canonParent, literalSubdir);
+  const canonSubdir = assertOptionalRealDirectory(canonParent, segments);
+  assertCanonicalPathInside(canonParent, literalSubdir);
 
   for (const forbidden of forbiddenDisjointDirs) {
     assertDirectoriesDisjoint(forbidden, canonSubdir, "Subdirectory");

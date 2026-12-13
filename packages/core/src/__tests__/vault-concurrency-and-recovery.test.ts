@@ -746,4 +746,143 @@ describe("[B2b] same-vaultId copy switch prevents index contamination", () => {
       await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
+
+  it("rejects shared-vaultId switch before shared index commit when B has file occupying blobs/ even while A has sync conflict copy, then switches cleanly once fixed", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-b2b-dual-fault-"));
+    const managerCacheRoot = path.join(root, "cache");
+    const scratchCacheRoot = path.join(root, "scratch-cache");
+    const credentialsDir = path.join(root, "user-data", "credentials");
+    const vaultADir = path.join(root, "vault-a");
+    const vaultBDir = path.join(root, "vault-b");
+    const blobsBackupDir = path.join(root, "b-blobs-backup");
+
+    const secretStore = new EncryptedFileSecretStore({
+      credentialsDir,
+      cipher: createTestCipher(),
+    });
+    const manager = new VaultManager({
+      cacheRootOverride: managerCacheRoot,
+      credentialsDir,
+    });
+
+    try {
+      // Seed Vault A with canonical board & inspiration.
+      const setupA = new VaultManager({ cacheRootOverride: managerCacheRoot });
+      await setupA.open(vaultADir, { name: "Vault A", createIfMissing: true });
+      await setupA.upsertBoard({ slug: "keep-a", name: "Keep A" });
+      const pngA = await createSamplePng({ width: 180, height: 120, rgb: [30, 125, 220] });
+      const importedA = await setupA.importImage({
+        bytesBase64: pngA.toString("base64"),
+        fileName: "primary-a.png",
+        title: "Vault A Primary Record",
+        boardSlugs: ["keep-a"],
+      });
+      setupA.close();
+
+      // Clone A -> B (shared vaultId), then add unique board + unique headline to B via scratch cache.
+      await fsp.cp(vaultADir, vaultBDir, { recursive: true });
+      const setupB = new VaultManager({ cacheRootOverride: scratchCacheRoot });
+      await setupB.open(vaultBDir, { createIfMissing: false });
+      await setupB.upsertBoard({ slug: "only-b", name: "Only B" });
+      const pngB = await createSamplePng({ width: 180, height: 120, rgb: [215, 65, 95] });
+      await setupB.importImage({
+        bytesBase64: pngB.toString("base64"),
+        fileName: "exclusive-b.png",
+        title: "Vault B Exclusive Headline",
+        boardSlugs: ["only-b"],
+      });
+      setupB.close();
+
+      // Open Vault A normally and snapshot its full baseline state.
+      await manager.open(vaultADir, {
+        createIfMissing: false,
+        credentialsDir,
+        onCommit: (dir) => secretStore.setVaultDirGuard(dir),
+      });
+      await secretStore.setAiApiKey("openai-compatible", "sk-vault-a-dual-fault");
+
+      const baselineStatus = manager.getStatus();
+      const baselineGuard = secretStore.getVaultDirGuard();
+      const baselineBoards = manager.listBoards();
+      const baselineList = manager.listInspirations({ includeDemo: true });
+      const baselineFts = manager.searchInspirations({ query: "Primary Record" });
+
+      expect(baselineStatus.vaultDir).toBe(resolveCanonicalPath(vaultADir));
+      expect(baselineGuard).toBe(resolveCanonicalPath(vaultADir));
+      expect(baselineList.map((item) => item.title)).toEqual(["Vault A Primary Record"]);
+      expect(baselineFts.map((item) => item.title)).toEqual(["Vault A Primary Record"]);
+
+      // Fault 1 (without reopening A): drop a same-ID sync conflict copy into Vault A.
+      await fsp.writeFile(
+        path.join(vaultADir, "inspirations", "meta", `${importedA.inspiration.id}-conflict.json`),
+        `${JSON.stringify({ ...importedA.inspiration, title: "Conflicting A Copy" }, null, 2)}\n`,
+        "utf8",
+      );
+
+      // Fault 2: replace B/inspirations/blobs directory with a regular placeholder file.
+      const vaultBBlobsDir = path.join(vaultBDir, "inspirations", "blobs");
+      await fsp.rename(vaultBBlobsDir, blobsBackupDir);
+      await fsp.writeFile(vaultBBlobsDir, "occupied-by-regular-file", "utf8");
+
+      await expect(
+        manager.open(vaultBDir, {
+          createIfMissing: false,
+          credentialsDir,
+          onCommit: (dir) => secretStore.setVaultDirGuard(dir),
+        }),
+      ).rejects.toMatchObject({ code: "VAULT_INVALID" });
+
+      // Vault A must remain active and 100% consistent with pre-switch baseline; zero Vault B leakage.
+      expect(manager.getStatus().isOpen).toBe(true);
+      expect(manager.getStatus().vaultDir).toBe(baselineStatus.vaultDir);
+      expect(manager.getStatus().counts).toEqual(baselineStatus.counts);
+      expect(secretStore.getVaultDirGuard()).toBe(baselineGuard);
+      expect(manager.listBoards()).toEqual(baselineBoards);
+      expect(manager.listInspirations({ includeDemo: true })).toEqual(baselineList);
+      expect(manager.searchInspirations({ query: "Primary Record" })).toEqual(baselineFts);
+      expect(
+        manager
+          .listInspirations({ includeDemo: true })
+          .filter((item) => item.title === "Vault B Exclusive Headline"),
+      ).toEqual([]);
+      expect(manager.searchInspirations({ query: "Exclusive Headline" })).toEqual([]);
+
+      // Also verify directory occupying `vault.json` is rejected with VAULT_INVALID without harming A.
+      const dirVaultJson = path.join(root, "dir-vault-json");
+      await fsp.mkdir(path.join(dirVaultJson, "vault.json"), { recursive: true });
+      await expect(
+        manager.open(dirVaultJson, {
+          createIfMissing: true,
+          credentialsDir,
+          onCommit: (dir) => secretStore.setVaultDirGuard(dir),
+        }),
+      ).rejects.toMatchObject({ code: "VAULT_INVALID" });
+      expect(manager.getStatus().vaultDir).toBe(baselineStatus.vaultDir);
+
+      // Clear Vault B's placeholder file and restore blobs/ directory, then retry switch to B.
+      await fsp.rm(vaultBBlobsDir);
+      await fsp.rename(blobsBackupDir, vaultBBlobsDir);
+
+      const switchedStatus = await manager.open(vaultBDir, {
+        createIfMissing: false,
+        credentialsDir,
+        onCommit: (dir) => secretStore.setVaultDirGuard(dir),
+      });
+      expect(switchedStatus.isOpen).toBe(true);
+      expect(switchedStatus.vaultDir).toBe(resolveCanonicalPath(vaultBDir));
+      expect(secretStore.getVaultDirGuard()).toBe(resolveCanonicalPath(vaultBDir));
+      expect(
+        manager
+          .listInspirations({ includeDemo: true })
+          .some((item) => item.title === "Vault B Exclusive Headline"),
+      ).toBe(true);
+      expect(
+        manager.searchInspirations({ query: "Exclusive Headline" }).map((item) => item.title),
+      ).toEqual(["Vault B Exclusive Headline"]);
+      expect(manager.listBoards().map((board) => board.slug)).toContain("only-b");
+    } finally {
+      manager.close();
+      await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
 });

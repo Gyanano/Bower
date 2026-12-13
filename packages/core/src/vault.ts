@@ -57,6 +57,8 @@ import { CasStore, type GarbageCollectionResult, mimeTypeFromExt } from "./cas-s
 import {
   assertCanonicalPathInside,
   assertNoSymlinkAlongSegments,
+  assertOptionalRealDirectory,
+  assertOptionalRegularFile,
   assertSafeDirectChildEntry,
   normalizePathForComparison,
   resolveCanonicalPath,
@@ -361,8 +363,9 @@ export class VaultManager {
   }
 
   private validateVaultLayoutPaths(resolvedVault: string): void {
-    const layoutPaths: ReadonlyArray<readonly string[]> = [
-      ["vault.json"],
+    assertOptionalRealDirectory(resolvedVault);
+    assertOptionalRegularFile(resolvedVault, ["vault.json"]);
+    const requiredDirs: ReadonlyArray<readonly string[]> = [
       ["inspirations"],
       ["inspirations", "blobs"],
       ["inspirations", "meta"],
@@ -370,10 +373,20 @@ export class VaultManager {
       ["tastes"],
       ["components"],
     ];
-    for (const segments of layoutPaths) {
-      const literalPath = assertNoSymlinkAlongSegments(resolvedVault, segments);
-      assertCanonicalPathInside(resolvedVault, literalPath);
+    for (const segments of requiredDirs) {
+      assertOptionalRealDirectory(resolvedVault, segments);
     }
+  }
+
+  private async ensureVaultDirectories(resolvedVault: string): Promise<void> {
+    await fsp.mkdir(resolvedVault, { recursive: true });
+    await Promise.all([
+      fsp.mkdir(path.join(resolvedVault, "inspirations", "blobs"), { recursive: true }),
+      fsp.mkdir(path.join(resolvedVault, "inspirations", "meta"), { recursive: true }),
+      fsp.mkdir(path.join(resolvedVault, "boards"), { recursive: true }),
+      fsp.mkdir(path.join(resolvedVault, "tastes"), { recursive: true }),
+      fsp.mkdir(path.join(resolvedVault, "components"), { recursive: true }),
+    ]);
   }
 
   private async readAllInspirationsFromSsot(vaultDir: string): Promise<InspirationMeta[]> {
@@ -526,9 +539,9 @@ export class VaultManager {
         normalizePathForComparison(previousCtx.cacheDir) === normalizePathForComparison(cacheDir);
 
       // [B2b / B3] When candidate shares the same cacheDir/vaultId as the active vault,
-      // drain previous writes under previousCtx.mutex while keeping previousCtx open and intact
-      // until the candidate index transaction commits. If BEGIN IMMEDIATE or COMMIT fails
-      // (e.g. external write lock), close only candidateIndex and leave previousCtx alive.
+      // drain previous writes under previousCtx.mutex and finish ALL failable filesystem/SSOT
+      // preparation BEFORE committing to shared index.sqlite. Once replaceAllFromSnapshot commits,
+      // atomically publish the new context and best-effort close the previous index synchronously.
       if (sharesCacheWithPrevious) {
         return previousCtx.mutex.runExclusive(
           async () => {
@@ -545,38 +558,28 @@ export class VaultManager {
             assertCacheOutsideVault(resolvedVault, cacheDir);
 
             const snapshot = await SqliteIndexManager.readValidatedVaultSnapshot(resolvedVault);
+
+            await this.ensureVaultDirectories(resolvedVault);
+            if (shouldWriteNewManifest) {
+              await writeJsonAtomic(manifestPath, manifest, { rootDir: resolvedVault });
+            }
+
+            if (credentialsDir) {
+              assertCredentialsOutsideVault(resolvedVault, credentialsDir);
+            }
+            this.validateVaultLayoutPaths(resolvedVault);
+            assertCacheOutsideVault(resolvedVault, cacheDir);
+
+            const candidateCasStore = new CasStore(resolvedVault);
             const candidateIndex = new SqliteIndexManager(resolvedVault, cacheDir, {
               busyTimeoutMs: this.options.busyTimeoutMs,
             });
-            let committedIndex = false;
 
             try {
               candidateIndex.open();
               candidateIndex.replaceAllFromSnapshot(snapshot);
-              committedIndex = true;
-
-              await fsp.mkdir(resolvedVault, { recursive: true });
-              await Promise.all([
-                fsp.mkdir(path.join(resolvedVault, "inspirations", "blobs"), { recursive: true }),
-                fsp.mkdir(path.join(resolvedVault, "inspirations", "meta"), { recursive: true }),
-                fsp.mkdir(path.join(resolvedVault, "boards"), { recursive: true }),
-                fsp.mkdir(path.join(resolvedVault, "tastes"), { recursive: true }),
-                fsp.mkdir(path.join(resolvedVault, "components"), { recursive: true }),
-              ]);
-              if (shouldWriteNewManifest) {
-                await writeJsonAtomic(manifestPath, manifest, { rootDir: resolvedVault });
-              }
-
-              openOptions?.onCommit?.(resolvedVault);
             } catch (err) {
               candidateIndex.close();
-              if (committedIndex) {
-                try {
-                  await previousCtx.indexManager.rebuildFromVault();
-                } catch {
-                  // Best-effort restore of previous SSOT index if post-commit hook failed.
-                }
-              }
               throw BowerError.isBowerError(err) ? err : BowerError.fromUnknown(err, "INDEX_ERROR");
             }
 
@@ -584,14 +587,19 @@ export class VaultManager {
               vaultDir: resolvedVault,
               cacheDir,
               manifest,
-              casStore: new CasStore(resolvedVault),
+              casStore: candidateCasStore,
               indexManager: candidateIndex,
               mutex: new AsyncMutex(),
               closed: false,
             };
             previousCtx.closed = true;
             this.activeContext = candidateCtx;
-            previousCtx.indexManager.close();
+            openOptions?.onCommit?.(resolvedVault);
+            try {
+              previousCtx.indexManager.close();
+            } catch {
+              // Best-effort close of superseded index handle after atomic publish.
+            }
             return this.buildStatus(candidateCtx);
           },
           {
@@ -605,18 +613,14 @@ export class VaultManager {
         );
       }
 
-      await fsp.mkdir(resolvedVault, { recursive: true });
-      await Promise.all([
-        fsp.mkdir(path.join(resolvedVault, "inspirations", "blobs"), { recursive: true }),
-        fsp.mkdir(path.join(resolvedVault, "inspirations", "meta"), { recursive: true }),
-        fsp.mkdir(path.join(resolvedVault, "boards"), { recursive: true }),
-        fsp.mkdir(path.join(resolvedVault, "tastes"), { recursive: true }),
-        fsp.mkdir(path.join(resolvedVault, "components"), { recursive: true }),
-      ]);
+      await this.ensureVaultDirectories(resolvedVault);
 
       if (shouldWriteNewManifest) {
         await writeJsonAtomic(manifestPath, manifest, { rootDir: resolvedVault });
       }
+
+      this.validateVaultLayoutPaths(resolvedVault);
+      assertCacheOutsideVault(resolvedVault, cacheDir);
 
       const casStore = new CasStore(resolvedVault);
       const indexManager = new SqliteIndexManager(resolvedVault, cacheDir, {
@@ -651,7 +655,11 @@ export class VaultManager {
             }
             previousCtx.closed = true;
             this.activeContext = candidateCtx;
-            previousCtx.indexManager.close();
+            try {
+              previousCtx.indexManager.close();
+            } catch {
+              // Best-effort close of superseded index handle after atomic publish.
+            }
           },
           {
             onWait: () => {
