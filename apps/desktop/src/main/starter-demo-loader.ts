@@ -23,17 +23,17 @@ export const STARTER_DEMO_ASSET_SLOTS: readonly StarterDemoSlotSpec[] = [
   },
   {
     id: "demo-insp-02",
-    preferredFileName: "demo-02-dark-toolbar.webp",
+    preferredFileName: "demo-02-editorial-type.webp",
     prefix: "demo-02-",
   },
   {
     id: "demo-insp-03",
-    preferredFileName: "demo-03-warm-specimen.webp",
+    preferredFileName: "demo-03-metric-dashboard.webp",
     prefix: "demo-03-",
   },
   {
     id: "demo-insp-04",
-    preferredFileName: "demo-04-metric-bento.webp",
+    preferredFileName: "demo-04-tactile-controls.webp",
     prefix: "demo-04-",
   },
   {

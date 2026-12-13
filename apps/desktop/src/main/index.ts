@@ -20,6 +20,11 @@ import { loadStarterDemoImages } from "./starter-demo-loader.js";
 
 registerMediaSchemePrivileges();
 
+const USER_DATA_DIR_OVERRIDE = process.env.BOWER_USER_DATA_DIR?.trim();
+if (USER_DATA_DIR_OVERRIDE) {
+  app.setPath("userData", path.resolve(USER_DATA_DIR_OVERRIDE));
+}
+
 const ALLOWED_ENTRY = resolveAllowedRendererEntry({
   isPackaged: app.isPackaged,
   devServerUrl: process.env.VITE_DEV_SERVER_URL,

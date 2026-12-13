@@ -1,247 +1,182 @@
 # Bower v3 架构说明
 
-> 适用范围：`feat/v3-clean-slate-phase0` 及其后续 Phase 分支。
-> 本文描述 **Phase 0 已落地** 的工程底座与存储边界，并给出 Phase 1 / Phase 2 的边界约定。
+> 适用范围：`feat/v3-phase1-collect-taste` 及其后续演进分支。
+> 本文描述 **Phase 0 + Phase 1 已落地** 的存储边界、跨进程与本地桥接协议、审美引擎与 AI 安全护栏，以及与 v1.5 延后能力的边界划分。
 
 ## 1. 设计目标
 
-Bower v3 是一次 clean-slate 重写，只有三个不可妥协的约束：
+Bower v3 是基于 Electron-TS 单进程底座的本地优先设计库，坚持三条不可妥协的架构约束：
 
-1. **免登录、单机优先**：没有账号、没有云端依赖，断网可用。用户数据是普通目录里的普通文件。
-2. **数据可读、可迁移**：Vault 内所有实体都是人类可读的明文 JSON / Markdown / 原始图片，可直接用 Git、网盘、`rsync` 备份与同步。
-3. **可重建的只有缓存**：删掉缓存目录必须无损恢复；反过来，任何缓存或凭据都不允许污染 Vault。
+1. **免登录、单机优先**：没有账号、没有云端同步与遥测依赖，断网全功能可用。
+2. **数据可读、可迁移**：Vault 内所有业务实体均以明文 JSON / Markdown / 原始图片落盘，`schemaVersion = 1` 采用**单向兼容增量演进**（新增可选字段 + 保持 `z.strictObject` 拒收多余/敏感字段）。
+3. **可重建的只有缓存**：删除 OS 缓存目录必须 100% 无损恢复；任何缓存或凭据都不得写入 Vault。
 
-由此衍生出两条架构决策：**[P-008] Electron-TS 单进程 + Vite + React 19 + TypeScript + Tailwind v4 + `BowerHostBridge` 解耦** 与 **[P-009] 三层物理分离**。
+由此形成 **[P-008] Electron-TS 单进程 + Vite + React 19 + Tailwind v4 + `BowerHostBridge` 契约解耦** 与 **[P-009] 三层物理分离**，并在此之上于 Phase 1 补齐 **B1 认证加密本地桥接**、**B2 多模态 AI 安全护栏**、**B3 OKLCH 对比度护栏**、**B4 幂等账本与写前预置脏态自愈** 与 **B5 演练板严格隔离**。
 
 ---
 
-## 2. [P-009] 三层物理分离（明文 SSOT Vault + OS 外置缓存 + Electron `safeStorage` 凭据）
+## 2. [P-009] 三层物理分离与存储边界
 
 ### 2.1 架构图
 
 ```mermaid
 flowchart LR
-  subgraph L1["L1 Vault（SSOT，用户自选目录）"]
-    V1["vault.json"]
-    V2["inspirations/meta/*.json"]
-    V3["inspirations/blobs/xx/&lt;sha256&gt;.ext"]
-    V4["boards/*.json"]
-    V5["tastes/&lt;slug&gt;/{manifest,tokens}.json + DESIGN.md + history/"]
-    V6["components/&lt;slug&gt;/{Component.tsx,meta.json}"]
+  subgraph L1["L1 Vault（明文 SSOT，用户自选目录）"]
+    V1["vault.json（starterDemoSeeded）"]
+    V2["inspirations/meta/*.json（instanceUid, clientClipId, dimensions, aiAnalysis）"]
+    V3["inspirations/clip-receipts/&lt;clientClipId&gt;.json（幂等账本）"]
+    V4["inspirations/blobs/xx/&lt;sha256&gt;.ext（CAS）"]
+    V5["boards/*.json"]
+    V6["tastes/&lt;slug&gt;/{manifest,tokens}.json + DESIGN.md + history/"]
+    V7["components/&lt;slug&gt;/{Component.tsx,meta.json}"]
   end
 
-  subgraph L2["L2 OS Cache（可重建）"]
-    C1["index.sqlite（WAL + FTS5）"]
+  subgraph L2["L2 OS Cache（SQLite v2，可随时删库重建）"]
+    C1["index.sqlite（WAL + FTS5 + inspiration_colors + clip_receipts_index）"]
     C2["thumbs/xx/&lt;sha256&gt;_480.webp"]
   end
 
-  subgraph L3["L3 Credentials（永不入 Vault）"]
-    S1["ai-keys.enc.json（OS safeStorage 加密）"]
+  subgraph L3["L3 Credentials &amp; Settings（永不入 Vault）"]
+    S1["credentials/ai-keys.enc.json（OS safeStorage 加密）"]
+    S2["credentials/ai-key-origins.json（boundOrigin 绑定）"]
+    S3["credentials/bridge-token.enc.json（serverId + bridgeSecret 密文）"]
+    S4["settings.json（bridgePort / AI 非密配置）"]
   end
 
-  CORE["@bower/core 存储引擎"]
-  CORE -- "读写唯一事实源" --> L1
-  CORE -- "可随时删除重建" --> L2
-  CORE -- "仅密文，不落明文" --> L3
-  L1 -. "增量对账 / 全量重建" .-> L2
-  L2 -. "禁止反向写入" .-> L1
+  CORE["@bower/core VaultManager"]
+  CORE -- "写前检 needsReconcile，读写 SSOT" --> L1
+  CORE -- "统一 upsertEntityRecord / 可重建" --> L2
+  CORE -- "仅密文，禁止明文入库" --> L3
+  L1 -. "needsReconcile 自愈 / rebuildFromVault" .-> L2
+  L2 -. "禁止反向写入 SSOT" .-> L1
 ```
 
-### 2.2 三层的职责与不变量
+### 2.2 三层物理路径与不变量
 
-| 层                 | 物理位置                                                                                                                                   | 内容                           | 不变量                                                                                 |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------ | -------------------------------------------------------------------------------------- |
-| **L1 Vault**       | 用户选择的任意目录                                                                                                                         | 全部业务实体（明文）           | 唯一事实源（SSOT）；文件名受 slug/id/sha256 约束；不含 `.sqlite`、不含缩略图、不含密钥 |
-| **L2 OS Cache**    | Windows `%LOCALAPPDATA%\Bower\cache\<vault-id>`<br/>macOS `~/Library/Caches/Bower/<vault-id>`<br/>Linux `$XDG_CACHE_HOME/Bower/<vault-id>` | SQLite 索引、480px WebP 缩略图 | 必须位于 Vault 之外；任意时刻可整体删除；重建结果与删除前一致                          |
-| **L3 Credentials** | Electron `app.getPath("userData")/credentials`                                                                                             | AI API Key 密文                | 必须位于 Vault 之外；磁盘上只存在密文与 `keyHint`；明文只在主进程内存中短暂存在        |
+| 层                            | 物理位置                                                                                                                                   | 内容                                                                 | 核心不变量                                                                                    |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| **L1 Vault**                  | 用户选定目录                                                                                                                               | 全部业务实体明文                                                     | 唯一事实源；`validateVaultLayoutPaths` 拦截符号链接与类型占位；严禁 `.sqlite` / 缩略图 / 密钥 |
+| **L2 OS Cache**               | Windows `%LOCALAPPDATA%\Bower\cache\<vault-id>`<br/>macOS `~/Library/Caches/Bower/<vault-id>`<br/>Linux `$XDG_CACHE_HOME/Bower/<vault-id>` | SQLite v2、480px WebP 缩略图                                         | 必须位于 Vault 之外；整体删除后 `rebuildFromVault()` 无损恢复                                 |
+| **L3 Credentials & Settings** | Electron `app.getPath("userData")`                                                                                                         | AI Key 密文、`boundOrigin`、`bridge-token.enc.json`、`settings.json` | 均启用 `guardVaultDir` 边界守卫；明文凭据只在主进程内存中短暂解密                             |
 
-### 2.3 强制的运行时护栏
-
-| 护栏           | 实现                                                                                                   | 错误码                                           |
-| -------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------ |
-| 路径越界       | `assertPathInside` / `resolveSafeVaultPath`（`path.relative` + Windows 大小写归一 + NUL 字节拦截）     | `PATH_TRAVERSAL`                                 |
-| 缓存落入 Vault | `assertCacheOutsideVault`（Vault 自身、子目录、`vault/../vault/...` 全部拒绝）                         | `CACHE_INSIDE_VAULT`                             |
-| 非法标识符     | `SAFE_SLUG_REGEX`（1–64 位小写 slug）、`SAFE_ID_REGEX`、`SHA256_HEX_REGEX`（64 位小写 hex）            | `INVALID_SLUG` / `INVALID_ID` / `INVALID_SHA256` |
-| 凭据外泄       | `EncryptedFileSecretStore` 持有 `guardVaultDir`，每条读写前复核目录边界；测试递归扫描 Vault 断言零命中 | `SECRET_STORE_UNAVAILABLE`                       |
-
-### 2.4 Vault 目录结构规范
+### 2.3 `schemaVersion = 1` 单向兼容声明与 Vault 目录规范
 
 ```text
 <vault>/
-├── vault.json                              # VaultManifest（strict，禁止任何额外字段）
+├── vault.json                              # VaultManifest（含可选 starterDemoSeeded）
 ├── inspirations/
-│   ├── blobs/
-│   │   └── <sha256[0:2]>/<sha256>.<ext>    # CAS：内容寻址，文件名不含 UUID
-│   └── meta/
-│       └── <inspiration-id>.json            # 1 灵感 = 1 明文 SSOT 文件
-├── boards/
-│   └── <slug>.json                          # 1 看板 = 1 文件
-├── tastes/
-│   └── <slug>/
-│       ├── manifest.json                    # 名称、来源灵感、版本号
-│       ├── tokens.json                      # DTCG 设计令牌（离散档位 + 对比度护栏）
-│       ├── DESIGN.md                        # 上半段由 tokens 派生，下半段为用户自定义说明
-│       └── history/<ISO 时间戳>.json         # 每次 upsert 前的令牌快照
-└── components/
-    └── <slug>/
-        ├── Component.tsx                    # 固定化组件源码
-        └── meta.json                        # 分类、来源 Taste、版本、状态
+│   ├── blobs/<sha256[0:2]>/<sha256>.<ext>  # CAS 内容寻址，不含 UUID
+│   ├── meta/<inspiration-id>.json          # instanceUid、dimensions、clientClipId、excludedFromTaste、aiAnalysis
+│   └── clip-receipts/<clientClipId>.json   # 扩展剪藏 SSOT 幂等回执账本
+├── boards/<slug>.json                      # 看板清单（含可选 isDemo）
+├── tastes/<slug>/
+│   ├── manifest.json                       # instanceUid、version、isDemo、swatchOverrides
+│   ├── tokens.json                         # DTCG Tokens（discrete spacing/radius/elevation/warmth + OKLCH）
+│   ├── DESIGN.md                           # 上半段由 tokens 派生；Personal Do/Don't 唯一写源；下文逐字节保留
+│   └── history/<ISO 时间戳>.json           # 历史快照
+└── components/<slug>/
+    ├── Component.tsx
+    └── meta.json                           # 含可选 isDemo
 ```
 
-`vault.json` 示例：
-
-```json
-{
-  "schemaVersion": 1,
-  "vaultId": "550e8400-e29b-41d4-a716-446655440000",
-  "name": "Bower Vault",
-  "createdAt": "2026-12-14T00:00:00.000Z",
-  "updatedAt": "2026-12-14T00:00:00.000Z"
-}
-```
-
-要点：
-
-- **strict schema**：所有实体使用 `z.strictObject`，多余字段直接拒收。这样 `apiKey` / `secret` / `token` 之类的凭据字段永远无法混入 Vault。
-- **1 实体 1 文件**：便于 diff、便于 Git 同步、便于用户手工修复。
-- **实体内不存二进制**：图片进 CAS，`meta.json` 只记录 `blobSha256` / `mimeType` / `ext` / 尺寸。
-- **DESIGN.md 单向派生**：`<!-- bower:derived:start -->` 与 `<!-- bower:derived:end -->` 之间由 `tokens.json` 生成，标记之后的自定义说明在 upsert 时原样保留。
-
-### 2.5 写路径与恢复路径
-
-```text
-导入图片
-  detectImageFormat(魔数) → computeSha256 → CAS 命中？
-    命中：deduplicated = true，不重复落盘
-    未命中：writeFileAtomic(blobs/xx/<sha>.ext)   # .tmp.<pid>.<rand> → fsync → rename
-  → 生成 480px WebP 到 OS Cache（withoutEnlargement）
-  → 写 inspirations/meta/<id>.json（原子替换）
-  → SQLite 同步单行 + FTS5 重建该行
-```
-
-```text
-索引恢复
-  reconcileFromVault()  # 增量：mtime + size 变化才解析，删除即摘除
-  rebuildFromVault()    # 全量：清表后按 Vault 重新灌入（< 2000ms @ 20+ 实体）
-```
-
-删除路径：先删 `meta.json` → 摘除索引行 → 按 `computeRefCountsFromMeta()` 统计引用 → 引用计数为 0 的 blob 与对应缩略图才由 GC 回收。
+- **`schemaVersion = 1` 单向兼容策略**：Phase 0 既有文档无需迁移即可直接打开。Phase 1 新增字段（如 `instanceUid`、`dimensions`、`excludedFromTaste`、`clientClipId`、`aiAnalysis`、`starterDemoSeeded`、`isDemo`、`swatchOverrides`）均声明为**可选字段**；旧库无 `instanceUid` 的实体会在锁内写操作前由 `ensureEntityInstanceUid` 惰性补齐并原子落盘，绝不放行 `undefined === undefined` 匹配。同时所有 schema 继续使用 `z.strictObject`，阻断任意多余字段或密钥字段落盘。
 
 ---
 
-## 3. [P-008] Electron-TS 单进程（Vite + React 19 + TypeScript + Tailwind v4）与 `BowerHostBridge` 解耦
+## 3. 会话隔离、一致性自愈与演练板保护
 
-### 3.1 架构图
+### 3.1 会话与乐观锁不变量（[B3] / [B4]）
+
+| 标识符 / 状态         | 生成规则与用途                                                               | 校验位置                                                             |
+| --------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `vaultInstanceKey`    | `sha256(vaultId + "\0" + canonicalVaultRealPath)`，区分同 `vaultId` 磁盘副本 | `VaultManager.open`、IPC `session` 校验、桥接 `X-Bower-Target-Vault` |
+| `vaultEpoch`          | 进程级单调递增整数，每次切库/重开递增，防旧渲染帧与并发回写串库              | `VaultEvent`、`VaultSessionRefSchema`                                |
+| `instanceUid`         | 新建/重建实体分配新 UUIDv4，防止“同会话同 ID/Slug 删后重建”误写新实体        | `applyTasteAiProposal`、`applyInspirationAiAnalysis`                 |
+| `version`             | Taste 每次 `upsert` 与 AI 采纳严格递增                                       | `UpsertTasteInputSchema`、`ApplyTasteAiProposalInputSchema`          |
+| `demoClearGeneration` | 清空/恢复演练板单调代数，绑定撤销恢复三元组                                  | `clearDemoBoard` / `restoreDemoBoard`                                |
+
+### 3.2 写前预置脏态自愈与幂等剪藏（[B4]）
+
+- **写前预置脏态（Fail-Closed）**：多步写入口进入 `runWithContextLock` 时，首先在首个权威落盘前把 `ctx.needsReconcile = true`，仅当全部 SSOT 文件、回执与 SQLite 均成功后置 `false`。若此前写入中途异常导致 `ctx.needsReconcile === true`，下一次写入口自动执行 `reconcileAuthoritativeState(ctx)`：从 SSOT `inspirations/meta/*.json` 补齐缺失的 `clip-receipts/*.json` 并重同步 SQLite，若检测到同 `clientClipId` 冲突保留原件并抛 `VAULT_CONFLICT_DETECTED`。自愈失败直接拒写抛出 `VAULT_RECOVERY_REQUIRED`；自愈成功则发出一次 `vault:reconciled`。
+- **扩展剪藏幂等（SSOT 优先）**：`importExtensionClip` 先比对 `clientClipId` 与实际计算的 `contentSha256`（同键异摘要抛 `IDEMPOTENCY_KEY_CONFLICT`）；再查 `clip-receipts/<clientClipId>.json` 命中即返回 `idempotentHit: true`；未命中时仅在活跃个人资产（`isDemo !== true && status !== "archived"`）范围去重，否则新建个人资产并原子写 `meta` + `clip-receipt`。
+- **个人首图自动初始化 Taste（[T-B1]）**：导入首张个人图片且 Vault 尚无非 Demo Taste 时，在同锁事务内静默生成 `my-taste`（「我的审美」，`isDemo: false`），基于该图确定性聚色即时派生 OKLCH Tokens 与 `DESIGN.md`。
+
+### 3.3 SQLite v2 索引引擎与确定性聚色（`S2`）
+
+- `INDEX_SCHEMA_VERSION = 2`：保留“候选库准备完成后替换”的原子重建不变量；新增 `clip_receipts_index` 与 `inspiration_colors (l, a, b)`（联合索引 `idx_inspiration_colors_lab(l, a, b)`），并将 `dimensions` 与 `aiAnalysis.{summary, suggestedTags}` 纳入 `search_fts`。
+- **S2 单写源同步**：单实体 `sync*File`、增量 `reconcileFromVault` 与全量 `rebuildFromVault` 共用 `upsertEntityRecord` / `deleteEntityRecord`，保证 3 种同步路径字段完全一致。
+- **OKLab 色彩筛选**：`filterInspirationsByColor` 先用 `[targetLab ± radius]` 边界框命中 `idx_inspiration_colors_lab` 预筛，再按每张图最接近色块的欧氏平方距离 `min_d2` 聚合与排序。
+- **确定性聚色**：`inspectAndGenerateThumb` 使用 `sharp(bytes, { limitInputPixels: 40_000_000, pages: 1 })` 在同一次解码下并行输出 `480px` WebP 缩略图与 `<= 64×64` RGBA 像素，运行零随机最远点 OKLab K-Means++（`K = 6`，聚类间距 `< 0.055` 合并），输出 5–6 个 `oklch(...)` 色块。
+
+### 3.4 演练板隔离（[B5]）
+
+- 固定种子 ID：`starter-demo`、`starter-demo-taste`、`demo-insp-01..05`、`demo-action-bar`、`demo-editorial-card`、`demo-metric-card`。
+- `clearDemoBoard()` 先将 `starterDemoSeeded: true` 写入 `vault.json` 防止重启重复播种，再核验 `isDemo === true` 演练板集合并先从个人灵感解绑引用后删除演练实体，最后按全库 `meta` 重算引用计数回收未共享 Blob。
+- `restoreDemoBoard(input?)` 核验可选撤销三元组后，在落盘前预检所有固定种子目标路径：**只要任一目标被 `isDemo !== true` 个人资产占用即整组零写入跳过并返回 `DEMO_SEED_OCCUPIED`**。
+
+---
+
+## 4. OKLCH 对比度护栏与 `DESIGN.md` 单向派生（[B3] / `S3`）
+
+- **纯 TS 颜色与零依赖 Taste 引擎（`@bower/shared`）**：`@bower/shared` 配置 `"types": []`（零 `NodeJS` / `node:*` / `electron` 引用），以纯 TypeScript 实现 `sRGB ↔ linear RGB ↔ OKLab ↔ OKLCH`、保持色相与亮度的 sRGB 色域二分裁切、WCAG 2.1 对比度计算。
+- **对比度与极性护栏**：
+  - `deriveTasteTokens` 以 `swatchOverrides.background` 明度判定表面极性（`L < 0.52` 为暗色表面配浅字，`L >= 0.52` 为亮色表面配深字）；`neutralWarmth` 仅施加 `C <= 0.014` 微弱色温偏置，**绝不翻转明暗极性**；
+  - 按钮/胶囊 `accent.primary` 100% 保留选定原色（绝不强行压暗亮黄或荧光绿），`accent.fg` 在深墨与亮白中自动择高对比度翻转（`>= 4.5:1`）；
+  - 文本强调色 `accent.text` 与次级文字色 `text.secondary` 独立沿固定色相 `H` 二分调整 `L` 并执行 sRGB 裁切直至相对 `bg.surface` 达到 `>= 4.5:1`，输出可审计 `contrastAudit` 与可直接复制的 `:root` CSS Variables。
+- **S3 `Personal Do / Don't` 单写源与逐字节保留**：`Personal Do / Don't` 仅以 `DESIGN.md` 标记下方 `## Personal Do` / `## Personal Don't` 作为唯一写源（`manifest.json` 不再冗余存 `personalRules`）。`renderTasteDesignMd` 在 Token 更新时**仅重建标记上半段派生区**，对 `DESIGN_MD_DERIVED_END` 之后的换行风格（CRLF/LF）、行尾空格与末尾空行做**零裁剪原样逐字节保留**。
+
+---
+
+## 5. 认证加密本地桥接（[B1] & 浏览器扩展 v0.3.0）
 
 ```mermaid
-flowchart LR
-  subgraph Renderer["Renderer（sandbox: true, nodeIntegration: false）"]
-    UI["React 组件"]
-    HB["getHostBridge() → window.bowerBridge"]
-  end
+sequenceDiagram
+  participant EXT as Browser Extension (MV3)
+  participant BR as ExtensionBridgeServer (127.0.0.1)
+  participant CORE as VaultManager (SSOT)
 
-  subgraph Preload["Preload（sandbox 兼容，无 node:* 依赖）"]
-    CB["contextBridge.exposeInMainWorld('bowerBridge', …)"]
-    IPC["invokeIpc&lt;T&gt;(channel, …)"]
-  end
-
-  subgraph Main["Electron Main"]
-    H["ipc-handlers（Zod 校验 + 可信来源校验 + IpcResult 包装）"]
-    MP["media-protocol（bower-media://）"]
-    DL["protocol（bower:// 深链）"]
-    SS["safe-storage（Electron safeStorage → SecretCipher）"]
-  end
-
-  CORE["@bower/core：VaultManager / SqliteIndexManager / CasStore / SecretStore"]
-  SHARED["@bower/shared：schema、IPC_CHANNELS、BowerHostBridge 类型"]
-
-  UI --> HB --> CB --> IPC --> H --> CORE
-  MP --> CORE
-  DL --> SHARED
-  SS --> CORE
-  SHARED -. "唯一契约来源" .-> Renderer
-  SHARED -. "唯一契约来源" .-> Main
+  EXT->>BR: GET /v1/health（零 Vault 元数据）
+  EXT->>BR: POST /v1/auth/challenge { serverId, clientNonceHex }
+  BR-->>EXT: { sessionId, serverNonceHex, serverProofHex = HMAC(...) }
+  Note over EXT: 常数时间验签 serverProofHex，否则零泄露中止
+  EXT->>BR: POST /v1/pair/verify（或 /v1/session/open）{ sessionId, clientProofHex }
+  BR-->>EXT: AEAD(kServerEnc): { vaultOpen, vaultInstanceKey, vaultLabel, pairedAt }
+  EXT->>BR: POST /v1/clips + [X-Bower-Session-Id, X-Bower-Seq, X-Idempotency-Key, X-Bower-Target-Vault]
+  Note over EXT,BR: 体=[12B IV][AEAD(kClientEnc, AAD, [uint32_be metaLen][metaJson][rawBytes])][16B Tag]
+  BR->>CORE: 检查 Vault 匹配，写入 SSOT + clip-receipt + thumb
+  BR-->>EXT: AEAD(kServerEnc): receipt 或 409 VAULT_TARGET_MISMATCH
+  BR-->>EXT: GET /v1/events（AEAD(kSseEnc) SSE：仅 bridge:status / vault:availability / clip:synced）
 ```
 
-### 3.2 解耦原则
-
-1. **契约只在 `@bower/shared`**：`BowerHostBridge` 接口、`IPC_CHANNELS` 目录、输入/输出 Zod schema、`BowerError` 与 `IpcResult<T>` 信封全部集中在这里。`@bower/shared` 不得 import `node:*` 或 `electron`，因此渲染层与 preload 可以安全共享。
-2. **渲染层零 Node 能力**：`contextIsolation: true`、`sandbox: true`、`nodeIntegration: false`。渲染层只能调用 `window.bowerBridge`；构建脚本会校验 preload bundle 中除 `electron` 外不存在任何 `require(...)`。
-3. **一切跨进程输入都过 Zod**：主进程 `ipc-handlers` 对每个 channel 的入参做 `strictObject` 校验，并把 `ZodError` 归一为 `VALIDATION_ERROR`；渲染层拿到的永远是 `IpcResult<T>`，失败时由 preload 反序列化为 `BowerError`。
-4. **主进程是唯一特权边界**：文件系统、SQLite、`sharp`、`safeStorage`、深链、自定义协议都只在主进程。凭据 API 只返回 `{ configured, updatedAt, keyHint }`，**永不把明文密钥交给渲染层**。
-5. **媒体走专用协议**：渲染层用 `bower-media://blob/<sha256>` / `bower-media://thumb/<sha256>`，由主进程校验 64 位小写 hex 后再从 CAS / OS Cache 读取，避免 `file://` 越权与任意路径读取。
-6. **深链可测试**：`parseBowerDeepLink` 是纯函数（`@bower/core`），校验 scheme、动作白名单、路径段数量、`..` 与 NUL；`DeepLinkRouter` 只负责在渲染器就绪前缓冲。
-7. **错误可序列化**：`BowerError` 携带稳定 `code`（如 `PATH_TRAVERSAL`、`CACHE_INSIDE_VAULT`、`BLOB_NOT_FOUND`），跨进程后仍可 `instanceof` 语义等价地还原。
-
-### 3.3 IPC 通道分组
-
-`IPC_CHANNELS` 按领域分组：`app` / `vault` / `inspirations` / `boards` / `tastes` / `components` / `secrets`。新增能力时先加共享契约，再加主进程 handler，最后加 preload 方法——三处必须同源。
+- **信任与防泄露**：配对码格式 `bower-pair:v1:<port>:<serverId>:<bridgeSecret>`，`bridge-token.enc.json` 落盘于 L3。桥接仅监听 `127.0.0.1`、严格校验 `Host`、`Origin`（扩展协议且绑定已配对 `Origin`）、`X-Bower-Client: bower-extension` 与预读取配额；禁用查询参数传密、禁用 URL fallback。
+- **加密与重放防护**：由 HKDF-SHA256 派生 `kClientEnc` / `kServerEnc` / `kSseEnc` 三把独立密钥；IV 采用 RFC 5116 §2.1 `[uint32_be direction][uint64_be seq]`；AAD 绑定 `bower-bridge-v1|sessionId|direction|seq|METHOD|path`；严格单调序号窗口（仅在 AEAD 验签通过后推进）。二进制帧限 `<= 25 MiB` 原始图片（总帧 `<= 26 MiB`）。
+- **零内容 SSE 与瞬时轮换断开**：`BridgeSseEventSchema` 仅允许状态布尔与计数增量，严禁标题/URL/笔记；调用 `rotatePairingToken()` 时同步销毁全部会话并 `socket.destroy()` 断开旧 SSE（`< 200ms`），清除配对 `Origin` 并在 L3 轮换密钥。
+- **扩展侧可靠离线队列**：MV3 扩展（已删除旧大图并瘦身图标 `< 30 KB`）将凭据限制在 `TRUSTED_CONTEXTS` 的 `chrome.storage.local`，图片字节暂存 IndexedDB `bower_outbox_v1` 并通过单事务 `claimNextDue` / `completeClaimed` 原子租约投递，仅在收到校验一致的成功回执或永久错误时移出队列，遇切库（409）或伪造服务端失败时保留队列并拒绝删队。
 
 ---
 
-## 4. Phase 里程碑边界
+## 6. [P-008] `BowerHostBridge`、主进程安全边界与 AI 护栏
 
-```mermaid
-flowchart LR
-  P0["Phase 0<br/>工程与存储底座"] --> P1["Phase 1<br/>桌面产品壳"] --> P2["Phase 2<br/>AI 与组件生成"]
-  P0 --- P0D["monorepo / 类型 & schema / 三层存储 / SQLite+FTS5 / CAS+缩略图 / Bridge / 深链 / Win+Mac CI / 单测与架构文档"]
-  P1 --- P1D["Vault 选择与切换 / 灵感导入与看板 / 全文检索 UI / Taste 编辑器与 DESIGN.md 预览 / 组件浏览"]
-  P2 --- P2D["AI Provider（仅 openai-compatible、gemini）/ 从灵感提炼 Taste / 生成固定化组件 / 版本与回滚"]
-```
-
-### Phase 0 — 工程与存储底座（已完成）
-
-- pnpm workspace + TypeScript strict + Biome + Vitest。
-- `@bower/shared`：schema、校验、IPC 契约、错误模型。
-- `@bower/core`：原子写、CAS、缩略图、SQLite WAL + FTS5、增量对账、全量重建、GC、凭据存储。
-- `apps/desktop`：Electron 主进程 / preload / 最小渲染壳、`bower://` 深链、`bower-media://` 协议、CSP。
-- Win + macOS 双平台 CI 与架构文档。
-
-**验收线**：`typecheck` / `lint` / `test` / `build` / `build:desktop:dir` 全绿；删除 OS Cache 后 20+ 实体 100% 无损重建；API Key 在 Vault 明文文件中零命中。
-
-### Phase 1 — 桌面产品壳
-
-- 主界面：灵感瀑布流、看板管理、标签、FTS5 搜索（中英文与特殊字符）。
-- Taste 编辑器：离散档位（spacing / radius / elevation / neutral warmth）+ 对比度护栏 + `DESIGN.md` 上下半段分离编辑。
-- 组件库浏览与复制源码。
-
-**边界**：不引入账号、云同步、联网 AI；所有功能必须离线可用。
-
-### Phase 2 — AI 与组件生成
-
-- Provider 严格限定为 `openai-compatible` 与 `gemini`（`AiProviderIdSchema` 只接受这两个值）。
-- 从灵感集合提炼 Taste 候选、从 Taste 生成 React + Tailwind 组件草稿。
-- 生成结果仍然落地为 Vault 明文文件，可 diff、可回滚。
-
-**边界**：凭据只经 `safeStorage` 加密后存放在 L3；任何 AI 调用失败都不得阻塞本地 CRUD。
+- **IPC 通道与事件订阅**：`IPC_CHANNELS` 覆及 `app`、`events`、`vault`、`inspirations`、`boards`、`tastes`、`components`、`secrets`、`ai`、`extensionBridge`；所有主进程写后事件（`vault:switched`、`vault:reconciled`、`ai:job:updated`、`extension:activity` 等）均附带 `(vaultInstanceKey, vaultEpoch)`，渲染器经 `classifyVaultEvent` 丢弃过期 epoch 事件。
+- **深链双门握手（[N1]）**：主进程 `DeepLinkRouter` 使用上限 32 的有界 FIFO 队列同时等待 `did-finish-load` 与渲染器挂载后发出的 `app.signalDeepLinkReady()` 再冲刷；窗口重建自动复位就绪状态。
+- **多模态 AI 安全护栏（[B2]）**：
+  - Provider 仅允许 `gemini` 与 `openai-compatible`，均强制 `redirect: "error"` 阻断重定向泄露 `Authorization` / `x-goog-api-key`；
+  - `gemini` 域名严格锁定 `https://generativelanguage.googleapis.com`；`openai-compatible` 仅允许 `https://` 或显式开启的本地回环（拒嵌入式凭据及 `169.254.169.254` / `fd00:ec2::254` 等元数据地址），且在设置密文时将 `boundOrigin` 写入 L3 `ai-key-origins.json`（改换 Origin 未重新保存密钥直接拒发 `AI_ENDPOINT_ORIGIN_CHANGED`）；
+  - 图片由 `sharp` 限长边 `<= 1568px` JPEG 预处理（单图 `< 1.5 MiB`，蒸馏上限 8 张）；响应经 Zod 校验及至多 1 次修复；所有 `isDemo === true` 资产在主进程与核心层双闸拒绝 AI 写回（`DEMO_ASSET_READONLY_FOR_AI`）。
 
 ---
 
-## 5. 2.0 归档分支说明
+## 7. Milestone 与延后边界
 
-- 分支：`archive/v2-wip-20261116`
-- 定位：v2 的未完成工作（账号体系、云端同步、旧数据模型）**冻结归档**，仅作历史参考。
-- 规则：
-  - 不合并回 `main`，也不从中 cherry-pick 代码；
-  - 需要考古时使用 `git show archive/v2-wip-20261116:<path>` 只读查看；
-  - v3 的所有实现以本仓库当前主线为准，不再兼容 v2 数据结构与接口。
+| 阶段          | 状态       | 范围                                                                                                                                                                                                                                                                       |
+| ------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Phase 0**   | 已完成     | pnpm monorepo、三层物理分离、CAS / 缩略图、SQLite WAL+FTS5、深链 / 媒体协议、基础 Electron 壳                                                                                                                                                                              |
+| **Phase 1**   | 已完成     | 纯 TS `@bower/shared`（无 NodeJS）、OKLCH 自动极性 Taste 引擎与 `DESIGN.md` 单写源、认证加密 Loopback 桥接 + MV3 扩展 v0.3.0、`clip-receipts` 幂等与写前自愈、AI 视觉分析/审美蒸馏异步任务与 Diff 审批、3 栏桌面工作台与 5 张演练示范 WebP 资源、Windows 打包与双 GUI 冒烟 |
+| **v1.5 延后** | 明确不引入 | Component Studio 在线沙盒、Taste Diff 多维对比矩阵、多轮对话编辑器、扩展 DOM 提取、MCP/CLI Registry、多框架导出、任何账号/登录/云同步系统                                                                                                                                  |
 
 ---
 
-## 6. 测试与质量基线
+## 8. 测试与质量基线
 
-| 关注点        | 覆盖                                                                              |
-| ------------- | --------------------------------------------------------------------------------- |
-| Schema 严格性 | `VaultManifest` 拒收 `apiKey` / `secret` / `token`；实体 schema 拒收额外字段      |
-| 路径安全      | `..` 逃逸、绝对路径越界、NUL 字节、空路径段、大小写归一                           |
-| 缓存边界      | Vault 内部 / 等于 Vault 的缓存路径必须抛 `CACHE_INSIDE_VAULT`                     |
-| CAS           | 路径严格为 `blobs/<sha[0:2]>/<sha>.<ext>`（无 UUID 后缀）；重复导入只留 1 个 blob |
-| 缩略图        | 480px WebP；小图不放大；Vault 内零缩略图                                          |
-| 引用计数      | 删首个引用保留 blob，删最后一个引用后 GC 清理 blob 与缩略图                       |
-| 索引          | `PRAGMA journal_mode = wal`、`PRAGMA busy_timeout = 5000`                         |
-| 检索          | 中文、英文、标签命中；`-` `"` `*` `:` 等特殊字符不崩溃                            |
-| 对账          | 磁盘外部修改 / 删除后增量对账精准同步                                             |
-| 重建          | 删除整个 cache 目录后 20+ 实体 100% 恢复且 `< 2000ms`                             |
-| 凭据隔离      | 递归扫描 Vault 明文文件，API Key 零命中                                           |
-
-所有临时目录均创建在 `os.tmpdir()` 下，并在 `afterEach` 关闭 SQLite 后递归清理，避免 Windows 上的 `EPERM` 句柄锁定。
+- **工作区与扩展单测**：`corepack pnpm test` 串行覆盖 `@bower/shared`、`@bower/core`（含 `S2`/`S3`/`N3` 与 `EXPLAIN QUERY PLAN` 实测性能基准）、`@bower/desktop`（含主进程 AI / DeepLink / Bridge 单元测试、真实 Loopback E2E、渲染器工作台验收测试）以及 `browser-extension/vitest.config.ts` 扩展全部单测。
+- **句柄与编码约定**：所有测试临时目录建立在 `os.tmpdir()` 并于 `afterEach` 关闭 HTTP Socket、SQLite 句柄后重试清理；Windows 下 `.cjs` 打包产物与 `asarUnpack` 原生依赖（`sharp` / `@img`）及 `extraResources`（`starter-demo/` 5 张 960×640 WebP `< 400 KB`）通过 `build:desktop:dir` 与双 GUI 隔离冒烟实测验证。

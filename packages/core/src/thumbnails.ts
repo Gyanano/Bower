@@ -95,7 +95,7 @@ export async function inspectAndGenerateThumb(options: {
 
   const [webpBuffer, paletteOklch] = await Promise.all([webpPromise, palettePromise]);
 
-  await writeFileAtomic(thumbPath, webpBuffer, { rootDir: thumbsRoot });
+  await writeFileAtomic(thumbPath, webpBuffer, { rootDir: thumbsRoot, sync: false });
   return {
     ...dimensions,
     thumbPath: resolveSafeThumbFilePath(options.vaultDir, options.cacheDir, safeSha),

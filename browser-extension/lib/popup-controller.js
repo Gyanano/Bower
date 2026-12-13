@@ -1,5 +1,5 @@
 import { BridgeClient } from "./bridge-client.js";
-import { BridgeError, parseBridgePairingCode } from "./protocol.js";
+import { BridgeError, DEFAULT_BRIDGE_PORT, parseBridgePairingCode } from "./protocol.js";
 import {
   ensureTrustedStorageAccess,
   getBridgePort,
@@ -89,7 +89,7 @@ export function createPopupController(deps = {}) {
   const state = {
     pairing: null,
     pairedVault: null,
-    port: 39482,
+    port: DEFAULT_BRIDGE_PORT,
     summary: {
       totalCount: 0,
       pendingCount: 0,

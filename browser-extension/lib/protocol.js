@@ -1,4 +1,4 @@
-export const DEFAULT_BRIDGE_PORT = 39482;
+export const DEFAULT_BRIDGE_PORT = 19471;
 export const BRIDGE_CLIENT_HEADER = "bower-extension";
 export const BRIDGE_PAIRING_PREFIX = "bower-pair:v1";
 

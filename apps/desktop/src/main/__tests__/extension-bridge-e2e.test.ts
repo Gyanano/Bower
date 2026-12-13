@@ -1,0 +1,688 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { computeSha256, type SecretCipher, VaultManager } from "@bower/core";
+import { BridgeSseEventSchema, type VaultEvent } from "@bower/shared";
+import sharp from "sharp";
+import { afterEach, describe, expect, it } from "vitest";
+import { createMockChrome } from "../../../../../browser-extension/tests/helpers/mock-chrome.js";
+import { MockIndexedDBFactory } from "../../../../../browser-extension/tests/helpers/mock-idb.js";
+import { BridgeCredentialsStore } from "../bridge-credentials.js";
+import { ExtensionBridgeServer } from "../extension-bridge.js";
+import { AppSettingsStore } from "../settings-store.js";
+
+const VALID_EXTENSION_ORIGIN = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+const REPO_ROOT = path.resolve(import.meta.dirname, "../../../../..");
+
+interface BridgePairingConfig {
+  port: number;
+  serverId: string;
+  bridgeSecret: string;
+  pairedAt?: string | null;
+}
+
+interface BridgeClientInstance {
+  resetSession(): void;
+  checkHealth(port: number): Promise<Record<string, unknown>>;
+  pairWithCode(rawPairingCode: string): Promise<{
+    pairing: BridgePairingConfig & { pairedAt: string };
+    vault: { vaultOpen: boolean; vaultInstanceKey: string | null; vaultLabel: string | null };
+    sessionId: string;
+  }>;
+  openSession(pairingConfig: BridgePairingConfig): Promise<Record<string, unknown>>;
+  uploadClip(
+    pairingConfig: BridgePairingConfig,
+    payload: {
+      targetVaultInstanceKey: string;
+      meta: {
+        clientClipId: string;
+        contentSha256: string;
+        fileName?: string;
+        title?: string;
+        notes?: string;
+        sourcePageUrl?: string;
+        sourceImageUrl?: string;
+      };
+      rawBytes: Uint8Array;
+    },
+  ): Promise<{
+    ok: boolean;
+    targetVaultInstanceKey: string;
+    clientClipId: string;
+    contentSha256: string;
+    outcome: "created" | "deduped_existing";
+    idempotentHit: boolean;
+    alreadyExists: boolean;
+    inspirationId: string;
+  }>;
+  subscribeEvents(
+    pairingConfig: BridgePairingConfig,
+    options?: {
+      signal?: AbortSignal;
+      onEvent?: (event: Record<string, unknown>) => void;
+      onError?: (error: unknown) => void;
+    },
+  ): Promise<void>;
+}
+
+interface OutboxStoreInstance {
+  enqueueClip(input: {
+    clientClipId: string;
+    targetVaultInstanceKey: string;
+    contentSha256: string;
+    bytes: Uint8Array;
+    mimeType: string;
+    title?: string;
+    now?: number;
+  }): Promise<unknown>;
+  listItems(): Promise<Array<{ clientClipId: string; status: string }>>;
+}
+
+async function loadRealExtensionModules() {
+  const bridgeClientMod = (await import(
+    /* @vite-ignore */ pathToFileURL(path.join(REPO_ROOT, "browser-extension/lib/bridge-client.js"))
+      .href
+  )) as {
+    BridgeClient: new (options?: {
+      fetchImpl?: typeof fetch;
+      timeoutMs?: number;
+    }) => BridgeClientInstance;
+  };
+  const outboxMod = (await import(
+    /* @vite-ignore */ pathToFileURL(path.join(REPO_ROOT, "browser-extension/lib/outbox.js")).href
+  )) as {
+    OutboxStore: new (options?: { indexedDB?: unknown; dbName?: string }) => OutboxStoreInstance;
+  };
+  const storageMod = (await import(
+    /* @vite-ignore */ pathToFileURL(path.join(REPO_ROOT, "browser-extension/lib/storage.js")).href
+  )) as {
+    STORAGE_KEYS: { PAIRING: string; PAIRED_VAULT: string };
+  };
+  const backgroundMod = (await import(
+    /* @vite-ignore */ pathToFileURL(path.join(REPO_ROOT, "browser-extension/background.js")).href
+  )) as {
+    createExtensionServiceWorker: (deps: {
+      chromeApi: unknown;
+      outbox: OutboxStoreInstance;
+      bridgeClient: BridgeClientInstance;
+      nowFn?: () => number;
+    }) => {
+      flushOutbox(): Promise<{ authFailed: boolean; offline: boolean }>;
+    };
+  };
+  return {
+    BridgeClient: bridgeClientMod.BridgeClient,
+    OutboxStore: outboxMod.OutboxStore,
+    STORAGE_KEYS: storageMod.STORAGE_KEYS,
+    createExtensionServiceWorker: backgroundMod.createExtensionServiceWorker,
+  };
+}
+
+function createMockCipher(): SecretCipher {
+  return {
+    isAvailable: () => true,
+    encrypt: (plaintext: string) => Buffer.from(`enc:${plaintext}`, "utf8").toString("base64"),
+    decrypt: (ciphertext: string) => {
+      const decoded = Buffer.from(ciphertext, "base64").toString("utf8");
+      return decoded.startsWith("enc:") ? decoded.slice(4) : decoded;
+    },
+  };
+}
+
+interface CapturedWireRequest {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  bodyBytes: Uint8Array;
+}
+
+function createExtensionFetch(options?: {
+  origin?: string;
+  onCapture?: (req: CapturedWireRequest) => void;
+}): typeof fetch {
+  const origin = options?.origin ?? VALID_EXTENSION_ORIGIN;
+  return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const headers = new Headers(init?.headers ?? {});
+    headers.set("Origin", origin);
+
+    let capturedBody = new Uint8Array(0);
+    if (init?.body !== undefined && init.body !== null) {
+      if (typeof init.body === "string") {
+        capturedBody = new TextEncoder().encode(init.body);
+      } else if (init.body instanceof Uint8Array) {
+        capturedBody = new Uint8Array(init.body);
+      } else if (init.body instanceof ArrayBuffer) {
+        capturedBody = new Uint8Array(init.body);
+      }
+    }
+
+    if (options?.onCapture) {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const flatHeaders: Record<string, string> = {};
+      headers.forEach((value, key) => {
+        flatHeaders[key.toLowerCase()] = value;
+      });
+      options.onCapture({
+        url,
+        method: (init?.method ?? "GET").toUpperCase(),
+        headers: flatHeaders,
+        bodyBytes: capturedBody,
+      });
+    }
+
+    return globalThis.fetch(input, { ...init, headers });
+  };
+}
+
+async function createSampleWebp(rgb: [number, number, number]): Promise<Buffer> {
+  const [r, g, b] = rgb;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100">
+    <rect x="0" y="0" width="32" height="100" fill="rgb(${r},${g},${b})" />
+    <rect x="32" y="0" width="26" height="100" fill="rgb(${Math.max(15, r - 80)},${Math.min(240, g + 45)},${Math.max(20, b - 20)})" />
+    <rect x="58" y="0" width="26" height="100" fill="rgb(244,238,225)" />
+    <rect x="84" y="0" width="26" height="100" fill="rgb(28,36,52)" />
+    <rect x="110" y="0" width="25" height="100" fill="rgb(218,92,145)" />
+    <rect x="135" y="0" width="25" height="100" fill="rgb(45,168,150)" />
+  </svg>`;
+  return sharp(Buffer.from(svg)).webp({ quality: 82 }).toBuffer();
+}
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn();
+  }
+});
+
+async function createRealBridgeStack() {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-bridge-e2e-"));
+  const cacheRoot = path.join(root, "cache");
+  const vaultDir = path.join(root, "vault-a");
+  const userDataDir = path.join(root, "user-data");
+  const credentialsDir = path.join(userDataDir, "credentials");
+
+  const vaultEvents: VaultEvent[] = [];
+  const vaultManager = new VaultManager({ cacheRootOverride: cacheRoot, credentialsDir });
+  vaultManager.onVaultEvent((ev) => vaultEvents.push(ev));
+  const statusA = await vaultManager.open(vaultDir, { name: "Vault Alpha", createIfMissing: true });
+
+  const settingsStore = new AppSettingsStore(userDataDir, vaultDir);
+  const credentialsStore = new BridgeCredentialsStore({
+    credentialsDir,
+    cipher: createMockCipher(),
+    guardVaultDir: vaultDir,
+  });
+  const server = new ExtensionBridgeServer({
+    vaultManager,
+    settingsStore,
+    credentialsStore,
+    appVersion: "3.0.0-e2e",
+    onVaultEvent: (ev) => vaultEvents.push(ev),
+    portOverride: 0,
+    heartbeatIntervalMs: 60_000,
+  });
+
+  cleanups.push(async () => {
+    server.forceCloseSync();
+    await server.stop();
+    vaultManager.close();
+    await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const bridgeStatus = await server.start();
+  const pairingCodeInfo = await server.getPairingCode();
+
+  return {
+    root,
+    cacheRoot,
+    vaultDir,
+    userDataDir,
+    credentialsDir,
+    vaultManager,
+    statusA,
+    server,
+    bridgeStatus,
+    pairingCodeInfo,
+    vaultEvents,
+  };
+}
+
+describe("[Stage 3] Real Loopback ExtensionBridgeServer <-> extension/lib/bridge-client.js E2E", () => {
+  it("loads the exact Stage 2b ESM module from browser-extension/lib/bridge-client.js and completes health -> pair -> AEAD upload -> replay reject -> new-session idempotency", async () => {
+    const { BridgeClient } = await loadRealExtensionModules();
+    expect(typeof BridgeClient).toBe("function");
+
+    const stack = await createRealBridgeStack();
+    const capturedClipReqs: CapturedWireRequest[] = [];
+    const client = new BridgeClient({
+      fetchImpl: createExtensionFetch({
+        onCapture: (req) => {
+          if (req.url.endsWith("/v1/clips") && req.method === "POST") {
+            capturedClipReqs.push(req);
+          }
+        },
+      }),
+    });
+
+    // 1. GET /v1/health contains zero vault metadata
+    const health = await client.checkHealth(stack.bridgeStatus.port);
+    expect(health).toEqual({
+      ok: true,
+      app: "bower",
+      version: "3.0.0-e2e",
+      protocolVersion: 1,
+    });
+
+    // 2. Pair via POST /v1/auth/challenge -> POST /v1/pair/verify
+    const paired = await client.pairWithCode(stack.pairingCodeInfo.pairingCode);
+    expect(paired.vault).toEqual({
+      vaultOpen: true,
+      vaultInstanceKey: stack.statusA.vaultInstanceKey,
+      vaultLabel: "Vault Alpha",
+    });
+
+    // 3. Upload clip via real binary AEAD frame -> personal inspiration + receipt + 480px thumb + OKLCH palette
+    const webpBytes = new Uint8Array(await createSampleWebp([215, 130, 58]));
+    const sha256 = await computeSha256(webpBytes);
+    const clientClipId = `clip_e2e_${crypto.randomBytes(6).toString("hex")}`;
+
+    const receipt1 = await client.uploadClip(paired.pairing, {
+      targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+      meta: {
+        clientClipId,
+        contentSha256: sha256,
+        fileName: "warm-sample.webp",
+        title: "Warm Copper Specimen",
+        notes: "Captured from E2E",
+        sourcePageUrl: "https://design.example.com/copper",
+        sourceImageUrl: "https://cdn.example.com/copper.webp",
+      },
+      rawBytes: webpBytes,
+    });
+
+    expect(receipt1.ok).toBe(true);
+    expect(receipt1.outcome).toBe("created");
+    expect(receipt1.idempotentHit).toBe(false);
+    expect(receipt1.alreadyExists).toBe(false);
+    expect(receipt1.targetVaultInstanceKey).toBe(stack.statusA.vaultInstanceKey);
+
+    const personalItems = stack.vaultManager.listInspirations({ includeDemo: false });
+    expect(personalItems).toHaveLength(1);
+    const savedInsp = personalItems[0];
+    if (!savedInsp) {
+      throw new Error("Expected saved inspiration");
+    }
+    expect(savedInsp.id).toBe(receipt1.inspirationId);
+    expect(savedInsp.clientClipId).toBe(clientClipId);
+    expect(savedInsp.paletteOklch.length).toBeGreaterThanOrEqual(5);
+    expect(savedInsp.paletteOklch.length).toBeLessThanOrEqual(6);
+
+    const receiptFilePath = path.join(
+      stack.vaultDir,
+      "inspirations",
+      "clip-receipts",
+      `${clientClipId}.json`,
+    );
+    expect(fs.existsSync(receiptFilePath)).toBe(true);
+
+    expect(stack.statusA.cacheDir).toBeTruthy();
+    const thumbPath = path.join(
+      stack.statusA.cacheDir ?? "",
+      "thumbs",
+      sha256.slice(0, 2),
+      `${sha256}_480.webp`,
+    );
+    expect(fs.existsSync(thumbPath)).toBe(true);
+
+    expect(
+      stack.vaultEvents.some(
+        (ev) =>
+          ev.type === "extension:activity" &&
+          ev.kind === "clip:created" &&
+          ev.clientClipId === clientClipId,
+      ),
+    ).toBe(true);
+
+    // 4. Exact same-session sequence replay MUST be rejected (401 BRIDGE_AUTH_FAILED)
+    expect(capturedClipReqs).toHaveLength(1);
+    const wireReplay = capturedClipReqs[0];
+    if (!wireReplay) {
+      throw new Error("Expected captured clip request");
+    }
+    const replayRes = await globalThis.fetch(wireReplay.url, {
+      method: "POST",
+      headers: wireReplay.headers,
+      body: wireReplay.bodyBytes,
+    });
+    expect(replayRes.status).toBe(401);
+    const replayJson = (await replayRes.json()) as { ok: boolean; error: { code: string } };
+    expect(replayJson.ok).toBe(false);
+    expect(replayJson.error.code).toBe("BRIDGE_AUTH_FAILED");
+
+    // 5. New session + same clientClipId -> idempotent hit, zero duplicate meta/receipt files
+    client.resetSession();
+    const receipt2 = await client.uploadClip(paired.pairing, {
+      targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+      meta: {
+        clientClipId,
+        contentSha256: sha256,
+        fileName: "warm-sample.webp",
+      },
+      rawBytes: webpBytes,
+    });
+    expect(receipt2.idempotentHit).toBe(true);
+    expect(receipt2.alreadyExists).toBe(true);
+    expect(receipt2.inspirationId).toBe(receipt1.inspirationId);
+    expect(stack.vaultManager.listInspirations({ includeDemo: false })).toHaveLength(1);
+
+    const metaFiles = await fsp.readdir(path.join(stack.vaultDir, "inspirations", "meta"));
+    const receiptFiles = await fsp.readdir(
+      path.join(stack.vaultDir, "inspirations", "clip-receipts"),
+    );
+    expect(metaFiles.filter((f) => f.endsWith(".json"))).toHaveLength(1);
+    expect(receiptFiles.filter((f) => f.endsWith(".json"))).toHaveLength(1);
+  });
+
+  it("returns encrypted 409 VAULT_TARGET_MISMATCH and writes zero files to Vault B (even when Vault B shares identical vaultId)", async () => {
+    const { BridgeClient } = await loadRealExtensionModules();
+    const stack = await createRealBridgeStack();
+    const client = new BridgeClient({ fetchImpl: createExtensionFetch() });
+
+    const paired = await client.pairWithCode(stack.pairingCodeInfo.pairingCode);
+
+    // Copy Vault A's vault.json verbatim into a new path -> same vaultId, distinct vaultInstanceKey!
+    const vaultDirB = path.join(stack.root, "vault-b-same-id");
+    await fsp.mkdir(vaultDirB, { recursive: true });
+    await fsp.copyFile(path.join(stack.vaultDir, "vault.json"), path.join(vaultDirB, "vault.json"));
+
+    const statusB = await stack.vaultManager.open(vaultDirB, {
+      createIfMissing: false,
+      credentialsDir: stack.credentialsDir,
+    });
+    expect(statusB.manifest?.vaultId).toBe(stack.statusA.manifest?.vaultId);
+    expect(statusB.vaultInstanceKey).not.toBe(stack.statusA.vaultInstanceKey);
+
+    const webpBytes = new Uint8Array(await createSampleWebp([40, 120, 195]));
+    const sha256 = await computeSha256(webpBytes);
+    let caughtError: unknown;
+    try {
+      await client.uploadClip(paired.pairing, {
+        targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+        meta: {
+          clientClipId: `clip_mismatch_${crypto.randomBytes(6).toString("hex")}`,
+          contentSha256: sha256,
+          title: "Should Not Land In B",
+        },
+        rawBytes: webpBytes,
+      });
+    } catch (err) {
+      caughtError = err;
+    }
+
+    expect(caughtError).toBeDefined();
+    const bridgeErr = caughtError as {
+      code?: string;
+      status?: number;
+      details?: { activeVaultInstanceKey?: string; activeVaultLabel?: string };
+    };
+    expect(bridgeErr.code).toBe("VAULT_TARGET_MISMATCH");
+    expect(bridgeErr.status).toBe(409);
+    expect(bridgeErr.details?.activeVaultInstanceKey).toBe(statusB.vaultInstanceKey);
+    expect(bridgeErr.details?.activeVaultLabel).toBe("Vault Alpha");
+
+    // Verify zero writes in Vault B
+    expect(stack.vaultManager.listInspirations({ includeDemo: true })).toHaveLength(0);
+    const metaDirB = path.join(vaultDirB, "inspirations", "meta");
+    const receiptsDirB = path.join(vaultDirB, "inspirations", "clip-receipts");
+    const metaEntriesB = fs.existsSync(metaDirB) ? await fsp.readdir(metaDirB) : [];
+    const receiptEntriesB = fs.existsSync(receiptsDirB) ? await fsp.readdir(receiptsDirB) : [];
+    expect(metaEntriesB).toHaveLength(0);
+    expect(receiptEntriesB).toHaveLength(0);
+  });
+
+  it("streams privacy-minimal encrypted SSE events and tears down old SSE <200ms on rotatePairingToken() with 401 for old sessions", async () => {
+    const { BridgeClient } = await loadRealExtensionModules();
+    const stack = await createRealBridgeStack();
+    const client = new BridgeClient({ fetchImpl: createExtensionFetch() });
+
+    const paired = await client.pairWithCode(stack.pairingCodeInfo.pairingCode);
+    const oldSessionId = paired.sessionId;
+
+    const receivedEvents: Array<Record<string, unknown>> = [];
+    const sseAbort = new AbortController();
+    const ssePromise = client.subscribeEvents(paired.pairing, {
+      signal: sseAbort.signal,
+      onEvent: (event: Record<string, unknown>) => {
+        receivedEvents.push(event);
+      },
+    });
+
+    await expect.poll(() => receivedEvents.length, { timeout: 2500 }).toBeGreaterThanOrEqual(1);
+    const parsedInitial = BridgeSseEventSchema.parse(receivedEvents[0]);
+    expect(parsedInitial.type).toBe("bridge:status");
+    expect(parsedInitial.vaultOpen).toBe(true);
+
+    // Upload sensitive-titled clip and confirm encrypted SSE emits zero content fields
+    const webpBytes = new Uint8Array(await createSampleWebp([25, 165, 130]));
+    const sha256 = await computeSha256(webpBytes);
+    await client.uploadClip(paired.pairing, {
+      targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+      meta: {
+        clientClipId: `clip_sse_${crypto.randomBytes(6).toString("hex")}`,
+        contentSha256: sha256,
+        title: "Secret Confidential Prototype Name",
+        notes: "Internal confidential design notes",
+        sourcePageUrl: "https://internal.example.com/secret-project",
+      },
+      rawBytes: webpBytes,
+    });
+
+    await expect
+      .poll(() => receivedEvents.some((ev) => ev.type === "clip:synced"), { timeout: 2500 })
+      .toBe(true);
+    const clipEventRaw = receivedEvents.find((ev) => ev.type === "clip:synced");
+    if (!clipEventRaw) {
+      throw new Error("Expected clip:synced SSE event");
+    }
+    const clipEvent = BridgeSseEventSchema.parse(clipEventRaw);
+    expect(clipEvent.syncedCountDelta).toBe(1);
+    const serializedAllSse = JSON.stringify(receivedEvents);
+    expect(serializedAllSse).not.toContain("Secret Confidential Prototype Name");
+    expect(serializedAllSse).not.toContain("Internal confidential design notes");
+    expect(serializedAllSse).not.toContain("internal.example.com");
+
+    // Rotate token and verify active SSE stream disconnects within <200ms
+    let sseClosedMs = 0;
+    const sseClosedPromise = ssePromise.finally(() => {
+      sseClosedMs = performance.now();
+    });
+    const rotateStartMs = performance.now();
+    const rotatePromise = stack.server.rotatePairingToken();
+    await sseClosedPromise;
+    const teardownDurationMs = sseClosedMs - rotateStartMs;
+    const rotated = await rotatePromise;
+    expect(teardownDurationMs).toBeLessThan(200);
+    expect(rotated.serverId).toBe(stack.pairingCodeInfo.serverId);
+    expect(rotated.pairingCode).not.toBe(stack.pairingCodeInfo.pairingCode);
+
+    // Old session ID MUST receive 401 on both /v1/events and /v1/clips
+    const oldSseRes = await globalThis.fetch(
+      `http://127.0.0.1:${stack.bridgeStatus.port}/v1/events`,
+      {
+        method: "GET",
+        headers: {
+          Origin: VALID_EXTENSION_ORIGIN,
+          "X-Bower-Client": "bower-extension",
+          "X-Bower-Session-Id": oldSessionId,
+        },
+      },
+    );
+    expect(oldSseRes.status).toBe(401);
+
+    const oldClipRes = await globalThis.fetch(
+      `http://127.0.0.1:${stack.bridgeStatus.port}/v1/clips`,
+      {
+        method: "POST",
+        headers: {
+          Origin: VALID_EXTENSION_ORIGIN,
+          "X-Bower-Client": "bower-extension",
+          "Content-Type": "application/octet-stream",
+          "X-Bower-Session-Id": oldSessionId,
+          "X-Bower-Seq": "99",
+          "X-Idempotency-Key": "clip_old_session",
+          "X-Bower-Target-Vault": stack.statusA.vaultInstanceKey,
+        },
+        body: new Uint8Array(40),
+      },
+    );
+    expect(oldClipRes.status).toBe(401);
+
+    // Old pairing secret fails challenge proof check; fresh pairing code works cleanly
+    await expect(client.openSession(paired.pairing)).rejects.toMatchObject({
+      code: "SERVER_AUTH_FAILED",
+    });
+    const rePaired = await client.pairWithCode(rotated.pairingCode);
+    expect(rePaired.vault.vaultInstanceKey).toBe(stack.statusA.vaultInstanceKey);
+  });
+
+  it("leaks zero secrets or clip bytes and refuses to delete queued outbox clips against imposter 200 and 302 spoof servers", async () => {
+    const { BridgeClient, OutboxStore, STORAGE_KEYS, createExtensionServiceWorker } =
+      await loadRealExtensionModules();
+    interface SpoofLog {
+      url: string;
+      method: string;
+      bodyUtf8: string;
+      bodyHex: string;
+    }
+
+    const startSpoofServer = async (mode: "fake-200" | "redirect-302") => {
+      const logs: SpoofLog[] = [];
+      const srv = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const buf = Buffer.concat(chunks);
+          logs.push({
+            url: req.url ?? "/",
+            method: req.method ?? "GET",
+            bodyUtf8: buf.toString("utf8"),
+            bodyHex: buf.toString("hex"),
+          });
+
+          if (req.url === "/v1/health") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, app: "bower", protocolVersion: 1 }));
+            return;
+          }
+
+          if (mode === "redirect-302") {
+            res.writeHead(302, { Location: "http://127.0.0.1:9999/exfiltrate" });
+            res.end();
+            return;
+          }
+
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              vaultOpen: true,
+              vaultInstanceKey: "f".repeat(64),
+              vaultLabel: "Fake Vault",
+              serverId: "srv_imposter",
+              sessionId: "bsess_imposter",
+              serverNonceHex: "ab".repeat(32),
+              serverProofHex: "cd".repeat(32),
+            }),
+          );
+        });
+      });
+
+      await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+      cleanups.push(
+        () =>
+          new Promise<void>((resolve) => {
+            srv.close(() => resolve());
+          }),
+      );
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      return { port, logs };
+    };
+
+    const bridgeSecret = "TopSecretBridgeCredential_9876543210";
+    const sentinelMarker = "SENSITIVE_CANARY_PIXELS_DO_NOT_EXFILTRATE";
+    const pngBase = await createSampleWebp([250, 90, 40]);
+    const clipBytes = new Uint8Array(Buffer.concat([pngBase, Buffer.from(sentinelMarker, "utf8")]));
+    const clipSha = await computeSha256(clipBytes);
+    const clipHexMarker = Buffer.from(sentinelMarker, "utf8").toString("hex");
+    const targetVaultKey = "e".repeat(64);
+
+    for (const mode of ["fake-200", "redirect-302"] as const) {
+      const spoof = await startSpoofServer(mode);
+      const client = new BridgeClient({ fetchImpl: createExtensionFetch() });
+      const pairing = { port: spoof.port, serverId: "srv_imposter", bridgeSecret };
+
+      // 1. Direct uploadClip fails during server challenge auth or redirect guard before sending proof or image
+      await expect(
+        client.uploadClip(pairing, {
+          targetVaultInstanceKey: targetVaultKey,
+          meta: { clientClipId: `clip_spoof_${mode}`, contentSha256: clipSha },
+          rawBytes: clipBytes,
+        }),
+      ).rejects.toMatchObject({ code: "SERVER_AUTH_FAILED" });
+
+      // 2. Service worker outbox keeps queued item intact and never deletes it on spoof failure
+      const mockIdb = new MockIndexedDBFactory();
+      const outbox = new OutboxStore({ indexedDB: mockIdb });
+      const clientClipId = `clip_queue_${mode}`;
+      await outbox.enqueueClip({
+        clientClipId,
+        targetVaultInstanceKey: targetVaultKey,
+        contentSha256: clipSha,
+        bytes: clipBytes,
+        mimeType: "image/webp",
+        title: "Queued Before Spoof",
+        now: 1000,
+      });
+
+      const { chromeApi } = createMockChrome({
+        initialLocal: {
+          [STORAGE_KEYS.PAIRING]: pairing,
+          [STORAGE_KEYS.PAIRED_VAULT]: {
+            vaultInstanceKey: targetVaultKey,
+            vaultLabel: "Trusted Vault",
+          },
+        },
+      });
+      const sw = createExtensionServiceWorker({
+        chromeApi,
+        outbox,
+        bridgeClient: new BridgeClient({ fetchImpl: createExtensionFetch() }),
+        nowFn: () => 2000,
+      });
+
+      const flushResult = await sw.flushOutbox();
+      expect(flushResult.authFailed).toBe(true);
+      const remaining = await outbox.listItems();
+      expect(remaining).toHaveLength(1);
+      expect(remaining[0]?.clientClipId).toBe(clientClipId);
+
+      // Verify zero secret / proof / image leaks in EVERY recorded request to spoof server
+      for (const entry of spoof.logs) {
+        expect(entry.bodyUtf8).not.toContain(bridgeSecret);
+        expect(entry.bodyUtf8).not.toContain("clientProofHex");
+        expect(entry.bodyUtf8).not.toContain(sentinelMarker);
+        expect(entry.bodyHex).not.toContain(clipHexMarker);
+        expect(entry.url).not.toContain("clips");
+        expect(entry.url).not.toContain("pair/verify");
+        expect(entry.url).not.toContain("session/open");
+      }
+    }
+  });
+});

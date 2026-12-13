@@ -102,7 +102,7 @@ export async function withWindowsFsRetry<T>(work: () => Promise<T>): Promise<T> 
 export async function writeFileAtomic(
   filePath: string,
   data: string | Uint8Array,
-  options?: { rootDir?: string },
+  options?: { rootDir?: string; sync?: boolean },
 ): Promise<void> {
   if (filePath.includes("\0")) {
     throw new BowerError("PATH_TRAVERSAL", "File path contains null byte", { filePath });
@@ -130,7 +130,9 @@ export async function writeFileAtomic(
       } else {
         await handle.writeFile(data);
       }
-      await handle.sync();
+      if (options?.sync !== false) {
+        await handle.sync();
+      }
     } finally {
       await handle.close();
     }

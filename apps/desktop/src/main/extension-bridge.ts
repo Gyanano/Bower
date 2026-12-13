@@ -1526,6 +1526,17 @@ export class ExtensionBridgeServer {
         syncedCountDelta: isCreated ? 1 : 0,
         ts: syncedAt,
       });
+      if (this.onVaultEvent) {
+        this.onVaultEvent({
+          type: "extension:activity",
+          vaultInstanceKey: currentStatus.vaultInstanceKey,
+          vaultEpoch: currentStatus.vaultEpoch,
+          ts: syncedAt,
+          kind: isCreated ? "clip:created" : "clip:deduped",
+          inspirationId: result.inspiration.id,
+          clientClipId: result.receipt.clientClipId,
+        });
+      }
 
       sendEncryptedClipJson(isCreated ? 201 : 200, {
         ok: true,
