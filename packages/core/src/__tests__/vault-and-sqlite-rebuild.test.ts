@@ -675,3 +675,98 @@ describe("unopened VaultManager guard", () => {
     vault.close();
   });
 });
+
+describe("unbounded SSOT sweeps (>500 inspirations)", () => {
+  it("deleteBoard and clearDemoBoard process all inspirations beyond 500 without truncation", async () => {
+    const workspace = await createTempWorkspace();
+    const vault = await openTestVault(workspace, { name: "Large Vault" });
+    const vaultDir = workspace.vaultDir;
+
+    await vault.upsertBoard({ slug: "keep-board", name: "Keep Board" });
+    await vault.upsertBoard({ slug: "bulk-board", name: "Bulk Board" });
+    await vault.upsertBoard({ slug: "demo-bulk", name: "Demo Bulk", isDemo: true });
+
+    const sharedKeep = await importPng(vault, {
+      width: 320,
+      height: 240,
+      rgb: [30, 100, 210],
+      title: "Keep Anchor",
+      boardSlugs: ["keep-board", "bulk-board"],
+    });
+    const sharedDemo = await importPng(vault, {
+      width: 320,
+      height: 240,
+      rgb: [210, 80, 40],
+      title: "Demo Anchor",
+      boardSlugs: ["demo-bulk"],
+      isDemo: true,
+      captureSource: "demo",
+    });
+
+    const totalExtra = 510;
+    const bulkIds: string[] = [];
+    const demoIds: string[] = [sharedDemo.inspiration.id];
+    const baseTime = Date.parse("2026-12-01T00:00:00.000Z");
+
+    const metaWrites: Array<Promise<void>> = [];
+    for (let index = 0; index < totalExtra; index += 1) {
+      const ts = new Date(baseTime + index * 1000).toISOString();
+      const bulkId = `insp_bulk_${String(index).padStart(4, "0")}`;
+      bulkIds.push(bulkId);
+      metaWrites.push(
+        fsp.writeFile(
+          inspirationMetaPath(vaultDir, bulkId),
+          JSON.stringify({
+            ...sharedKeep.inspiration,
+            id: bulkId,
+            title: `Bulk Item ${index}`,
+            boardSlugs: ["bulk-board", "keep-board"],
+            createdAt: ts,
+            updatedAt: ts,
+          }),
+          "utf8",
+        ),
+      );
+
+      const demoId = `insp_demo_${String(index).padStart(4, "0")}`;
+      demoIds.push(demoId);
+      metaWrites.push(
+        fsp.writeFile(
+          inspirationMetaPath(vaultDir, demoId),
+          JSON.stringify({
+            ...sharedDemo.inspiration,
+            id: demoId,
+            title: `Demo Item ${index}`,
+            boardSlugs: ["demo-bulk"],
+            isDemo: true,
+            captureSource: "demo",
+            createdAt: ts,
+            updatedAt: ts,
+          }),
+          "utf8",
+        ),
+      );
+    }
+    await Promise.all(metaWrites);
+
+    // Reopen so SQLite index reconciles all 1,022 inspirations (>500 per group).
+    vault.close();
+    const reopened = await openTestVault(workspace, { createIfMissing: false });
+    expect(reopened.getStatus().counts.inspirations).toBe(totalExtra * 2 + 2);
+
+    const deleteResult = await reopened.deleteBoard("bulk-board");
+    expect(deleteResult.deletedSlug).toBe("bulk-board");
+    expect(reopened.listInspirations({ boardSlug: "bulk-board", limit: 500 })).toEqual([]);
+    for (const id of [sharedKeep.inspiration.id, ...bulkIds]) {
+      const meta = InspirationMetaSchema.parse(await readJson(inspirationMetaPath(vaultDir, id)));
+      expect(meta.boardSlugs).toEqual(["keep-board"]);
+    }
+
+    const clearResult = await reopened.clearDemoBoard();
+    expect(clearResult.removedBoardSlugs).toEqual(["demo-bulk"]);
+    expect(clearResult.removedInspirationIds).toHaveLength(demoIds.length);
+    expect(clearResult.removedInspirationIds.sort()).toEqual([...demoIds].sort());
+    expect(clearResult.removedBlobCount).toBe(1);
+    expect(reopened.getStatus().counts.inspirations).toBe(totalExtra + 1);
+  }, 120_000);
+});

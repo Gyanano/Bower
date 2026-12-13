@@ -11,11 +11,11 @@ Bower v3 是一次 clean-slate 重写，只有三个不可妥协的约束：
 2. **数据可读、可迁移**：Vault 内所有实体都是人类可读的明文 JSON / Markdown / 原始图片，可直接用 Git、网盘、`rsync` 备份与同步。
 3. **可重建的只有缓存**：删掉缓存目录必须无损恢复；反过来，任何缓存或凭据都不允许污染 Vault。
 
-由此衍生出两条架构决策：**[P-008] 三层数据分离** 与 **[P-009] `BowerHostBridge` 解耦**。
+由此衍生出两条架构决策：**[P-008] Electron-TS 单进程 + Vite + React 19 + TypeScript + Tailwind v4 + `BowerHostBridge` 解耦** 与 **[P-009] 三层物理分离**。
 
 ---
 
-## 2. [P-008] 三层数据分离
+## 2. [P-009] 三层物理分离（明文 SSOT Vault + OS 外置缓存 + Electron `safeStorage` 凭据）
 
 ### 2.1 架构图
 
@@ -129,7 +129,7 @@ flowchart LR
 
 ---
 
-## 3. [P-009] `BowerHostBridge` 解耦
+## 3. [P-008] Electron-TS 单进程（Vite + React 19 + TypeScript + Tailwind v4）与 `BowerHostBridge` 解耦
 
 ### 3.1 架构图
 

@@ -613,7 +613,8 @@ export function QuickLookModal({
                     tone="dark"
                     size="sm"
                     label={
-                      labels?.copyPrompt ?? (language === "zh-CN" ? "复制 Prompt" : "Copy Prompt")
+                      labels?.copyPrompt ??
+                      (language === "zh-CN" ? "复制为 AI Agent 简报" : "Copy for AI Agent")
                     }
                     copiedLabel={language === "zh-CN" ? "已复制" : "Copied"}
                     data={{

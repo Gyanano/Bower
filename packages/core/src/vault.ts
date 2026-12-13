@@ -279,6 +279,40 @@ export class VaultManager {
     };
   }
 
+  private async readAllInspirationsFromSsot(vaultDir: string): Promise<InspirationMeta[]> {
+    const metaDir = resolveSafeVaultPath(vaultDir, "inspirations", "meta");
+    if (!fs.existsSync(metaDir)) {
+      return [];
+    }
+    const entries = await fsp.readdir(metaDir, { withFileTypes: true });
+    const items: InspirationMeta[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) {
+        continue;
+      }
+      const absPath = resolveSafeVaultPath(vaultDir, "inspirations", "meta", entry.name);
+      items.push(InspirationMetaSchema.parse(await readJsonFile(absPath)));
+    }
+    return items;
+  }
+
+  private async readAllBoardsFromSsot(vaultDir: string): Promise<BoardEntity[]> {
+    const boardsDir = resolveSafeVaultPath(vaultDir, "boards");
+    if (!fs.existsSync(boardsDir)) {
+      return [];
+    }
+    const entries = await fsp.readdir(boardsDir, { withFileTypes: true });
+    const boards: BoardEntity[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) {
+        continue;
+      }
+      const absPath = resolveSafeVaultPath(vaultDir, "boards", entry.name);
+      boards.push(BoardEntitySchema.parse(await readJsonFile(absPath)));
+    }
+    return boards;
+  }
+
   async open(vaultDir: string, openOptions?: OpenVaultOptions): Promise<VaultStatus> {
     const resolvedVault = path.resolve(vaultDir);
     const createIfMissing = openOptions?.createIfMissing ?? true;
@@ -596,12 +630,12 @@ export class VaultManager {
 
     indexManager.removeBoard(safeSlug);
 
-    const affected = indexManager.listInspirations({
-      boardSlug: safeSlug,
-      includeDemo: true,
-      limit: 500,
-    });
-    for (const insp of affected) {
+    // Scan full SSOT rather than paginated index queries so >500-item vaults never retain stale boardSlugs.
+    const allInspirations = await this.readAllInspirationsFromSsot(vaultDir);
+    for (const insp of allInspirations) {
+      if (!insp.boardSlugs.includes(safeSlug)) {
+        continue;
+      }
       await this.updateInspiration({
         id: insp.id,
         boardSlugs: insp.boardSlugs.filter((item) => item !== safeSlug),
@@ -761,7 +795,9 @@ export class VaultManager {
   async clearDemoBoard(): Promise<ClearDemoBoardResult> {
     const { vaultDir, cacheDir, casStore, indexManager } = this.requireOpen();
 
-    const demoBoards = indexManager.listBoards().filter((board) => board.isDemo === true);
+    const demoBoards = (await this.readAllBoardsFromSsot(vaultDir)).filter(
+      (board) => board.isDemo === true,
+    );
     const removedBoardSlugs: string[] = [];
     for (const board of demoBoards) {
       const boardPath = resolveSafeVaultPath(vaultDir, "boards", `${board.slug}.json`);
@@ -770,7 +806,8 @@ export class VaultManager {
       removedBoardSlugs.push(board.slug);
     }
 
-    const allInspirations = indexManager.listInspirations({ includeDemo: true, limit: 500 });
+    // Scan full SSOT rather than paginated index queries so >500-item vaults clean every demo record.
+    const allInspirations = await this.readAllInspirationsFromSsot(vaultDir);
     const removedInspirationIds: string[] = [];
     const demoBoardSlugSet = new Set(removedBoardSlugs);
 

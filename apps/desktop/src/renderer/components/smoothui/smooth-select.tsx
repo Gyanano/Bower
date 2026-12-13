@@ -88,7 +88,7 @@ export function SmoothSelect<T extends string = string>({
   React.useEffect(() => {
     if (!open) return;
 
-    setHighlightedIndex(selectedIndex >= 0 ? selectedIndex : 0);
+    setHighlightedIndex(Math.max(selectedIndex, 0));
     updateMenuPosition();
 
     const handlePointerDown = (event: PointerEvent) => {
