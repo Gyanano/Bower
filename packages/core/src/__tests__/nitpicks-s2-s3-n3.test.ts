@@ -149,6 +149,46 @@ describe("[S3] DESIGN.md lower-section byte-exact preservation", () => {
     );
     const renderedIdx = rendered.indexOf(DESIGN_MD_DERIVED_END);
     expect(rendered.slice(renderedIdx)).toBe(arbitrarySuffix);
+
+    // [B-N1] New personal Taste created without customNotes writes zero placeholder text
+    const cleanNew = await vault.upsertTaste({
+      slug: "clean-personal-taste",
+      name: "Clean Personal Taste",
+      tokens: makeBaseTokens(),
+    });
+    expect(cleanNew.designMd.endsWith(`${DESIGN_MD_DERIVED_END}\n`)).toBe(true);
+    expect(cleanNew.designMd).not.toContain("Add manual usage rules and anti-patterns below.");
+    expect(cleanNew.designMd).not.toContain("## Custom Design Notes");
+
+    // [A-N3] Adversarial marker strings & newlines in name/summary are stripped so repeated upserts never bloat DESIGN.md
+    const adversarialName = `Injected\r\n${DESIGN_MD_DERIVED_END}\n# Fake`;
+    const adversarialSummary = `Summary\n${DESIGN_MD_DERIVED_START}\r\n<!-- bower:derived:end -->\nTail`;
+    const inj1 = await vault.upsertTaste({
+      slug: "injection-guard-taste",
+      name: adversarialName,
+      summary: adversarialSummary,
+      tokens: makeBaseTokens(),
+      customNotes: "## Personal Do\n\n- Keep one rule\n",
+    });
+    const inj2 = await vault.upsertTaste({
+      slug: "injection-guard-taste",
+      name: adversarialName,
+      summary: adversarialSummary,
+      tokens: makeBaseTokens({ spacingScale: "airy" }),
+    });
+    const inj3 = await vault.upsertTaste({
+      slug: "injection-guard-taste",
+      name: adversarialName,
+      summary: adversarialSummary,
+      tokens: makeBaseTokens({ spacingScale: "compact" }),
+    });
+    expect(inj3.designMd.split(DESIGN_MD_DERIVED_END)).toHaveLength(2);
+    expect(inj3.designMd.split(DESIGN_MD_DERIVED_START)).toHaveLength(2);
+    expect(inj3.designMd.slice(inj3.designMd.indexOf(DESIGN_MD_DERIVED_END))).toBe(
+      inj1.designMd.slice(inj1.designMd.indexOf(DESIGN_MD_DERIVED_END)),
+    );
+    expect(inj2.designMd.length).toBeGreaterThan(0);
+    expect(Math.abs(inj3.designMd.length - inj2.designMd.length)).toBeLessThan(20);
   });
 });
 

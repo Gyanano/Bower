@@ -742,4 +742,70 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     );
     expect(authFailCalls).toBe(1);
   });
+
+  it("[A-N5][B-1] direct vaultManager.close() aborts in-flight AI jobs and clearDemoBoard IPC enforces session", async () => {
+    const closeSignals: AbortSignal[] = [];
+    const closeGate = createDeferred<Response>();
+    const h = await createAiHarness({
+      fetchImpl: async (_url, init) => {
+        if (init?.signal) {
+          closeSignals.push(init.signal);
+        }
+        await new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+          void closeGate.promise.then(resolve);
+        });
+        return new Response("{}", { status: 200 });
+      },
+    });
+
+    await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-close-abort-key",
+    });
+    const png = await createSamplePng();
+    const imported = await h.vaultManager.importImage({
+      bytesBase64: png.toString("base64"),
+      title: "Close Abort Test",
+    });
+    const session = h.vaultManager.getSessionRef();
+    const job = await h.aiJobManager.startImageAnalysis({
+      session,
+      inspirationId: imported.inspiration.id,
+    });
+    await waitForCondition(() => closeSignals.length === 1);
+
+    // [B-1] IPC clearDemoBoard requires strict session and rejects stale epoch
+    const missingSessionRes = await h.invoke(IPC_CHANNELS.vault.clearDemoBoard, {});
+    expect(missingSessionRes.ok).toBe(false);
+    if (!missingSessionRes.ok) {
+      expect(missingSessionRes.error.code).toBe("VALIDATION_ERROR");
+    }
+
+    const staleSessionRes = await h.invoke(IPC_CHANNELS.vault.clearDemoBoard, {
+      session: {
+        vaultInstanceKey: session.vaultInstanceKey,
+        vaultEpoch: session.vaultEpoch + 10,
+      },
+    });
+    expect(staleSessionRes.ok).toBe(false);
+    if (!staleSessionRes.ok) {
+      expect(staleSessionRes.error.code).toBe("VAULT_TARGET_MISMATCH");
+    }
+
+    const validClearRes = await h.invoke(IPC_CHANNELS.vault.clearDemoBoard, { session });
+    expect(validClearRes.ok).toBe(true);
+
+    // [A-N5] Direct close() (without switching to another vault) emits vault:closed and aborts AI job
+    await h.vaultManager.close();
+    expect(closeSignals[0]?.aborted).toBe(true);
+    await waitForCondition(
+      () => h.aiJobManager.listJobs().find((j) => j.jobId === job.jobId)?.status === "cancelled",
+    );
+    closeGate.resolve(new Response("{}", { status: 200 }));
+  });
 });

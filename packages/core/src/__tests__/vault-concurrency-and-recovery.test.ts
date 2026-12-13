@@ -886,3 +886,58 @@ describe("[B2b] same-vaultId copy switch prevents index contamination", () => {
     }
   });
 });
+
+describe("[A-N5] VaultManager.close() active-write drain and vault:closed emission", () => {
+  it("emits vault:closed immediately, drains active write lock before closing SQLite, and rejects subsequent reads", async () => {
+    const workspace = await createTempWorkspace();
+    const hookEntered = createDeferred();
+    const hookRelease = createDeferred();
+
+    const vault = new VaultManager({
+      cacheRootOverride: workspace.cacheRoot,
+      testHooks: {
+        beforeImportMetaCommit: async () => {
+          hookEntered.resolve();
+          await hookRelease.promise;
+        },
+      },
+    });
+    const events: string[] = [];
+    vault.onVaultEvent((ev) => {
+      events.push(ev.type);
+    });
+
+    await vault.open(workspace.vaultDir, { name: "Drain Close Vault", createIfMissing: true });
+    const pngBytes = await createSamplePng({ width: 220, height: 180, rgb: [35, 110, 210] });
+
+    const importPromise = vault.importImage({
+      bytesBase64: pngBytes.toString("base64"),
+      fileName: "inflight-close.png",
+      title: "Inflight Before Close",
+    });
+
+    await hookEntered.promise;
+    let closeFinished = false;
+    const closePromise = vault.close().then(() => {
+      closeFinished = true;
+    });
+
+    // vault:closed fires immediately while SQLite remains open until the active write finishes
+    expect(events).toContain("vault:closed");
+    expect(vault.getStatus().isOpen).toBe(false);
+    await Promise.resolve();
+    expect(closeFinished).toBe(false);
+
+    hookRelease.resolve();
+    const imported = await importPromise;
+    await closePromise;
+    expect(closeFinished).toBe(true);
+    expect(() => vault.listBoards()).toThrow();
+
+    const reopened = await openTestVault(workspace, { createIfMissing: false });
+    expect((await reopened.getInspiration(imported.inspiration.id))?.title).toBe(
+      "Inflight Before Close",
+    );
+    await reopened.close();
+  });
+});

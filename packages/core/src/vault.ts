@@ -63,6 +63,7 @@ import {
   type VaultManifest,
   VaultManifestSchema,
   type VaultSessionRef,
+  VaultSessionRefSchema,
   type VaultStatus,
 } from "@bower/shared";
 import { AsyncMutex } from "./async-mutex.js";
@@ -171,9 +172,14 @@ export interface ImportExtensionClipInput {
 }
 
 export interface ImportExtensionClipResult {
-  inspiration: InspirationMeta;
+  inspiration: InspirationMeta | null;
+  inspirationId: string;
   receipt: ClipReceipt;
   idempotentHit: boolean;
+  alreadyExists: boolean;
+  outcome: ClipReceipt["outcome"];
+  contentSha256: string;
+  targetVaultInstanceKey: string;
   deduplicated: boolean;
   thumbGenerated: boolean;
   createdPersonalTaste?: TasteDetail;
@@ -296,6 +302,16 @@ export function parseBowerDeepLink(rawUrl: string): BowerDeepLink {
   return result.data;
 }
 
+function sanitizeDerivedText(raw: string): string {
+  return raw
+    .replaceAll(DESIGN_MD_DERIVED_START, "")
+    .replaceAll(DESIGN_MD_DERIVED_END, "")
+    .replaceAll("<!-- bower:derived:start", "")
+    .replaceAll("<!-- bower:derived:end", "")
+    .replace(/[\r\n]+/g, " ")
+    .trim();
+}
+
 function formatTokenGroup(
   heading: string,
   tokens: Record<string, { $value: string | number; $description?: string }>,
@@ -306,8 +322,11 @@ function formatTokenGroup(
   }
   const lines = [`### ${heading}`, ""];
   for (const [key, leaf] of entries) {
-    const desc = leaf.$description ? ` — ${leaf.$description}` : "";
-    lines.push(`- \`${key}\`: \`${String(leaf.$value)}\`${desc}`);
+    const cleanKey = sanitizeDerivedText(key);
+    const cleanVal = sanitizeDerivedText(String(leaf.$value));
+    const cleanDesc = leaf.$description ? sanitizeDerivedText(leaf.$description) : "";
+    const desc = cleanDesc ? ` — ${cleanDesc}` : "";
+    lines.push(`- \`${cleanKey}\`: \`${cleanVal}\`${desc}`);
   }
   lines.push("");
   return lines;
@@ -324,11 +343,13 @@ export function renderTasteDesignMd(
   existingDesignMd?: string,
   customNotesOverride?: string,
 ): string {
+  const safeName = sanitizeDerivedText(manifest.name) || manifest.slug;
+  const safeSummary = sanitizeDerivedText(manifest.summary);
   const derivedLines: string[] = [
     DESIGN_MD_DERIVED_START,
-    `# ${manifest.name}`,
+    `# ${safeName}`,
     "",
-    manifest.summary ? `${manifest.summary}\n` : "",
+    safeSummary ? `${safeSummary}\n` : "",
     `- **Slug**: \`${manifest.slug}\``,
     `- **Version**: v${manifest.version}`,
     `- **Spacing Scale**: \`${tokens.spacingScale}\``,
@@ -368,7 +389,7 @@ export function renderTasteDesignMd(
     }
   }
 
-  return `${upper}\n\n## Custom Design Notes\n\nAdd manual usage rules and anti-patterns below.\n`;
+  return `${upper}\n`;
 }
 
 function formatHistoryTimestamp(iso: string): string {
@@ -409,10 +430,7 @@ export class VaultManager {
     };
   }
 
-  private emitVaultEvent(ctx: VaultContext, event: VaultEvent): void {
-    if (ctx.closed || this.activeContext !== ctx) {
-      return;
-    }
+  private notifyVaultEventListeners(event: VaultEvent): void {
     for (const listener of this.vaultEventListeners) {
       try {
         listener(event);
@@ -420,6 +438,13 @@ export class VaultManager {
         // Isolate subscriber exceptions from authoritative storage commits.
       }
     }
+  }
+
+  private emitVaultEvent(ctx: VaultContext, event: VaultEvent): void {
+    if (ctx.closed || this.activeContext !== ctx) {
+      return;
+    }
+    this.notifyVaultEventListeners(event);
   }
 
   private createEventBase(ctx: VaultContext): {
@@ -1365,14 +1390,53 @@ export class VaultManager {
     });
   }
 
-  close(): void {
-    const ctx = this.activeContext;
-    if (!ctx) {
-      return;
+  /**
+   * Drains active lifecycle/context write locks, emits `vault:closed`, and closes SQLite cleanly.
+   */
+  close(): Promise<void> {
+    const currentCtx = this.activeContext;
+    if (!this.lifecycleMutex.isLocked() && !currentCtx?.mutex.isLocked()) {
+      if (!currentCtx) {
+        return Promise.resolve();
+      }
+      currentCtx.closed = true;
+      this.activeContext = null;
+      this.notifyVaultEventListeners({
+        type: "vault:closed",
+        ...this.createEventBase(currentCtx),
+      });
+      currentCtx.indexManager.close();
+      return Promise.resolve();
     }
-    ctx.closed = true;
-    this.activeContext = null;
-    ctx.indexManager.close();
+
+    if (currentCtx && !currentCtx.closed) {
+      currentCtx.closed = true;
+      this.activeContext = null;
+      this.notifyVaultEventListeners({
+        type: "vault:closed",
+        ...this.createEventBase(currentCtx),
+      });
+    }
+
+    return this.lifecycleMutex.runExclusive(async () => {
+      if (currentCtx) {
+        await currentCtx.mutex.runExclusive(() => {
+          currentCtx.indexManager.close();
+        });
+      }
+      const lateCtx = this.activeContext;
+      if (lateCtx && lateCtx !== currentCtx) {
+        lateCtx.closed = true;
+        this.activeContext = null;
+        this.notifyVaultEventListeners({
+          type: "vault:closed",
+          ...this.createEventBase(lateCtx),
+        });
+        await lateCtx.mutex.runExclusive(() => {
+          lateCtx.indexManager.close();
+        });
+      }
+    });
   }
 
   getStatus(): VaultStatus {
@@ -1615,7 +1679,6 @@ export class VaultManager {
         tags: [...new Set(input.tags)],
         dimensions: input.dimensions.length > 0 ? [...new Set(input.dimensions)] : undefined,
         excludedFromTaste: input.excludedFromTaste,
-        clientClipId: input.clientClipId,
         paletteOklch,
         isDemo: input.isDemo,
         status: "active",
@@ -1714,25 +1777,23 @@ export class VaultManager {
           );
         }
         const existingInsp = await this.getInspirationOnContext(ctx, existingReceipt.inspirationId);
-        if (!existingInsp) {
-          throw new BowerError(
-            "INSPIRATION_NOT_FOUND",
-            `Receipt "${clientClipId}" points to missing inspiration "${existingReceipt.inspirationId}"`,
-            { clientClipId, inspirationId: existingReceipt.inspirationId },
-          );
-        }
         await ctx.indexManager.syncClipReceiptFile(existingReceipt, receiptPath);
         this.emitVaultEvent(ctx, {
           type: "extension:activity",
           ...this.createEventBase(ctx),
           kind: "clip:deduped",
-          inspirationId: existingInsp.id,
+          inspirationId: existingReceipt.inspirationId,
           clientClipId,
         });
         return {
           inspiration: existingInsp,
+          inspirationId: existingReceipt.inspirationId,
           receipt: existingReceipt,
           idempotentHit: true,
+          alreadyExists: existingReceipt.outcome === "deduped_existing",
+          outcome: existingReceipt.outcome,
+          contentSha256: actualSha256,
+          targetVaultInstanceKey: ctx.vaultInstanceKey,
           deduplicated: true,
           thumbGenerated: false,
         };
@@ -1768,8 +1829,13 @@ export class VaultManager {
           });
           return {
             inspiration: verifiedExisting,
+            inspirationId: verifiedExisting.id,
             receipt,
             idempotentHit: false,
+            alreadyExists: true,
+            outcome: "deduped_existing",
+            contentSha256: actualSha256,
+            targetVaultInstanceKey: ctx.vaultInstanceKey,
             deduplicated: true,
             thumbGenerated: false,
           };
@@ -1869,8 +1935,13 @@ export class VaultManager {
 
       return {
         inspiration: meta,
+        inspirationId: meta.id,
         receipt,
         idempotentHit: false,
+        alreadyExists: false,
+        outcome: "created",
+        contentSha256: actualSha256,
+        targetVaultInstanceKey: ctx.vaultInstanceKey,
         deduplicated: stored.deduplicated,
         thumbGenerated: thumbResult.generated,
         createdPersonalTaste,
@@ -2590,8 +2661,16 @@ export class VaultManager {
    * 5. Runs ref-counted GC (preserving blobs shared with personal inspirations)
    * 6. Deletes verified `isDemo === true` board files LAST, then increments `demoOpGen`
    */
-  async clearDemoBoard(): Promise<ClearDemoBoardResult> {
-    return this.runWriteWithContextLock(async (ctx) => {
+  async clearDemoBoard(input?: { session?: VaultSessionRef }): Promise<ClearDemoBoardResult> {
+    const validatedSession =
+      input?.session !== undefined ? VaultSessionRefSchema.parse(input.session) : undefined;
+    return this.runWithContextLock(async (ctx) => {
+      if (validatedSession) {
+        this.assertSessionMatches(ctx, validatedSession);
+      }
+      if (ctx.needsReconcile) {
+        await this.reconcileAuthoritativeState(ctx);
+      }
       const allBoards = await this.readAllBoardsFromSsot(ctx.vaultDir);
       const allInspirations = await this.readAllInspirationsFromSsot(ctx.vaultDir);
       const allTastes = await this.readAllTastesFromSsot(ctx.vaultDir);

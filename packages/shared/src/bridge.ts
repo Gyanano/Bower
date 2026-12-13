@@ -7,6 +7,7 @@ import type {
   BatchUpdateInspirationDimensionsInput,
   BatchUpdateInspirationDimensionsResult,
   BoardEntity,
+  ClearDemoBoardInput,
   ClearDemoBoardResult,
   ColorFilteredInspirationItem,
   ComponentDetail,
@@ -62,7 +63,7 @@ export interface BowerHostBridge {
     openVault(input: OpenVaultInput): Promise<VaultStatus>;
     selectVaultDirectory(): Promise<SelectVaultDirectoryResult>;
     rebuildIndex(): Promise<RebuildIndexResult>;
-    clearDemoBoard(): Promise<ClearDemoBoardResult>;
+    clearDemoBoard(input: ClearDemoBoardInput): Promise<ClearDemoBoardResult>;
     restoreDemoBoard(input?: RestoreDemoBoardInput): Promise<RestoreDemoBoardResult>;
   };
   inspirations: {

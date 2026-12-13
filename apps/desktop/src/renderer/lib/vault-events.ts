@@ -9,6 +9,11 @@ export type ClassifiedVaultEvent =
     }
   | {
       accept: true;
+      category: "vault-closed";
+      event: Extract<VaultEvent, { type: "vault:closed" }>;
+    }
+  | {
+      accept: true;
       category: "reconciled";
       event: Extract<VaultEvent, { type: "vault:reconciled" }>;
     }
@@ -33,11 +38,7 @@ export function classifyVaultEvent(
   session: VaultSessionRef | null,
 ): ClassifiedVaultEvent {
   if (event.type === "vault:switched") {
-    if (
-      session &&
-      event.vaultInstanceKey === session.vaultInstanceKey &&
-      event.vaultEpoch < session.vaultEpoch
-    ) {
+    if (session !== null && event.vaultEpoch <= session.vaultEpoch) {
       return { accept: false, reason: "stale-epoch" };
     }
     return { accept: true, category: "vault-switched", event };
@@ -51,6 +52,10 @@ export function classifyVaultEvent(
     event.vaultEpoch !== session.vaultEpoch
   ) {
     return { accept: false, reason: "stale-epoch" };
+  }
+
+  if (event.type === "vault:closed") {
+    return { accept: true, category: "vault-closed", event };
   }
 
   if (event.type === "vault:reconciled") {

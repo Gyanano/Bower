@@ -387,6 +387,46 @@ describe("[Stage 3] Real Loopback ExtensionBridgeServer <-> extension/lib/bridge
     );
     expect(metaFiles.filter((f) => f.endsWith(".json"))).toHaveLength(1);
     expect(receiptFiles.filter((f) => f.endsWith(".json"))).toHaveLength(1);
+
+    // 6. [A-N2] Delete clipped inspiration, then replay same clientClipId via Outbox + ServiceWorker:
+    // server returns encrypted 200 idempotentHit without resurrecting, and extension clears outbox item.
+    await stack.vaultManager.deleteInspiration({ id: receipt1.inspirationId });
+    expect(await stack.vaultManager.getInspiration(receipt1.inspirationId)).toBeNull();
+
+    const { OutboxStore, STORAGE_KEYS, createExtensionServiceWorker } =
+      await loadRealExtensionModules();
+    const mockIdb = new MockIndexedDBFactory();
+    const outbox = new OutboxStore({ indexedDB: mockIdb });
+    await outbox.enqueueClip({
+      clientClipId,
+      targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+      contentSha256: sha256,
+      bytes: webpBytes,
+      mimeType: "image/webp",
+      title: "Warm Copper Specimen",
+      now: 1000,
+    });
+    const { chromeApi } = createMockChrome({
+      initialLocal: {
+        [STORAGE_KEYS.PAIRING]: paired.pairing,
+        [STORAGE_KEYS.PAIRED_VAULT]: {
+          vaultInstanceKey: stack.statusA.vaultInstanceKey,
+          vaultLabel: "Vault Alpha",
+        },
+      },
+    });
+    const sw = createExtensionServiceWorker({
+      chromeApi,
+      outbox,
+      bridgeClient: new BridgeClient({ fetchImpl: createExtensionFetch() }),
+      nowFn: () => 2000,
+    });
+    const flushAfterDelete = await sw.flushOutbox();
+    expect(flushAfterDelete.authFailed).toBe(false);
+    expect(flushAfterDelete.offline).toBe(false);
+    expect(await outbox.listItems()).toHaveLength(0);
+    expect(await stack.vaultManager.getInspiration(receipt1.inspirationId)).toBeNull();
+    expect(fs.existsSync(receiptFilePath)).toBe(true);
   });
 
   it("returns encrypted 409 VAULT_TARGET_MISMATCH and writes zero files to Vault B (even when Vault B shares identical vaultId)", async () => {

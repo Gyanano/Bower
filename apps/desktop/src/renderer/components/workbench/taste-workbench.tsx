@@ -1,5 +1,6 @@
 import {
   type BoardEntity,
+  type ContrastAuditItem,
   deriveTasteTokens,
   type ElevationScale,
   type InspirationMeta,
@@ -14,6 +15,7 @@ import {
   type VaultSessionRef,
 } from "@bower/shared";
 import {
+  AlertTriangle,
   CheckCircle2,
   EyeOff,
   FileDiff,
@@ -39,7 +41,9 @@ import {
 import {
   aggregateCorpusPalette,
   buildCustomNotesFromPersonalRules,
-  buildTasteExportPayload,
+  type ContrastGuardSummary,
+  cleanDesignMdForExport,
+  commitTasteSaveWithRollback,
   extractPersonalRulesForEditor,
   summarizeContrastAudit,
 } from "@/lib/taste-helpers";
@@ -134,6 +138,14 @@ export function TasteWorkbench({
   const [showContrastDetail, setShowContrastDetail] = React.useState(false);
   const [doDraft, setDoDraft] = React.useState("");
   const [dontDraft, setDontDraft] = React.useState("");
+  const [optimisticPatch, setOptimisticPatch] = React.useState<{
+    slug: string;
+    spacingScale?: SpacingScale;
+    radiusScale?: RadiusScale;
+    elevationScale?: ElevationScale;
+    neutralWarmth?: NeutralWarmth;
+    swatchOverrides?: TasteSwatchOverrides;
+  } | null>(null);
 
   const customBoards = React.useMemo(() => boards.filter((b) => !isDemoBoard(b)), [boards]);
   const personalInspirations = React.useMemo(
@@ -182,12 +194,22 @@ export function TasteWorkbench({
     [corpusInspirations],
   );
 
+  const currentTargetSlug = activeTaste?.manifest.slug ?? DEFAULT_PERSONAL_TASTE_SLUG;
+  const scopedOptimisticPatch =
+    optimisticPatch?.slug === currentTargetSlug ? optimisticPatch : null;
   const currentTokens = activeTaste?.tokens;
-  const spacingScale: SpacingScale = currentTokens?.spacingScale ?? "balanced";
-  const radiusScale: RadiusScale = currentTokens?.radiusScale ?? "restrained";
-  const elevationScale: ElevationScale = currentTokens?.elevationScale ?? "glass";
-  const neutralWarmth: NeutralWarmth = currentTokens?.neutralWarmth ?? "neutral";
-  const swatchOverrides = activeTaste?.manifest.swatchOverrides;
+  const spacingScale: SpacingScale =
+    scopedOptimisticPatch?.spacingScale ?? currentTokens?.spacingScale ?? "balanced";
+  const radiusScale: RadiusScale =
+    scopedOptimisticPatch?.radiusScale ?? currentTokens?.radiusScale ?? "restrained";
+  const elevationScale: ElevationScale =
+    scopedOptimisticPatch?.elevationScale ?? currentTokens?.elevationScale ?? "glass";
+  const neutralWarmth: NeutralWarmth =
+    scopedOptimisticPatch?.neutralWarmth ?? currentTokens?.neutralWarmth ?? "neutral";
+  const swatchOverrides =
+    scopedOptimisticPatch?.swatchOverrides !== undefined
+      ? scopedOptimisticPatch.swatchOverrides
+      : activeTaste?.manifest.swatchOverrides;
 
   const derived = React.useMemo(
     () =>
@@ -222,33 +244,53 @@ export function TasteWorkbench({
     neutralWarmth?: NeutralWarmth;
     swatchOverrides?: TasteSwatchOverrides;
     customNotes?: string;
-  }) => {
-    const targetSlug = activeTaste?.manifest.slug ?? DEFAULT_PERSONAL_TASTE_SLUG;
+  }): Promise<boolean> => {
+    const targetSlug = currentTargetSlug;
     const targetName = activeTaste?.manifest.name ?? DEFAULT_PERSONAL_TASTE_NAME;
+    const nextSpacing = patch.spacingScale ?? spacingScale;
+    const nextRadius = patch.radiusScale ?? radiusScale;
+    const nextElevation = patch.elevationScale ?? elevationScale;
+    const nextWarmth = patch.neutralWarmth ?? neutralWarmth;
     const nextOverrides =
       patch.swatchOverrides !== undefined ? patch.swatchOverrides : swatchOverrides;
-
     const nextDerived = deriveTasteTokens({
       paletteOklch: activePalette,
       swatchOverrides: nextOverrides,
-      spacingScale: patch.spacingScale ?? spacingScale,
-      radiusScale: patch.radiusScale ?? radiusScale,
-      elevationScale: patch.elevationScale ?? elevationScale,
-      neutralWarmth: patch.neutralWarmth ?? neutralWarmth,
+      spacingScale: nextSpacing,
+      radiusScale: nextRadius,
+      elevationScale: nextElevation,
+      neutralWarmth: nextWarmth,
     });
 
-    await onSaveTaste({
-      slug: targetSlug,
-      name: targetName,
-      summary: activeTaste?.manifest.summary ?? "基于当前灵感语料实时推演的设计基线。",
-      sourceInspirationIds: corpusInspirations.map((i) => i.id),
-      tags: activeTaste?.manifest.tags ?? [],
-      isDemo: activeTaste?.manifest.isDemo,
-      swatchOverrides: nextOverrides,
-      tokens: nextDerived.tokens,
-      customNotes: patch.customNotes,
-      expectedInstanceUid: activeTaste?.manifest.instanceUid,
-      expectedVersion: activeTaste?.manifest.version,
+    return commitTasteSaveWithRollback({
+      applyOptimistic: () => {
+        setOptimisticPatch((prev) => ({
+          ...(prev?.slug === targetSlug ? prev : { slug: targetSlug }),
+          ...(patch.spacingScale !== undefined ? { spacingScale: patch.spacingScale } : {}),
+          ...(patch.radiusScale !== undefined ? { radiusScale: patch.radiusScale } : {}),
+          ...(patch.elevationScale !== undefined ? { elevationScale: patch.elevationScale } : {}),
+          ...(patch.neutralWarmth !== undefined ? { neutralWarmth: patch.neutralWarmth } : {}),
+          ...(patch.swatchOverrides !== undefined
+            ? { swatchOverrides: patch.swatchOverrides }
+            : {}),
+        }));
+      },
+      save: () =>
+        onSaveTaste({
+          slug: targetSlug,
+          name: targetName,
+          summary: activeTaste?.manifest.summary ?? "基于当前灵感语料实时推演的设计基线。",
+          sourceInspirationIds: corpusInspirations.map((i) => i.id),
+          tags: activeTaste?.manifest.tags ?? [],
+          isDemo: activeTaste?.manifest.isDemo,
+          swatchOverrides: nextOverrides,
+          tokens: nextDerived.tokens,
+          customNotes: patch.customNotes,
+          expectedInstanceUid: activeTaste?.manifest.instanceUid,
+          expectedVersion: activeTaste?.manifest.version,
+        }),
+      rollback: () => setOptimisticPatch((prev) => (prev?.slug === targetSlug ? null : prev)),
+      onErrorToast: (title, subtitle) => onShowStatusToast("error", title, subtitle),
     });
   };
 
@@ -267,9 +309,11 @@ export function TasteWorkbench({
       doRules: nextDo,
       dontRules: nextDont,
     });
-    if (kind === "do") setDoDraft("");
-    else setDontDraft("");
-    await persistUpdate({ customNotes });
+    const ok = await persistUpdate({ customNotes });
+    if (ok) {
+      if (kind === "do") setDoDraft("");
+      else setDontDraft("");
+    }
   };
 
   const handleRemoveRule = async (kind: "do" | "dont", index: number) => {
@@ -293,21 +337,16 @@ export function TasteWorkbench({
     () => renderTasteCssVariables(displayTokens),
     [displayTokens],
   );
-  const exportPayload = React.useMemo(() => {
+  const exportDesignMd = React.useMemo(() => {
     if (!activeTaste) {
-      return exportFormat === "tokens-json"
-        ? `${JSON.stringify(displayTokens, null, 2)}\n`
-        : `# ${DEFAULT_PERSONAL_TASTE_NAME}\n\n## CSS Variables (:root)\n\n\`\`\`css\n${exportCssVars.trim()}\n\`\`\`\n`;
+      return `# ${DEFAULT_PERSONAL_TASTE_NAME}`;
     }
-    return buildTasteExportPayload(
-      {
-        manifest: activeTaste.manifest,
-        tokens: displayTokens,
-        designMd: activeTaste.designMd,
-      },
-      exportFormat,
-    );
-  }, [activeTaste, displayTokens, exportCssVars, exportFormat]);
+    return cleanDesignMdForExport(activeTaste.designMd);
+  }, [activeTaste]);
+  const exportTokensJson = React.useMemo(
+    () => `${JSON.stringify(displayTokens, null, 2)}\n`,
+    [displayTokens],
+  );
 
   const activeCorpusBoardName =
     customBoards.find((b) => b.slug === resolvedBoardSlug)?.name ?? "当前 Board";
@@ -663,38 +702,12 @@ export function TasteWorkbench({
             </div>
 
             {/* Real-time OKLCH >= 4.5:1 Contrast Guardrail Badge */}
-            <div className="rounded-xl border border-success/35 bg-success/8 p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-[12px] font-medium text-foreground">
-                  <ShieldCheck className="size-4 shrink-0 text-success" />
-                  <span>{contrastSummary.headline}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowContrastDetail((prev) => !prev)}
-                  className="cursor-pointer font-mono text-[11px] text-primary hover:underline"
-                >
-                  {showContrastDetail ? "收起明细" : "审计明细"}
-                </button>
-              </div>
-
-              {showContrastDetail && (
-                <div className="mt-2.5 space-y-1 border-t border-success/20 pt-2">
-                  {derived.contrastAudit.map((row) => (
-                    <div
-                      key={row.pair}
-                      className="flex items-center justify-between gap-2 font-mono text-[11px]"
-                    >
-                      <span className="truncate text-muted-foreground">{row.pair}</span>
-                      <span className="inline-flex shrink-0 items-center gap-1 text-foreground">
-                        <span>{row.ratio.toFixed(2)}:1</span>
-                        <CheckCircle2 className="size-3 text-success" />
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+            <ContrastGuardBadge
+              summary={contrastSummary}
+              rows={derived.contrastAudit}
+              showDetail={showContrastDetail}
+              onToggleDetail={() => setShowContrastDetail((prev) => !prev)}
+            />
           </section>
         </div>
 
@@ -745,9 +758,9 @@ export function TasteWorkbench({
                   tone="default"
                   data={{
                     title: activeTaste?.manifest.name ?? DEFAULT_PERSONAL_TASTE_NAME,
-                    designMd: exportFormat === "agent" ? exportPayload : undefined,
+                    designMd: exportFormat === "agent" ? exportDesignMd : undefined,
                     cssVariables: exportFormat === "agent" ? exportCssVars : undefined,
-                    tokensJson: exportFormat === "tokens-json" ? exportPayload : undefined,
+                    tokensJson: exportFormat === "tokens-json" ? exportTokensJson : undefined,
                   }}
                   onCopied={() =>
                     onShowStatusToast(
@@ -880,6 +893,78 @@ export function TasteWorkbench({
           </section>
         </div>
       </div>
+    </div>
+  );
+}
+
+export function ContrastGuardBadge({
+  summary,
+  rows,
+  showDetail,
+  onToggleDetail,
+}: {
+  summary: ContrastGuardSummary;
+  rows: readonly ContrastAuditItem[];
+  showDetail: boolean;
+  onToggleDetail: () => void;
+}) {
+  return (
+    <div
+      className={cn(
+        "rounded-xl border p-3",
+        summary.allPassed
+          ? "border-success/35 bg-success/8"
+          : "border-amber-500/45 bg-amber-500/10",
+      )}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-[12px] font-medium text-foreground">
+          {summary.allPassed ? (
+            <ShieldCheck className="size-4 shrink-0 text-success" />
+          ) : (
+            <AlertTriangle className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          )}
+          <span>{summary.headline}</span>
+        </div>
+        <button
+          type="button"
+          onClick={onToggleDetail}
+          className="cursor-pointer font-mono text-[11px] text-primary hover:underline"
+        >
+          {showDetail ? "收起明细" : "审计明细"}
+        </button>
+      </div>
+
+      {showDetail && (
+        <div
+          className={cn(
+            "mt-2.5 space-y-1 border-t pt-2",
+            summary.allPassed ? "border-success/20" : "border-amber-500/25",
+          )}
+        >
+          {rows.map((row) => (
+            <div
+              key={row.pair}
+              className="flex items-center justify-between gap-2 font-mono text-[11px]"
+            >
+              <span className="truncate text-muted-foreground">{row.pair}</span>
+              <span className="inline-flex shrink-0 items-center gap-1 text-foreground">
+                <span>{row.ratio.toFixed(2)}:1</span>
+                {row.passed ? (
+                  <CheckCircle2 className="size-3 text-success" />
+                ) : (
+                  <>
+                    <AlertTriangle className="size-3 text-amber-600 dark:text-amber-400" />
+                    <span className="text-[10px] text-amber-700 dark:text-amber-300">
+                      未达 {row.requiredRatio}:1
+                    </span>
+                  </>
+                )}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

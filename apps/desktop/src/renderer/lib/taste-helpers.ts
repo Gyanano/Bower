@@ -62,6 +62,7 @@ export interface ContrastGuardSummary {
   linkRatio: number;
   allPassed: boolean;
   linkLightnessAdjusted: boolean;
+  failedPairs: string[];
 }
 
 export function summarizeContrastAudit(derived: DerivedTasteResult): ContrastGuardSummary {
@@ -69,7 +70,10 @@ export function summarizeContrastAudit(derived: DerivedTasteResult): ContrastGua
     derived.contrastAudit.find((entry) => entry.pair === "accent.text on bg.surface") ??
     derived.contrastAudit[0];
   const linkRatio = linkAudit?.ratio ?? 4.5;
-  const allPassed = derived.contrastAudit.every((entry) => entry.passed);
+  const failedPairs = derived.contrastAudit
+    .filter((entry) => !entry.passed)
+    .map((entry) => entry.pair);
+  const allPassed = failedPairs.length === 0;
 
   const primaryRaw = derived.tokens.color["accent.primary"]?.$value;
   const textRaw = derived.tokens.color["accent.text"]?.$value;
@@ -80,15 +84,18 @@ export function summarizeContrastAudit(derived: DerivedTasteResult): ContrastGua
     primaryOklch !== null && textOklch !== null && Math.abs(primaryOklch.L - textOklch.L) > 0.002;
 
   const ratioLabel = linkRatio.toFixed(1);
-  const headline = linkLightnessAdjusted
-    ? `按钮主色保持原样 · 链接文字明度已微调至 ${ratioLabel}:1 AA ✓`
-    : `按钮主色保持原样 · 链接对比度 ${ratioLabel}:1 AA ✓`;
+  const headline = !allPassed
+    ? `对比度护栏告警：${failedPairs.length} 项未达标（${failedPairs.join(" / ")}）`
+    : linkLightnessAdjusted
+      ? `按钮主色保持原样 · 链接文字明度已微调至 ${ratioLabel}:1 AA ✓`
+      : `按钮主色保持原样 · 链接对比度 ${ratioLabel}:1 AA ✓`;
 
   return {
     headline,
     linkRatio,
     allPassed,
     linkLightnessAdjusted,
+    failedPairs,
   };
 }
 
@@ -160,19 +167,11 @@ export function buildCustomNotesFromPersonalRules(
   return lower.replace(/^(?:\r?\n)+/, "");
 }
 
-export function buildTasteExportPayload(
-  taste: Pick<TasteDetail, "manifest" | "tokens" | "designMd">,
-  format: "agent" | "tokens-json",
-): string {
-  if (format === "tokens-json") {
-    return `${JSON.stringify(taste.tokens, null, 2)}\n`;
-  }
+export function cleanDesignMdForExport(designMd: string): string {
+  const { upper, lower, hasDerivedEnd } = splitDesignMdSections(designMd);
+  const rules = parsePersonalRulesFromDesignMd(designMd);
 
-  const cssVars = renderTasteCssVariables(taste.tokens).trim();
-  const { upper, lower, hasDerivedEnd } = splitDesignMdSections(taste.designMd);
-  const rules = parsePersonalRulesFromDesignMd(taste.designMd);
-
-  let cleanDesignMd = taste.designMd.trim();
+  let cleanDesignMd = designMd.trim();
   if (hasDerivedEnd && rules.doRules.length === 0 && rules.dontRules.length === 0) {
     const cleanedLower = lower
       .replace(/^##\s+Personal\s+Do\s*$/gim, "")
@@ -182,6 +181,72 @@ export function buildTasteExportPayload(
       .trim();
     cleanDesignMd = cleanedLower ? `${upper.trim()}\n\n${cleanedLower}` : upper.trim();
   }
+  return cleanDesignMd;
+}
+
+export function buildTasteExportPayload(
+  taste: Pick<TasteDetail, "manifest" | "tokens" | "designMd">,
+  format: "agent" | "tokens-json",
+): string {
+  if (format === "tokens-json") {
+    return `${JSON.stringify(taste.tokens, null, 2)}\n`;
+  }
+
+  const cssVars = renderTasteCssVariables(taste.tokens).trim();
+  const cleanDesignMd = cleanDesignMdForExport(taste.designMd);
 
   return `${cleanDesignMd}\n\n## CSS Variables (:root)\n\n\`\`\`css\n${cssVars}\n\`\`\`\n`;
+}
+
+export function formatTasteSaveError(error: unknown): {
+  title: string;
+  subtitle: string;
+  isConflict: boolean;
+} {
+  const code =
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : "";
+  const message = error instanceof Error ? error.message : String(error);
+
+  if (
+    code === "VERSION_CONFLICT" ||
+    code === "ENTITY_INSTANCE_MISMATCH" ||
+    code === "VAULT_TARGET_MISMATCH" ||
+    message.includes("VERSION_CONFLICT") ||
+    message.includes("ENTITY_INSTANCE_MISMATCH")
+  ) {
+    return {
+      title: "保存失败：规范版本冲突，已恢复最新状态",
+      subtitle: message,
+      isConflict: true,
+    };
+  }
+  return {
+    title: "保存审美规范失败，已回滚修改",
+    subtitle: message,
+    isConflict: false,
+  };
+}
+
+export async function commitTasteSaveWithRollback(params: {
+  applyOptimistic: () => void;
+  save: () => Promise<void>;
+  rollback: () => void;
+  onErrorToast: (title: string, subtitle: string) => void;
+}): Promise<boolean> {
+  params.applyOptimistic();
+  try {
+    await params.save();
+    params.rollback();
+    return true;
+  } catch (error) {
+    params.rollback();
+    const formatted = formatTasteSaveError(error);
+    params.onErrorToast(formatted.title, formatted.subtitle);
+    return false;
+  }
 }

@@ -161,6 +161,8 @@ export class AiJobManager {
           vaultInstanceKey: event.vaultInstanceKey,
           vaultEpoch: event.vaultEpoch,
         });
+      } else if (event.type === "vault:closed") {
+        this.abortAllJobs();
       }
     });
   }

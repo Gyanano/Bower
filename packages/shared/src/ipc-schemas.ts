@@ -113,6 +113,11 @@ export interface RebuildIndexResult {
   counts: VaultCounts;
 }
 
+export const ClearDemoBoardInputSchema = z.strictObject({
+  session: VaultSessionRefSchema,
+});
+export type ClearDemoBoardInput = z.input<typeof ClearDemoBoardInputSchema>;
+
 export interface ClearDemoBoardResult {
   removedBoardSlugs: string[];
   removedInspirationIds: string[];
@@ -181,7 +186,6 @@ export const ImportImageInputSchema = z
     tags: z.array(z.string().trim().min(1).max(64)).default([]),
     dimensions: z.array(DimensionTagSchema).default([]),
     excludedFromTaste: z.boolean().optional(),
-    clientClipId: SafeIdSchema.optional(),
     paletteOklch: z.array(z.string().trim().min(1).max(64)).default([]),
     isDemo: z.boolean().optional(),
   })
@@ -583,6 +587,12 @@ export const VaultEventSchema = z.discriminatedUnion("type", [
     ts: IsoDateTimeSchema,
     backfilledReceipts: z.number().int().nonnegative(),
     counts: VaultCountsSchema,
+  }),
+  z.strictObject({
+    type: z.literal("vault:closed"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
   }),
   z.strictObject({
     type: z.literal("ai:job:updated"),

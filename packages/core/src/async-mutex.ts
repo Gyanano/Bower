@@ -5,6 +5,10 @@ export class AsyncMutex {
   private tail: Promise<void> = Promise.resolve();
   private pending = 0;
 
+  isLocked(): boolean {
+    return this.pending > 0;
+  }
+
   async runExclusive<T>(task: () => Promise<T> | T, options?: { onWait?: () => void }): Promise<T> {
     const mustWait = this.pending > 0;
     this.pending += 1;

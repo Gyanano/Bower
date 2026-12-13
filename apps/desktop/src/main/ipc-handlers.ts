@@ -13,6 +13,7 @@ import {
   BatchUpdateInspirationDimensionsInputSchema,
   BowerError,
   CancelAiJobInputSchema,
+  ClearDemoBoardInputSchema,
   DeleteAiApiKeyInputSchema,
   DeleteBoardInputSchema,
   DeleteComponentInputSchema,
@@ -246,8 +247,14 @@ export function registerIpcHandlers(deps: {
   registerIpc(IPC_CHANNELS.vault.rebuildIndex, getMainWindow, allowedEntry, () =>
     vaultManager.rebuildIndex(),
   );
-  registerIpc(IPC_CHANNELS.vault.clearDemoBoard, getMainWindow, allowedEntry, () =>
-    vaultManager.clearDemoBoard(),
+  registerIpc(
+    IPC_CHANNELS.vault.clearDemoBoard,
+    getMainWindow,
+    allowedEntry,
+    (_event, rawInput) => {
+      const input = ClearDemoBoardInputSchema.parse(rawInput);
+      return vaultManager.clearDemoBoard(input);
+    },
   );
   registerIpc(
     IPC_CHANNELS.vault.restoreDemoBoard,

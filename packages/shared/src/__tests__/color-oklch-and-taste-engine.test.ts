@@ -3,6 +3,7 @@ import {
   adjustLightnessForContrast,
   BowerError,
   BridgeSseEventSchema,
+  ClearDemoBoardInputSchema,
   ClipReceiptSchema,
   clampOklchToSrgbGamut,
   contrastRatioOklch,
@@ -14,6 +15,7 @@ import {
   formatBridgePairingCode,
   formatOklch,
   hexToSrgb,
+  ImportImageInputSchema,
   InspirationAiAnalysisSchema,
   normalizeBowerPlatform,
   parseBridgePairingCode,
@@ -159,7 +161,9 @@ describe("[T-B3] deriveTasteTokens polarity, warmth, and cream-yellow / neon-gre
     expect(compact.tokens.spacing.md?.$value).toBe("14px");
     expect(airy.tokens.spacing.md?.$value).toBe("19px");
     expect(compact.tokens.radius.md?.$value).toBe("4px");
-    expect(airy.tokens.radius.md?.$value).toBe("22px");
+    expect(airy.tokens.radius.md?.$value).toBe("20px");
+    expect(airy.tokens.radius.sm?.$value).toBe("12px");
+    expect(airy.tokens.radius.lg?.$value).toBe("28px");
     expect(String(compact.tokens.elevation.surface?.$value)).toContain("1px solid");
 
     const css = renderTasteCssVariables(compact.tokens);
@@ -315,5 +319,25 @@ describe("Phase 1 shared schemas, platform normalizer, bridge protocol, and mock
     const bridgeStatus = await mock.bridge.extensionBridge.getStatus();
     expect("pairingPayload" in bridgeStatus).toBe(false);
     expect("bridgeSecret" in bridgeStatus).toBe(false);
+
+    // [A-N1] ImportImageInputSchema forbids direct clientClipId injection
+    expect(
+      ImportImageInputSchema.safeParse({
+        bytesBase64: "AAAA",
+        clientClipId: "clip_forbidden",
+      }).success,
+    ).toBe(false);
+
+    // [B-1] ClearDemoBoardInputSchema requires session and MockBowerHostBridge enforces session match
+    expect(ClearDemoBoardInputSchema.safeParse({}).success).toBe(false);
+    await expect(
+      mock.bridge.vault.clearDemoBoard({
+        session: { vaultInstanceKey: status.vaultInstanceKey, vaultEpoch: status.vaultEpoch + 1 },
+      }),
+    ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+    const clearedMock = await mock.bridge.vault.clearDemoBoard({
+      session: { vaultInstanceKey: status.vaultInstanceKey, vaultEpoch: status.vaultEpoch },
+    });
+    expect(clearedMock.clearedCount).toBeGreaterThan(0);
   });
 });

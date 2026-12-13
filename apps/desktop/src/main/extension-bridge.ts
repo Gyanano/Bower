@@ -202,6 +202,8 @@ export class ExtensionBridgeServer {
         this.unsubscribeVaultEvents = this.vaultManager.onVaultEvent((event) => {
           if (event.type === "vault:switched") {
             this.notifyVaultAvailabilityChanged(true);
+          } else if (event.type === "vault:closed") {
+            this.notifyVaultAvailabilityChanged(false);
           }
         });
       }
@@ -1519,7 +1521,7 @@ export class ExtensionBridgeServer {
 
       const syncedAt = new Date().toISOString();
       this.lastClipAt = syncedAt;
-      const isCreated = !result.idempotentHit && result.receipt.outcome === "created";
+      const isCreated = !result.idempotentHit && result.outcome === "created";
       this.broadcastSseEvent({
         type: "clip:synced",
         vaultOpen: true,
@@ -1533,20 +1535,20 @@ export class ExtensionBridgeServer {
           vaultEpoch: currentStatus.vaultEpoch,
           ts: syncedAt,
           kind: isCreated ? "clip:created" : "clip:deduped",
-          inspirationId: result.inspiration.id,
+          inspirationId: result.inspirationId,
           clientClipId: result.receipt.clientClipId,
         });
       }
 
       sendEncryptedClipJson(isCreated ? 201 : 200, {
         ok: true,
-        targetVaultInstanceKey: currentStatus.vaultInstanceKey,
+        targetVaultInstanceKey: result.targetVaultInstanceKey,
         clientClipId: result.receipt.clientClipId,
-        contentSha256: result.receipt.contentSha256,
-        outcome: result.receipt.outcome,
+        contentSha256: result.contentSha256,
+        outcome: result.outcome,
         idempotentHit: result.idempotentHit,
-        alreadyExists: result.idempotentHit || result.receipt.outcome === "deduped_existing",
-        inspirationId: result.inspiration.id,
+        alreadyExists: result.idempotentHit || result.alreadyExists,
+        inspirationId: result.inspirationId,
       });
     } catch (err) {
       const bowerErr = BowerError.fromUnknown(err, "INTERNAL_ERROR");

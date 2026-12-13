@@ -60,7 +60,13 @@ export async function inspectAndGenerateThumb(options: {
       typeof metadata.height === "number" && metadata.height > 0 ? metadata.height : undefined,
   };
 
-  const thumbExists = fs.existsSync(thumbPath);
+  let thumbExists = false;
+  try {
+    const stat = fs.lstatSync(thumbPath);
+    thumbExists = stat.isFile() && !stat.isSymbolicLink() && stat.size > 0;
+  } catch {
+    thumbExists = false;
+  }
 
   const palettePromise = shouldExtractPalette
     ? rootPipeline

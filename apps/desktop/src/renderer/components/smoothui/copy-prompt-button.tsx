@@ -89,7 +89,7 @@ export function formatPromptForVariant(
       sections.push(`# ${data.title.trim()}`);
     }
     sections.push(cleanDesignMd);
-    if (cleanCssVars) {
+    if (cleanCssVars && !cleanDesignMd.includes("## CSS Variables")) {
       sections.push(`## CSS Variables (:root)\n\n\`\`\`css\n${cleanCssVars}\n\`\`\``);
     }
     if (cleanPrompt) {

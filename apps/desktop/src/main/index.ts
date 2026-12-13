@@ -189,7 +189,7 @@ if (!singleInstanceLock) {
   app.on("before-quit", () => {
     aiJobManager?.dispose();
     extensionBridge?.forceCloseSync();
-    vaultManager.close();
+    void vaultManager.close();
   });
 
   app.whenReady().then(async () => {

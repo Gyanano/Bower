@@ -6,6 +6,7 @@ import {
   type BowerDeepLink,
   createMockBowerHostBridge,
   deriveTasteTokens,
+  renderTasteCssVariables,
   type VaultEvent,
 } from "@bower/shared";
 import * as React from "react";
@@ -18,6 +19,7 @@ import {
 } from "@/components/smoothui/copy-prompt-button";
 import { openQuickLookExternalUrl, QuickLookModal } from "@/components/smoothui/quick-look-modal";
 import { PairingCardModal } from "@/components/workbench/pairing-card-modal";
+import { ContrastGuardBadge } from "@/components/workbench/taste-workbench";
 import {
   resolveImportTarget,
   STARTER_DEMO_BOARD_SLUG,
@@ -28,7 +30,13 @@ import {
   requestAndCopyPairingCode,
   resolveDeepLinkNavigation,
 } from "@/lib/deep-link-controller";
-import { buildTasteExportPayload, summarizeContrastAudit } from "@/lib/taste-helpers";
+import {
+  buildTasteExportPayload,
+  cleanDesignMdForExport,
+  commitTasteSaveWithRollback,
+  formatTasteSaveError,
+  summarizeContrastAudit,
+} from "@/lib/taste-helpers";
 import { classifyVaultEvent } from "@/lib/vault-events";
 
 const RENDERER_ROOT = path.resolve(import.meta.dirname, "..");
@@ -227,6 +235,33 @@ describe("Stage 2c Renderer Acceptance", () => {
       accept: true,
       category: "extension-clip",
     });
+
+    // [B-N5] Stale cross-vault switched event with lower/equal vaultEpoch MUST be dropped
+    const staleCrossVaultSwitch: VaultEvent = {
+      type: "vault:switched",
+      vaultInstanceKey: "b".repeat(64),
+      vaultEpoch: 1,
+      ts: "2026-12-14T00:00:00.000Z",
+      vaultDir: "/old/vault",
+      vaultId: "550e8400-e29b-41d4-a716-446655440000",
+      demoClearGeneration: 0,
+    };
+    expect(classifyVaultEvent(staleCrossVaultSwitch, session)).toEqual({
+      accept: false,
+      reason: "stale-epoch",
+    });
+    expect(classifyVaultEvent({ ...staleCrossVaultSwitch, vaultEpoch: 2 }, session)).toEqual({
+      accept: false,
+      reason: "stale-epoch",
+    });
+    expect(classifyVaultEvent({ ...staleCrossVaultSwitch, vaultEpoch: 3 }, session)).toMatchObject({
+      accept: true,
+      category: "vault-switched",
+    });
+    expect(classifyVaultEvent(staleCrossVaultSwitch, null)).toMatchObject({
+      accept: true,
+      category: "vault-switched",
+    });
   });
 
   it("3. [N1] Mount subscribes onDeepLink before signalDeepLinkReady, opens pairing card on bower://pair, and fetches pairing code strictly on demand", async () => {
@@ -340,6 +375,76 @@ describe("Stage 2c Renderer Acceptance", () => {
     );
     expect(cleanExport).not.toContain("Add manual usage rules and anti-patterns below.");
     expect(summarizeContrastAudit(derived).allPassed).toBe(true);
+
+    // [B-N2] Copy for AI Agent flow passes cleanDesignMdForExport + cssVariables -> single ## CSS Variables header
+    const cleanMdOnly = cleanDesignMdForExport(taste.designMd);
+    const workbenchPrompt = formatPromptForVariant("prompt", {
+      title: taste.manifest.name,
+      designMd: cleanMdOnly,
+      cssVariables: renderTasteCssVariables(taste.tokens),
+    });
+    expect(workbenchPrompt.match(/## CSS Variables/g)).toHaveLength(1);
+    expect(derived.tokens.radius).toBeDefined();
+
+    // [B-N3] Taste writeback conflict formatting + optimistic rollback helper handles rejection cleanly
+    const conflictErr = formatTasteSaveError({
+      code: "VERSION_CONFLICT",
+      message: "Expected v2, got v3",
+    });
+    expect(conflictErr.isConflict).toBe(true);
+    expect(conflictErr.title).toContain("版本冲突");
+
+    let currentPreview = "compact";
+    const toasts: Array<{ title: string; subtitle: string }> = [];
+    const savedOk = await commitTasteSaveWithRollback({
+      applyOptimistic: () => {
+        currentPreview = "airy";
+      },
+      save: async () => {
+        throw Object.assign(new Error("Stale Taste version"), { code: "VERSION_CONFLICT" });
+      },
+      rollback: () => {
+        currentPreview = "compact";
+      },
+      onErrorToast: (title, subtitle) => toasts.push({ title, subtitle }),
+    });
+    expect(savedOk).toBe(false);
+    expect(currentPreview).toBe("compact");
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]?.title).toContain("版本冲突");
+
+    // [B-N4] ContrastGuardBadge and summarizeContrastAudit surface warning UI when any row has passed: false
+    const failingDerived = {
+      ...derived,
+      contrastAudit: [
+        {
+          pair: "accent.fg on accent.primary",
+          foregroundToken: "accent.fg",
+          backgroundToken: "accent.primary",
+          foreground: "oklch(0.7 0.05 90)",
+          background: "oklch(0.84 0.14 90)",
+          ratio: 2.1,
+          requiredRatio: 4.5,
+          passed: false,
+        },
+        ...derived.contrastAudit.slice(1),
+      ],
+    };
+    const failSummary = summarizeContrastAudit(failingDerived);
+    expect(failSummary.allPassed).toBe(false);
+    expect(failSummary.failedPairs).toEqual(["accent.fg on accent.primary"]);
+    expect(failSummary.headline).not.toContain("AA ✓");
+    const badgeFailHtml = renderToStaticMarkup(
+      React.createElement(ContrastGuardBadge, {
+        summary: failSummary,
+        rows: failingDerived.contrastAudit,
+        showDetail: true,
+        onToggleDetail: () => undefined,
+      }),
+    );
+    expect(badgeFailHtml).not.toContain("AA ✓");
+    expect(badgeFailHtml).toContain("未达 4.5:1");
+    expect(badgeFailHtml).toContain("amber-500");
 
     // Clipboard failure must be reported rather than silently swallowed
     const failure = await copyPayloadToClipboard(agentExport, async () => {

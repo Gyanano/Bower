@@ -5,8 +5,10 @@ import path from "node:path";
 import {
   BowerError,
   ClipReceiptSchema,
+  DESIGN_MD_DERIVED_END,
   type DesignTokensDtcgInput,
   deriveTasteTokens,
+  ImportImageInputSchema,
   InspirationMetaSchema,
   TasteManifestSchema,
   type VaultEvent,
@@ -290,7 +292,7 @@ describe("[B4] pre-write dirty state stop-write, in-process self-healing, and co
     expect(boardRes.slug).toBe("recovered-board");
     expect(replayA.idempotentHit).toBe(true);
     expect(replayB.idempotentHit).toBe(true);
-    expect(replayA.inspiration.id).toBe(replayB.inspiration.id);
+    expect(replayA.inspirationId).toBe(replayB.inspirationId);
     expect(vault.listInspirations({ includeDemo: true })).toHaveLength(1);
 
     // Backfilled receipt exists on disk and reconciler emitted vault:reconciled exactly once
@@ -302,7 +304,7 @@ describe("[B4] pre-write dirty state stop-write, in-process self-healing, and co
     );
     expect(fs.existsSync(receiptPath)).toBe(true);
     const receipt = ClipReceiptSchema.parse(await readJson(receiptPath));
-    expect(receipt.inspirationId).toBe(replayA.inspiration.id);
+    expect(receipt.inspirationId).toBe(replayA.inspirationId);
     expect(events.filter((e) => e.type === "vault:reconciled")).toHaveLength(1);
 
     // 4. Reusing same clientClipId with different image bytes throws IDEMPOTENCY_KEY_CONFLICT
@@ -333,11 +335,11 @@ describe("[B4] pre-write dirty state stop-write, in-process self-healing, and co
       title: "Personal Copy",
     });
     expect(personalFromDemoBytes.receipt.outcome).toBe("created");
-    expect(personalFromDemoBytes.inspiration.isDemo).toBe(false);
+    expect(personalFromDemoBytes.inspiration?.isDemo).toBe(false);
 
     // Archive it, then clip with a new clientClipId -> must NOT dedup against archived item
     await vault.updateInspiration({
-      id: personalFromDemoBytes.inspiration.id,
+      id: personalFromDemoBytes.inspirationId,
       status: "archived",
     });
     const afterArchived = await vault.importExtensionClip({
@@ -346,7 +348,7 @@ describe("[B4] pre-write dirty state stop-write, in-process self-healing, and co
       title: "Live Again",
     });
     expect(afterArchived.receipt.outcome).toBe("created");
-    expect(afterArchived.inspiration.id).not.toBe(personalFromDemoBytes.inspiration.id);
+    expect(afterArchived.inspirationId).not.toBe(personalFromDemoBytes.inspirationId);
 
     // While live, a third new clientClipId with same bytes hits deduped_existing
     const dedupedLive = await vault.importExtensionClip({
@@ -355,7 +357,39 @@ describe("[B4] pre-write dirty state stop-write, in-process self-healing, and co
       title: "Should Dedup",
     });
     expect(dedupedLive.receipt.outcome).toBe("deduped_existing");
-    expect(dedupedLive.inspiration.id).toBe(afterArchived.inspiration.id);
+    expect(dedupedLive.inspirationId).toBe(afterArchived.inspirationId);
+
+    // [A-N2] Delete the clipped inspiration, then replay same clientClipId -> returns idempotentHit
+    // with inspiration: null without throwing INSPIRATION_NOT_FOUND or resurrecting the deleted item.
+    await vault.deleteInspiration({ id: afterArchived.inspirationId });
+    expect(await vault.getInspiration(afterArchived.inspirationId)).toBeNull();
+    const replayedAfterDelete = await vault.importExtensionClip({
+      clientClipId: "clip_against_archived",
+      bytes: demoPng,
+      title: "Live Again",
+    });
+    expect(replayedAfterDelete.idempotentHit).toBe(true);
+    expect(replayedAfterDelete.alreadyExists).toBe(false);
+    expect(replayedAfterDelete.outcome).toBe("created");
+    expect(replayedAfterDelete.inspirationId).toBe(afterArchived.inspirationId);
+    expect(replayedAfterDelete.inspiration).toBeNull();
+    expect(replayedAfterDelete.contentSha256).toBe(computeSha256(demoPng));
+    expect(replayedAfterDelete.targetVaultInstanceKey).toBe(vault.getSessionRef().vaultInstanceKey);
+    expect(await vault.getInspiration(afterArchived.inspirationId)).toBeNull();
+
+    // [A-N1] importImage rejects clientClipId injection
+    expect(
+      ImportImageInputSchema.safeParse({
+        bytesBase64: Buffer.from(demoPng).toString("base64"),
+        clientClipId: "clip_bypass_import",
+      }).success,
+    ).toBe(false);
+    await expect(
+      vault.importImage({
+        bytesBase64: Buffer.from(demoPng).toString("base64"),
+        clientClipId: "clip_bypass_import",
+      } as never),
+    ).rejects.toThrow();
 
     vault.close();
   });
@@ -470,8 +504,20 @@ describe("[B5] starter demo seed occupancy guard, idempotent double-clear, inter
     });
     expect(personal.deduplicated).toBe(true);
 
+    // [B-1] clearDemoBoard rejects stale/wrong session before clearing demo entities
+    const session = vault.getSessionRef();
+    await expect(
+      vault.clearDemoBoard({
+        session: {
+          vaultInstanceKey: session.vaultInstanceKey,
+          vaultEpoch: session.vaultEpoch + 99,
+        },
+      }),
+    ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+    expect(vault.listBoards().map((b) => b.slug)).toContain(STARTER_DEMO_BOARD_SLUG);
+
     // Clear demo twice -> first clears all demo entities while keeping shared blob & scrubbing demo slug
-    const clear1 = await vault.clearDemoBoard();
+    const clear1 = await vault.clearDemoBoard({ session });
     expect(clear1.removedBoardSlugs).toEqual([STARTER_DEMO_BOARD_SLUG]);
     expect(clear1.removedInspirationIds.sort()).toEqual([...STARTER_DEMO_INSPIRATION_IDS].sort());
     expect(clear1.removedTasteSlugs).toEqual([STARTER_DEMO_TASTE_SLUG]);
@@ -493,7 +539,6 @@ describe("[B5] starter demo seed occupancy guard, idempotent double-clear, inter
     expect(clear2.removedBlobCount).toBe(0);
 
     // Undo with wrong clearGeneration fails with VAULT_TARGET_MISMATCH
-    const session = vault.getSessionRef();
     await expect(
       vault.restoreDemoBoard({
         expectedSession: session,
@@ -581,6 +626,10 @@ describe("[T-B1] first personal image auto-creates personal Taste and batchUpdat
     expect(myTaste?.manifest.isDemo).toBe(false);
     expect(myTaste?.manifest.version).toBe(1);
     expect(myTaste?.manifest.instanceUid).toBeTruthy();
+    // [B-N1] New auto-created my-taste DESIGN.md must never write boilerplate placeholder notes
+    expect(myTaste?.designMd.endsWith(`${DESIGN_MD_DERIVED_END}\n`)).toBe(true);
+    expect(myTaste?.designMd).not.toContain("Add manual usage rules and anti-patterns below.");
+    expect(myTaste?.designMd).not.toContain("## Custom Design Notes");
     expect(myTaste?.manifest.sourceInspirationIds).toEqual([firstPersonal.inspiration.id]);
     expect(myTaste?.tokens.color["accent.primary"]?.$value).toBe(
       deriveTasteTokens({ paletteOklch: firstPersonal.inspiration.paletteOklch }).tokens.color[

@@ -17,6 +17,7 @@ import {
   type AppInfo,
   type ApplyTasteAiProposalInput,
   type BatchUpdateInspirationDimensionsInput,
+  type ClearDemoBoardInput,
   type ClearDemoBoardResult,
   type ColorFilteredInspirationItem,
   type ComponentDetail,
@@ -344,7 +345,8 @@ export function createMockBowerHostBridge(options?: {
         durationMs: 1,
         counts: buildStatus().counts,
       }),
-      clearDemoBoard: async (): Promise<ClearDemoBoardResult> => {
+      clearDemoBoard: async (input: ClearDemoBoardInput): Promise<ClearDemoBoardResult> => {
+        assertSession(input.session);
         const removedBoardSlugs: string[] = [];
         const removedInspirationIds: string[] = [];
         const removedTasteSlugs: string[] = [];
@@ -499,7 +501,6 @@ export function createMockBowerHostBridge(options?: {
           tags: [...(input.tags ?? [])],
           dimensions: input.dimensions?.length ? [...input.dimensions] : undefined,
           excludedFromTaste: input.excludedFromTaste,
-          clientClipId: input.clientClipId,
           paletteOklch: input.paletteOklch?.length
             ? [...input.paletteOklch]
             : ["oklch(0.55 0.2 255)"],

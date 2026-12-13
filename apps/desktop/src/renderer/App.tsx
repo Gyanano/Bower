@@ -526,6 +526,14 @@ export function App() {
         return;
       }
 
+      if (classified.category === "vault-closed") {
+        setPendingDistillation(null);
+        setDiffDrawerOpen(false);
+        setInspectorId(null);
+        void loadVaultSnapshot();
+        return;
+      }
+
       if (classified.category === "reconciled") {
         void refreshWorkspaceData();
         return;
@@ -582,7 +590,7 @@ export function App() {
       // Generic entity mutation events -> silent refresh
       void refreshWorkspaceData();
     });
-  }, [pushStatusToast, refreshWorkspaceData]);
+  }, [loadVaultSnapshot, pushStatusToast, refreshWorkspaceData]);
 
   // Derived scope items & counts
   const activeCaptureScope: CaptureScope = useMemo(() => {
@@ -831,10 +839,10 @@ export function App() {
 
   // Clear / Restore Demo Board
   const handleClearDemoBoard = useCallback(async () => {
-    if (!hasHostBridge()) return;
+    if (!hasHostBridge() || !currentSession) return;
     setBusyAction("clear-demo");
     try {
-      const result = await getHostBridge().vault.clearDemoBoard();
+      const result = await getHostBridge().vault.clearDemoBoard({ session: currentSession });
       setRoute({ view: "inspirations", scope: { kind: "inbox" } });
       await refreshWorkspaceData();
       setUndoDemoToast({
@@ -849,7 +857,7 @@ export function App() {
     } finally {
       setBusyAction(null);
     }
-  }, [pushStatusToast, refreshWorkspaceData]);
+  }, [currentSession, pushStatusToast, refreshWorkspaceData]);
 
   const handleRestoreDemoBoard = useCallback(
     async (undoContext?: DemoUndoToastState) => {
@@ -868,7 +876,9 @@ export function App() {
                 },
                 expectedClearGeneration: undoContext.clearGeneration,
               }
-            : undefined,
+            : currentSession
+              ? { expectedSession: currentSession }
+              : undefined,
         );
         setUndoDemoToast(null);
         await refreshWorkspaceData();
@@ -888,7 +898,7 @@ export function App() {
         setBusyAction(null);
       }
     },
-    [pushStatusToast, refreshWorkspaceData],
+    [currentSession, pushStatusToast, refreshWorkspaceData],
   );
 
   // Boards CRUD
@@ -968,12 +978,17 @@ export function App() {
       expectedVersion?: number;
     }) => {
       if (!hasHostBridge()) return;
-      const saved = await getHostBridge().tastes.upsert({
-        ...input,
-        session: currentSession ?? undefined,
-      });
-      setActiveTasteDetail(saved);
-      await refreshWorkspaceData();
+      try {
+        const saved = await getHostBridge().tastes.upsert({
+          ...input,
+          session: currentSession ?? undefined,
+        });
+        setActiveTasteDetail(saved);
+        await refreshWorkspaceData();
+      } catch (error) {
+        await refreshWorkspaceData().catch(() => undefined);
+        throw error;
+      }
     },
     [currentSession, refreshWorkspaceData],
   );
