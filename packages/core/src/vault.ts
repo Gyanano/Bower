@@ -524,9 +524,11 @@ export class VaultManager {
         });
       }
 
-      const cacheDir = resolveVaultCacheDir(manifest.vaultId, {
-        cacheRootOverride: this.options.cacheRootOverride,
-      });
+      const cacheDir = resolveCanonicalPath(
+        resolveVaultCacheDir(manifest.vaultId, {
+          cacheRootOverride: this.options.cacheRootOverride,
+        }),
+      );
       assertCacheOutsideVault(resolvedVault, cacheDir);
 
       // Read-only SSOT scan + conflict check BEFORE any disk or index mutation.

@@ -13,6 +13,7 @@ import {
   inspectAndGenerateThumb,
   MAX_IMAGE_BYTES,
   mimeTypeFromExt,
+  resolveCanonicalPath,
   THUMB_WIDTH,
 } from "../index.js";
 import {
@@ -105,8 +106,9 @@ describe("content-addressable blob store", () => {
     expect(stored.sha256).toBe(sha);
     expect(stored.deduplicated).toBe(false);
     expect(stored.relPath).toBe(`inspirations/blobs/${sha.slice(0, 2)}/${sha}.png`);
+    const canonicalVaultDir = resolveCanonicalPath(workspace.vaultDir);
     expect(stored.absPath).toBe(
-      path.join(workspace.vaultDir, "inspirations", "blobs", sha.slice(0, 2), `${sha}.png`),
+      path.join(canonicalVaultDir, "inspirations", "blobs", sha.slice(0, 2), `${sha}.png`),
     );
     expect(path.basename(stored.absPath)).toBe(`${sha}.png`);
 
@@ -165,8 +167,9 @@ describe("threshold thumbnails in the OS cache", () => {
     expect(result.width).toBe(1200);
     expect(result.height).toBe(800);
     expect(result.generated).toBe(true);
-    expect(result.thumbPath).toBe(getThumbPath(workspace.cacheRoot, sha));
-    expect(result.thumbPath.startsWith(path.resolve(workspace.cacheRoot))).toBe(true);
+    const canonicalCacheRoot = resolveCanonicalPath(workspace.cacheRoot);
+    expect(result.thumbPath).toBe(getThumbPath(canonicalCacheRoot, sha));
+    expect(result.thumbPath.startsWith(canonicalCacheRoot)).toBe(true);
 
     const thumb = await sharp(await fsp.readFile(result.thumbPath)).metadata();
     expect(thumb.format).toBe("webp");

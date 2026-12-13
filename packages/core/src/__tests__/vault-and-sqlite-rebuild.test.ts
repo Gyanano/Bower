@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   EncryptedFileSecretStore,
   InMemorySecretStore,
+  resolveCanonicalPath,
   SqliteIndexManager,
   VaultManager,
 } from "../index.js";
@@ -384,7 +385,7 @@ describe("SQLite index pragmas", () => {
       throw new Error("Expected the index database path to be exposed");
     }
     expect(fs.existsSync(indexDbPath)).toBe(true);
-    expect(indexDbPath.startsWith(path.resolve(workspace.vaultDir))).toBe(false);
+    expect(indexDbPath.startsWith(resolveCanonicalPath(workspace.vaultDir))).toBe(false);
 
     const index = new SqliteIndexManager(workspace.vaultDir, cacheDir);
     index.open();
@@ -402,6 +403,45 @@ describe("SQLite index pragmas", () => {
     expect(vaultFiles.some((file) => file.endsWith(".sqlite") || file.includes("-wal"))).toBe(
       false,
     );
+  });
+
+  it("canonicalizes aliased cacheRootOverride paths so status.cacheDir matches indexDbPath", async () => {
+    const workspace = await createTempWorkspace();
+    const realCacheRoot = path.join(workspace.root, "real-os-cache");
+    const aliasCacheRoot = path.join(workspace.root, "alias-os-cache");
+    await fsp.mkdir(realCacheRoot, { recursive: true });
+    await fsp.symlink(
+      realCacheRoot,
+      aliasCacheRoot,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    const vault = new VaultManager({ cacheRootOverride: aliasCacheRoot });
+    try {
+      const status = await vault.open(workspace.vaultDir, {
+        createIfMissing: true,
+        name: "Aliased Cache Vault",
+      });
+      expect(status.manifest).not.toBeNull();
+      if (!status.manifest || !status.cacheDir || !status.indexDbPath) {
+        throw new Error("Expected opened Vault status to include manifest, cacheDir, indexDbPath");
+      }
+
+      const expectedCacheDir = path.join(
+        resolveCanonicalPath(realCacheRoot),
+        status.manifest.vaultId,
+      );
+      expect(status.vaultDir).toBe(resolveCanonicalPath(workspace.vaultDir));
+      expect(status.cacheDir).toBe(expectedCacheDir);
+      expect(status.indexDbPath).toBe(path.join(expectedCacheDir, "index.sqlite"));
+      expect(fs.existsSync(status.indexDbPath)).toBe(true);
+
+      const reopened = await vault.open(workspace.vaultDir, { createIfMissing: false });
+      expect(reopened.cacheDir).toBe(expectedCacheDir);
+      expect(reopened.indexDbPath).toBe(path.join(expectedCacheDir, "index.sqlite"));
+    } finally {
+      vault.close();
+    }
   });
 });
 
