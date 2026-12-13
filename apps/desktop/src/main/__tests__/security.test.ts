@@ -107,14 +107,16 @@ describe("[B5] Electron navigation & IPC sender security", () => {
       ),
     ).toBe(false);
 
-    // Disallowed senderFrame URL must be rejected.
+    // Disallowed senderFrame URL on the real mainFrame must be rejected.
+    mainFrame.url = "file:///other.html";
     expect(() =>
       assertTrustedIpcEvent(
-        { sender: mainWebContents, senderFrame: { url: "file:///other.html" } } as never,
+        { sender: mainWebContents, senderFrame: mainFrame } as never,
         () => mockMainWindow,
         entry,
       ),
     ).toThrow(BowerError);
+    mainFrame.url = `${indexUrl}#/settings`;
 
     // Destroyed window must be rejected.
     destroyed = true;

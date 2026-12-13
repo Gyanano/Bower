@@ -1,11 +1,14 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
-import path from "node:path";
 import { assertSha256Hex } from "@bower/shared";
 import sharp from "sharp";
 import { writeFileAtomic } from "./atomic-fs.js";
-import { assertCacheOutsideVault, getThumbPath, getThumbsRootDir } from "./cache-paths.js";
-import { assertCanonicalPathInside, resolveCanonicalPath } from "./path-boundary.js";
+import { resolveSafeThumbFilePath, resolveSafeThumbsRoot } from "./cache-paths.js";
+import {
+  assertCanonicalPathInside,
+  resolveCanonicalPath,
+  resolveSafeSubdir,
+} from "./path-boundary.js";
 
 export const THUMB_WIDTH = 480;
 export const THUMB_QUALITY = 82;
@@ -31,7 +34,8 @@ export async function inspectAndGenerateThumb(options: {
   sourceRootDir?: string;
 }): Promise<ThumbGenerationResult> {
   const safeSha = assertSha256Hex(options.sha256, "sha256");
-  assertCacheOutsideVault(options.vaultDir, options.cacheDir);
+  const thumbsRoot = resolveSafeThumbsRoot(options.vaultDir, options.cacheDir);
+  const thumbPath = resolveSafeThumbFilePath(options.vaultDir, options.cacheDir, safeSha);
 
   let sourceInput: Buffer;
   if (typeof options.source === "string") {
@@ -49,8 +53,6 @@ export async function inspectAndGenerateThumb(options: {
       typeof metadata.height === "number" && metadata.height > 0 ? metadata.height : undefined,
   };
 
-  const thumbsRoot = getThumbsRootDir(options.cacheDir);
-  const thumbPath = assertCanonicalPathInside(thumbsRoot, getThumbPath(options.cacheDir, safeSha));
   if (fs.existsSync(thumbPath)) {
     const canonicalThumb = assertCanonicalPathInside(thumbsRoot, fs.realpathSync.native(thumbPath));
     return {
@@ -69,7 +71,7 @@ export async function inspectAndGenerateThumb(options: {
   await writeFileAtomic(thumbPath, webpBuffer, { rootDir: thumbsRoot });
   return {
     ...dimensions,
-    thumbPath: assertCanonicalPathInside(thumbsRoot, thumbPath),
+    thumbPath: resolveSafeThumbFilePath(options.vaultDir, options.cacheDir, safeSha),
     generated: true,
   };
 }
@@ -80,7 +82,11 @@ export async function ensureThumbForBlob(options: {
   blobAbsPath: string;
   sha256: string;
 }): Promise<string> {
-  const blobsRoot = resolveCanonicalPath(path.join(options.vaultDir, "inspirations", "blobs"));
+  const blobsRoot = resolveSafeSubdir(
+    options.vaultDir,
+    ["inspirations", "blobs"],
+    [options.cacheDir],
+  );
   const result = await inspectAndGenerateThumb({
     source: options.blobAbsPath,
     sha256: options.sha256,

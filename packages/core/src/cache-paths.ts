@@ -1,7 +1,12 @@
 import os from "node:os";
 import path from "node:path";
-import { assertSafeId } from "@bower/shared";
-import { assertDirectoriesDisjoint } from "./path-boundary.js";
+import { assertSafeId, assertSha256Hex } from "@bower/shared";
+import {
+  assertCanonicalPathInside,
+  assertDirectoriesDisjoint,
+  assertNoSymlinkAlongSegments,
+  resolveSafeSubdir,
+} from "./path-boundary.js";
 
 export interface ResolveCacheOptions {
   cacheRootOverride?: string;
@@ -77,4 +82,29 @@ export function getThumbsRootDir(cacheDir: string): string {
 
 export function getThumbPath(cacheDir: string, sha256: string): string {
   return path.join(cacheDir, "thumbs", sha256.slice(0, 2), `${sha256}_480.webp`);
+}
+
+/**
+ * Resolves `<cacheDir>/thumbs`, rejecting any symlink/junction on `thumbs` and ensuring disjointness from `vaultDir`.
+ */
+export function resolveSafeThumbsRoot(vaultDir: string, cacheDir: string): string {
+  assertCacheOutsideVault(vaultDir, cacheDir);
+  return resolveSafeSubdir(cacheDir, "thumbs", [vaultDir]);
+}
+
+/**
+ * Resolves `<cacheDir>/thumbs/<sha[0:2]>/<sha>_480.webp`, rejecting symlinks/junctions at every segment.
+ */
+export function resolveSafeThumbFilePath(
+  vaultDir: string,
+  cacheDir: string,
+  sha256: string,
+): string {
+  const safeSha = assertSha256Hex(sha256, "sha256");
+  const thumbsRoot = resolveSafeThumbsRoot(vaultDir, cacheDir);
+  const literalThumb = assertNoSymlinkAlongSegments(thumbsRoot, [
+    safeSha.slice(0, 2),
+    `${safeSha}_480.webp`,
+  ]);
+  return assertCanonicalPathInside(thumbsRoot, literalThumb);
 }

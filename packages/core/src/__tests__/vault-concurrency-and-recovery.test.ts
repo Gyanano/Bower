@@ -406,4 +406,195 @@ describe("[B4] idempotent retry for deleteBoard and clearDemoBoard after failure
     }
     reopened.close();
   });
+
+  it("[B4] rejects sync conflict copies on deleteBoard and collectGarbage without overwriting formal metadata or new blob", async () => {
+    const workspace = await createTempWorkspace();
+    const vault = await openTestVault(workspace, { name: "Conflict Guard Vault" });
+    await vault.upsertBoard({ slug: "board-a", name: "Board A" });
+
+    const oldPng = await createSamplePng({ width: 160, height: 120, rgb: [180, 50, 50] });
+    const newPng = await createSamplePng({ width: 240, height: 180, rgb: [30, 140, 240] });
+
+    const oldImport = await vault.importImage({
+      bytesBase64: oldPng.toString("base64"),
+      fileName: "old.png",
+      title: "Old Title",
+      boardSlugs: ["board-a"],
+    });
+    const newImport = await vault.importImage({
+      bytesBase64: newPng.toString("base64"),
+      fileName: "new.png",
+      title: "New Formal Title",
+      boardSlugs: [],
+    });
+
+    // Promote newImport to formal `insp-1.json` (no board-a) and remove oldImport meta file.
+    const formalId = "insp-1";
+    const metaDir = path.join(workspace.vaultDir, "inspirations", "meta");
+    const formalMetaPath = path.join(metaDir, `${formalId}.json`);
+    const formalMeta = { ...newImport.inspiration, id: formalId };
+    await fsp.writeFile(formalMetaPath, `${JSON.stringify(formalMeta, null, 2)}\n`, "utf8");
+    await fsp.rm(path.join(metaDir, `${oldImport.inspiration.id}.json`));
+    await fsp.rm(path.join(metaDir, `${newImport.inspiration.id}.json`));
+    await vault.rebuildIndex();
+
+    // Drop sync conflict copy `insp-1-conflict.json` carrying id="insp-1", old title/blob, and board-a.
+    const conflictPath = path.join(metaDir, "insp-1-conflict.json");
+    await fsp.writeFile(
+      conflictPath,
+      `${JSON.stringify(
+        {
+          ...oldImport.inspiration,
+          id: formalId,
+          title: "Stale Conflict Title",
+          boardSlugs: ["board-a"],
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+
+    const boardAPath = path.join(workspace.vaultDir, "boards", "board-a.json");
+    const formalBytesBefore = await fsp.readFile(formalMetaPath);
+    const boardABytesBefore = await fsp.readFile(boardAPath);
+
+    await expect(vault.deleteBoard("board-a")).rejects.toMatchObject({
+      code: "VAULT_CONFLICT_DETECTED",
+    });
+    await expect(vault.collectGarbage()).rejects.toMatchObject({
+      code: "VAULT_CONFLICT_DETECTED",
+    });
+
+    expect((await fsp.readFile(formalMetaPath)).equals(formalBytesBefore)).toBe(true);
+    expect((await fsp.readFile(boardAPath)).equals(boardABytesBefore)).toBe(true);
+    expect(fs.existsSync(vault.resolveBlobFile(newImport.inspiration.blobSha256).absPath)).toBe(
+      true,
+    );
+  });
+});
+
+describe("[B2a] filePath import binds VaultContext before async readFile", () => {
+  it("never writes Vault A filePath import into Vault B during concurrent openVault(B)", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-b2a-"));
+    try {
+      const cacheRoot = path.join(root, "cache");
+      const vaultADir = path.join(root, "vault-a");
+      const vaultBDir = path.join(root, "vault-b");
+      const sourceFile = path.join(root, "capture-input.png");
+
+      const png = await createSamplePng({ width: 220, height: 140, rgb: [55, 165, 210] });
+      await fsp.writeFile(sourceFile, png);
+
+      const setupB = new VaultManager({ cacheRootOverride: cacheRoot });
+      await setupB.open(vaultBDir, { name: "Vault B", createIfMissing: true });
+      setupB.close();
+
+      const readEntered = createDeferred();
+      const readRelease = createDeferred();
+      const manager = new VaultManager({
+        cacheRootOverride: cacheRoot,
+        testHooks: {
+          beforeImportFileRead: async () => {
+            readEntered.resolve();
+            await readRelease.promise;
+          },
+        },
+      });
+      await manager.open(vaultADir, { name: "Vault A", createIfMissing: true });
+
+      const importPromise = manager.importImage({
+        filePath: sourceFile,
+        title: "Vault A File Import",
+      });
+      await readEntered.promise;
+
+      const openBPromise = manager.open(vaultBDir, { createIfMissing: false });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      readRelease.resolve();
+
+      const [imported] = await Promise.all([importPromise, openBPromise]);
+      expect(imported.inspiration.title).toBe("Vault A File Import");
+
+      // Vault B blobs/, meta/, and index.sqlite must have zero records.
+      expect(await fsp.readdir(path.join(vaultBDir, "inspirations", "blobs"))).toEqual([]);
+      expect(await fsp.readdir(path.join(vaultBDir, "inspirations", "meta"))).toEqual([]);
+      expect(manager.listInspirations({ includeDemo: true })).toEqual([]);
+      expect(manager.searchInspirations({ query: "Vault A File Import" })).toEqual([]);
+
+      // Vault A received the imported item on disk.
+      const metaFilesA = await fsp.readdir(path.join(vaultADir, "inspirations", "meta"));
+      expect(metaFilesA).toEqual([`${imported.inspiration.id}.json`]);
+      manager.close();
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+});
+
+describe("[B2b] same-vaultId copy switch prevents index contamination", () => {
+  it("rebuilds shared SQLite index solely from Vault B SSOT when A and B share the same vaultId", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-b2b-"));
+    try {
+      const cacheRoot = path.join(root, "cache");
+      const vaultADir = path.join(root, "vault-a");
+      const vaultBDir = path.join(root, "vault-b");
+
+      const setup = new VaultManager({ cacheRootOverride: cacheRoot });
+      await setup.open(vaultADir, { name: "Shared ID Vault", createIfMissing: true });
+      const sharedPng = await createSamplePng({ width: 200, height: 150, rgb: [15, 110, 210] });
+      const shared = await setup.importImage({
+        bytesBase64: sharedPng.toString("base64"),
+        fileName: "shared.png",
+        title: "Shared Canonical Item",
+      });
+      setup.close();
+
+      // Copy Vault A (including identical vault.json / vaultId) to Vault B.
+      await fsp.cp(vaultADir, vaultBDir, { recursive: true });
+      expect(await fsp.readFile(path.join(vaultADir, "vault.json"), "utf8")).toBe(
+        await fsp.readFile(path.join(vaultBDir, "vault.json"), "utf8"),
+      );
+
+      const hookEntered = createDeferred();
+      const hookRelease = createDeferred();
+      const manager = new VaultManager({
+        cacheRootOverride: cacheRoot,
+        testHooks: {
+          beforeImportMetaCommit: async () => {
+            hookEntered.resolve();
+            await hookRelease.promise;
+          },
+        },
+      });
+      await manager.open(vaultADir, { createIfMissing: false });
+
+      const pngOnlyA = await createSamplePng({ width: 200, height: 150, rgb: [240, 40, 120] });
+      const importAPromise = manager.importImage({
+        bytesBase64: pngOnlyA.toString("base64"),
+        fileName: "only-a.png",
+        title: "Vault A Ghost Item",
+      });
+
+      await hookEntered.promise;
+      const openBPromise = manager.open(vaultBDir, { createIfMissing: false });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      hookRelease.resolve();
+
+      const [importedA] = await Promise.all([importAPromise, openBPromise]);
+      expect(importedA.inspiration.title).toBe("Vault A Ghost Item");
+
+      // Active vault is B: list & FTS5 must match Vault B SSOT with ZERO Vault A ghost records.
+      const listB = manager.listInspirations({ includeDemo: true });
+      expect(listB.map((item) => item.id)).toEqual([shared.inspiration.id]);
+      expect(manager.searchInspirations({ query: "Ghost" })).toEqual([]);
+      expect(manager.searchInspirations({ query: "Canonical" }).map((item) => item.id)).toEqual([
+        shared.inspiration.id,
+      ]);
+      expect(manager.getStatus().counts.inspirations).toBe(1);
+      manager.close();
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
 });

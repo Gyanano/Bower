@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
-import path from "node:path";
 import {
   assertSha256Hex,
   BowerError,
@@ -11,8 +10,18 @@ import {
   SHA256_HEX_REGEX,
 } from "@bower/shared";
 import { readJsonFile, removeFileIfExists, writeFileAtomic } from "./atomic-fs.js";
-import { assertCacheOutsideVault, getThumbPath, getThumbsRootDir } from "./cache-paths.js";
-import { assertCanonicalPathInside, resolveCanonicalPath } from "./path-boundary.js";
+import {
+  assertCacheOutsideVault,
+  resolveSafeThumbFilePath,
+  resolveSafeThumbsRoot,
+} from "./cache-paths.js";
+import {
+  assertCanonicalPathInside,
+  assertNoSymlinkAlongSegments,
+  assertSafeDirectChildEntry,
+  resolveCanonicalPath,
+  resolveSafeSubdir,
+} from "./path-boundary.js";
 
 export const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const KNOWN_IMAGE_EXTS: readonly ImageExt[] = ["png", "jpg", "jpeg", "webp", "gif", "avif"];
@@ -133,17 +142,11 @@ export class CasStore {
   }
 
   private getBlobsRootPath(): string {
-    return assertCanonicalPathInside(
-      this.vaultDir,
-      path.join(this.vaultDir, "inspirations", "blobs"),
-    );
+    return resolveSafeSubdir(this.vaultDir, ["inspirations", "blobs"]);
   }
 
   private getMetaRootPath(): string {
-    return assertCanonicalPathInside(
-      this.vaultDir,
-      path.join(this.vaultDir, "inspirations", "meta"),
-    );
+    return resolveSafeSubdir(this.vaultDir, ["inspirations", "meta"]);
   }
 
   getBlobRelPath(sha256: string, ext: ImageExt): string {
@@ -154,10 +157,11 @@ export class CasStore {
   getBlobAbsPath(sha256: string, ext: ImageExt): string {
     const safeSha = assertSha256Hex(sha256, "blobSha256");
     const blobsRoot = this.getBlobsRootPath();
-    return assertCanonicalPathInside(
-      blobsRoot,
-      path.join(blobsRoot, safeSha.slice(0, 2), `${safeSha}.${ext}`),
-    );
+    const literalBlob = assertNoSymlinkAlongSegments(blobsRoot, [
+      safeSha.slice(0, 2),
+      `${safeSha}.${ext}`,
+    ]);
+    return assertCanonicalPathInside(blobsRoot, literalBlob);
   }
 
   findBlobBySha256(sha256: string): FoundBlob | null {
@@ -224,12 +228,20 @@ export class CasStore {
       return counts;
     }
 
+    const seenIds = new Set<string>();
     const entries = await fsp.readdir(metaDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith(".json")) {
+      if (!entry.name.endsWith(".json")) {
         continue;
       }
-      const metaPath = assertCanonicalPathInside(metaDir, path.join(metaDir, entry.name));
+      if (!entry.isFile() && !entry.isSymbolicLink()) {
+        continue;
+      }
+      const metaPath = assertSafeDirectChildEntry(
+        this.vaultDir,
+        ["inspirations", "meta"],
+        entry.name,
+      );
       const raw = await readJsonFile(metaPath);
       const parsed = InspirationMetaSchema.safeParse(raw);
       if (!parsed.success) {
@@ -239,6 +251,24 @@ export class CasStore {
           { file: entry.name },
         );
       }
+      const expectedId = entry.name.slice(0, -".json".length);
+      if (parsed.data.id !== expectedId) {
+        throw new BowerError(
+          "VAULT_CONFLICT_DETECTED",
+          `Inspiration metadata filename mismatch (possible sync conflict copy): ${entry.name} has id "${parsed.data.id}"`,
+          { file: entry.name, expectedId, actualId: parsed.data.id },
+        );
+      }
+      const dedupKey = process.platform === "win32" ? parsed.data.id.toLowerCase() : parsed.data.id;
+      if (seenIds.has(dedupKey)) {
+        throw new BowerError(
+          "VAULT_CONFLICT_DETECTED",
+          `Duplicate inspiration ID detected during scan: "${parsed.data.id}"`,
+          { file: entry.name, id: parsed.data.id },
+        );
+      }
+      seenIds.add(dedupKey);
+
       const sha = parsed.data.blobSha256;
       counts.set(sha, (counts.get(sha) ?? 0) + 1);
     }
@@ -246,24 +276,34 @@ export class CasStore {
   }
 
   async collectGarbage(options?: { cacheDir?: string }): Promise<GarbageCollectionResult> {
+    if (options?.cacheDir) {
+      assertCacheOutsideVault(this.vaultDir, options.cacheDir);
+      resolveSafeThumbsRoot(this.vaultDir, options.cacheDir);
+    }
     const refCounts = await this.computeRefCountsFromMeta();
     const blobsRoot = this.getBlobsRootPath();
     if (!fs.existsSync(blobsRoot)) {
       return { removedBlobs: [], removedBlobCount: 0 };
     }
-    if (options?.cacheDir) {
-      assertCacheOutsideVault(this.vaultDir, options.cacheDir);
-    }
 
     const removedBlobs: string[] = [];
     const shardDirs = await fsp.readdir(blobsRoot, { withFileTypes: true });
     for (const shard of shardDirs) {
+      if (shard.isSymbolicLink()) {
+        assertNoSymlinkAlongSegments(blobsRoot, [shard.name]);
+      }
       if (!shard.isDirectory()) {
         continue;
       }
-      const shardPath = assertCanonicalPathInside(blobsRoot, path.join(blobsRoot, shard.name));
+      const shardPath = assertCanonicalPathInside(
+        blobsRoot,
+        assertNoSymlinkAlongSegments(blobsRoot, [shard.name]),
+      );
       const files = await fsp.readdir(shardPath, { withFileTypes: true });
       for (const file of files) {
+        if (file.isSymbolicLink()) {
+          assertNoSymlinkAlongSegments(blobsRoot, [shard.name, file.name]);
+        }
         if (!file.isFile()) {
           continue;
         }
@@ -279,16 +319,13 @@ export class CasStore {
           continue;
         }
 
-        const blobAbs = assertCanonicalPathInside(blobsRoot, path.join(shardPath, file.name));
-        const removed = await removeFileIfExists(blobAbs);
+        const blobLiteral = assertNoSymlinkAlongSegments(blobsRoot, [shard.name, file.name]);
+        assertCanonicalPathInside(blobsRoot, blobLiteral);
+        const removed = await removeFileIfExists(blobLiteral);
         if (removed) {
           removedBlobs.push(sha);
           if (options?.cacheDir) {
-            const thumbsRoot = getThumbsRootDir(options.cacheDir);
-            const thumbPath = assertCanonicalPathInside(
-              thumbsRoot,
-              getThumbPath(options.cacheDir, sha),
-            );
+            const thumbPath = resolveSafeThumbFilePath(this.vaultDir, options.cacheDir, sha);
             await removeFileIfExists(thumbPath);
           }
         }

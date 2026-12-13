@@ -18,9 +18,15 @@ import {
   TasteManifestSchema,
   type VaultCounts,
 } from "@bower/shared";
-import { readJsonFile, resolveSafeVaultPath } from "./atomic-fs.js";
+import { readJsonFile } from "./atomic-fs.js";
 import { assertCacheOutsideVault, getIndexDbPath } from "./cache-paths.js";
-import { assertCanonicalPathInside, resolveCanonicalPath } from "./path-boundary.js";
+import {
+  assertCanonicalPathInside,
+  assertNoSymlinkAlongSegments,
+  assertSafeDirectChildEntry,
+  resolveCanonicalPath,
+  resolveSafeSubdir,
+} from "./path-boundary.js";
 
 type IndexedEntityType = "inspiration" | "board" | "taste" | "component";
 
@@ -71,11 +77,12 @@ export class SqliteIndexManager {
   readonly dbPath: string;
   private db: DatabaseSync | null = null;
 
-  constructor(vaultDir: string, cacheDir: string) {
+  constructor(vaultDir: string, cacheDir: string, options?: { dbPathOverride?: string }) {
     this.vaultDir = resolveCanonicalPath(vaultDir);
     this.cacheDir = resolveCanonicalPath(cacheDir);
     assertCacheOutsideVault(this.vaultDir, this.cacheDir);
-    this.dbPath = assertCanonicalPathInside(this.cacheDir, getIndexDbPath(this.cacheDir));
+    const targetDb = options?.dbPathOverride ?? getIndexDbPath(this.cacheDir);
+    this.dbPath = assertCanonicalPathInside(this.cacheDir, targetDb);
   }
 
   open(): void {
@@ -88,16 +95,30 @@ export class SqliteIndexManager {
     assertCacheOutsideVault(this.vaultDir, this.cacheDir);
     const canonicalCacheDir = resolveCanonicalPath(this.cacheDir);
     const canonicalDbPath = assertCanonicalPathInside(canonicalCacheDir, this.dbPath);
+    const relDbSegments = path
+      .relative(canonicalCacheDir, canonicalDbPath)
+      .split(path.sep)
+      .filter(Boolean);
+    assertNoSymlinkAlongSegments(canonicalCacheDir, relDbSegments);
 
     const db = new DatabaseSync(canonicalDbPath);
-    db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA busy_timeout = 5000;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA foreign_keys = ON;
-    `);
-    this.initializeSchema(db);
-    this.db = db;
+    try {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+      `);
+      this.initializeSchema(db);
+      this.db = db;
+    } catch (err) {
+      try {
+        db.close();
+      } catch {
+        // Ignore close error on failed initialization.
+      }
+      throw err;
+    }
   }
 
   close(): void {
@@ -575,12 +596,17 @@ export class SqliteIndexManager {
   private async scanVaultEntities(): Promise<ScannedEntityFile[]> {
     const scanned: ScannedEntityFile[] = [];
 
-    const inspMetaDir = resolveSafeVaultPath(this.vaultDir, "inspirations", "meta");
+    const inspMetaDir = resolveSafeSubdir(this.vaultDir, ["inspirations", "meta"]);
     if (fs.existsSync(inspMetaDir)) {
       const entries = await fsp.readdir(inspMetaDir, { withFileTypes: true });
       for (const entry of entries) {
-        if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-        const absPath = resolveSafeVaultPath(this.vaultDir, "inspirations", "meta", entry.name);
+        if (!entry.name.endsWith(".json")) continue;
+        if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+        const absPath = assertSafeDirectChildEntry(
+          this.vaultDir,
+          ["inspirations", "meta"],
+          entry.name,
+        );
         const stat = await fsp.stat(absPath);
         scanned.push({
           relPath: normalizeRelPath(this.vaultDir, absPath),
@@ -593,12 +619,13 @@ export class SqliteIndexManager {
       }
     }
 
-    const boardsDir = resolveSafeVaultPath(this.vaultDir, "boards");
+    const boardsDir = resolveSafeSubdir(this.vaultDir, ["boards"]);
     if (fs.existsSync(boardsDir)) {
       const entries = await fsp.readdir(boardsDir, { withFileTypes: true });
       for (const entry of entries) {
-        if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-        const absPath = resolveSafeVaultPath(this.vaultDir, "boards", entry.name);
+        if (!entry.name.endsWith(".json")) continue;
+        if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+        const absPath = assertSafeDirectChildEntry(this.vaultDir, "boards", entry.name);
         const stat = await fsp.stat(absPath);
         scanned.push({
           relPath: normalizeRelPath(this.vaultDir, absPath),
@@ -611,12 +638,13 @@ export class SqliteIndexManager {
       }
     }
 
-    const tastesDir = resolveSafeVaultPath(this.vaultDir, "tastes");
+    const tastesDir = resolveSafeSubdir(this.vaultDir, ["tastes"]);
     if (fs.existsSync(tastesDir)) {
       const entries = await fsp.readdir(tastesDir, { withFileTypes: true });
       for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const absPath = resolveSafeVaultPath(this.vaultDir, "tastes", entry.name, "manifest.json");
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+        const tasteDir = assertSafeDirectChildEntry(this.vaultDir, "tastes", entry.name);
+        const absPath = assertNoSymlinkAlongSegments(tasteDir, ["manifest.json"]);
         if (!fs.existsSync(absPath)) continue;
         const stat = await fsp.stat(absPath);
         scanned.push({
@@ -630,12 +658,13 @@ export class SqliteIndexManager {
       }
     }
 
-    const componentsDir = resolveSafeVaultPath(this.vaultDir, "components");
+    const componentsDir = resolveSafeSubdir(this.vaultDir, ["components"]);
     if (fs.existsSync(componentsDir)) {
       const entries = await fsp.readdir(componentsDir, { withFileTypes: true });
       for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const absPath = resolveSafeVaultPath(this.vaultDir, "components", entry.name, "meta.json");
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+        const compDir = assertSafeDirectChildEntry(this.vaultDir, "components", entry.name);
+        const absPath = assertNoSymlinkAlongSegments(compDir, ["meta.json"]);
         if (!fs.existsSync(absPath)) continue;
         const stat = await fsp.stat(absPath);
         scanned.push({
@@ -662,14 +691,50 @@ export class SqliteIndexManager {
   > {
     const raw = await readJsonFile(item.absPath);
     switch (item.entityType) {
-      case "inspiration":
-        return { type: "inspiration", data: InspirationMetaSchema.parse(raw) };
-      case "board":
-        return { type: "board", data: BoardEntitySchema.parse(raw) };
-      case "taste":
-        return { type: "taste", data: TasteManifestSchema.parse(raw) };
-      case "component":
-        return { type: "component", data: ComponentMetaSchema.parse(raw) };
+      case "inspiration": {
+        const parsed = InspirationMetaSchema.parse(raw);
+        if (parsed.id !== item.entityId) {
+          throw new BowerError(
+            "VAULT_CONFLICT_DETECTED",
+            `Inspiration metadata filename mismatch: ${item.relPath} has id "${parsed.id}"`,
+            { relPath: item.relPath, expectedId: item.entityId, actualId: parsed.id },
+          );
+        }
+        return { type: "inspiration", data: parsed };
+      }
+      case "board": {
+        const parsed = BoardEntitySchema.parse(raw);
+        if (parsed.slug !== item.entityId) {
+          throw new BowerError(
+            "VAULT_CONFLICT_DETECTED",
+            `Board metadata filename mismatch: ${item.relPath} has slug "${parsed.slug}"`,
+            { relPath: item.relPath, expectedSlug: item.entityId, actualSlug: parsed.slug },
+          );
+        }
+        return { type: "board", data: parsed };
+      }
+      case "taste": {
+        const parsed = TasteManifestSchema.parse(raw);
+        if (parsed.slug !== item.entityId) {
+          throw new BowerError(
+            "VAULT_CONFLICT_DETECTED",
+            `Taste manifest directory mismatch: ${item.relPath} has slug "${parsed.slug}"`,
+            { relPath: item.relPath, expectedSlug: item.entityId, actualSlug: parsed.slug },
+          );
+        }
+        return { type: "taste", data: parsed };
+      }
+      case "component": {
+        const parsed = ComponentMetaSchema.parse(raw);
+        if (parsed.slug !== item.entityId) {
+          throw new BowerError(
+            "VAULT_CONFLICT_DETECTED",
+            `Component meta directory mismatch: ${item.relPath} has slug "${parsed.slug}"`,
+            { relPath: item.relPath, expectedSlug: item.entityId, actualSlug: parsed.slug },
+          );
+        }
+        return { type: "component", data: parsed };
+      }
     }
   }
 

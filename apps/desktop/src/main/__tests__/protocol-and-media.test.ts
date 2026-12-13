@@ -248,4 +248,48 @@ describe("bower-media protocol handler", () => {
     const thumbResp = await callMediaHandler(`bower-media://thumb/${sha}`);
     expect(thumbResp.status).toBe(403);
   });
+
+  it("[S1a] returns HTTP 403 when <cacheDir>/thumbs itself is symlinked/junctioned outside cache", async () => {
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    const s1Root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-media-s1a-"));
+    const s1Vault = new VaultManager({ cacheRootOverride: path.join(s1Root, "cache") });
+    try {
+      const status = await s1Vault.open(path.join(s1Root, "vault"), {
+        name: "S1a Media Vault",
+        createIfMissing: true,
+      });
+      const png = await sharp({
+        create: { width: 240, height: 180, channels: 3, background: { r: 220, g: 50, b: 90 } },
+      })
+        .png()
+        .toBuffer();
+      const imported = await s1Vault.importImage({
+        bytesBase64: png.toString("base64"),
+        fileName: "s1a.png",
+        title: "S1a",
+      });
+      const importedSha = imported.inspiration.blobSha256;
+      const externalThumbs = path.join(s1Root, "external-thumbs");
+      await fsp.mkdir(path.join(externalThumbs, importedSha.slice(0, 2)), { recursive: true });
+      await fsp.writeFile(
+        path.join(externalThumbs, importedSha.slice(0, 2), `${importedSha}_480.webp`),
+        "fake-webp",
+      );
+
+      if (!status.cacheDir) throw new Error("Expected cacheDir");
+      const thumbsRoot = path.join(status.cacheDir, "thumbs");
+      await fsp.rm(thumbsRoot, { recursive: true, force: true });
+      fs.symlinkSync(externalThumbs, thumbsRoot, linkType);
+
+      registerMediaProtocolHandler(s1Vault);
+      const resp = await callMediaHandler(`bower-media://thumb/${importedSha}`);
+      expect(resp.status).toBe(403);
+    } finally {
+      s1Vault.close();
+      if (vault) {
+        registerMediaProtocolHandler(vault);
+      }
+      await fsp.rm(s1Root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
 });

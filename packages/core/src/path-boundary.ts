@@ -4,6 +4,20 @@ import { BowerError } from "@bower/shared";
 
 const MAX_SYMLINK_HOPS = 40;
 
+function parseSafeSegments(relPath: string | readonly string[], allowEmpty = false): string[] {
+  const segments =
+    typeof relPath === "string" ? relPath.split(/[\\/]+/).filter(Boolean) : [...relPath];
+  if (!allowEmpty && segments.length === 0) {
+    throw new BowerError("PATH_TRAVERSAL", "Relative path segments cannot be empty");
+  }
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || seg.includes("\0") || /[\\/]/.test(seg)) {
+      throw new BowerError("PATH_TRAVERSAL", `Illegal path segment: "${seg}"`, { seg });
+    }
+  }
+  return segments;
+}
+
 function getErrnoCode(err: unknown): string | undefined {
   if (typeof err === "object" && err !== null && "code" in err) {
     const code = (err as { code?: unknown }).code;
@@ -190,4 +204,135 @@ export function assertDirectoriesDisjoint(
       },
     );
   }
+}
+
+/**
+ * Walks each relative segment from `baseDir`, calling `lstatSync` on every existing segment
+ * and rejecting any symlink or Windows junction along the path.
+ */
+export function assertNoSymlinkAlongSegments(baseDir: string, segments: readonly string[]): string {
+  const safeSegments = parseSafeSegments(segments, false);
+  let current = resolveCanonicalPath(baseDir);
+
+  for (const seg of safeSegments) {
+    current = path.join(current, seg);
+    try {
+      const stats = fs.lstatSync(current);
+      if (stats.isSymbolicLink()) {
+        throw new BowerError("PATH_TRAVERSAL", `Symlink or junction disallowed at: ${current}`, {
+          baseDir,
+          segment: seg,
+          path: current,
+        });
+      }
+    } catch (err) {
+      if (BowerError.isBowerError(err)) {
+        throw err;
+      }
+      if (getErrnoCode(err) !== "ENOENT") {
+        throw new BowerError("PATH_TRAVERSAL", `Failed to inspect path segment: ${current}`, {
+          baseDir,
+          segment: seg,
+          cause: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  return current;
+}
+
+/**
+ * Verifies a direct child entry under a Vault collection has no symlink/junction at either
+ * the collection path or the entry itself, and returns the literal non-resolved entry path.
+ */
+export function assertSafeDirectChildEntry(
+  rootDir: string,
+  collectionRelPath: string | readonly string[],
+  entryName: string,
+): string {
+  const collectionSegments = parseSafeSegments(collectionRelPath, false);
+  const [safeEntryName] = parseSafeSegments([entryName], false);
+  if (!safeEntryName) {
+    throw new BowerError("PATH_TRAVERSAL", "Entry name cannot be empty");
+  }
+
+  const canonRoot = resolveCanonicalPath(rootDir);
+  const collectionLiteral = assertNoSymlinkAlongSegments(canonRoot, collectionSegments);
+  const entryLiteral = assertNoSymlinkAlongSegments(canonRoot, [
+    ...collectionSegments,
+    safeEntryName,
+  ]);
+
+  if (path.basename(entryLiteral) !== safeEntryName) {
+    throw new BowerError("PATH_TRAVERSAL", "Entry basename mismatch", {
+      entryName: safeEntryName,
+      entryLiteral,
+    });
+  }
+
+  const expectedCollectionCanon = assertCanonicalPathInside(canonRoot, collectionLiteral);
+  const actualParentCanon = resolveCanonicalPath(path.dirname(entryLiteral));
+  if (
+    normalizePathForComparison(actualParentCanon) !==
+    normalizePathForComparison(expectedCollectionCanon)
+  ) {
+    throw new BowerError("PATH_TRAVERSAL", "Entry parent escaped collection directory", {
+      expectedCollection: expectedCollectionCanon,
+      actualParent: actualParentCanon,
+    });
+  }
+
+  try {
+    const entryStats = fs.lstatSync(entryLiteral);
+    if (entryStats.isSymbolicLink()) {
+      throw new BowerError(
+        "PATH_TRAVERSAL",
+        `Direct entry cannot be a symlink/junction: ${entryLiteral}`,
+        {
+          entryLiteral,
+        },
+      );
+    }
+    const entryCanon = resolveCanonicalPath(entryLiteral);
+    if (normalizePathForComparison(entryCanon) !== normalizePathForComparison(entryLiteral)) {
+      throw new BowerError("PATH_TRAVERSAL", "Direct entry resolved outside literal location", {
+        entryLiteral,
+        entryCanon,
+      });
+    }
+  } catch (err) {
+    if (BowerError.isBowerError(err)) {
+      throw err;
+    }
+    if (getErrnoCode(err) !== "ENOENT") {
+      throw new BowerError("PATH_TRAVERSAL", `Failed to inspect direct entry: ${entryLiteral}`, {
+        entryLiteral,
+        cause: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return entryLiteral;
+}
+
+/**
+ * Resolves a subdirectory strictly inside `parentDir` with zero symlinks/junctions on any segment,
+ * optionally asserting disjointness from other roots (e.g. Vault vs OS cache).
+ */
+export function resolveSafeSubdir(
+  parentDir: string,
+  relSubdir: string | readonly string[],
+  forbiddenDisjointDirs: readonly string[] = [],
+): string {
+  const segments = parseSafeSegments(relSubdir, false);
+  const canonParent = resolveCanonicalPath(parentDir);
+  const literalSubdir = assertNoSymlinkAlongSegments(canonParent, segments);
+  const canonSubdir = assertCanonicalPathInside(canonParent, literalSubdir);
+
+  for (const forbidden of forbiddenDisjointDirs) {
+    assertDirectoriesDisjoint(forbidden, canonSubdir, "Subdirectory");
+  }
+
+  return canonSubdir;
 }

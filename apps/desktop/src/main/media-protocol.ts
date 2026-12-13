@@ -4,7 +4,10 @@ import { pathToFileURL } from "node:url";
 import {
   assertCacheOutsideVault,
   assertCanonicalPathInside,
-  resolveCanonicalPath,
+  assertNoSymlinkAlongSegments,
+  resolveSafeSubdir,
+  resolveSafeThumbFilePath,
+  resolveSafeThumbsRoot,
   type VaultManager,
 } from "@bower/core";
 import { BOWER_MEDIA_SCHEME, BowerError, SHA256_HEX_REGEX } from "@bower/shared";
@@ -84,10 +87,16 @@ export function registerMediaProtocolHandler(vaultManager: VaultManager): void {
       let contentType: string;
 
       if (kind === "blob") {
-        const resolved = vaultManager.resolveBlobFile(sha256);
-        const blobsRoot = resolveCanonicalPath(
-          path.join(vaultStatus.vaultDir, "inspirations", "blobs"),
+        const blobsRoot = resolveSafeSubdir(
+          vaultStatus.vaultDir,
+          ["inspirations", "blobs"],
+          [vaultStatus.cacheDir],
         );
+        const resolved = vaultManager.resolveBlobFile(sha256);
+        assertNoSymlinkAlongSegments(blobsRoot, [
+          sha256.slice(0, 2),
+          path.basename(resolved.absPath),
+        ]);
         realFilePath = assertCanonicalPathInside(
           blobsRoot,
           fs.realpathSync.native(resolved.absPath),
@@ -95,9 +104,16 @@ export function registerMediaProtocolHandler(vaultManager: VaultManager): void {
         contentType = resolved.mimeType;
       } else {
         assertCacheOutsideVault(vaultStatus.vaultDir, vaultStatus.cacheDir);
+        const thumbsRoot = resolveSafeThumbsRoot(vaultStatus.vaultDir, vaultStatus.cacheDir);
+        const expectedThumbPath = resolveSafeThumbFilePath(
+          vaultStatus.vaultDir,
+          vaultStatus.cacheDir,
+          sha256,
+        );
         const absThumbPath = await vaultManager.resolveOrGenerateThumbFile(sha256);
-        const thumbsRoot = resolveCanonicalPath(path.join(vaultStatus.cacheDir, "thumbs"));
+        assertNoSymlinkAlongSegments(thumbsRoot, [sha256.slice(0, 2), `${sha256}_480.webp`]);
         realFilePath = assertCanonicalPathInside(thumbsRoot, fs.realpathSync.native(absThumbPath));
+        assertCanonicalPathInside(thumbsRoot, expectedThumbPath);
         contentType = "image/webp";
       }
 
