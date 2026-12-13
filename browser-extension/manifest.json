@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Bower Image Analyzer",
-  "version": "0.1.0",
-  "description": "Analyze any web image with the Bower AI service.",
+  "version": "0.2.0",
+  "description": "Analyze, extract prompts/palettes, and clip any web image into Bower 2.0.",
   "permissions": ["contextMenus", "storage", "scripting"],
   "host_permissions": [
     "http://*/*",

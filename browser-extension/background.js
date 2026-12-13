@@ -1,18 +1,25 @@
 const CONTEXT_MENU_ID = "bower-analyze-image";
+const CONTEXT_MENU_OPEN_BOWER_ID = "bower-open-workspace";
 const LANGUAGE_STORAGE_KEY = "uiLanguage";
 const ANALYSIS_CACHE_STORAGE_KEY = "analysisCache";
 const ANALYSIS_CACHE_LIMIT = 5;
 const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
+const DEFAULT_WEB_BASE_URL = "http://localhost:3000";
 const ANALYZE_ENDPOINT = "/api/v1/image-analysis/analyze";
 const CLIP_ENDPOINT = "/api/v1/image-analysis/clip";
 
 function createContextMenu() {
-  chrome.contextMenus.remove(CONTEXT_MENU_ID, () => {
+  chrome.contextMenus.removeAll(() => {
     void chrome.runtime.lastError;
     chrome.contextMenus.create({
       id: CONTEXT_MENU_ID,
       title: "分析图片 / Analyze Image",
       contexts: ["image"],
+    });
+    chrome.contextMenus.create({
+      id: CONTEXT_MENU_OPEN_BOWER_ID,
+      title: "打开 Bower 工作台 / Open Bower Workspace",
+      contexts: ["page", "image"],
     });
   });
 }
@@ -37,6 +44,18 @@ function setStorage(values) {
         return;
       }
       resolve();
+    });
+  });
+}
+
+function openExtensionTab(url) {
+  return new Promise((resolve, reject) => {
+    chrome.tabs.create({ url }, (tab) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message));
+        return;
+      }
+      resolve(tab || null);
     });
   });
 }
@@ -124,11 +143,11 @@ function requestContentImage(tabId, srcUrl, frameId) {
   return new Promise((resolve, reject) => {
     dispatchToContent(tabId, { type: "analysis:extract-image", srcUrl }, frameId)
       .then((response) => {
-      if (!response?.ok) {
-        reject(new Error(response?.error || "Unable to access the selected image"));
-        return;
-      }
-      resolve(response);
+        if (!response?.ok) {
+          reject(new Error(response?.error || "Unable to access the selected image"));
+          return;
+        }
+        resolve(response);
       })
       .catch(reject);
   });
@@ -150,6 +169,24 @@ async function getApiBaseUrl() {
     return bowerApiBaseUrl.trim().replace(/\/+$/, "");
   }
   return DEFAULT_API_BASE_URL;
+}
+
+async function getWebBaseUrl() {
+  const { bowerWebBaseUrl } = await getStorage(["bowerWebBaseUrl"]);
+  if (typeof bowerWebBaseUrl === "string" && bowerWebBaseUrl.trim()) {
+    return bowerWebBaseUrl.trim().replace(/\/+$/, "");
+  }
+  return DEFAULT_WEB_BASE_URL;
+}
+
+function buildWorkspaceUrl(baseUrl, path = "/inspirations", inspirationId = "") {
+  const safeBase = String(baseUrl || DEFAULT_WEB_BASE_URL).trim().replace(/\/+$/, "");
+  const safePath = typeof path === "string" && path.startsWith("/") ? path : "/inspirations";
+  if (typeof inspirationId === "string" && inspirationId.trim()) {
+    const separator = safePath.includes("?") ? "&" : "?";
+    return `${safeBase}${safePath}${separator}selected=${encodeURIComponent(inspirationId.trim())}`;
+  }
+  return `${safeBase}${safePath}`;
 }
 
 async function readCacheEntries() {
@@ -399,6 +436,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  if (message.type === "analysis:open-bower") {
+    getWebBaseUrl()
+      .then((webBaseUrl) => {
+        const targetUrl = buildWorkspaceUrl(
+          webBaseUrl,
+          typeof message.path === "string" ? message.path : "/inspirations",
+          typeof message.inspirationId === "string" ? message.inspirationId : ""
+        );
+        return openExtensionTab(targetUrl).then(() => targetUrl);
+      })
+      .then((url) => {
+        sendResponse({ ok: true, url });
+      })
+      .catch((error) => {
+        sendResponse({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+
+    return true;
+  }
+
   if (message.type !== "analysis:clip-save") {
     return false;
   }
@@ -426,9 +486,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: true, data });
     })
     .catch((error) => {
+      const errorMessage = error instanceof Error ? error.message : String(error);
       sendResponse({
         ok: false,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage,
       });
     });
 
@@ -436,6 +497,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === CONTEXT_MENU_OPEN_BOWER_ID) {
+    const webBaseUrl = await getWebBaseUrl();
+    const targetUrl = buildWorkspaceUrl(webBaseUrl, "/inspirations");
+    await openExtensionTab(targetUrl);
+    return;
+  }
+
   if (info.menuItemId !== CONTEXT_MENU_ID || !info.srcUrl || !tab?.id) {
     return;
   }
@@ -510,10 +578,11 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       frameId,
     });
   } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
     await sendAnalysisError(tab.id, {
       requestId,
       language,
-      detail: error instanceof Error ? error.message : String(error),
+      detail: errorMessage,
       frameId,
     });
   }

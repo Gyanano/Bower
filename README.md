@@ -1,309 +1,95 @@
-# Bower
+# Bower v3
 
-<p align="right">
-  <strong>简体中文</strong> | <a href="./README.en.md">English</a>
-</p>
+Bower 是一个**免登录、单机优先**的视觉灵感与设计品味工作台。
 
-<p align="center">
-  <img src="./BowerLogo.png" alt="Bower logo" width="144" height="144" />
-</p>
+它把日常收集的视觉灵感沉淀为可检索的个人资产，再从这些灵感中提炼出稳定的审美偏好（Taste），最终把偏好固化为一套可复用的 React + Tailwind 组件库。整个过程不需要账号、不依赖云端，所有数据都在你自己的磁盘上。
 
-<p align="center">
-  一个本地优先的设计资料归档工具，用于收集灵感、整理看板，并借助 AI 提取视觉线索。
-</p>
+> 当前分支处于 **Phase 0（工程与存储底座）**。桌面端已集成 Apple Studio Light / Pro Display Dark 双主题与最小可运行壳（主界面、Vault 状态与本地 AI Key 配置入口），完整业务视图在 Phase 1 起逐步补齐。
 
-<p align="center">
-  <a href="#tech-stack">
-    <img alt="Tech Stack" src="https://img.shields.io/badge/Tech%20Stack-Next.js%2015%20%7C%20FastAPI%20%7C%20SQLite-1c3f73?style=for-the-badge" />
-  </a>
-  <a href="#browser-extension">
-    <img alt="Browser Extension" src="https://img.shields.io/badge/Browser%20Extension-Included-c89b5d?style=for-the-badge" />
-  </a>
-  <a href="#data--privacy">
-    <img alt="Local First" src="https://img.shields.io/badge/Data%20%26%20Privacy-Local--First-6b7f64?style=for-the-badge" />
-  </a>
-  <a href="#license">
-    <img alt="License MIT" src="https://img.shields.io/badge/Open%20Source%20License-MIT-d0aa65?style=for-the-badge" />
-  </a>
-</p>
+## 核心能力（v3 目标）
 
-<p align="center">
-  <a href="#overview">概览</a> ·
-  <a href="#feature-surfaces">功能界面</a> ·
-  <a href="#tech-stack">技术栈</a> ·
-  <a href="#quick-start">快速开始</a> ·
-  <a href="#browser-extension">浏览器扩展</a> ·
-  <a href="#data--privacy">数据与隐私</a> ·
-  <a href="#development">开发</a> ·
-  <a href="#license">许可证</a>
-</p>
+1. **收集**：截图、粘贴、拖入或浏览器扩展导入图片，按看板（Board）与标签组织，支持全文检索。
+2. **沉淀**：把多张灵感归纳为一个 Taste（DTCG 设计令牌 + `DESIGN.md` 设计说明 + 版本历史快照），并带有对比度等可量化护栏。
+3. **固化**：把 Taste 落地为固定化、可复用的组件源码（`Component.tsx` + `meta.json`），实现"从灵感到组件"的闭环。
 
-<a id="overview"></a>
+## 架构底座与三层物理分离（`[P-008]` / `[P-009]`）
 
-## 概览
+- **`[P-008]` 桌面与渲染解耦**：采用 **Electron-TS 单进程 + Vite + React 19 + TypeScript + Tailwind v4** 架构，渲染层通过类型化 **`BowerHostBridge`**（`window.bowerBridge`）与主进程通信，无任何 `electron` / `node:*` 直接依赖。
+- **`[P-009]` 三层物理分离**：将 **明文 SSOT Vault**、**OS 外置缓存（`index.sqlite` / 缩略图）** 与 **Electron `safeStorage` 加密凭据** 彻底物理隔离，**互不污染**：
 
-Bower 是一个面向视觉研究与设计策展的本地优先参考资料管理系统。它适用于那些不仅重视资料存储，也同样重视灵感收集、结构整理与后续复用的工作流。
+| 层                   | 位置                                                                                                | 内容                                                                            | 是否可重建                              |
+| -------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | --------------------------------------- |
+| **L1 Vault（SSOT）** | 用户自选目录                                                                                        | `vault.json`、明文 JSON 实体、CAS 图片 blob、Taste 令牌与 `DESIGN.md`、组件源码 | 否，唯一事实源，可直接用 Git / 网盘同步 |
+| **L2 OS Cache**      | `%LOCALAPPDATA%\Bower\cache\<vault-id>`（Windows）<br/>`~/Library/Caches/Bower/<vault-id>`（macOS） | `index.sqlite`（WAL + FTS5）、480px WebP 缩略图                                 | 是，删掉即可全量重建                    |
+| **L3 凭据**          | 系统用户数据目录（Electron `userData/credentials`）                                                 | 经 OS `safeStorage`（Windows DPAPI / macOS Keychain）加密的 AI API Key          | 否，但**永不写入 Vault**                |
 
-当前仓库包含：
+硬性约束（由 `@bower/core` 在运行时强制校验）：
 
-- 一个基于 Next.js 的 Web 应用，用于归档浏览、合集管理、时间线回顾、上传、登录和设置
-- 一个基于 FastAPI 的后端，用于处理元数据、看板、AI 分析、用户偏好和本地账户 API
-- 一个内置的浏览器扩展，用于将网页图片发送到 Bower 工作流
-- 由 SQLite 支持的本地数据存储，以及基于文件系统的资源存储
+- 缓存与凭据目录不得位于 Vault 内（`CACHE_INSIDE_VAULT`）。
+- 所有文件路径必须落在 Vault 根目录内（`PATH_TRAVERSAL`），且文件名只能是安全 slug / id / 64 位小写 hex。
+- 图片按内容寻址（`sha256`）存储，天然去重；引用计数归零后才由 GC 回收 blob 与缩略图。
+- API Key 明文不会出现在任何 Vault 明文文件里（有专门的泄漏巡检测试）。
 
-<a id="feature-surfaces"></a>
-
-## 功能界面
-
-### Web 应用
-
-- `Archive`：浏览已收集的参考资料，按看板筛选，查看详情，并归档条目
-- `Collections`：管理看板并创建新的看板分类
-- `Timeline`：按时间顺序回顾资料
-- `Upload`：从本地文件新增参考资料
-- `Login`：当前应用配置下的本地账户入口
-- `Settings`：界面偏好与账户控制
-- `AI Settings`：AI 提供商与模型配置
-
-### 浏览器扩展
-
-- 直接在浏览器中触发图片分析或剪藏
-- 使用与 Bower 主应用一致的品牌标识和弹窗设置界面
-- 作为本地应用的配套入口使用
-
-## 核心能力
-
-- 上传 `PNG`、`JPEG` 和 `WEBP` 灵感图片
-- 以内容寻址路径在本地存储文件
-- 保存标题、来源 URL、备注、看板归属等元数据
-- 通过多种 AI 提供商生成摘要和标签
-- 在归档、合集和时间线等浏览模式之间切换
-- 创建并管理看板，让策展更清晰
-- 将用户偏好与账户数据保留在本地应用环境内
-
-<a id="tech-stack"></a>
-
-## 技术栈
-
-| 层级 | 实现 |
-| --- | --- |
-| 前端 | Next.js 15、React 19、TypeScript |
-| 样式 | 应用级 CSS 与自定义 UI 组件 |
-| 后端 | FastAPI、Uvicorn |
-| 数据库 | SQLite |
-| 文件存储 | 本地文件系统、内容寻址存储 |
-| AI 提供商 | OpenAI、Anthropic、Google AI Studio、ByteDance Volcano / Ark |
-| 浏览器扩展 | Manifest V3 |
-| 工作区工具链 | pnpm workspaces、Turbo、uv |
+详细设计见 [docs/architecture-v3.md](docs/architecture-v3.md)。
 
 ## 仓库结构
 
-```text
-apps/
-  server/              FastAPI 后端
-  web/                 Next.js 前端
-browser-extension/     Manifest V3 扩展
-docs/
-  Architecture.md      架构设计说明
-  DesignSystem.md      UI 方向与设计令牌
-  QA/                  冒烟检查清单
-scripts/
-  dev.mjs              根目录开发启动器
+```
+bower/
+├── apps/
+│   └── desktop/           # Electron 主进程 / preload / Vite + React 19 + Tailwind v4 渲染层
+├── browser-extension/     # 去遥测纯净版 Chrome MV3 扩展骨架（深链采集入口）
+├── packages/
+│   ├── shared/            # 纯类型 + Zod schema + IPC 契约（无 Node/Electron 依赖）
+│   └── core/              # 三层存储引擎：atomic-fs / CAS / SQLite / thumbnails / vault
+├── docs/
+│   └── architecture-v3.md
+└── .github/workflows/ci.yml
 ```
 
-<a id="quick-start"></a>
+## 本地开发
 
-## 快速开始
+前置条件：Node.js `>= 22.14`（CI 使用 24），并启用 Corepack。仓库使用 `pnpm@10.17.1`，**裸 `pnpm` 不在 PATH 中，请统一使用 `corepack pnpm`**。
 
-### 前置要求
+```powershell
+# 安装依赖
+corepack pnpm install
 
-- Node.js `18+`
-- `pnpm`
-- [`uv`](https://docs.astral.sh/uv/)
-- 如果要运行图片分析，需要准备一个 AI 提供商密钥
-
-### 安装
-
-```bash
-npm run install:web
-npm run sync:server
+# 启动桌面端（先构建 shared/core，再起 vite + electron）
+corepack pnpm dev
 ```
 
-### 配置
+> Windows + PowerShell 5.1 下不要使用 bash 风格的 `&&`；需要串联命令时请分开执行，或使用 `corepack pnpm run <script>`。
 
-前端：
+### 质量门禁
 
-```bash
-# apps/web/.env.local
-NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8000/api/v1
+```powershell
+corepack pnpm typecheck   # tsc 全量类型检查（shared + core + desktop）
+corepack pnpm lint        # Biome：格式 + lint + import 排序
+corepack pnpm test        # Vitest 单元测试（存储引擎 / schema / 协议）
+corepack pnpm build       # 构建 shared + core + renderer + Electron main
 ```
 
-AI 设置优先在应用内的 `/settings/ai` 页面完成。
+### 打包
 
-为了兼容本地自动化和 CI，仍然保留了旧的环境变量回退方式：
+```powershell
+# 生成未签名的 unpacked 目录，用于本地验证（CI 也跑这一条）
+corepack pnpm build:desktop:dir
 
-```bash
-BOWER_AI_PROVIDER=openai
-
-# OpenAI
-BOWER_OPENAI_API_KEY=your-key
-BOWER_OPENAI_MODEL=gpt-4.1-mini
-BOWER_OPENAI_BASE_URL=https://api.openai.com
-
-# Anthropic
-BOWER_ANTHROPIC_API_KEY=your-key
-BOWER_ANTHROPIC_MODEL=claude-3-5-haiku-latest
-
-# Google AI Studio
-BOWER_GOOGLE_API_KEY=your-key
-BOWER_GOOGLE_MODEL=gemini-2.5-flash
-
-# ByteDance Volcano / Ark
-BOWER_ARK_API_KEY=your-key
-BOWER_ARK_MODEL=your-endpoint-id
+# 生成安装包（本地发布用）
+corepack pnpm build:desktop
 ```
 
-### 运行
+CI（`.github/workflows/ci.yml`）在 **Windows + macOS** 双平台矩阵上依次执行 `typecheck → lint → test → build → build:desktop:dir`，不需要任何代码签名凭据。
 
-统一本地启动：
+## 版本与分支
 
-```bash
-npm run dev
-```
+- `main`：稳定主线。
+- `feat/**`：阶段性功能分支。
+- `archive/v2-wip-20261116`：v2 WIP 归档分支，只作为历史参考，**不再合并回主线**。
 
-或者分别启动各个服务：
+v2 的云端同步、账号体系与旧数据模型已在 v3 的 clean-slate 重构中全部移除；迁移策略与边界见架构文档。
 
-```bash
-# Terminal 1
-npm run dev:server
+## 许可
 
-# Terminal 2
-npm run dev:web
-```
-
-本地可用入口：
-
-- Web 应用：`http://localhost:3000`
-- API 文档：`http://localhost:8000/docs`
-
-<a id="browser-extension"></a>
-
-## 浏览器扩展
-
-项目内置了一个浏览器扩展，位于 [`browser-extension/`](./browser-extension)。
-
-### 包含的文件
-
-- [`browser-extension/manifest.json`](./browser-extension/manifest.json)
-- [`browser-extension/background.js`](./browser-extension/background.js)
-- [`browser-extension/content.js`](./browser-extension/content.js)
-- [`browser-extension/popup.html`](./browser-extension/popup.html)
-- [`browser-extension/popup.js`](./browser-extension/popup.js)
-
-### 以未打包扩展方式加载
-
-1. 打开你所使用的 Chromium 系浏览器扩展页面
-2. 启用开发者模式
-3. 选择 `Load unpacked`
-4. 选择 `browser-extension/` 目录
-
-该扩展现在使用与 Web 应用和仓库品牌一致的 Bower logo。
-
-## API 范围
-
-当前 FastAPI 后端暴露的路由包括：
-
-- `inspirations`
-- `image analysis`
-- `boards`
-- `account`
-- `AI settings`
-- `preference settings`
-
-所有 API 响应都遵循统一信封结构：
-
-```json
-{
-  "data": {}
-}
-```
-
-或者：
-
-```json
-{
-  "error": {
-    "code": "ERROR_CODE",
-    "message": "Human readable message"
-  }
-}
-```
-
-<a id="data--privacy"></a>
-
-## 数据与隐私
-
-Bower 围绕本地优先模型进行设计：
-
-- 图片保存在本地文件系统中
-- 元数据保存在本地 SQLite 中
-- AI 提供商设置可直接在应用中配置，而不是把密钥硬编码到仓库里
-- 仓库只跟踪 `.env.example`，不会跟踪真实 `.env` 文件
-
-### 仓库隐私检查
-
-一次快速仓库扫描发现：
-
-- 没有明显被提交的 API Key、私钥或个人邮箱地址
-- 没有被跟踪且包含真实凭据的 `.env` 文件
-- 存在如 `Bearer test-key` 之类仅用于测试的占位符，这些是预期内且不敏感的
-
-<a id="development"></a>
-
-## 开发
-
-### 根目录命令
-
-```bash
-npm run dev
-npm run dev:server
-npm run dev:web
-npm run install:web
-npm run sync:server
-npm run test:server
-npm run build:web
-```
-
-### 前端
-
-```bash
-cd apps/web
-npm run build
-npm run lint
-```
-
-### 后端
-
-```bash
-uv run --directory apps/server pytest
-```
-
-单文件示例：
-
-```bash
-uv run --directory apps/server pytest tests/test_inspirations_api.py
-```
-
-## 项目状态
-
-该仓库仍处于活跃的产品迭代阶段。当前代码库已经覆盖主要的归档工作流与浏览器扩展集成，但在打包、文档深度和发布规范化等方面仍在持续演进。
-
-<a id="license"></a>
-
-## 许可证
-
-本仓库基于 `MIT` License 发布。详见 [`LICENSE`](./LICENSE)。
-
-## Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=Gyanano/Bower&type=Date)](https://www.star-history.com/#Gyanano/Bower&Date)
+[MIT](LICENSE)

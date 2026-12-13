@@ -1,0 +1,658 @@
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  PanelRightOpen,
+  RotateCcw,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import * as React from "react";
+import { cn } from "@/lib/utils";
+import { CopyPromptButton, type CopyPromptVariant } from "./copy-prompt-button";
+
+export interface QuickLookItem {
+  id: string;
+  title?: string | null;
+  original_filename?: string;
+  imageUrl: string;
+  boardName?: string | null;
+  summary?: string | null;
+  promptEn?: string | null;
+  promptZh?: string | null;
+  tags?: string[];
+  colors?: string[];
+  sourceUrl?: string | null;
+  analysisStatus?: "idle" | "processing" | "completed" | "failed";
+}
+
+export interface QuickLookLabels {
+  previous?: string;
+  next?: string;
+  close?: string;
+  zoomIn?: string;
+  zoomOut?: string;
+  resetZoom?: string;
+  dragHint?: string;
+  copyPrompt?: string;
+  openInspector?: string;
+  colorPalette?: string;
+  reversePrompt?: string;
+  noPrompt?: string;
+}
+
+export interface QuickLookModalProps {
+  open: boolean;
+  items: QuickLookItem[];
+  currentIndex: number;
+  onClose: () => void;
+  onIndexChange: (nextIndex: number) => void;
+  language?: "zh-CN" | "en";
+  onOpenInspector?: (item: QuickLookItem) => void;
+  onColorCopied?: (hex: string) => void;
+  onPromptCopied?: (text: string, variant: CopyPromptVariant) => void;
+  labels?: QuickLookLabels;
+}
+
+const MODAL_TRANSITION = {
+  duration: 0.16,
+  ease: [0.22, 1, 0.36, 1],
+} as const;
+
+export function QuickLookModal({
+  open,
+  items,
+  currentIndex,
+  onClose,
+  onIndexChange,
+  language = "zh-CN",
+  onOpenInspector,
+  onColorCopied,
+  onPromptCopied,
+  labels,
+}: QuickLookModalProps) {
+  const prefersReducedMotion = useReducedMotion();
+  const [zoom, setZoom] = React.useState(1);
+  const [pan, setPan] = React.useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = React.useState(false);
+  const [copiedHex, setCopiedHex] = React.useState<string | null>(null);
+
+  const hexTimerRef = React.useRef<number | null>(null);
+  const stageRef = React.useRef<HTMLButtonElement | null>(null);
+  const zoomRef = React.useRef(1);
+  const suppressBackdropCloseRef = React.useRef(false);
+  const lastZoomFromOneAtRef = React.useRef(0);
+  const dragRef = React.useRef<{
+    active: boolean;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  }>({
+    active: false,
+    pointerId: -1,
+    startX: 0,
+    startY: 0,
+    originX: 0,
+    originY: 0,
+    moved: false,
+  });
+
+  const safeIndex =
+    items.length > 0 ? ((currentIndex % items.length) + items.length) % items.length : 0;
+  const activeItem = items[safeIndex] ?? null;
+
+  const clampPan = React.useCallback((nextPan: { x: number; y: number }, targetZoom: number) => {
+    if (targetZoom <= 1) {
+      return { x: 0, y: 0 };
+    }
+    const rect = stageRef.current?.getBoundingClientRect();
+    const stageWidth = rect?.width ?? 900;
+    const stageHeight = rect?.height ?? 600;
+    const maxX = Math.max(260, (stageWidth * (targetZoom - 1)) / 2 + 160);
+    const maxY = Math.max(220, (stageHeight * (targetZoom - 1)) / 2 + 160);
+    return {
+      x: Math.max(-maxX, Math.min(maxX, nextPan.x)),
+      y: Math.max(-maxY, Math.min(maxY, nextPan.y)),
+    };
+  }, []);
+
+  const applyZoom = React.useCallback(
+    (nextOrUpdater: number | ((currentZoom: number) => number)) => {
+      const raw =
+        typeof nextOrUpdater === "function" ? nextOrUpdater(zoomRef.current) : nextOrUpdater;
+      const clamped = Math.max(1, Math.min(4, Number(raw.toFixed(2))));
+      zoomRef.current = clamped;
+      setZoom(clamped);
+      if (clamped <= 1) {
+        setPan({ x: 0, y: 0 });
+        setIsDragging(false);
+        dragRef.current.active = false;
+      } else {
+        setPan((prevPan) => clampPan(prevPan, clamped));
+      }
+    },
+    [clampPan],
+  );
+
+  // Reset zoom/pan whenever the visible item or open state changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refs are reset imperatively on item/open change
+  React.useEffect(() => {
+    zoomRef.current = 1;
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setIsDragging(false);
+    dragRef.current.active = false;
+    dragRef.current.moved = false;
+  }, [safeIndex, open]);
+
+  React.useEffect(() => {
+    return () => {
+      if (hexTimerRef.current !== null) {
+        window.clearTimeout(hexTimerRef.current);
+      }
+    };
+  }, []);
+
+  const goPrevious = React.useCallback(() => {
+    if (items.length <= 1) return;
+    onIndexChange((safeIndex - 1 + items.length) % items.length);
+  }, [items.length, onIndexChange, safeIndex]);
+
+  const goNext = React.useCallback(() => {
+    if (items.length <= 1) return;
+    onIndexChange((safeIndex + 1) % items.length);
+  }, [items.length, onIndexChange, safeIndex]);
+
+  React.useEffect(() => {
+    if (!open) return;
+
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        goPrevious();
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        goNext();
+      } else if (event.key === "=" || event.key === "+") {
+        event.preventDefault();
+        applyZoom((z) => z + 0.35);
+      } else if (event.key === "-") {
+        event.preventDefault();
+        applyZoom((z) => z - 0.35);
+      } else if (event.key === "0") {
+        event.preventDefault();
+        applyZoom(1);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open, onClose, goPrevious, goNext, applyZoom]);
+
+  const handleStagePointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (event.button !== 0) return;
+    dragRef.current.moved = false;
+    if (zoom <= 1) return;
+
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragRef.current = {
+      active: true,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: pan.x,
+      originY: pan.y,
+      moved: false,
+    };
+    setIsDragging(true);
+  };
+
+  const handleStagePointerMove = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (!dragRef.current.active) return;
+    const dx = event.clientX - dragRef.current.startX;
+    const dy = event.clientY - dragRef.current.startY;
+    if (!dragRef.current.moved && Math.hypot(dx, dy) > 4) {
+      dragRef.current.moved = true;
+    }
+    setPan(
+      clampPan(
+        {
+          x: dragRef.current.originX + dx,
+          y: dragRef.current.originY + dy,
+        },
+        zoomRef.current,
+      ),
+    );
+  };
+
+  const handleStagePointerEnd = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (!dragRef.current.active) return;
+    if (dragRef.current.moved) {
+      suppressBackdropCloseRef.current = true;
+      window.setTimeout(() => {
+        suppressBackdropCloseRef.current = false;
+      }, 60);
+    }
+    try {
+      if (event.currentTarget.hasPointerCapture(dragRef.current.pointerId)) {
+        event.currentTarget.releasePointerCapture(dragRef.current.pointerId);
+      }
+    } catch {
+      // Ignore pointer capture release errors on detached nodes.
+    }
+    dragRef.current.active = false;
+    setIsDragging(false);
+  };
+
+  const handleStageWheel = (event: React.WheelEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (event.deltaY === 0) return;
+    const step = event.deltaY < 0 ? 0.25 : -0.25;
+    applyZoom((z) => z + step);
+  };
+
+  const handleCopyHex = async (hex: string) => {
+    try {
+      await navigator.clipboard.writeText(hex);
+      setCopiedHex(hex);
+      onColorCopied?.(hex);
+      if (hexTimerRef.current !== null) {
+        window.clearTimeout(hexTimerRef.current);
+      }
+      hexTimerRef.current = window.setTimeout(() => {
+        setCopiedHex(null);
+      }, 1500);
+    } catch {
+      // Clipboard may be unavailable.
+    }
+  };
+
+  const resolvedTitle =
+    activeItem?.title?.trim() ||
+    activeItem?.original_filename ||
+    (language === "zh-CN" ? "未命名灵感" : "Untitled Inspiration");
+
+  const promptZh = activeItem?.promptZh?.trim() ?? "";
+  const promptEn = activeItem?.promptEn?.trim() ?? "";
+  const hasBilingualPrompts = Boolean(promptZh && promptEn && promptZh !== promptEn);
+  const resolvedPrompt = language === "zh-CN" ? promptZh || promptEn : promptEn || promptZh;
+
+  const resolvedTags = (activeItem?.tags ?? []).slice(0, 8);
+  const resolvedColors = (activeItem?.colors ?? []).slice(0, 8);
+
+  return (
+    <AnimatePresence>
+      {open && activeItem && (
+        <motion.div
+          role="dialog"
+          aria-modal="true"
+          aria-label={resolvedTitle}
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: prefersReducedMotion ? 0.01 : 0.16 }}
+          onClick={() => {
+            if (suppressBackdropCloseRef.current) {
+              suppressBackdropCloseRef.current = false;
+              return;
+            }
+            onClose();
+          }}
+          className="fixed inset-0 z-50 flex flex-col justify-between bg-black/70 p-3 backdrop-blur-sm sm:p-5 dark:bg-black/82"
+        >
+          {/* Top Quick Look HUD Bar */}
+          <motion.div
+            initial={prefersReducedMotion ? false : { opacity: 0, y: -6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={prefersReducedMotion ? undefined : { opacity: 0, y: -6 }}
+            transition={prefersReducedMotion ? { duration: 0.01 } : MODAL_TRANSITION}
+            onClick={(event) => event.stopPropagation()}
+            className="mx-auto flex w-full max-w-6xl items-center justify-between gap-3 rounded-2xl border border-white/14 bg-[#141417]/95 px-4 py-2.5 text-[#F5F5F7] shadow-xl"
+          >
+            <div className="flex min-w-0 items-center gap-3">
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label={
+                  labels?.close ?? (language === "zh-CN" ? "关闭快速预览" : "Close Quick Look")
+                }
+                className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white/80 transition-colors hover:bg-white/20 hover:text-white"
+              >
+                <X className="size-4" />
+              </button>
+
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h2 className="truncate text-[14px] font-semibold tracking-[-0.01em] text-white">
+                    {resolvedTitle}
+                  </h2>
+                  {activeItem.boardName && (
+                    <span className="hidden shrink-0 rounded-full border border-white/15 bg-white/10 px-2 py-0.5 text-[11px] font-medium text-white/80 sm:inline-flex">
+                      {activeItem.boardName}
+                    </span>
+                  )}
+                </div>
+                <p className="font-mono text-[11px] tabular-nums text-white/55">
+                  {safeIndex + 1} / {items.length}
+                  <span className="ml-2 hidden font-sans text-white/45 md:inline">
+                    ·{" "}
+                    {labels?.dragHint ??
+                      (language === "zh-CN"
+                        ? "拖拽平移 · 滚轮缩放 · 双击还原"
+                        : "Drag to pan · Scroll to zoom")}
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <div className="inline-flex h-8 items-center rounded-full border border-white/12 bg-white/8 p-0.5 text-white/85">
+                <button
+                  type="button"
+                  disabled={zoom <= 1}
+                  onClick={() => applyZoom((z) => z - 0.35)}
+                  aria-label={labels?.zoomOut ?? (language === "zh-CN" ? "缩小" : "Zoom out")}
+                  className="flex size-7 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-white/14 disabled:pointer-events-none disabled:opacity-35"
+                >
+                  <ZoomOut className="size-3.5" />
+                </button>
+                <span className="min-w-[3.1rem] text-center font-mono text-[11px] tabular-nums text-white/90">
+                  {Math.round(zoom * 100)}%
+                </span>
+                <button
+                  type="button"
+                  disabled={zoom >= 4}
+                  onClick={() => applyZoom((z) => z + 0.35)}
+                  aria-label={labels?.zoomIn ?? (language === "zh-CN" ? "放大" : "Zoom in")}
+                  className="flex size-7 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-white/14 disabled:pointer-events-none disabled:opacity-35"
+                >
+                  <ZoomIn className="size-3.5" />
+                </button>
+              </div>
+
+              {zoom > 1 && (
+                <button
+                  type="button"
+                  onClick={() => applyZoom(1)}
+                  aria-label={
+                    labels?.resetZoom ?? (language === "zh-CN" ? "重置缩放" : "Reset zoom")
+                  }
+                  className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full border border-white/12 bg-white/10 px-2.5 text-[11.5px] font-medium text-white/85 transition-colors hover:bg-white/18"
+                >
+                  <RotateCcw className="size-3.5" />
+                  <span className="hidden sm:inline">
+                    {labels?.resetZoom ?? (language === "zh-CN" ? "重置" : "Reset")}
+                  </span>
+                </button>
+              )}
+
+              {activeItem.sourceUrl &&
+                (activeItem.sourceUrl.startsWith("http://") ||
+                  activeItem.sourceUrl.startsWith("https://")) && (
+                  <a
+                    href={activeItem.sourceUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label="Open source URL"
+                    className="flex size-8 items-center justify-center rounded-full border border-white/12 bg-white/10 text-white/80 transition-colors hover:bg-white/18"
+                  >
+                    <ExternalLink className="size-3.5" />
+                  </a>
+                )}
+
+              {onOpenInspector && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenInspector(activeItem);
+                    onClose();
+                  }}
+                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[#2997FF] px-3 text-[12px] font-medium text-white transition-all hover:brightness-110"
+                >
+                  <PanelRightOpen className="size-3.5" />
+                  <span>
+                    {labels?.openInspector ?? (language === "zh-CN" ? "打开检查器" : "Inspector")}
+                  </span>
+                </button>
+              )}
+            </div>
+          </motion.div>
+
+          {/* Center Stage */}
+          <div className="relative my-3 flex min-h-0 flex-1 items-center justify-center">
+            {items.length > 1 && (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  goPrevious();
+                }}
+                aria-label={labels?.previous ?? (language === "zh-CN" ? "上一张" : "Previous")}
+                className="absolute left-2 z-20 flex size-10 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-[#141417]/90 text-white/85 shadow-lg transition-colors duration-150 hover:bg-[#1F1F24] hover:text-white sm:left-4"
+              >
+                <ChevronLeft className="size-5" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              ref={stageRef}
+              aria-label={
+                language === "zh-CN" ? "图片预览，点击缩放" : "Image stage, click to zoom"
+              }
+              onPointerDown={handleStagePointerDown}
+              onPointerMove={handleStagePointerMove}
+              onPointerUp={handleStagePointerEnd}
+              onPointerCancel={handleStagePointerEnd}
+              onWheel={handleStageWheel}
+              onClick={(event) => {
+                event.stopPropagation();
+                suppressBackdropCloseRef.current = false;
+                if (dragRef.current.moved) {
+                  dragRef.current.moved = false;
+                  return;
+                }
+                if (zoom === 1) {
+                  lastZoomFromOneAtRef.current = Date.now();
+                  applyZoom(1.75);
+                }
+              }}
+              onDoubleClick={(event) => {
+                event.stopPropagation();
+                dragRef.current.moved = false;
+                if (Date.now() - lastZoomFromOneAtRef.current < 320) {
+                  lastZoomFromOneAtRef.current = 0;
+                  applyZoom(2);
+                  return;
+                }
+                applyZoom(zoom > 1 ? 1 : 2);
+              }}
+              className={cn(
+                "relative flex h-full max-h-[62vh] w-full max-w-5xl items-center justify-center overflow-hidden rounded-[1.5rem] select-none",
+                zoom > 1 && "touch-none",
+                zoom === 1 ? "cursor-zoom-in" : isDragging ? "cursor-grabbing" : "cursor-grab",
+              )}
+            >
+              <AnimatePresence mode="popLayout" initial={false}>
+                <motion.img
+                  key={activeItem.id}
+                  src={activeItem.imageUrl}
+                  alt={resolvedTitle}
+                  initial={
+                    prefersReducedMotion ? { opacity: 0 } : { opacity: 0, x: 0, y: 0, scale: 0.99 }
+                  }
+                  animate={{
+                    opacity: 1,
+                    x: pan.x,
+                    y: pan.y,
+                    scale: zoom,
+                  }}
+                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.99 }}
+                  transition={
+                    isDragging || prefersReducedMotion ? { duration: 0 } : MODAL_TRANSITION
+                  }
+                  className="max-h-[60vh] max-w-full rounded-2xl object-contain shadow-2xl select-none"
+                  draggable={false}
+                />
+              </AnimatePresence>
+            </button>
+
+            {items.length > 1 && (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  goNext();
+                }}
+                aria-label={labels?.next ?? (language === "zh-CN" ? "下一张" : "Next")}
+                className="absolute right-2 z-20 flex size-10 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-[#141417]/90 text-white/85 shadow-lg transition-colors duration-150 hover:bg-[#1F1F24] hover:text-white sm:right-4"
+              >
+                <ChevronRight className="size-5" />
+              </button>
+            )}
+          </div>
+
+          {/* Bottom Floating Palette + Prompt HUD */}
+          <motion.div
+            initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={prefersReducedMotion ? undefined : { opacity: 0, y: 8 }}
+            transition={prefersReducedMotion ? { duration: 0.01 } : MODAL_TRANSITION}
+            onClick={(event) => event.stopPropagation()}
+            className="mx-auto flex w-full max-w-6xl flex-col gap-3 rounded-2xl border border-white/14 bg-[#141417]/95 p-4 text-[#F5F5F7] shadow-xl"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              {/* Live Hex Swatch Pills */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {resolvedColors.length > 0
+                  ? resolvedColors.map((hex) => {
+                      const isCopied = copiedHex === hex;
+                      return (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => void handleCopyHex(hex)}
+                          title={hex}
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-white/14 bg-white/8 px-2.5 py-1 font-mono text-[11px] text-white/85 transition-colors hover:bg-white/16"
+                        >
+                          <span
+                            className="size-3 rounded-full border border-white/25"
+                            style={{ backgroundColor: hex }}
+                          />
+                          <span>{hex.toUpperCase()}</span>
+                          {isCopied && <Check className="size-3 text-[#30D158]" />}
+                        </button>
+                      );
+                    })
+                  : resolvedTags.map((tag) => (
+                      <span
+                        key={tag}
+                        className="rounded-full border border-white/12 bg-white/8 px-2.5 py-0.5 text-[11px] text-white/75"
+                      >
+                        #{tag}
+                      </span>
+                    ))}
+              </div>
+
+              {/* Action Copy Pills */}
+              <div className="flex flex-wrap items-center gap-2">
+                {hasBilingualPrompts ? (
+                  <>
+                    <CopyPromptButton
+                      variant="prompt"
+                      tone="dark"
+                      size="sm"
+                      label={language === "zh-CN" ? "复制中文" : "Copy ZH"}
+                      copiedLabel={language === "zh-CN" ? "已复制" : "Copied"}
+                      data={{
+                        title: resolvedTitle,
+                        summary: activeItem.summary,
+                        tags: activeItem.tags,
+                        colors: activeItem.colors,
+                        prompt: promptZh,
+                        sourceUrl: activeItem.sourceUrl,
+                      }}
+                      onCopied={onPromptCopied}
+                    />
+                    <CopyPromptButton
+                      variant="prompt"
+                      tone="dark"
+                      size="sm"
+                      label={language === "zh-CN" ? "复制英文" : "Copy EN"}
+                      copiedLabel={language === "zh-CN" ? "已复制" : "Copied"}
+                      data={{
+                        title: resolvedTitle,
+                        summary: activeItem.summary,
+                        tags: activeItem.tags,
+                        colors: activeItem.colors,
+                        prompt: promptEn,
+                        sourceUrl: activeItem.sourceUrl,
+                      }}
+                      onCopied={onPromptCopied}
+                    />
+                  </>
+                ) : (
+                  <CopyPromptButton
+                    variant="prompt"
+                    tone="dark"
+                    size="sm"
+                    label={
+                      labels?.copyPrompt ??
+                      (language === "zh-CN" ? "复制为 AI Agent 简报" : "Copy for AI Agent")
+                    }
+                    copiedLabel={language === "zh-CN" ? "已复制" : "Copied"}
+                    data={{
+                      title: resolvedTitle,
+                      summary: activeItem.summary,
+                      tags: activeItem.tags,
+                      colors: activeItem.colors,
+                      prompt: resolvedPrompt,
+                      sourceUrl: activeItem.sourceUrl,
+                    }}
+                    onCopied={onPromptCopied}
+                  />
+                )}
+              </div>
+            </div>
+
+            {(resolvedPrompt || activeItem.summary) && (
+              <div className="flex flex-col gap-2 border-t border-white/10 pt-2.5 sm:flex-row sm:items-start sm:justify-between">
+                <p className="line-clamp-2 flex-1 font-mono text-[12px] leading-relaxed text-white/78">
+                  {resolvedPrompt || activeItem.summary}
+                </p>
+                {resolvedColors.length > 0 && resolvedTags.length > 0 && (
+                  <div className="flex shrink-0 flex-wrap gap-1">
+                    {resolvedTags.slice(0, 4).map((tag) => (
+                      <span
+                        key={tag}
+                        className="rounded-full bg-white/8 px-2 py-0.5 text-[11px] text-white/65"
+                      >
+                        #{tag}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
