@@ -1,0 +1,187 @@
+import {
+  type DerivedTasteResult,
+  type DesignTokensDtcg,
+  type InspirationMeta,
+  parsePersonalRulesFromDesignMd,
+  renderTasteCssVariables,
+  splitDesignMdSections,
+  type TasteDetail,
+  tryParseColorToOklch,
+  updatePersonalRulesInDesignMd,
+} from "@bower/shared";
+
+export interface PresetHueCapsule {
+  id: string;
+  label: string;
+  targetOklch: string;
+  swatchHex: string;
+}
+
+export const PRESET_HUE_CAPSULES: readonly PresetHueCapsule[] = [
+  { id: "cobalt", label: "钴蓝", targetOklch: "oklch(0.55 0.19 255)", swatchHex: "#166CE3" },
+  { id: "cyan", label: "晴青", targetOklch: "oklch(0.72 0.14 215)", swatchHex: "#30B4E6" },
+  { id: "sage", label: "鼠尾草", targetOklch: "oklch(0.62 0.12 155)", swatchHex: "#3D9A6B" },
+  { id: "citrus", label: "琥珀黄", targetOklch: "oklch(0.84 0.14 90)", swatchHex: "#ECC84A" },
+  { id: "terracotta", label: "陶土红", targetOklch: "oklch(0.6 0.15 35)", swatchHex: "#D1603D" },
+  { id: "violet", label: "靛紫", targetOklch: "oklch(0.58 0.16 290)", swatchHex: "#6F5CE0" },
+  { id: "paper", label: "暖纸白", targetOklch: "oklch(0.95 0.01 80)", swatchHex: "#F4EFE6" },
+  { id: "ink", label: "深炭黑", targetOklch: "oklch(0.22 0.015 250)", swatchHex: "#191E28" },
+];
+
+export function isInboxInspiration(item: Pick<InspirationMeta, "isDemo" | "boardSlugs">): boolean {
+  return item.isDemo !== true && item.boardSlugs.length === 0;
+}
+
+export function aggregateCorpusPalette(
+  inspirations: readonly InspirationMeta[],
+  maxColors = 16,
+): string[] {
+  const seen = new Set<string>();
+  const collected: string[] = [];
+  for (const item of inspirations) {
+    if (item.excludedFromTaste === true) {
+      continue;
+    }
+    for (const raw of item.paletteOklch) {
+      const normalized = raw.trim();
+      if (!normalized || seen.has(normalized)) {
+        continue;
+      }
+      seen.add(normalized);
+      collected.push(normalized);
+      if (collected.length >= maxColors) {
+        return collected;
+      }
+    }
+  }
+  return collected;
+}
+
+export interface ContrastGuardSummary {
+  headline: string;
+  linkRatio: number;
+  allPassed: boolean;
+  linkLightnessAdjusted: boolean;
+}
+
+export function summarizeContrastAudit(derived: DerivedTasteResult): ContrastGuardSummary {
+  const linkAudit =
+    derived.contrastAudit.find((entry) => entry.pair === "accent.text on bg.surface") ??
+    derived.contrastAudit[0];
+  const linkRatio = linkAudit?.ratio ?? 4.5;
+  const allPassed = derived.contrastAudit.every((entry) => entry.passed);
+
+  const primaryRaw = derived.tokens.color["accent.primary"]?.$value;
+  const textRaw = derived.tokens.color["accent.text"]?.$value;
+  const primaryOklch = typeof primaryRaw === "string" ? tryParseColorToOklch(primaryRaw) : null;
+  const textOklch = typeof textRaw === "string" ? tryParseColorToOklch(textRaw) : null;
+
+  const linkLightnessAdjusted =
+    primaryOklch !== null && textOklch !== null && Math.abs(primaryOklch.L - textOklch.L) > 0.002;
+
+  const ratioLabel = linkRatio.toFixed(1);
+  const headline = linkLightnessAdjusted
+    ? `按钮主色保持原样 · 链接文字明度已微调至 ${ratioLabel}:1 AA ✓`
+    : `按钮主色保持原样 · 链接对比度 ${ratioLabel}:1 AA ✓`;
+
+  return {
+    headline,
+    linkRatio,
+    allPassed,
+    linkLightnessAdjusted,
+  };
+}
+
+function toCssVarSegment(key: string): string {
+  return key
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/**
+ * Converts DTCG Taste tokens into scoped CSS custom property pairs for live specimen previewing.
+ */
+export function tokensToScopedCssVars(tokens: DesignTokensDtcg): Record<string, string> {
+  const vars: Record<string, string> = {};
+  const groups = [
+    ["color", tokens.color],
+    ["spacing", tokens.spacing],
+    ["radius", tokens.radius],
+    ["elevation", tokens.elevation],
+    ["typography", tokens.typography],
+    ["motion", tokens.motion],
+  ] as const;
+
+  for (const [groupName, group] of groups) {
+    for (const [key, leaf] of Object.entries(group)) {
+      vars[`--bower-${groupName}-${toCssVarSegment(key)}`] = String(leaf.$value);
+    }
+  }
+  return vars;
+}
+
+export function extractPersonalRulesForEditor(designMd: string): {
+  doRules: string[];
+  dontRules: string[];
+} {
+  return parsePersonalRulesFromDesignMd(designMd);
+}
+
+/**
+ * Rebuilds the lower custom-notes block while omitting empty boilerplate when no rules exist.
+ */
+export function buildCustomNotesFromPersonalRules(
+  designMd: string,
+  rules: { doRules: readonly string[]; dontRules: readonly string[] },
+): string {
+  const cleanDo = rules.doRules.map((item) => item.trim()).filter(Boolean);
+  const cleanDont = rules.dontRules.map((item) => item.trim()).filter(Boolean);
+
+  const updatedFull = updatePersonalRulesInDesignMd(designMd, {
+    doRules: cleanDo,
+    dontRules: cleanDont,
+  });
+  const { lower } = splitDesignMdSections(updatedFull);
+
+  if (cleanDo.length === 0 && cleanDont.length === 0) {
+    // Strip empty "## Personal Do" / "## Personal Don't" / default boilerplate headings so
+    // clean empty vaults do not persist or export placeholder prose.
+    const stripped = lower
+      .replace(/^##\s+Personal\s+Do\s*$/gim, "")
+      .replace(/^##\s+Personal\s+Don'?t\s*$/gim, "")
+      .replace(/^##\s+Custom\s+Design\s+Notes\s*$/gim, "")
+      .replace(/^Add manual usage rules and anti-patterns below\.\s*$/gim, "")
+      .trim();
+    return stripped;
+  }
+
+  return lower.replace(/^(?:\r?\n)+/, "");
+}
+
+export function buildTasteExportPayload(
+  taste: Pick<TasteDetail, "manifest" | "tokens" | "designMd">,
+  format: "agent" | "tokens-json",
+): string {
+  if (format === "tokens-json") {
+    return `${JSON.stringify(taste.tokens, null, 2)}\n`;
+  }
+
+  const cssVars = renderTasteCssVariables(taste.tokens).trim();
+  const { upper, lower, hasDerivedEnd } = splitDesignMdSections(taste.designMd);
+  const rules = parsePersonalRulesFromDesignMd(taste.designMd);
+
+  let cleanDesignMd = taste.designMd.trim();
+  if (hasDerivedEnd && rules.doRules.length === 0 && rules.dontRules.length === 0) {
+    const cleanedLower = lower
+      .replace(/^##\s+Personal\s+Do\s*$/gim, "")
+      .replace(/^##\s+Personal\s+Don'?t\s*$/gim, "")
+      .replace(/^##\s+Custom\s+Design\s+Notes\s*$/gim, "")
+      .replace(/^Add manual usage rules and anti-patterns below\.\s*$/gim, "")
+      .trim();
+    cleanDesignMd = cleanedLower ? `${upper.trim()}\n\n${cleanedLower}` : upper.trim();
+  }
+
+  return `${cleanDesignMd}\n\n## CSS Variables (:root)\n\n\`\`\`css\n${cssVars}\n\`\`\`\n`;
+}

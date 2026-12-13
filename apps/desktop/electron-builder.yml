@@ -17,6 +17,10 @@ files:
   - package.json
   - "!**/*.map"
 
+extraResources:
+  - from: resources/starter-demo
+    to: starter-demo
+
 protocols:
   - name: Bower Deep Link
     schemes:

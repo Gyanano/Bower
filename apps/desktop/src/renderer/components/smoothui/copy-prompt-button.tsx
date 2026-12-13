@@ -1,9 +1,9 @@
-import { Check, Copy, Sparkles, Terminal } from "lucide-react";
+import { AlertCircle, Check, Copy, FileJson, Sparkles, Terminal } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import * as React from "react";
 import { cn } from "@/lib/utils";
 
-export type CopyPromptVariant = "prompt" | "claude" | "codex" | "compact";
+export type CopyPromptVariant = "prompt" | "claude" | "codex" | "compact" | "tokens-json";
 
 export interface CopyPromptData {
   title?: string | null;
@@ -12,6 +12,9 @@ export interface CopyPromptData {
   colors?: string[];
   prompt?: string | null;
   sourceUrl?: string | null;
+  designMd?: string | null;
+  cssVariables?: string | null;
+  tokensJson?: string | null;
 }
 
 export interface CopyPromptButtonProps {
@@ -20,10 +23,12 @@ export interface CopyPromptButtonProps {
   data?: CopyPromptData;
   label?: string;
   copiedLabel?: string;
+  errorLabel?: string;
   size?: "xs" | "sm" | "md";
   tone?: "default" | "glass" | "dark" | "outline";
   className?: string;
   onCopied?: (formattedText: string, variant: CopyPromptVariant) => void;
+  onCopyError?: (message: string) => void;
   disabled?: boolean;
   stopPropagation?: boolean;
 }
@@ -33,6 +38,30 @@ const ICON_TRANSITION = {
   ease: [0.22, 1, 0.36, 1],
 } as const;
 
+export async function copyPayloadToClipboard(
+  payload: string,
+  writeClipboard?: (text: string) => Promise<void>,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!payload) {
+    return { ok: false, error: "没有可复制的内容" };
+  }
+  const writer =
+    writeClipboard ??
+    (typeof navigator !== "undefined" && navigator.clipboard?.writeText
+      ? (value: string) => navigator.clipboard.writeText(value)
+      : null);
+  if (!writer) {
+    return { ok: false, error: "系统剪贴板不可用，请检查窗口权限" };
+  }
+  try {
+    await writer(payload);
+    return { ok: true };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, error: message || "写入剪贴板失败" };
+  }
+}
+
 export function formatPromptForVariant(
   variant: CopyPromptVariant,
   data?: CopyPromptData,
@@ -40,11 +69,33 @@ export function formatPromptForVariant(
 ): string {
   const cleanPrompt = data?.prompt?.trim() || fallbackText?.trim() || "";
   const cleanSummary = data?.summary?.trim() || "";
+  const cleanDesignMd = data?.designMd?.trim() || "";
+  const cleanCssVars = data?.cssVariables?.trim() || "";
+  const cleanTokensJson = data?.tokensJson?.trim() || "";
   const tags = (data?.tags ?? []).map((item) => item.trim()).filter(Boolean);
   const colors = (data?.colors ?? []).map((item) => item.trim()).filter(Boolean);
 
+  if (variant === "tokens-json") {
+    return cleanTokensJson || fallbackText?.trim() || "";
+  }
+
   if (variant === "compact") {
-    return cleanPrompt || cleanSummary;
+    return cleanPrompt || cleanSummary || cleanDesignMd;
+  }
+
+  if (cleanDesignMd) {
+    const sections: string[] = [];
+    if (data?.title?.trim() && !cleanDesignMd.includes(`# ${data.title.trim()}`)) {
+      sections.push(`# ${data.title.trim()}`);
+    }
+    sections.push(cleanDesignMd);
+    if (cleanCssVars) {
+      sections.push(`## CSS Variables (:root)\n\n\`\`\`css\n${cleanCssVars}\n\`\`\``);
+    }
+    if (cleanPrompt) {
+      sections.push(`## Visual Direction\n\n${cleanPrompt}`);
+    }
+    return `${sections.join("\n\n")}\n`;
   }
 
   const lines: string[] = [];
@@ -70,6 +121,11 @@ export function formatPromptForVariant(
   }
   if (data?.sourceUrl?.trim()) {
     lines.push(`- **Source**: ${data.sourceUrl.trim()}`);
+  }
+  if (cleanCssVars) {
+    lines.push("");
+    lines.push("**CSS Variables (:root):**");
+    lines.push(`\`\`\`css\n${cleanCssVars}\n\`\`\``);
   }
   if (cleanPrompt) {
     lines.push("");
@@ -97,6 +153,8 @@ function defaultLabelForVariant(variant: CopyPromptVariant): string {
       return "Copy for Codex";
     case "compact":
       return "Copy";
+    case "tokens-json":
+      return "Copy tokens.json";
     case "prompt":
       return "Copy for AI Agent";
   }
@@ -122,15 +180,18 @@ export function CopyPromptButton({
   data,
   label,
   copiedLabel = "Copied",
+  errorLabel = "复制失败",
   size = "sm",
   tone = "default",
   className,
   onCopied,
+  onCopyError,
   disabled = false,
   stopPropagation = false,
 }: CopyPromptButtonProps) {
   const prefersReducedMotion = useReducedMotion();
   const [copied, setCopied] = React.useState(false);
+  const [copyError, setCopyError] = React.useState<string | null>(null);
   const resetTimerRef = React.useRef<number | null>(null);
 
   const formattedPayload = React.useMemo(
@@ -157,23 +218,38 @@ export function CopyPromptButton({
       return;
     }
 
-    try {
-      await navigator.clipboard.writeText(formattedPayload);
+    const result = await copyPayloadToClipboard(formattedPayload);
+    if (resetTimerRef.current !== null) {
+      window.clearTimeout(resetTimerRef.current);
+    }
+
+    if (result.ok) {
+      setCopyError(null);
       setCopied(true);
       onCopied?.(formattedPayload, variant);
-
-      if (resetTimerRef.current !== null) {
-        window.clearTimeout(resetTimerRef.current);
-      }
       resetTimerRef.current = window.setTimeout(() => {
         setCopied(false);
       }, 1800);
-    } catch {
-      // Clipboard API may fail if document is unfocused; fail silently without crashing UI.
+    } else {
+      setCopied(false);
+      setCopyError(result.error);
+      onCopyError?.(result.error);
+      resetTimerRef.current = window.setTimeout(() => {
+        setCopyError(null);
+      }, 2600);
     }
   };
 
-  const IdleIcon = variant === "claude" ? Sparkles : variant === "codex" ? Terminal : Copy;
+  const IdleIcon =
+    variant === "claude"
+      ? Sparkles
+      : variant === "codex"
+        ? Terminal
+        : variant === "tokens-json"
+          ? FileJson
+          : Copy;
+
+  const activeText = copyError ? errorLabel : copied ? copiedLabel : resolvedLabel;
 
   return (
     <button
@@ -182,8 +258,8 @@ export function CopyPromptButton({
       onClick={(event) => {
         void handleCopy(event);
       }}
-      title={copied ? copiedLabel : resolvedLabel}
-      aria-label={copied ? copiedLabel : resolvedLabel}
+      title={copyError ?? activeText}
+      aria-label={activeText}
       aria-live="polite"
       className={cn(
         "inline-flex min-w-0 shrink-0 cursor-pointer items-center justify-center font-medium tracking-[-0.01em] whitespace-nowrap transition-colors duration-150 active:scale-[0.99] outline-none select-none",
@@ -192,12 +268,24 @@ export function CopyPromptButton({
         variant === "compact" && !label && "px-2",
         TONE_STYLES[tone],
         copied && "border-[#34C759]/35 text-[#1B8A3B] dark:border-[#30D158]/40 dark:text-[#30D158]",
+        copyError && "border-destructive/45 bg-destructive/10 text-destructive",
         className,
       )}
     >
       <span className="relative flex size-3.5 items-center justify-center">
         <AnimatePresence mode="popLayout" initial={false}>
-          {copied ? (
+          {copyError ? (
+            <motion.span
+              key="error"
+              initial={{ opacity: 0, scale: 0.9 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.9 }}
+              transition={prefersReducedMotion ? { duration: 0.01 } : ICON_TRANSITION}
+              className="flex items-center justify-center text-destructive"
+            >
+              <AlertCircle className="size-3.5" strokeWidth={2.2} />
+            </motion.span>
+          ) : copied ? (
             <motion.span
               key="check"
               initial={{ opacity: 0, scale: 0.9 }}
@@ -224,9 +312,9 @@ export function CopyPromptButton({
       </span>
 
       {variant !== "compact" ? (
-        <span>{copied ? copiedLabel : resolvedLabel}</span>
+        <span>{activeText}</span>
       ) : (
-        label && <span>{copied ? copiedLabel : label}</span>
+        (label || copyError) && <span>{activeText}</span>
       )}
     </button>
   );

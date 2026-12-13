@@ -1,10 +1,28 @@
-import type {
-  AiKeyStatus,
-  AiProviderId,
-  AppInfo,
-  BowerDeepLink,
-  VaultStartupState,
-  VaultStatus,
+import {
+  type AiJobRecord,
+  type AiKeyStatus,
+  type AiProviderId,
+  type AiSettings,
+  AiSettingsSchema,
+  type AiTasteDistillationProposal,
+  type AppInfo,
+  type ApplyTasteAiProposalInput,
+  type BoardEntity,
+  type BowerDeepLink,
+  type ColorFilteredInspirationItem,
+  type ComponentDetail,
+  type ComponentMeta,
+  type DimensionTag,
+  type ExtensionBridgeStatus,
+  type InspirationMeta,
+  type TasteDetail,
+  type TasteManifest,
+  type TasteSwatchOverrides,
+  type UpdateAiSettingsInput,
+  type UpdateInspirationInput,
+  type VaultSessionRef,
+  type VaultStartupState,
+  type VaultStatus,
 } from "@bower/shared";
 import {
   AlertTriangle,
@@ -14,104 +32,64 @@ import {
   Palette,
   RefreshCw,
   Settings as SettingsIcon,
-  ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AiStatusRing } from "@/components/kokonutui/ai-status-ring";
-import { FileDropzone } from "@/components/kokonutui/file-dropzone";
-import { SecretKeyInput } from "@/components/kokonutui/secret-key-input";
 import { CommandPalette, type CommandPaletteNavItem } from "@/components/smoothui/command-palette";
-import { CopyPromptButton, type CopyPromptVariant } from "@/components/smoothui/copy-prompt-button";
+import { type QuickLookItem, QuickLookModal } from "@/components/smoothui/quick-look-modal";
 import { SegmentedControl } from "@/components/smoothui/segmented-control";
-import { SmoothSelect } from "@/components/smoothui/smooth-select";
+import { AiDiffDrawer } from "@/components/workbench/ai-diff-drawer";
+import { AiKeyDrawer } from "@/components/workbench/ai-key-drawer";
+import { ComponentsGallery } from "@/components/workbench/components-gallery";
+import { InspirationInspectorDrawer } from "@/components/workbench/inspiration-inspector-drawer";
+import {
+  type GalleryViewMode,
+  InspirationWorkspace,
+} from "@/components/workbench/inspiration-workspace";
+import { PairingCardModal } from "@/components/workbench/pairing-card-modal";
+import { SettingsView } from "@/components/workbench/settings-view";
+import { type ActiveRoute, WorkbenchSidebar } from "@/components/workbench/sidebar";
+import { type TasteCorpusScope, TasteWorkbench } from "@/components/workbench/taste-workbench";
+import {
+  type DemoUndoToastState,
+  type DimensionCaptureToastState,
+  type StatusToastItem,
+  ToastCenter,
+} from "@/components/workbench/toast-center";
+import {
+  type CaptureScope,
+  DEFAULT_PERSONAL_TASTE_SLUG,
+  extractClipboardImageFiles,
+  extractDroppedImageFiles,
+  isDemoBoard,
+  resolveImportTarget,
+  STARTER_DEMO_BOARD_SLUG,
+  shouldIgnoreGlobalPasteEvent,
+} from "@/lib/capture-routing";
+import {
+  attachDeepLinkLifecycle,
+  requestAndCopyPairingCode,
+  resolveDeepLinkNavigation,
+} from "@/lib/deep-link-controller";
 import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
-import { cn } from "@/lib/utils";
+import { isInboxInspiration } from "@/lib/taste-helpers";
+import { fileToBase64, oklchToDisplayHex, slugifyBoardName } from "@/lib/utils";
+import { classifyVaultEvent } from "@/lib/vault-events";
 
-type ViewId = "inspirations" | "taste" | "components" | "settings";
 type Theme = "light" | "dark";
 
-interface NavItem {
-  id: ViewId;
-  label: string;
-  caption: string;
-  icon: typeof Sparkles;
+interface PendingDistillationState {
+  tasteSlug: string;
+  proposal: AiTasteDistillationProposal;
+  sourceInspirationIds: string[];
 }
 
-const NAV_ITEMS: NavItem[] = [
-  {
-    id: "inspirations",
-    label: "Inspirations",
-    caption: "灵感归档与现场捕获",
-    icon: Sparkles,
-  },
-  {
-    id: "taste",
-    label: "Taste",
-    caption: "审美偏好与设计令牌",
-    icon: Palette,
-  },
-  {
-    id: "components",
-    label: "Components",
-    caption: "固定化组件与复用模板",
-    icon: Boxes,
-  },
-  {
-    id: "settings",
-    label: "Settings",
-    caption: "本地密钥与运行时信息",
-    icon: SettingsIcon,
-  },
-];
-
-const NAV_COPY: Record<ViewId, { title: string; subtitle: string }> = {
-  inspirations: {
-    title: "Inspirations",
-    subtitle: "本地优先的灵感工作台，免登录直达。",
-  },
-  taste: {
-    title: "Taste",
-    subtitle: "沉淀色彩、材质与动效偏好，形成可复用的审美基线。",
-  },
-  components: {
-    title: "Components",
-    subtitle: "把已验证的视觉方案固定为可复用的组件资产。",
-  },
-  settings: {
-    title: "Settings",
-    subtitle: "仅保留 OpenAI-Compatible 与 Gemini 两家本地密钥配置。",
-  },
-};
-
-const AI_PROVIDERS: ReadonlyArray<{
-  id: AiProviderId;
-  label: string;
-  description: string;
-}> = [
-  {
-    id: "openai-compatible",
-    label: "OpenAI-Compatible",
-    description: "自建或代理的 OpenAI 兼容端点，密钥仅保存在系统安全存储中。",
-  },
-  {
-    id: "gemini",
-    label: "Gemini",
-    description: "Google Gemini 视觉分析能力，密钥不会回传到渲染层。",
-  },
-];
-
-const COPY_VARIANTS: ReadonlyArray<{ value: CopyPromptVariant; label: string }> = [
-  { value: "prompt", label: "AI Agent" },
-  { value: "claude", label: "Claude" },
-  { value: "codex", label: "Codex" },
-  { value: "compact", label: "Compact" },
-];
-
 const THEME_OPTIONS = [
-  { value: "light" as const, label: "Light" },
-  { value: "dark" as const, label: "Dark" },
+  { value: "light" as const, label: "浅色" },
+  { value: "dark" as const, label: "深色" },
 ];
+
+const AI_PROVIDER_IDS_LIST: readonly AiProviderId[] = ["openai-compatible", "gemini"];
 
 function readInitialTheme(): Theme {
   if (typeof document === "undefined") {
@@ -120,71 +98,141 @@ function readInitialTheme(): Theme {
   return document.documentElement.classList.contains("dark") ? "dark" : "light";
 }
 
-function formatCount(value: number | null | undefined): string {
-  return typeof value === "number" ? String(value) : "—";
-}
-
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function viewForHref(href: string): ViewId {
-  if (href.startsWith("/taste")) {
-    return "taste";
-  }
-  if (href.startsWith("/components")) {
-    return "components";
-  }
-  if (href.startsWith("/settings")) {
-    return "settings";
-  }
-  return "inspirations";
-}
-
 export function App() {
   const bridgeAvailable = hasHostBridge();
-  const [view, setView] = useState<ViewId>("inspirations");
+  const [route, setRoute] = useState<ActiveRoute>({
+    view: "inspirations",
+    scope: { kind: "all" },
+  });
   const [theme, setTheme] = useState<Theme>(readInitialTheme);
   const [paletteOpen, setPaletteOpen] = useState(false);
+
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [startupState, setStartupState] = useState<VaultStartupState | null>(null);
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [droppedFile, setDroppedFile] = useState<File | null>(null);
-  const [copyVariant, setCopyVariant] = useState<CopyPromptVariant>("prompt");
-  const [keyStatuses, setKeyStatuses] = useState<Partial<Record<AiProviderId, AiKeyStatus>>>({});
-  const [keyBusyProviders, setKeyBusyProviders] = useState<Partial<Record<AiProviderId, boolean>>>(
-    {},
+
+  const [boards, setBoards] = useState<BoardEntity[]>([]);
+  const [allInspirations, setAllInspirations] = useState<InspirationMeta[]>([]);
+  const [tastes, setTastes] = useState<TasteManifest[]>([]);
+  const [activeTasteSlug, setActiveTasteSlug] = useState<string>("");
+  const [activeTasteDetail, setActiveTasteDetail] = useState<TasteDetail | null>(null);
+  const [components, setComponents] = useState<ComponentMeta[]>([]);
+  const [selectedComponentSlug, setSelectedComponentSlug] = useState<string>("");
+  const [selectedComponentDetail, setSelectedComponentDetail] = useState<ComponentDetail | null>(
+    null,
   );
-  const keyRequestSeqRef = useRef<Record<AiProviderId, number>>({
-    "openai-compatible": 0,
-    gemini: 0,
-  });
-  const nextKeySeq = useCallback((provider: AiProviderId): number => {
-    const next = keyRequestSeqRef.current[provider] + 1;
-    keyRequestSeqRef.current[provider] = next;
-    return next;
-  }, []);
+
+  // Inspiration workspace filters & view mode
+  const [galleryViewMode, setGalleryViewMode] = useState<GalleryViewMode>("grid");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [dimensionFilter, setDimensionFilter] = useState<DimensionTag | null>(null);
+  const [activeColorFilter, setActiveColorFilter] = useState<{
+    targetOklch: string;
+    label: string;
+    swatchHex: string;
+  } | null>(null);
+  const [filteredIdsBySearch, setFilteredIdsBySearch] = useState<Set<string> | null>(null);
+  const [colorMatches, setColorMatches] = useState<Map<string, ColorFilteredInspirationItem>>(
+    new Map(),
+  );
+  const [loadingGallery, setLoadingGallery] = useState(false);
+
+  // Taste corpus scope
+  const [tasteCorpusScope, setTasteCorpusScope] = useState<TasteCorpusScope>("all-personal");
+  const [tasteCorpusBoardSlug, setTasteCorpusBoardSlug] = useState<string | null>(null);
+
+  // Modals & Drawers
+  const [quickLookOpen, setQuickLookOpen] = useState(false);
+  const [quickLookIndex, setQuickLookIndex] = useState(0);
+  const [inspectorId, setInspectorId] = useState<string | null>(null);
+  const [pairingModalOpen, setPairingModalOpen] = useState(false);
+  const [keyDrawerOpen, setKeyDrawerOpen] = useState(false);
+  const [keyDrawerReason, setKeyDrawerReason] = useState<string | null>(null);
+  const [diffDrawerOpen, setDiffDrawerOpen] = useState(false);
+
+  // AI & Extension settings
+  const [aiSettings, setAiSettings] = useState<AiSettings>(() => AiSettingsSchema.parse({}));
+  const [keyStatuses, setKeyStatuses] = useState<Partial<Record<AiProviderId, AiKeyStatus>>>({});
   const [keyDrafts, setKeyDrafts] = useState<Record<AiProviderId, string>>({
     "openai-compatible": "",
     gemini: "",
   });
+  const [keyBusyProviders, setKeyBusyProviders] = useState<Partial<Record<AiProviderId, boolean>>>(
+    {},
+  );
+  const [aiJobsById, setAiJobsById] = useState<Record<string, AiJobRecord>>({});
+  const [pendingDistillation, setPendingDistillation] = useState<PendingDistillationState | null>(
+    null,
+  );
+  const [extensionStatus, setExtensionStatus] = useState<ExtensionBridgeStatus | null>(null);
 
-  const applyTheme = useCallback((nextTheme: Theme) => {
-    document.documentElement.classList.toggle("dark", nextTheme === "dark");
-    document.documentElement.dataset.theme = nextTheme;
-    document.documentElement.style.colorScheme = nextTheme;
-    try {
-      window.localStorage.setItem("bower-theme", nextTheme);
-    } catch {
-      // Ignore storage quota or privacy-mode failures.
+  // Toasts & drag overlay
+  const [dimensionToast, setDimensionToast] = useState<DimensionCaptureToastState | null>(null);
+  const [undoDemoToast, setUndoDemoToast] = useState<DemoUndoToastState | null>(null);
+  const [statusToasts, setStatusToasts] = useState<StatusToastItem[]>([]);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [globalDragOver, setGlobalDragOver] = useState(false);
+
+  const pendingAiRetryRef = useRef<(() => Promise<void>) | null>(null);
+  const sessionRef = useRef<VaultSessionRef | null>(null);
+  const toastSeqRef = useRef(0);
+
+  const currentSession: VaultSessionRef | null = useMemo(() => {
+    if (!vaultStatus?.isOpen || !vaultStatus.vaultInstanceKey) {
+      return null;
     }
-  }, []);
+    return {
+      vaultInstanceKey: vaultStatus.vaultInstanceKey,
+      vaultEpoch: vaultStatus.vaultEpoch,
+    };
+  }, [vaultStatus]);
 
   useEffect(() => {
-    applyTheme(theme);
-  }, [applyTheme, theme]);
+    sessionRef.current = currentSession;
+  }, [currentSession]);
+
+  const pushStatusToast = useCallback(
+    (
+      tone: StatusToastItem["tone"],
+      title: string,
+      subtitle?: string,
+      action?: { label: string; onAction: () => void },
+    ) => {
+      const id = `toast-${++toastSeqRef.current}`;
+      setStatusToasts((prev) => [
+        ...prev.slice(-3),
+        {
+          id,
+          tone,
+          title,
+          subtitle,
+          actionLabel: action?.label,
+          onAction: action?.onAction,
+        },
+      ]);
+    },
+    [],
+  );
+
+  const dismissStatusToast = useCallback((id: string) => {
+    setStatusToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  // Theme sync
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.style.colorScheme = theme;
+    try {
+      window.localStorage.setItem("bower-theme", theme);
+    } catch {
+      // Ignore storage failures.
+    }
+  }, [theme]);
 
   useEffect(() => {
     const handleThemeChange = (event: Event) => {
@@ -197,10 +245,80 @@ export function App() {
     return () => window.removeEventListener("bower-theme-change", handleThemeChange);
   }, []);
 
-  const loadVaultSnapshot = useCallback(async () => {
-    if (!hasHostBridge()) {
-      return;
+  const refreshKeyStatuses = useCallback(async () => {
+    if (!hasHostBridge()) return;
+    const bridge = getHostBridge();
+    const statuses = await Promise.all(
+      AI_PROVIDER_IDS_LIST.map((provider) => bridge.secrets.getAiKeyStatus(provider)),
+    );
+    const next: Partial<Record<AiProviderId, AiKeyStatus>> = {};
+    for (const s of statuses) {
+      next[s.provider] = s;
     }
+    setKeyStatuses(next);
+  }, []);
+
+  const refreshWorkspaceData = useCallback(async () => {
+    if (!hasHostBridge()) return;
+    const bridge = getHostBridge();
+    setLoadingGallery(true);
+    try {
+      const [status, boardList, inspList, tasteList, compList, settings, extStatus, jobs] =
+        await Promise.all([
+          bridge.vault.getStatus(),
+          bridge.boards.list(),
+          bridge.inspirations.list({ includeDemo: true, limit: 500 }),
+          bridge.tastes.list(),
+          bridge.components.list(),
+          bridge.ai.getSettings(),
+          bridge.extensionBridge.getStatus(),
+          bridge.ai.listJobs({ limit: 50 }),
+        ]);
+
+      setVaultStatus(status);
+      setStartupState((prev) => (status.isOpen ? { status: "ready", vault: status } : prev));
+      setBoards(boardList);
+      setAllInspirations(inspList);
+      setTastes(tasteList);
+      setComponents(compList);
+      setAiSettings(settings);
+      setExtensionStatus(extStatus);
+
+      const jobMap: Record<string, AiJobRecord> = {};
+      for (const job of jobs) {
+        jobMap[job.jobId] = job;
+      }
+      setAiJobsById(jobMap);
+
+      setActiveTasteSlug((prev) => {
+        if (prev && tasteList.some((t) => t.slug === prev)) {
+          return prev;
+        }
+        const personal =
+          tasteList.find((t) => t.slug === DEFAULT_PERSONAL_TASTE_SLUG) ??
+          tasteList.find((t) => !t.isDemo);
+        return personal?.slug ?? tasteList[0]?.slug ?? "";
+      });
+
+      setSelectedComponentSlug((prev) => {
+        if (prev && compList.some((c) => c.slug === prev)) {
+          return prev;
+        }
+        return compList[0]?.slug ?? "";
+      });
+
+      if (status.isOpen) {
+        await refreshKeyStatuses();
+      }
+    } catch (error) {
+      pushStatusToast("error", "同步 Vault 数据失败", describeError(error));
+    } finally {
+      setLoadingGallery(false);
+    }
+  }, [pushStatusToast, refreshKeyStatuses]);
+
+  const loadVaultSnapshot = useCallback(async () => {
+    if (!hasHostBridge()) return;
     try {
       const bridge = getHostBridge();
       const [info, startup] = await Promise.all([
@@ -209,101 +327,813 @@ export function App() {
       ]);
       setAppInfo(info);
       setStartupState(startup);
-      setVaultStatus(startup.status === "ready" ? startup.vault : null);
-      setErrorMsg(null);
+      if (startup.status === "ready") {
+        setVaultStatus(startup.vault);
+        await refreshWorkspaceData();
+      } else {
+        setVaultStatus(null);
+      }
     } catch (error) {
-      setErrorMsg(describeError(error));
+      pushStatusToast("error", "初始化桌面桥接失败", describeError(error));
     }
-  }, []);
-
-  const loadKeyStatuses = useCallback(async () => {
-    if (!hasHostBridge()) {
-      return;
-    }
-    const bridge = getHostBridge();
-    const requestSeqs: Record<AiProviderId, number> = {
-      "openai-compatible": nextKeySeq("openai-compatible"),
-      gemini: nextKeySeq("gemini"),
-    };
-    try {
-      const statuses = await Promise.all(
-        AI_PROVIDERS.map((provider) => bridge.secrets.getAiKeyStatus(provider.id)),
-      );
-      setKeyStatuses((previous) => {
-        const next = { ...previous };
-        for (const status of statuses) {
-          if (keyRequestSeqRef.current[status.provider] === requestSeqs[status.provider]) {
-            next[status.provider] = status;
-          }
-        }
-        return next;
-      });
-      setErrorMsg(null);
-    } catch (error) {
-      setErrorMsg(describeError(error));
-    }
-  }, [nextKeySeq]);
+  }, [pushStatusToast, refreshWorkspaceData]);
 
   useEffect(() => {
     void loadVaultSnapshot();
   }, [loadVaultSnapshot]);
 
+  // Keep activeTasteDetail loaded whenever activeTasteSlug or its version updates
+  const activeTasteVersion = tastes.find((t) => t.slug === activeTasteSlug)?.version ?? 0;
   useEffect(() => {
-    if (vaultStatus?.isOpen) {
-      void loadKeyStatuses();
+    if (!hasHostBridge() || !activeTasteSlug || activeTasteVersion < 0) {
+      setActiveTasteDetail(null);
+      return;
     }
-  }, [loadKeyStatuses, vaultStatus?.isOpen]);
+    let cancelled = false;
+    void getHostBridge()
+      .tastes.get(activeTasteSlug)
+      .then((detail) => {
+        if (!cancelled) {
+          setActiveTasteDetail(detail);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setActiveTasteDetail(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTasteSlug, activeTasteVersion]);
 
+  // Keep selectedComponentDetail loaded whenever selectedComponentSlug or its version updates
+  const selectedComponentVersion =
+    components.find((c) => c.slug === selectedComponentSlug)?.version ?? 0;
+  useEffect(() => {
+    if (!hasHostBridge() || !selectedComponentSlug || selectedComponentVersion < 0) {
+      setSelectedComponentDetail(null);
+      return;
+    }
+    let cancelled = false;
+    void getHostBridge()
+      .components.get(selectedComponentSlug)
+      .then((detail) => {
+        if (!cancelled) {
+          setSelectedComponentDetail(detail);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setSelectedComponentDetail(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedComponentSlug, selectedComponentVersion]);
+
+  // FTS5 search + OKLCH color similarity query sync
+  useEffect(() => {
+    if (!hasHostBridge() || !vaultStatus?.isOpen) {
+      return;
+    }
+    const bridge = getHostBridge();
+    const trimmedQuery = searchQuery.trim();
+    const boardSlug =
+      route.view === "inspirations" && route.scope.kind === "board" ? route.scope.slug : undefined;
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        if (trimmedQuery) {
+          const matched = await bridge.inspirations.search({
+            query: trimmedQuery,
+            boardSlug,
+            limit: 200,
+          });
+          if (!cancelled) {
+            setFilteredIdsBySearch(new Set(matched.map((item) => item.id)));
+          }
+        } else if (!cancelled) {
+          setFilteredIdsBySearch(null);
+        }
+
+        if (activeColorFilter) {
+          const matches = await bridge.inspirations.filterByColor({
+            targetOklch: activeColorFilter.targetOklch,
+            boardSlug,
+            dimension: dimensionFilter ?? undefined,
+            includeDemo: true,
+            limit: 500,
+          });
+          if (!cancelled) {
+            const nextMap = new Map<string, ColorFilteredInspirationItem>();
+            for (const entry of matches) {
+              nextMap.set(entry.inspiration.id, entry);
+            }
+            setColorMatches(nextMap);
+          }
+        } else if (!cancelled) {
+          setColorMatches(new Map());
+        }
+      } catch (error) {
+        if (!cancelled) {
+          pushStatusToast("error", "筛选查询失败", describeError(error));
+        }
+      }
+    }, 90);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    activeColorFilter,
+    dimensionFilter,
+    pushStatusToast,
+    route,
+    searchQuery,
+    vaultStatus?.isOpen,
+  ]);
+
+  // Deep Link N1 Lifecycle: subscribe onDeepLink BEFORE calling signalDeepLinkReady()
   useEffect(() => {
     if (!hasHostBridge()) {
       return;
     }
     const bridge = getHostBridge();
-    return bridge.app.onDeepLink((link: BowerDeepLink) => {
-      if (link.action === "taste") {
-        setView("taste");
-      } else if (link.action === "component") {
-        setView("components");
-      } else if (link.action === "settings") {
-        setView("settings");
-      } else {
-        setView("inspirations");
+    return attachDeepLinkLifecycle(bridge, (link: BowerDeepLink) => {
+      const action = resolveDeepLinkNavigation(link);
+      switch (action.kind) {
+        case "open-pairing":
+          setPairingModalOpen(true);
+          break;
+        case "view-taste":
+          setRoute({ view: "taste" });
+          if (action.slug) {
+            setActiveTasteSlug(action.slug);
+          }
+          break;
+        case "view-components":
+          setRoute({ view: "components" });
+          if (action.slug) {
+            setSelectedComponentSlug(action.slug);
+          }
+          break;
+        case "view-settings":
+          setRoute({ view: "settings" });
+          break;
+        case "view-board":
+          setRoute({ view: "inspirations", scope: { kind: "board", slug: action.slug } });
+          break;
+        case "view-inspiration":
+          setRoute({ view: "inspirations", scope: { kind: "all" } });
+          if (action.id) {
+            setInspectorId(action.id);
+          }
+          break;
+        case "view-inbox-or-all":
+          setRoute({
+            view: "inspirations",
+            scope: action.boardSlug ? { kind: "board", slug: action.boardSlug } : { kind: "all" },
+          });
+          if (action.query !== undefined) {
+            setSearchQuery(action.query);
+          }
+          break;
       }
     });
   }, []);
 
-  const handleRetryStartupVault = async () => {
-    if (!hasHostBridge() || startupState?.status !== "error" || !startupState.vaultDir) {
+  // Vault Event Subscription (Epoch-guarded)
+  useEffect(() => {
+    if (!hasHostBridge()) {
       return;
     }
+    const bridge = getHostBridge();
+    return bridge.events.onVaultEvent((event) => {
+      const classified = classifyVaultEvent(event, sessionRef.current);
+      if (!classified.accept) {
+        return;
+      }
+
+      if (classified.category === "vault-switched") {
+        setPendingDistillation(null);
+        setDiffDrawerOpen(false);
+        setInspectorId(null);
+        void refreshWorkspaceData();
+        return;
+      }
+
+      if (classified.category === "reconciled") {
+        void refreshWorkspaceData();
+        return;
+      }
+
+      if (classified.category === "extension-clip") {
+        void refreshWorkspaceData();
+        pushStatusToast("success", "已通过浏览器扩展同步新剪藏", "已即时加入 Inbox");
+        return;
+      }
+
+      if (classified.category === "extension-status") {
+        void bridge.extensionBridge
+          .getStatus()
+          .then(setExtensionStatus)
+          .catch(() => undefined);
+        return;
+      }
+
+      if (classified.category === "ai-job") {
+        const job = classified.event.job;
+        setAiJobsById((prev) => ({ ...prev, [job.jobId]: job }));
+
+        if (job.kind === "image-analysis") {
+          if (job.status === "succeeded") {
+            void refreshWorkspaceData();
+            pushStatusToast("success", "单图视觉解析已完成");
+          } else if (job.status === "failed") {
+            pushStatusToast("error", "单图视觉解析失败", job.errorMessage);
+          }
+        } else if (job.kind === "taste-distillation") {
+          if (job.status === "succeeded" && job.tasteDistillationResult) {
+            const result = job.tasteDistillationResult;
+            setPendingDistillation({
+              tasteSlug: job.targetIdOrSlug,
+              proposal: result,
+              sourceInspirationIds: job.sourceInspirationIds,
+            });
+            pushStatusToast("success", "✓ AI 审美蒸馏已完成", "点击查看变更提案并勾选采纳", {
+              label: "查看 Diff 提案",
+              onAction: () => {
+                setRoute({ view: "taste" });
+                setActiveTasteSlug(job.targetIdOrSlug);
+                setDiffDrawerOpen(true);
+              },
+            });
+          } else if (job.status === "failed") {
+            pushStatusToast("error", "AI 审美蒸馏失败", job.errorMessage);
+          }
+        }
+        return;
+      }
+
+      // Generic entity mutation events -> silent refresh
+      void refreshWorkspaceData();
+    });
+  }, [pushStatusToast, refreshWorkspaceData]);
+
+  // Derived scope items & counts
+  const activeCaptureScope: CaptureScope = useMemo(() => {
+    if (route.view === "inspirations") {
+      return route.scope;
+    }
+    return { kind: "inbox" };
+  }, [route]);
+
+  const inboxCount = useMemo(
+    () => allInspirations.filter((item) => isInboxInspiration(item)).length,
+    [allInspirations],
+  );
+
+  const boardCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of allInspirations) {
+      for (const slug of item.boardSlugs) {
+        map.set(slug, (map.get(slug) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [allInspirations]);
+
+  const hasDemoBoard = useMemo(() => boards.some((b) => isDemoBoard(b)), [boards]);
+  const hasAnyPersonalItems = useMemo(
+    () => allInspirations.some((item) => item.isDemo !== true),
+    [allInspirations],
+  );
+
+  const displayedInspirations = useMemo(() => {
+    const scope = route.view === "inspirations" ? route.scope : { kind: "all" as const };
+    let list = allInspirations.filter((item) => {
+      if (scope.kind === "inbox") {
+        if (!isInboxInspiration(item)) return false;
+      } else if (scope.kind === "board") {
+        if (!item.boardSlugs.includes(scope.slug)) return false;
+      }
+      if (dimensionFilter && !(item.dimensions ?? []).includes(dimensionFilter)) {
+        return false;
+      }
+      if (filteredIdsBySearch && !filteredIdsBySearch.has(item.id)) {
+        return false;
+      }
+      if (activeColorFilter && !colorMatches.has(item.id)) {
+        return false;
+      }
+      return true;
+    });
+
+    if (activeColorFilter) {
+      list = [...list].sort((a, b) => {
+        const da = colorMatches.get(a.id)?.minDistance ?? 99;
+        const db = colorMatches.get(b.id)?.minDistance ?? 99;
+        return da - db;
+      });
+    }
+    return list;
+  }, [
+    activeColorFilter,
+    allInspirations,
+    colorMatches,
+    dimensionFilter,
+    filteredIdsBySearch,
+    route,
+  ]);
+
+  // Context-Aware Import Pipeline (Single & Batch)
+  const importFiles = useCallback(
+    async (files: File[], captureSource: "manual" | "paste" | "drop") => {
+      if (!hasHostBridge() || !vaultStatus?.isOpen || files.length === 0) {
+        return;
+      }
+      const bridge = getHostBridge();
+      const target = resolveImportTarget(activeCaptureScope, boards);
+
+      const importedIds: string[] = [];
+      for (const file of files) {
+        try {
+          const bytesBase64 = await fileToBase64(file);
+          const cleanName = file.name?.trim() || `clipboard-${Date.now()}.png`;
+          const baseTitle = cleanName.replace(/\.[^.]+$/, "").trim() || "灵感截图";
+          const res = await bridge.inspirations.importImage({
+            bytesBase64,
+            fileName: cleanName,
+            title: baseTitle,
+            captureSource,
+            boardSlugs: target.boardSlugs,
+          });
+          importedIds.push(res.inspiration.id);
+        } catch (error) {
+          pushStatusToast("error", `导入失败: ${file.name || "截图"}`, describeError(error));
+        }
+      }
+
+      if (importedIds.length === 0) {
+        return;
+      }
+
+      await refreshWorkspaceData();
+
+      const message =
+        importedIds.length === 1
+          ? target.toastMessage
+          : `已导入 ${importedIds.length} 张素材 · ${target.toastMessage}`;
+
+      setDimensionToast({
+        id: `dim-toast-${++toastSeqRef.current}`,
+        inspirationIds: importedIds,
+        selectedDimensions: [],
+        message,
+        actionKind: target.actionKind,
+        resetNonce: 0,
+      });
+    },
+    [activeCaptureScope, boards, pushStatusToast, refreshWorkspaceData, vaultStatus?.isOpen],
+  );
+
+  // Global Paste Handler (with input/textarea/contenteditable + text clipboard guard)
+  useEffect(() => {
+    const handlePaste = (event: ClipboardEvent) => {
+      if (
+        shouldIgnoreGlobalPasteEvent({
+          target: event.target,
+          activeElement: typeof document !== "undefined" ? document.activeElement : null,
+          clipboardData: event.clipboardData,
+        })
+      ) {
+        return;
+      }
+      const images = extractClipboardImageFiles(event.clipboardData);
+      if (images.length === 0) {
+        return;
+      }
+      event.preventDefault();
+      void importFiles(images, "paste");
+    };
+
+    window.addEventListener("paste", handlePaste);
+    return () => window.removeEventListener("paste", handlePaste);
+  }, [importFiles]);
+
+  // Global drag-and-drop image capture
+  useEffect(() => {
+    const handleDragOver = (event: DragEvent) => {
+      if (event.dataTransfer?.types.includes("Files")) {
+        event.preventDefault();
+        setGlobalDragOver(true);
+      }
+    };
+    const handleDragLeave = (event: DragEvent) => {
+      if (event.relatedTarget === null) {
+        setGlobalDragOver(false);
+      }
+    };
+    const handleDrop = (event: DragEvent) => {
+      if (event.dataTransfer?.files?.length) {
+        event.preventDefault();
+        setGlobalDragOver(false);
+        const dropped = extractDroppedImageFiles(event.dataTransfer.files);
+        if (dropped.length > 0) {
+          void importFiles(dropped, "drop");
+        }
+      } else {
+        setGlobalDragOver(false);
+      }
+    };
+
+    window.addEventListener("dragover", handleDragOver);
+    window.addEventListener("dragleave", handleDragLeave);
+    window.addEventListener("drop", handleDrop);
+    return () => {
+      window.removeEventListener("dragover", handleDragOver);
+      window.removeEventListener("dragleave", handleDragLeave);
+      window.removeEventListener("drop", handleDrop);
+    };
+  }, [importFiles]);
+
+  const handleToggleToastDimension = useCallback(
+    async (dim: DimensionTag) => {
+      if (!dimensionToast || !currentSession || !hasHostBridge()) {
+        return;
+      }
+      const exists = dimensionToast.selectedDimensions.includes(dim);
+      const nextDims = exists
+        ? dimensionToast.selectedDimensions.filter((d) => d !== dim)
+        : [...dimensionToast.selectedDimensions, dim];
+
+      setDimensionToast((prev) =>
+        prev
+          ? {
+              ...prev,
+              selectedDimensions: nextDims,
+              resetNonce: prev.resetNonce + 1,
+              busy: true,
+            }
+          : null,
+      );
+
+      try {
+        await getHostBridge().inspirations.batchUpdateDimensions({
+          session: currentSession,
+          inspirationIds: dimensionToast.inspirationIds,
+          dimensions: nextDims,
+          mode: "set",
+        });
+        await refreshWorkspaceData();
+      } catch (error) {
+        pushStatusToast("error", "批量标记维度失败", describeError(error));
+      } finally {
+        setDimensionToast((prev) => (prev ? { ...prev, busy: false } : null));
+      }
+    },
+    [currentSession, dimensionToast, pushStatusToast, refreshWorkspaceData],
+  );
+
+  const handleMoveToastItemsToInbox = useCallback(
+    async (inspirationIds: string[]) => {
+      if (!hasHostBridge() || inspirationIds.length === 0) return;
+      const bridge = getHostBridge();
+      setDimensionToast((prev) => (prev ? { ...prev, busy: true } : null));
+      try {
+        await Promise.all(
+          inspirationIds.map((id) => bridge.inspirations.update({ id, boardSlugs: [] })),
+        );
+        setDimensionToast(null);
+        await refreshWorkspaceData();
+        pushStatusToast("success", "已移至 Inbox");
+      } catch (error) {
+        pushStatusToast("error", "移至 Inbox 失败", describeError(error));
+        setDimensionToast((prev) => (prev ? { ...prev, busy: false } : null));
+      }
+    },
+    [pushStatusToast, refreshWorkspaceData],
+  );
+
+  const handleGoToInboxTaste = useCallback(() => {
+    setDimensionToast(null);
+    const personal =
+      tastes.find((t) => t.slug === DEFAULT_PERSONAL_TASTE_SLUG) ?? tastes.find((t) => !t.isDemo);
+    if (personal) {
+      setActiveTasteSlug(personal.slug);
+    }
+    setRoute({ view: "inspirations", scope: { kind: "inbox" } });
+  }, [tastes]);
+
+  // Clear / Restore Demo Board
+  const handleClearDemoBoard = useCallback(async () => {
+    if (!hasHostBridge()) return;
+    setBusyAction("clear-demo");
+    try {
+      const result = await getHostBridge().vault.clearDemoBoard();
+      setRoute({ view: "inspirations", scope: { kind: "inbox" } });
+      await refreshWorkspaceData();
+      setUndoDemoToast({
+        id: `undo-demo-${++toastSeqRef.current}`,
+        message: `已清除《演练板》（${result.removedInspirationIds.length} 张示范灵感）`,
+        vaultInstanceKey: result.vaultInstanceKey,
+        vaultEpoch: result.vaultEpoch,
+        clearGeneration: result.clearGeneration,
+      });
+    } catch (error) {
+      pushStatusToast("error", "清除演练板失败", describeError(error));
+    } finally {
+      setBusyAction(null);
+    }
+  }, [pushStatusToast, refreshWorkspaceData]);
+
+  const handleRestoreDemoBoard = useCallback(
+    async (undoContext?: DemoUndoToastState) => {
+      if (!hasHostBridge()) return;
+      setBusyAction("restore-demo");
+      if (undoContext) {
+        setUndoDemoToast((prev) => (prev ? { ...prev, busy: true } : null));
+      }
+      try {
+        const res = await getHostBridge().vault.restoreDemoBoard(
+          undoContext
+            ? {
+                expectedSession: {
+                  vaultInstanceKey: undoContext.vaultInstanceKey,
+                  vaultEpoch: undoContext.vaultEpoch,
+                },
+                expectedClearGeneration: undoContext.clearGeneration,
+              }
+            : undefined,
+        );
+        setUndoDemoToast(null);
+        await refreshWorkspaceData();
+        if (res.restored) {
+          setRoute({
+            view: "inspirations",
+            scope: { kind: "board", slug: STARTER_DEMO_BOARD_SLUG },
+          });
+          pushStatusToast("success", "已重新载入《演练板》");
+        } else {
+          pushStatusToast("info", "目标示范位已被个人数据占用，跳过恢复");
+        }
+      } catch (error) {
+        pushStatusToast("error", "恢复演练板失败", describeError(error));
+        setUndoDemoToast(null);
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [pushStatusToast, refreshWorkspaceData],
+  );
+
+  // Boards CRUD
+  const handleCreateBoard = useCallback(
+    async (name: string) => {
+      if (!hasHostBridge()) return;
+      const existing = new Set(boards.map((b) => b.slug));
+      const slug = slugifyBoardName(name, existing);
+      const created = await getHostBridge().boards.upsert({ slug, name });
+      await refreshWorkspaceData();
+      setRoute({ view: "inspirations", scope: { kind: "board", slug: created.slug } });
+    },
+    [boards, refreshWorkspaceData],
+  );
+
+  const handleRenameBoard = useCallback(
+    async (slug: string, name: string) => {
+      if (!hasHostBridge()) return;
+      await getHostBridge().boards.upsert({ slug, name });
+      await refreshWorkspaceData();
+    },
+    [refreshWorkspaceData],
+  );
+
+  const handleDeleteBoard = useCallback(
+    async (slug: string) => {
+      if (!hasHostBridge()) return;
+      await getHostBridge().boards.delete(slug);
+      if (
+        route.view === "inspirations" &&
+        route.scope.kind === "board" &&
+        route.scope.slug === slug
+      ) {
+        setRoute({ view: "inspirations", scope: { kind: "all" } });
+      }
+      await refreshWorkspaceData();
+    },
+    [refreshWorkspaceData, route],
+  );
+
+  // Inspiration mutations
+  const handleUpdateInspiration = useCallback(
+    async (input: UpdateInspirationInput) => {
+      if (!hasHostBridge()) return;
+      await getHostBridge().inspirations.update(input);
+      await refreshWorkspaceData();
+    },
+    [refreshWorkspaceData],
+  );
+
+  const handleDeleteInspiration = useCallback(
+    async (id: string) => {
+      if (!hasHostBridge()) return;
+      await getHostBridge().inspirations.delete({ id });
+      if (inspectorId === id) {
+        setInspectorId(null);
+      }
+      await refreshWorkspaceData();
+      pushStatusToast("info", "已删除灵感");
+    },
+    [inspectorId, pushStatusToast, refreshWorkspaceData],
+  );
+
+  // Taste mutations
+  const handleSaveTaste = useCallback(
+    async (input: {
+      slug: string;
+      name: string;
+      summary: string;
+      sourceInspirationIds: string[];
+      tags: string[];
+      isDemo?: boolean;
+      swatchOverrides?: TasteSwatchOverrides;
+      tokens: TasteDetail["tokens"];
+      customNotes?: string;
+      expectedInstanceUid?: string;
+      expectedVersion?: number;
+    }) => {
+      if (!hasHostBridge()) return;
+      const saved = await getHostBridge().tastes.upsert({
+        ...input,
+        session: currentSession ?? undefined,
+      });
+      setActiveTasteDetail(saved);
+      await refreshWorkspaceData();
+    },
+    [currentSession, refreshWorkspaceData],
+  );
+
+  const handleApplyAiProposal = useCallback(
+    async (input: ApplyTasteAiProposalInput) => {
+      if (!hasHostBridge()) return;
+      const updated = await getHostBridge().tastes.applyAiProposal(input);
+      setActiveTasteDetail(updated);
+      setPendingDistillation(null);
+      await refreshWorkspaceData();
+      pushStatusToast("success", "已采纳 AI 审美提案并写入 DESIGN.md");
+    },
+    [pushStatusToast, refreshWorkspaceData],
+  );
+
+  // AI Triggers with On-Demand Key Drawer
+  const isProviderConfigured = Boolean(keyStatuses[aiSettings.activeProvider]?.configured);
+
+  const runWithKeyCheck = useCallback(
+    async (reasonHint: string, task: () => Promise<void>) => {
+      if (!isProviderConfigured) {
+        pendingAiRetryRef.current = task;
+        setKeyDrawerReason(reasonHint);
+        setKeyDrawerOpen(true);
+        return;
+      }
+      try {
+        await task();
+      } catch (error) {
+        const msg = describeError(error);
+        if (msg.includes("AI_NOT_CONFIGURED") || msg.toLowerCase().includes("key")) {
+          pendingAiRetryRef.current = task;
+          setKeyDrawerReason(reasonHint);
+          setKeyDrawerOpen(true);
+        } else {
+          pushStatusToast("error", "AI 任务启动失败", msg);
+        }
+      }
+    },
+    [isProviderConfigured, pushStatusToast],
+  );
+
+  const handleTriggerImageAnalysis = useCallback(
+    async (item: InspirationMeta) => {
+      if (!hasHostBridge() || !currentSession || item.isDemo) return;
+      await runWithKeyCheck("执行单图视觉解析需要先配置本地 AI Provider 密钥。", async () => {
+        const job = await getHostBridge().ai.startImageAnalysis({
+          session: currentSession,
+          inspirationId: item.id,
+        });
+        setAiJobsById((prev) => ({ ...prev, [job.jobId]: job }));
+        pushStatusToast("info", "单图视觉解析已在后台启动");
+      });
+    },
+    [currentSession, pushStatusToast, runWithKeyCheck],
+  );
+
+  const handleTriggerTasteDistillation = useCallback(
+    async (taste: TasteDetail, inspirationIds: string[]) => {
+      if (!hasHostBridge() || !currentSession || taste.manifest.isDemo) return;
+      const ids = inspirationIds.slice(0, 8);
+      if (ids.length === 0) return;
+
+      await runWithKeyCheck("开启 AI 深度蒸馏需要先配置本地 AI Provider 密钥。", async () => {
+        const job = await getHostBridge().ai.startTasteDistillation({
+          session: currentSession,
+          tasteSlug: taste.manifest.slug,
+          inspirationIds: ids,
+        });
+        setAiJobsById((prev) => ({ ...prev, [job.jobId]: job }));
+        pushStatusToast("info", "AI 审美蒸馏已在后台运行", "可继续切换浏览，完成后顶部会通知");
+      });
+    },
+    [currentSession, pushStatusToast, runWithKeyCheck],
+  );
+
+  const handleSaveKeyDrawerConfig = useCallback(
+    async (input: {
+      settings: UpdateAiSettingsInput;
+      provider: AiProviderId;
+      apiKeyDraft?: string;
+    }) => {
+      if (!hasHostBridge()) return;
+      const bridge = getHostBridge();
+      const updatedSettings = await bridge.ai.updateSettings(input.settings);
+      setAiSettings(updatedSettings);
+      if (input.apiKeyDraft) {
+        const status = await bridge.secrets.setAiApiKey(input.provider, input.apiKeyDraft);
+        setKeyStatuses((prev) => ({ ...prev, [input.provider]: status }));
+      }
+      setKeyDrawerOpen(false);
+      setKeyDrawerReason(null);
+      pushStatusToast("success", "AI 配置已保存至系统钥匙串");
+
+      const retry = pendingAiRetryRef.current;
+      pendingAiRetryRef.current = null;
+      if (retry) {
+        try {
+          await retry();
+        } catch (error) {
+          pushStatusToast("error", "AI 任务启动失败", describeError(error));
+        }
+      }
+    },
+    [pushStatusToast],
+  );
+
+  // Settings Key & Bridge handlers
+  const handleSaveKey = async (provider: AiProviderId) => {
+    const apiKey = keyDrafts[provider].trim();
+    if (!apiKey || !hasHostBridge()) return;
+    setKeyBusyProviders((prev) => ({ ...prev, [provider]: true }));
+    try {
+      const status = await getHostBridge().secrets.setAiApiKey(provider, apiKey);
+      setKeyStatuses((prev) => ({ ...prev, [provider]: status }));
+      setKeyDrafts((prev) => ({ ...prev, [provider]: "" }));
+      pushStatusToast("success", `${provider} API Key 已写入系统钥匙串`);
+    } catch (error) {
+      pushStatusToast("error", "保存 API Key 失败", describeError(error));
+    } finally {
+      setKeyBusyProviders((prev) => ({ ...prev, [provider]: false }));
+    }
+  };
+
+  const handleClearKey = async (provider: AiProviderId) => {
+    if (!hasHostBridge()) return;
+    setKeyBusyProviders((prev) => ({ ...prev, [provider]: true }));
+    try {
+      const status = await getHostBridge().secrets.deleteAiApiKey(provider);
+      setKeyStatuses((prev) => ({ ...prev, [provider]: status }));
+      setKeyDrafts((prev) => ({ ...prev, [provider]: "" }));
+      pushStatusToast("info", `已清除 ${provider} API Key`);
+    } catch (error) {
+      pushStatusToast("error", "清除 API Key 失败", describeError(error));
+    } finally {
+      setKeyBusyProviders((prev) => ({ ...prev, [provider]: false }));
+    }
+  };
+
+  const handleRetryStartupVault = async () => {
+    if (!hasHostBridge() || startupState?.status !== "error" || !startupState.vaultDir) return;
     setBusyAction("vault");
     try {
-      const bridge = getHostBridge();
-      const next = await bridge.vault.openVault({
+      const next = await getHostBridge().vault.openVault({
         vaultDir: startupState.vaultDir,
         createIfMissing: true,
       });
       setVaultStatus(next);
       setStartupState({ status: "ready", vault: next });
-      setErrorMsg(null);
+      await refreshWorkspaceData();
     } catch (error) {
-      setErrorMsg(describeError(error));
-      try {
-        const latest = await getHostBridge().vault.getStartupState();
-        setStartupState(latest);
-        setVaultStatus(latest.status === "ready" ? latest.vault : null);
-      } catch {
-        // Preserve existing UI snapshot if state query also fails.
-      }
+      pushStatusToast("error", "重连 Vault 失败", describeError(error));
     } finally {
       setBusyAction(null);
     }
   };
 
   const handleOpenVault = async () => {
-    if (!hasHostBridge()) {
-      return;
-    }
+    if (!hasHostBridge()) return;
     setBusyAction("vault");
     try {
       const bridge = getHostBridge();
@@ -315,172 +1145,167 @@ export function App() {
         });
         setVaultStatus(next);
         setStartupState({ status: "ready", vault: next });
+        await refreshWorkspaceData();
       }
-      setErrorMsg(null);
     } catch (error) {
-      setErrorMsg(describeError(error));
-      try {
-        const latest = await getHostBridge().vault.getStartupState();
-        setStartupState(latest);
-        setVaultStatus(latest.status === "ready" ? latest.vault : null);
-      } catch {
-        // Preserve existing UI snapshot if status query also fails.
-      }
+      pushStatusToast("error", "打开 Vault 失败", describeError(error));
     } finally {
       setBusyAction(null);
     }
   };
 
   const handleRebuildIndex = useCallback(async () => {
-    if (!hasHostBridge()) {
-      return;
-    }
+    if (!hasHostBridge()) return;
     setBusyAction("rebuild");
     try {
-      const bridge = getHostBridge();
-      await bridge.vault.rebuildIndex();
-      const nextStatus = await bridge.vault.getStatus();
-      setVaultStatus(nextStatus);
-      setStartupState({ status: "ready", vault: nextStatus });
-      setErrorMsg(null);
+      await getHostBridge().vault.rebuildIndex();
+      await refreshWorkspaceData();
+      pushStatusToast("success", "FTS5 索引重建完成");
     } catch (error) {
-      setErrorMsg(describeError(error));
+      pushStatusToast("error", "重建索引失败", describeError(error));
     } finally {
       setBusyAction(null);
     }
-  }, []);
+  }, [pushStatusToast, refreshWorkspaceData]);
 
-  const handleSaveKey = async (provider: AiProviderId) => {
-    const apiKey = keyDrafts[provider].trim();
-    if (!apiKey || !hasHostBridge()) {
-      return;
-    }
-    const reqSeq = nextKeySeq(provider);
-    setKeyBusyProviders((previous) => ({ ...previous, [provider]: true }));
-    try {
-      const bridge = getHostBridge();
-      const status = await bridge.secrets.setAiApiKey(provider, apiKey);
-      if (keyRequestSeqRef.current[provider] === reqSeq) {
-        setKeyStatuses((previous) => ({ ...previous, [provider]: status }));
-        setKeyDrafts((previous) => ({ ...previous, [provider]: "" }));
-      }
-      setErrorMsg(null);
-    } catch (error) {
-      setErrorMsg(describeError(error));
-    } finally {
-      setKeyBusyProviders((previous) => ({ ...previous, [provider]: false }));
-    }
-  };
-
-  const handleClearKey = async (provider: AiProviderId) => {
-    if (!hasHostBridge()) {
-      return;
-    }
-    const reqSeq = nextKeySeq(provider);
-    setKeyBusyProviders((previous) => ({ ...previous, [provider]: true }));
-    try {
-      const bridge = getHostBridge();
-      const status = await bridge.secrets.deleteAiApiKey(provider);
-      if (keyRequestSeqRef.current[provider] === reqSeq) {
-        setKeyStatuses((previous) => ({ ...previous, [provider]: status }));
-        setKeyDrafts((previous) => ({ ...previous, [provider]: "" }));
-      }
-      setErrorMsg(null);
-    } catch (error) {
-      setErrorMsg(describeError(error));
-    } finally {
-      setKeyBusyProviders((previous) => ({ ...previous, [provider]: false }));
-    }
-  };
-
-  const copyDemoData = useMemo(
-    () => ({
-      title: "Apple Studio Phase 0 Shell",
-      summary:
-        "Restrained local-first workspace shell with Apple Studio Light and Pro Display Dark themes.",
-      tags: ["apple-studio", "pro-display", "local-first"],
-      colors: ["#F5F5F7", "#0A0A0C", "#0071E3", "#2997FF"],
-      prompt:
-        "Build a calm desktop workspace: hairline borders, soft cards, 150-180ms motion, zero login, vault-first navigation.",
-    }),
+  // QuickLook & Inspector bindings
+  const getThumbUrl = useCallback(
+    (sha256: string) => (hasHostBridge() ? getHostBridge().media.getThumbUrl(sha256) : ""),
     [],
+  );
+  const getBlobUrl = useCallback(
+    (sha256: string) => (hasHostBridge() ? getHostBridge().media.getBlobUrl(sha256) : ""),
+    [],
+  );
+
+  const quickLookItems: QuickLookItem[] = useMemo(
+    () =>
+      displayedInspirations.map((item) => ({
+        id: item.id,
+        title: item.title,
+        imageUrl: getBlobUrl(item.blobSha256),
+        boardName:
+          item.boardSlugs.length > 0
+            ? (boards.find((b) => b.slug === item.boardSlugs[0])?.name ?? item.boardSlugs[0])
+            : "Inbox",
+        summary: item.aiAnalysis?.summary ?? item.notes,
+        tags: item.tags,
+        colors: item.paletteOklch.map((o) => oklchToDisplayHex(o)),
+        sourceUrl: item.sourcePageUrl ?? item.sourceImageUrl ?? null,
+      })),
+    [boards, displayedInspirations, getBlobUrl],
+  );
+
+  const inspectorItem = useMemo(
+    () => (inspectorId ? (allInspirations.find((item) => item.id === inspectorId) ?? null) : null),
+    [allInspirations, inspectorId],
+  );
+
+  const activeImageAnalysisJob = useMemo(() => {
+    if (!inspectorItem) return null;
+    const jobs = Object.values(aiJobsById)
+      .filter((j) => j.kind === "image-analysis" && j.targetIdOrSlug === inspectorItem.id)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return jobs[0] ?? null;
+  }, [aiJobsById, inspectorItem]);
+
+  const distillingBusy = useMemo(
+    () =>
+      Object.values(aiJobsById).some(
+        (j) =>
+          j.kind === "taste-distillation" &&
+          j.targetIdOrSlug === activeTasteSlug &&
+          (j.status === "queued" || j.status === "running"),
+      ),
+    [activeTasteSlug, aiJobsById],
   );
 
   const paletteNavItems = useMemo<CommandPaletteNavItem[]>(
-    () =>
-      NAV_ITEMS.map((item) => ({
-        id: `nav-${item.id}`,
-        title: item.label,
-        href: `/${item.id === "inspirations" ? "inspirations" : item.id}`,
-        keywords: `${item.label} ${item.caption}`,
-        icon: <item.icon className="size-4 text-primary" />,
-      })),
+    () => [
+      {
+        id: "nav-all",
+        title: "全部灵感",
+        href: "/inspirations",
+        keywords: "all inspirations gallery",
+        icon: <Sparkles className="size-4 text-primary" />,
+      },
+      {
+        id: "nav-taste",
+        title: "Taste 工作台",
+        href: "/taste",
+        keywords: "taste design.md oklch tokens",
+        icon: <Palette className="size-4 text-primary" />,
+      },
+      {
+        id: "nav-components",
+        title: "示例组件",
+        href: "/components",
+        keywords: "components live specimens",
+        icon: <Boxes className="size-4 text-primary" />,
+      },
+      {
+        id: "nav-settings",
+        title: "设置",
+        href: "/settings",
+        keywords: "settings extension bridge api key",
+        icon: <SettingsIcon className="size-4 text-primary" />,
+      },
+    ],
     [],
   );
 
-  const counts = vaultStatus?.counts;
+  const headerTitle =
+    route.view === "taste"
+      ? "Taste 工作台"
+      : route.view === "components"
+        ? "示例组件"
+        : route.view === "settings"
+          ? "设置"
+          : "灵感主工作台";
 
   return (
-    <div className="flex min-h-screen bg-background text-foreground">
-      <aside className="hidden w-60 shrink-0 flex-col border-r border-border bg-surface/60 px-4 py-6 md:flex">
-        <div className="flex items-center gap-3 px-2">
-          <div className="smooth-button-primary flex size-9 items-center justify-center rounded-xl">
-            <Layers className="size-4.5" />
-          </div>
-          <div>
-            <div className="text-[15px] font-semibold tracking-tight">Bower</div>
-            <div className="text-[11px] text-muted-foreground">v3 Phase 0</div>
+    <div className="relative flex min-h-screen bg-background text-foreground">
+      {/* Global Drag & Drop Halo */}
+      {globalDragOver && (
+        <div className="pointer-events-none fixed inset-3 z-50 flex items-center justify-center rounded-3xl border-2 border-dashed border-primary bg-primary/8 backdrop-blur-[2px]">
+          <div className="rounded-2xl border border-primary/30 bg-card px-6 py-4 text-center shadow-2xl">
+            <div className="text-[15px] font-semibold">松开即刻收集至当前视图</div>
+            <p className="mt-1 text-[12px] text-muted-foreground">
+              {route.view === "inspirations" &&
+              route.scope.kind === "board" &&
+              !isDemoBoard(
+                boards.find(
+                  (b) => b.slug === (route.scope.kind === "board" ? route.scope.slug : ""),
+                ),
+              )
+                ? "将直接存入当前 Board"
+                : "将自动存入 Inbox（演练板内粘贴/拖入自动转落 Inbox）"}
+            </p>
           </div>
         </div>
+      )}
 
-        <nav className="mt-8 flex flex-col gap-1" aria-label="Primary">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = view === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setView(item.id)}
-                aria-current={active ? "page" : undefined}
-                className={cn(
-                  "flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors duration-150 outline-none focus-visible:apple-ring",
-                  active
-                    ? "bg-card text-foreground shadow-sm ring-1 ring-border"
-                    : "text-muted-foreground hover:bg-card/70 hover:text-foreground",
-                )}
-              >
-                <Icon className={cn("size-4", active ? "text-primary" : "text-muted-foreground")} />
-                <span className="min-w-0">
-                  <span className="block text-[13px] font-medium">{item.label}</span>
-                  <span className="block truncate text-[11px] text-muted-foreground">
-                    {item.caption}
-                  </span>
-                </span>
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="mt-auto space-y-3 px-2 pt-6">
-          <div className="rounded-xl border border-border bg-card px-3 py-2.5 text-[11px] text-muted-foreground">
-            <div className="flex items-center gap-1.5 font-medium text-foreground">
-              <ShieldCheck className="size-3.5 text-success" />
-              Local-first
-            </div>
-            <p className="mt-1 leading-relaxed">无登录、无云端账号，Vault 即唯一真相源。</p>
-          </div>
-          <p className="px-1 font-mono text-[10.5px] text-muted-foreground">
-            {appInfo
-              ? `${appInfo.platform} · Electron ${appInfo.electronVersion}`
-              : "Renderer shell"}
-          </p>
-        </div>
-      </aside>
+      <WorkbenchSidebar
+        route={route}
+        onSelectRoute={setRoute}
+        boards={boards}
+        allCount={allInspirations.length}
+        inboxCount={inboxCount}
+        boardCounts={boardCounts}
+        counts={vaultStatus?.counts}
+        onCreateBoard={handleCreateBoard}
+        onRenameBoard={handleRenameBoard}
+        onDeleteBoard={handleDeleteBoard}
+        onClearDemoBoard={handleClearDemoBoard}
+        clearingDemo={busyAction === "clear-demo"}
+        platformCaption={
+          appInfo ? `${appInfo.platform} · Electron ${appInfo.electronVersion}` : undefined
+        }
+      />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex flex-wrap items-center gap-3 border-b border-border bg-surface/70 px-5 py-4 backdrop-blur-md md:px-8">
-          <div className="flex items-center gap-3 md:hidden">
+        <header className="flex flex-wrap items-center gap-3 border-b border-border bg-surface/75 px-5 py-3.5 backdrop-blur-md md:px-7">
+          <div className="flex items-center gap-2.5 md:hidden">
             <div className="smooth-button-primary flex size-8 items-center justify-center rounded-lg">
               <Layers className="size-4" />
             </div>
@@ -488,10 +1313,10 @@ export function App() {
           </div>
 
           <div className="min-w-0 flex-1">
-            <h1 className="truncate text-[17px] font-semibold tracking-[-0.01em]">
-              {NAV_COPY[view].title}
-            </h1>
-            <p className="truncate text-[12px] text-muted-foreground">{NAV_COPY[view].subtitle}</p>
+            <h1 className="truncate text-[16px] font-semibold tracking-tight">{headerTitle}</h1>
+            <p className="truncate text-[11.5px] text-muted-foreground">
+              Ctrl+V / 拖拽零阻断入库 · 1 图即亮 OKLCH Taste · DESIGN.md 单向派生
+            </p>
           </div>
 
           <div className="flex items-center gap-2">
@@ -500,7 +1325,7 @@ export function App() {
               onClick={() => setPaletteOpen(true)}
               className="hidden cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5 text-[11.5px] text-muted-foreground transition-colors hover:text-foreground sm:inline-flex"
             >
-              <span>Command</span>
+              <span>命令面板</span>
               <kbd className="rounded border border-border bg-surface px-1 py-0.5 font-mono text-[10px]">
                 Ctrl K
               </kbd>
@@ -508,26 +1333,72 @@ export function App() {
             <SegmentedControl
               options={THEME_OPTIONS}
               value={theme}
-              onValueChange={(next) => setTheme(next)}
+              onValueChange={setTheme}
               size="sm"
-              ariaLabel="Color theme"
+              ariaLabel="颜色外观"
             />
           </div>
         </header>
 
-        {!bridgeAvailable ? (
-          <div className="border-b border-warning/30 bg-warning/10 px-5 py-2.5 text-[12px] text-foreground md:px-8">
-            Preview mode: Electron preload bridge is unavailable, so live Vault data is disabled.
-          </div>
-        ) : null}
+        {/* Compact responsive navigation bar for narrow viewports */}
+        <nav
+          aria-label="移动端快捷导航"
+          className="flex items-center gap-1.5 overflow-x-auto border-b border-border bg-surface/60 px-4 py-2 md:hidden"
+        >
+          {[
+            {
+              key: "all",
+              label: "全部灵感",
+              active: route.view === "inspirations" && route.scope.kind === "all",
+              onClick: () => setRoute({ view: "inspirations", scope: { kind: "all" } }),
+            },
+            {
+              key: "inbox",
+              label: "Inbox",
+              active: route.view === "inspirations" && route.scope.kind === "inbox",
+              onClick: () => setRoute({ view: "inspirations", scope: { kind: "inbox" } }),
+            },
+            {
+              key: "taste",
+              label: "Taste",
+              active: route.view === "taste",
+              onClick: () => setRoute({ view: "taste" }),
+            },
+            {
+              key: "components",
+              label: "示例组件",
+              active: route.view === "components",
+              onClick: () => setRoute({ view: "components" }),
+            },
+            {
+              key: "settings",
+              label: "设置",
+              active: route.view === "settings",
+              onClick: () => setRoute({ view: "settings" }),
+            },
+          ].map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={tab.onClick}
+              className={`shrink-0 cursor-pointer rounded-lg px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                tab.active
+                  ? "bg-card text-foreground shadow-xs ring-1 ring-border"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </nav>
 
-        {errorMsg ? (
-          <div className="border-b border-destructive/30 bg-destructive/10 px-5 py-2.5 text-[12px] text-destructive md:px-8">
-            {errorMsg}
+        {!bridgeAvailable && (
+          <div className="border-b border-warning/30 bg-warning/10 px-5 py-2 text-[12px] text-foreground md:px-7">
+            预览模式：未检测到 Electron Preload 桥接，当前以静态壳展示。
           </div>
-        ) : null}
+        )}
 
-        <main className="flex-1 px-5 py-6 md:px-8 md:py-8">
+        <main className="flex-1 px-5 py-5 pb-24 md:px-7 md:py-6 md:pb-24">
           {bridgeAvailable && startupState?.status === "error" ? (
             <section
               aria-label="Vault recovery"
@@ -555,30 +1426,25 @@ export function App() {
                 <div className="mt-1 break-all font-mono text-[11.5px] text-foreground">
                   {startupState.vaultDir || "—"}
                 </div>
-                <p className="mt-2.5 text-[11.5px] leading-relaxed text-muted-foreground">
-                  {startupState.code === "VAULT_CONFLICT_DETECTED"
-                    ? "系统已原样保留 Vault 中的所有文件未作修改。请在清理同步冲突副本（如 *-conflict.json）后点击重试，或先选择其他健康的 Vault 目录。"
-                    : "在成功打开合法的 Vault 前，原目录文件保持只读未改动，且 AI 密钥写入处于锁定保护状态。"}
-                </p>
               </div>
 
               <div className="mt-5 flex flex-wrap items-center gap-3">
-                {startupState.vaultDir ? (
+                {startupState.vaultDir && (
                   <button
                     type="button"
                     disabled={busyAction !== null}
                     onClick={() => void handleRetryStartupVault()}
-                    className="smooth-button-primary inline-flex cursor-pointer items-center gap-2 rounded-lg px-4 py-2 text-[12.5px] font-medium disabled:pointer-events-none disabled:opacity-50"
+                    className="smooth-button-primary inline-flex cursor-pointer items-center gap-2 rounded-lg px-4 py-2 text-[12.5px] font-medium disabled:opacity-50"
                   >
                     <RefreshCw className="size-3.5" />
                     重试打开当前库
                   </button>
-                ) : null}
+                )}
                 <button
                   type="button"
                   disabled={busyAction !== null}
                   onClick={() => void handleOpenVault()}
-                  className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-4 py-2 text-[12.5px] font-medium transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-50"
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-4 py-2 text-[12.5px] font-medium hover:bg-muted disabled:opacity-50"
                 >
                   <FolderOpen className="size-3.5" />
                   选择其他安全库…
@@ -587,340 +1453,281 @@ export function App() {
             </section>
           ) : null}
 
-          {(!bridgeAvailable || startupState?.status !== "error") && view === "inspirations" ? (
-            <div className="grid gap-5 lg:grid-cols-[1.15fr_0.85fr]">
-              <section className="smooth-card rounded-2xl p-5">
-                <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-[14px] font-semibold">Capture Desk</h2>
-                    <p className="mt-0.5 text-[12px] text-muted-foreground">
-                      拖拽或粘贴一张截图，验证 Phase 0 捕获入口。
-                    </p>
-                  </div>
-                  <span className="rounded-full border border-border bg-surface px-2.5 py-1 text-[11px] text-muted-foreground">
-                    Preview only
-                  </span>
-                </div>
-                <div className="mt-4">
-                  <FileDropzone
-                    file={droppedFile}
-                    onFileSelect={setDroppedFile}
-                    onError={(message) => setErrorMsg(message)}
-                    enableGlobalPaste
-                  />
-                </div>
-                <p className="mt-3 text-[11.5px] text-muted-foreground">
-                  预览占位：Phase 1 将接入 importImage 与 AI 视觉分析队列。
-                </p>
-              </section>
+          {(!bridgeAvailable || startupState?.status !== "error") &&
+            route.view === "inspirations" && (
+              <InspirationWorkspace
+                scope={route.scope}
+                boards={boards}
+                items={displayedInspirations}
+                colorMatches={colorMatches}
+                loading={loadingGallery}
+                viewMode={galleryViewMode}
+                onViewModeChange={setGalleryViewMode}
+                searchQuery={searchQuery}
+                onSearchQueryChange={setSearchQuery}
+                dimensionFilter={dimensionFilter}
+                onDimensionFilterChange={setDimensionFilter}
+                activeColorFilter={activeColorFilter}
+                onSelectColorFilter={(targetOklch, label) =>
+                  setActiveColorFilter({
+                    targetOklch,
+                    label,
+                    swatchHex: oklchToDisplayHex(targetOklch),
+                  })
+                }
+                onClearAllFilters={() => {
+                  setSearchQuery("");
+                  setDimensionFilter(null);
+                  setActiveColorFilter(null);
+                }}
+                getThumbUrl={getThumbUrl}
+                onOpenQuickLook={(item) => {
+                  const idx = displayedInspirations.findIndex((x) => x.id === item.id);
+                  setQuickLookIndex(Math.max(idx, 0));
+                  setQuickLookOpen(true);
+                }}
+                onOpenInspector={(item) => setInspectorId(item.id)}
+                onImportFiles={(files) => void importFiles(files, "manual")}
+                onClearDemoBoard={() => void handleClearDemoBoard()}
+                onRestoreDemoBoard={() => void handleRestoreDemoBoard()}
+                hasDemoBoard={hasDemoBoard}
+                hasAnyPersonalItems={hasAnyPersonalItems}
+                busyAction={busyAction}
+              />
+            )}
 
-              <div className="space-y-5">
-                <section className="smooth-card rounded-2xl p-5">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2">
-                      <ShieldCheck className="size-4 text-primary" />
-                      <h2 className="text-[14px] font-semibold">Vault Status</h2>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={busyAction !== null || !vaultStatus?.isOpen}
-                      onClick={() => void handleRebuildIndex()}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-[11.5px] font-medium transition-colors hover:bg-muted disabled:opacity-50"
-                    >
-                      <RefreshCw className="size-3.5" />
-                      Rebuild Index
-                    </button>
-                  </div>
+          {(!bridgeAvailable || startupState?.status !== "error") && route.view === "taste" && (
+            <TasteWorkbench
+              tastes={tastes}
+              activeTaste={activeTasteDetail}
+              activeTasteSlug={activeTasteSlug}
+              onSelectTasteSlug={setActiveTasteSlug}
+              boards={boards}
+              allInspirations={allInspirations}
+              activeBoardSlug={tasteCorpusBoardSlug}
+              corpusScope={tasteCorpusScope}
+              onCorpusScopeChange={setTasteCorpusScope}
+              onSelectCorpusBoardSlug={setTasteCorpusBoardSlug}
+              session={currentSession}
+              getThumbUrl={getThumbUrl}
+              onSaveTaste={handleSaveTaste}
+              onToggleInspirationNoise={async (id, excluded) => {
+                await handleUpdateInspiration({ id, excludedFromTaste: excluded });
+              }}
+              onTriggerDistillation={handleTriggerTasteDistillation}
+              distillingBusy={distillingBusy}
+              hasPendingProposal={
+                Boolean(pendingDistillation) && pendingDistillation?.tasteSlug === activeTasteSlug
+              }
+              onOpenProposalDiff={() => setDiffDrawerOpen(true)}
+              onShowStatusToast={(tone, title, subtitle) => pushStatusToast(tone, title, subtitle)}
+            />
+          )}
 
-                  <dl className="mt-4 space-y-3 text-[12px]">
-                    <div>
-                      <dt className="text-muted-foreground">Vault Path</dt>
-                      <dd className="mt-0.5 truncate font-mono text-[11px]">
-                        {vaultStatus?.vaultDir ?? "Not open"}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-muted-foreground">OS Cache Isolation Path</dt>
-                      <dd className="mt-0.5 truncate font-mono text-[11px]">
-                        {vaultStatus?.cacheDir ?? "—"}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-muted-foreground">SQLite FTS5 Index</dt>
-                      <dd className="mt-0.5 truncate font-mono text-[11px]">
-                        {vaultStatus?.indexDbPath ?? "—"}
-                      </dd>
-                    </div>
-                  </dl>
+          {(!bridgeAvailable || startupState?.status !== "error") &&
+            route.view === "components" && (
+              <ComponentsGallery
+                tastes={tastes}
+                activeTaste={activeTasteDetail}
+                activeTasteSlug={activeTasteSlug}
+                onSelectTasteSlug={setActiveTasteSlug}
+                components={components}
+                selectedComponent={selectedComponentDetail}
+                onSelectComponentSlug={setSelectedComponentSlug}
+                onShowStatusToast={(tone, title, subtitle) =>
+                  pushStatusToast(tone, title, subtitle)
+                }
+              />
+            )}
 
-                  <div className="mt-4 grid grid-cols-4 gap-2 text-center">
-                    {[
-                      { label: "Inspirations", value: counts?.inspirations },
-                      { label: "Boards", value: counts?.boards },
-                      { label: "Tastes", value: counts?.tastes },
-                      { label: "Components", value: counts?.components },
-                    ].map((entry) => (
-                      <div key={entry.label} className="smooth-well rounded-lg px-1 py-2">
-                        <div className="font-mono text-[13px] font-semibold">
-                          {formatCount(entry.value)}
-                        </div>
-                        <div className="text-[10.5px] text-muted-foreground">{entry.label}</div>
-                      </div>
-                    ))}
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={() => void handleOpenVault()}
-                    className="mt-4 inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-2 text-[12px] font-medium transition-colors hover:bg-muted disabled:opacity-50"
-                  >
-                    <FolderOpen className="size-3.5" />
-                    Open or Create Vault
-                  </button>
-                </section>
-
-                <section className="smooth-card rounded-2xl p-5">
-                  <div className="flex items-center justify-between gap-3">
-                    <div>
-                      <h2 className="text-[14px] font-semibold">Copy for AI Agent</h2>
-                      <p className="mt-0.5 text-[12px] text-muted-foreground">
-                        默认导出模式即面向 AI Agent 的结构化简报。
-                      </p>
-                    </div>
-                    <SmoothSelect
-                      value={copyVariant}
-                      onValueChange={setCopyVariant}
-                      options={COPY_VARIANTS.map((variant) => ({
-                        value: variant.value,
-                        label: variant.label,
-                      }))}
-                      size="sm"
-                      ariaLabel="Prompt export format"
-                      className="w-32 shrink-0"
-                    />
-                  </div>
-                  <div className="mt-4 flex items-center gap-2">
-                    <CopyPromptButton
-                      variant={copyVariant}
-                      data={copyDemoData}
-                      size="md"
-                      tone="default"
-                      onCopied={() => setErrorMsg(null)}
-                    />
-                    <span className="text-[11.5px] text-muted-foreground">
-                      claude / codex / compact variants stay switchable.
-                    </span>
-                  </div>
-                  <pre className="mt-4 max-h-40 overflow-auto rounded-xl border border-border bg-surface p-3 font-mono text-[11px] leading-relaxed text-muted-foreground">
-                    {copyDemoData.prompt}
-                  </pre>
-                </section>
-              </div>
-            </div>
-          ) : null}
-
-          {(!bridgeAvailable || startupState?.status !== "error") && view === "taste" ? (
-            <div className="grid gap-5 md:grid-cols-2">
-              <section className="smooth-card rounded-2xl p-5">
-                <h2 className="text-[14px] font-semibold">Taste Baseline</h2>
-                <p className="mt-1 text-[12px] text-muted-foreground">
-                  Phase 0 仅验证组件与视觉基线，令牌编辑将在 Phase 2 接入。
-                </p>
-                <div className="mt-5">
-                  <AiStatusRing
-                    status="idle"
-                    label="Ready for Taste Extraction"
-                    sublabel={`${formatCount(counts?.tastes)} taste manifests in this vault`}
-                    tags={["minimal", "warm-neutral", "restrained-motion"]}
-                  />
-                </div>
-              </section>
-              <section className="smooth-card flex flex-col justify-between rounded-2xl p-5">
-                <div>
-                  <h3 className="text-[13px] font-semibold">Design Tokens</h3>
-                  <p className="mt-1 text-[12px] text-muted-foreground">
-                    Apple Studio Light 与 Pro Display Dark 的语义令牌已经就位。
-                  </p>
-                </div>
-                <div className="mt-5 grid grid-cols-4 gap-2">
-                  {[
-                    { name: "Background", value: "var(--background)" },
-                    { name: "Card", value: "var(--card)" },
-                    { name: "Primary", value: "var(--primary)" },
-                    { name: "Border", value: "var(--border)" },
-                  ].map((token) => (
-                    <div key={token.name} className="min-w-0">
-                      <div
-                        className="h-10 rounded-lg border border-border"
-                        style={{ backgroundColor: token.value }}
-                      />
-                      <div className="mt-1 truncate text-[10.5px] text-muted-foreground">
-                        {token.name}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </section>
-            </div>
-          ) : null}
-
-          {(!bridgeAvailable || startupState?.status !== "error") && view === "components" ? (
-            <section className="smooth-card rounded-2xl p-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-[14px] font-semibold">Fixed Components</h2>
-                  <p className="mt-0.5 text-[12px] text-muted-foreground">
-                    当前 Vault 中已完成固定化的组件资产。
-                  </p>
-                </div>
-                <span className="rounded-full border border-border bg-surface px-2.5 py-1 font-mono text-[11px]">
-                  {formatCount(counts?.components)} stored
-                </span>
-              </div>
-              <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {["Smooth Card", "Segmented Control", "Command Palette"].map((name, index) => (
-                  <div key={name} className="smooth-well rounded-xl p-4">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[12.5px] font-medium">{name}</span>
-                      <span className="font-mono text-[10.5px] text-muted-foreground">
-                        v0.{index + 1}
-                      </span>
-                    </div>
-                    <div className="mt-3 h-16 rounded-lg border border-border bg-card" />
-                    <p className="mt-2 text-[11px] text-muted-foreground">
-                      Frozen Phase 0 baseline component.
-                    </p>
-                  </div>
-                ))}
-              </div>
-            </section>
-          ) : null}
-
-          {(!bridgeAvailable || startupState?.status !== "error") && view === "settings" ? (
-            <div className="space-y-5">
-              <section className="smooth-card rounded-2xl p-5">
-                <h2 className="text-[14px] font-semibold">AI Provider Keys</h2>
-                <p className="mt-1 text-[12px] text-muted-foreground">
-                  密钥写入系统安全存储（Keychain / DPAPI），渲染层只读取状态与提示。
-                </p>
-
-                <div className="mt-5 space-y-4">
-                  {AI_PROVIDERS.map((provider) => {
-                    const status = keyStatuses[provider.id];
-                    const busy = Boolean(keyBusyProviders[provider.id]);
-                    return (
-                      <div
-                        key={provider.id}
-                        className="rounded-xl border border-border bg-surface/70 p-4"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <h3 className="text-[13px] font-semibold">{provider.label}</h3>
-                            <p className="mt-0.5 text-[11.5px] text-muted-foreground">
-                              {provider.description}
-                            </p>
-                          </div>
-                          <span
-                            className={cn(
-                              "rounded-full border px-2 py-0.5 text-[10.5px] font-medium",
-                              status?.configured
-                                ? "border-success/35 bg-success/10 text-success"
-                                : "border-border bg-card text-muted-foreground",
-                            )}
-                          >
-                            {status?.configured
-                              ? `Configured${status.keyHint ? ` · ${status.keyHint}` : ""}`
-                              : "Not configured"}
-                          </span>
-                        </div>
-
-                        <div className="mt-3 flex flex-wrap items-center gap-2">
-                          <SecretKeyInput
-                            value={keyDrafts[provider.id]}
-                            onChange={(value) =>
-                              setKeyDrafts((previous) => ({
-                                ...previous,
-                                [provider.id]: value,
-                              }))
-                            }
-                            placeholder={`Paste ${provider.label} API key`}
-                            disabled={!bridgeAvailable || !vaultStatus?.isOpen || busy}
-                            hasStoredKey={status?.configured ?? false}
-                            onClear={() => void handleClearKey(provider.id)}
-                            ariaLabel={`${provider.label} API key`}
-                            className="min-w-[240px] flex-1"
-                          />
-                          <button
-                            type="button"
-                            disabled={
-                              !bridgeAvailable ||
-                              !vaultStatus?.isOpen ||
-                              busy ||
-                              keyDrafts[provider.id].trim().length === 0
-                            }
-                            onClick={() => void handleSaveKey(provider.id)}
-                            className="smooth-button-primary inline-flex cursor-pointer items-center rounded-lg px-3 py-2 text-[12px] font-medium disabled:pointer-events-none disabled:opacity-45"
-                          >
-                            Save Key
-                          </button>
-                          <button
-                            type="button"
-                            disabled={
-                              !bridgeAvailable ||
-                              !vaultStatus?.isOpen ||
-                              busy ||
-                              !status?.configured
-                            }
-                            onClick={() => void handleClearKey(provider.id)}
-                            className="inline-flex cursor-pointer items-center rounded-lg border border-border bg-card px-3 py-2 text-[12px] font-medium transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-45"
-                          >
-                            Clear
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-
-              <section className="smooth-card rounded-2xl p-5">
-                <h2 className="text-[14px] font-semibold">Desktop Runtime</h2>
-                <dl className="mt-3 grid gap-x-6 gap-y-2 text-[12px] sm:grid-cols-2">
-                  <div className="flex justify-between gap-4">
-                    <dt className="text-muted-foreground">App Version</dt>
-                    <dd className="font-mono">{appInfo?.version ?? "—"}</dd>
-                  </div>
-                  <div className="flex justify-between gap-4">
-                    <dt className="text-muted-foreground">Electron</dt>
-                    <dd className="font-mono">{appInfo?.electronVersion ?? "—"}</dd>
-                  </div>
-                  <div className="flex justify-between gap-4">
-                    <dt className="text-muted-foreground">Node.js</dt>
-                    <dd className="font-mono">{appInfo?.nodeVersion ?? "—"}</dd>
-                  </div>
-                  <div className="flex justify-between gap-4">
-                    <dt className="text-muted-foreground">Platform</dt>
-                    <dd className="font-mono">
-                      {appInfo ? `${appInfo.platform} (${appInfo.arch})` : "—"}
-                    </dd>
-                  </div>
-                </dl>
-              </section>
-            </div>
-          ) : null}
+          {(!bridgeAvailable || startupState?.status !== "error") && route.view === "settings" && (
+            <SettingsView
+              bridgeAvailable={bridgeAvailable}
+              appInfo={appInfo}
+              vaultStatus={vaultStatus}
+              hasDemoBoard={hasDemoBoard}
+              aiSettings={aiSettings}
+              keyStatuses={keyStatuses}
+              keyDrafts={keyDrafts}
+              keyBusyProviders={keyBusyProviders}
+              onKeyDraftChange={(provider, value) =>
+                setKeyDrafts((prev) => ({ ...prev, [provider]: value }))
+              }
+              onSaveKey={handleSaveKey}
+              onClearKey={handleClearKey}
+              onUpdateAiSettings={async (input) => {
+                if (!hasHostBridge()) return;
+                const updated = await getHostBridge().ai.updateSettings(input);
+                setAiSettings(updated);
+                pushStatusToast("success", "已更新 AI 模型设置");
+              }}
+              extensionStatus={extensionStatus}
+              onSaveBridgePort={async (port) => {
+                if (!hasHostBridge()) return;
+                try {
+                  const next = await getHostBridge().extensionBridge.setPort(port);
+                  setExtensionStatus(next);
+                  pushStatusToast("success", `扩展桥接端口已更新为 ${port}`);
+                } catch (error) {
+                  pushStatusToast("error", "更新端口失败", describeError(error));
+                }
+              }}
+              onCopyPairingCode={async () => {
+                if (!hasHostBridge()) return;
+                const res = await requestAndCopyPairingCode(getHostBridge());
+                if (res.ok) {
+                  pushStatusToast("success", "配对码已复制", "请切回浏览器扩展粘贴完成配对");
+                } else {
+                  pushStatusToast("error", "复制配对码失败", res.error);
+                }
+              }}
+              onRotatePairingToken={async () => {
+                if (!hasHostBridge()) return;
+                try {
+                  await getHostBridge().extensionBridge.rotatePairingToken();
+                  pushStatusToast("success", "配对密钥已重置", "旧扩展会话已失效，请重新配对");
+                } catch (error) {
+                  pushStatusToast("error", "重置配对密钥失败", describeError(error));
+                }
+              }}
+              onOpenPairingModal={() => setPairingModalOpen(true)}
+              onOpenVault={handleOpenVault}
+              onRebuildIndex={handleRebuildIndex}
+              onRestoreDemoBoard={() => handleRestoreDemoBoard()}
+              busyAction={busyAction}
+            />
+          )}
         </main>
       </div>
+
+      {/* QuickLookModal with N4 controlled openExternal */}
+      <QuickLookModal
+        open={quickLookOpen}
+        items={quickLookItems}
+        currentIndex={quickLookIndex}
+        onClose={() => setQuickLookOpen(false)}
+        onIndexChange={setQuickLookIndex}
+        language="zh-CN"
+        onOpenInspector={(item) => setInspectorId(item.id)}
+        onColorCopied={(hex) => pushStatusToast("success", `已复制色值 ${hex.toUpperCase()}`)}
+        onPromptCopied={() => pushStatusToast("success", "已复制 AI 参考简报")}
+        onOpenExternal={
+          hasHostBridge() ? (url) => getHostBridge().app.openExternal(url) : undefined
+        }
+        onExternalError={(msg) => pushStatusToast("error", "打开来源链接失败", msg)}
+      />
+
+      {/* Inspiration Inspector Drawer */}
+      <InspirationInspectorDrawer
+        item={inspectorItem}
+        boards={boards}
+        activeJob={activeImageAnalysisJob}
+        getThumbUrl={getThumbUrl}
+        onClose={() => setInspectorId(null)}
+        onOpenQuickLook={(item) => {
+          const idx = displayedInspirations.findIndex((x) => x.id === item.id);
+          setQuickLookIndex(Math.max(idx, 0));
+          setQuickLookOpen(true);
+        }}
+        onUpdate={handleUpdateInspiration}
+        onDelete={handleDeleteInspiration}
+        onSelectColorFilter={(targetOklch, label) => {
+          setInspectorId(null);
+          setRoute({ view: "inspirations", scope: { kind: "all" } });
+          setActiveColorFilter({
+            targetOklch,
+            label,
+            swatchHex: oklchToDisplayHex(targetOklch),
+          });
+        }}
+        onTriggerImageAnalysis={handleTriggerImageAnalysis}
+        onExternalError={(msg) => pushStatusToast("error", "打开来源链接失败", msg)}
+      />
+
+      {/* On-Demand AI Key Configuration Drawer */}
+      <AiKeyDrawer
+        open={keyDrawerOpen}
+        onClose={() => {
+          pendingAiRetryRef.current = null;
+          setKeyDrawerOpen(false);
+          setKeyDrawerReason(null);
+        }}
+        aiSettings={aiSettings}
+        keyStatuses={keyStatuses}
+        vaultOpen={Boolean(vaultStatus?.isOpen)}
+        reasonHint={keyDrawerReason}
+        onSaveConfig={handleSaveKeyDrawerConfig}
+        onDeleteKey={handleClearKey}
+      />
+
+      {/* Session-Cached AI Distillation Diff Proposal Drawer */}
+      <AiDiffDrawer
+        open={diffDrawerOpen}
+        onClose={() => setDiffDrawerOpen(false)}
+        taste={activeTasteDetail}
+        proposal={
+          pendingDistillation?.tasteSlug === activeTasteSlug ? pendingDistillation.proposal : null
+        }
+        sourceInspirationIds={pendingDistillation?.sourceInspirationIds ?? []}
+        session={currentSession}
+        onApplyProposal={handleApplyAiProposal}
+      />
+
+      {/* Lightweight Extension Pairing Card (bower://pair) */}
+      <PairingCardModal
+        open={pairingModalOpen}
+        onClose={() => setPairingModalOpen(false)}
+        bridgeStatus={extensionStatus}
+        onCopyPairingCode={async () => {
+          if (!hasHostBridge()) {
+            return { ok: false, error: "桌面宿主桥接不可用" };
+          }
+          return requestAndCopyPairingCode(getHostBridge());
+        }}
+      />
 
       <CommandPalette
         open={paletteOpen}
         onOpenChange={setPaletteOpen}
         navItems={paletteNavItems}
+        boards={boards.map((b) => ({ id: b.slug, name: b.name }))}
+        inspirations={allInspirations.slice(0, 60).map((item) => ({
+          id: item.id,
+          title: item.title,
+          imageUrl: getThumbUrl(item.blobSha256),
+          tags: item.tags,
+          colors: item.paletteOklch.slice(0, 4).map((o) => oklchToDisplayHex(o)),
+        }))}
         theme={theme}
-        language="en"
-        onNavigate={(href) => setView(viewForHref(href))}
-        onToggleTheme={() => setTheme((previous) => (previous === "dark" ? "light" : "dark"))}
+        language="zh-CN"
+        onNavigate={(href) => {
+          if (href.startsWith("/taste")) setRoute({ view: "taste" });
+          else if (href.startsWith("/components")) setRoute({ view: "components" });
+          else if (href.startsWith("/settings")) setRoute({ view: "settings" });
+          else setRoute({ view: "inspirations", scope: { kind: "all" } });
+        }}
+        onFilterBoard={(slug) => setRoute({ view: "inspirations", scope: { kind: "board", slug } })}
+        onSelectInspiration={(item) => setInspectorId(item.id)}
+        onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
         onRebuildIndex={() => void handleRebuildIndex()}
+        onOpenExtensionInstaller={() => setPairingModalOpen(true)}
+      />
+
+      <ToastCenter
+        dimensionToast={dimensionToast}
+        onToggleDimension={(dim) => void handleToggleToastDimension(dim)}
+        onMoveToInbox={(ids) => void handleMoveToastItemsToInbox(ids)}
+        onGoToInboxTaste={handleGoToInboxTaste}
+        onDismissDimensionToast={() => setDimensionToast(null)}
+        undoDemoToast={undoDemoToast}
+        onUndoClearDemo={() => {
+          if (undoDemoToast) {
+            void handleRestoreDemoBoard(undoDemoToast);
+          }
+        }}
+        onDismissUndoDemoToast={() => setUndoDemoToast(null)}
+        statusToasts={statusToasts}
+        onDismissStatusToast={dismissStatusToast}
       />
     </div>
   );

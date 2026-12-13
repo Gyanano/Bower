@@ -11,8 +11,46 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import * as React from "react";
+import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
 import { cn } from "@/lib/utils";
 import { CopyPromptButton, type CopyPromptVariant } from "./copy-prompt-button";
+
+export async function openQuickLookExternalUrl(
+  rawUrl: string,
+  options?: {
+    openExternal?: (url: string) => Promise<void>;
+    onError?: (message: string) => void;
+  },
+): Promise<boolean> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    options?.onError?.("无效的来源链接");
+    return false;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    options?.onError?.("仅支持打开 http:// 或 https:// 外部链接");
+    return false;
+  }
+
+  const openFn =
+    options?.openExternal ?? (hasHostBridge() ? getHostBridge().app.openExternal : null);
+  if (!openFn) {
+    options?.onError?.("桌面宿主未就绪，无法打开外部链接");
+    return false;
+  }
+
+  try {
+    await openFn(parsed.toString());
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    options?.onError?.(message || "打开外部链接失败");
+    return false;
+  }
+}
 
 export interface QuickLookItem {
   id: string;
@@ -54,6 +92,8 @@ export interface QuickLookModalProps {
   onOpenInspector?: (item: QuickLookItem) => void;
   onColorCopied?: (hex: string) => void;
   onPromptCopied?: (text: string, variant: CopyPromptVariant) => void;
+  onOpenExternal?: (url: string) => Promise<void>;
+  onExternalError?: (message: string) => void;
   labels?: QuickLookLabels;
 }
 
@@ -72,6 +112,8 @@ export function QuickLookModal({
   onOpenInspector,
   onColorCopied,
   onPromptCopied,
+  onOpenExternal,
+  onExternalError,
   labels,
 }: QuickLookModalProps) {
   const prefersReducedMotion = useReducedMotion();
@@ -405,15 +447,22 @@ export function QuickLookModal({
               {activeItem.sourceUrl &&
                 (activeItem.sourceUrl.startsWith("http://") ||
                   activeItem.sourceUrl.startsWith("https://")) && (
-                  <a
-                    href={activeItem.sourceUrl}
-                    target="_blank"
-                    rel="noreferrer"
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeItem.sourceUrl) {
+                        void openQuickLookExternalUrl(activeItem.sourceUrl, {
+                          openExternal: onOpenExternal,
+                          onError: onExternalError,
+                        });
+                      }
+                    }}
                     aria-label="Open source URL"
-                    className="flex size-8 items-center justify-center rounded-full border border-white/12 bg-white/10 text-white/80 transition-colors hover:bg-white/18"
+                    title={activeItem.sourceUrl}
+                    className="flex size-8 cursor-pointer items-center justify-center rounded-full border border-white/12 bg-white/10 text-white/80 transition-colors hover:bg-white/18"
                   >
                     <ExternalLink className="size-3.5" />
-                  </a>
+                  </button>
                 )}
 
               {onOpenInspector && (
