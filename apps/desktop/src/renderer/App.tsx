@@ -9,7 +9,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AiStatusRing } from "@/components/kokonutui/ai-status-ring";
 import { FileDropzone } from "@/components/kokonutui/file-dropzone";
 import { SecretKeyInput } from "@/components/kokonutui/secret-key-input";
@@ -145,6 +145,18 @@ export function App() {
   const [droppedFile, setDroppedFile] = useState<File | null>(null);
   const [copyVariant, setCopyVariant] = useState<CopyPromptVariant>("prompt");
   const [keyStatuses, setKeyStatuses] = useState<Partial<Record<AiProviderId, AiKeyStatus>>>({});
+  const [keyBusyProviders, setKeyBusyProviders] = useState<Partial<Record<AiProviderId, boolean>>>(
+    {},
+  );
+  const keyRequestSeqRef = useRef<Record<AiProviderId, number>>({
+    "openai-compatible": 0,
+    gemini: 0,
+  });
+  const nextKeySeq = useCallback((provider: AiProviderId): number => {
+    const next = keyRequestSeqRef.current[provider] + 1;
+    keyRequestSeqRef.current[provider] = next;
+    return next;
+  }, []);
   const [keyDrafts, setKeyDrafts] = useState<Record<AiProviderId, string>>({
     "openai-compatible": "",
     gemini: "",
@@ -195,15 +207,21 @@ export function App() {
     if (!hasHostBridge()) {
       return;
     }
+    const bridge = getHostBridge();
+    const requestSeqs: Record<AiProviderId, number> = {
+      "openai-compatible": nextKeySeq("openai-compatible"),
+      gemini: nextKeySeq("gemini"),
+    };
     try {
-      const bridge = getHostBridge();
       const statuses = await Promise.all(
         AI_PROVIDERS.map((provider) => bridge.secrets.getAiKeyStatus(provider.id)),
       );
       setKeyStatuses((previous) => {
         const next = { ...previous };
         for (const status of statuses) {
-          next[status.provider] = status;
+          if (keyRequestSeqRef.current[status.provider] === requestSeqs[status.provider]) {
+            next[status.provider] = status;
+          }
         }
         return next;
       });
@@ -211,7 +229,7 @@ export function App() {
     } catch (error) {
       setErrorMsg(describeError(error));
     }
-  }, []);
+  }, [nextKeySeq]);
 
   useEffect(() => {
     void loadVaultSnapshot();
@@ -254,6 +272,11 @@ export function App() {
       setErrorMsg(null);
     } catch (error) {
       setErrorMsg(describeError(error));
+      try {
+        setVaultStatus(await getHostBridge().vault.getStatus());
+      } catch {
+        // Preserve existing UI snapshot if status query also fails.
+      }
     } finally {
       setBusyAction(null);
     }
@@ -281,17 +304,20 @@ export function App() {
     if (!apiKey || !hasHostBridge()) {
       return;
     }
-    setBusyAction(`key-save:${provider}`);
+    const reqSeq = nextKeySeq(provider);
+    setKeyBusyProviders((previous) => ({ ...previous, [provider]: true }));
     try {
       const bridge = getHostBridge();
       const status = await bridge.secrets.setAiApiKey(provider, apiKey);
-      setKeyStatuses((previous) => ({ ...previous, [provider]: status }));
-      setKeyDrafts((previous) => ({ ...previous, [provider]: "" }));
+      if (keyRequestSeqRef.current[provider] === reqSeq) {
+        setKeyStatuses((previous) => ({ ...previous, [provider]: status }));
+        setKeyDrafts((previous) => ({ ...previous, [provider]: "" }));
+      }
       setErrorMsg(null);
     } catch (error) {
       setErrorMsg(describeError(error));
     } finally {
-      setBusyAction(null);
+      setKeyBusyProviders((previous) => ({ ...previous, [provider]: false }));
     }
   };
 
@@ -299,17 +325,20 @@ export function App() {
     if (!hasHostBridge()) {
       return;
     }
-    setBusyAction(`key-clear:${provider}`);
+    const reqSeq = nextKeySeq(provider);
+    setKeyBusyProviders((previous) => ({ ...previous, [provider]: true }));
     try {
       const bridge = getHostBridge();
       const status = await bridge.secrets.deleteAiApiKey(provider);
-      setKeyStatuses((previous) => ({ ...previous, [provider]: status }));
-      setKeyDrafts((previous) => ({ ...previous, [provider]: "" }));
+      if (keyRequestSeqRef.current[provider] === reqSeq) {
+        setKeyStatuses((previous) => ({ ...previous, [provider]: status }));
+        setKeyDrafts((previous) => ({ ...previous, [provider]: "" }));
+      }
       setErrorMsg(null);
     } catch (error) {
       setErrorMsg(describeError(error));
     } finally {
-      setBusyAction(null);
+      setKeyBusyProviders((previous) => ({ ...previous, [provider]: false }));
     }
   };
 
@@ -669,9 +698,7 @@ export function App() {
                 <div className="mt-5 space-y-4">
                   {AI_PROVIDERS.map((provider) => {
                     const status = keyStatuses[provider.id];
-                    const busy =
-                      busyAction === `key-save:${provider.id}` ||
-                      busyAction === `key-clear:${provider.id}`;
+                    const busy = Boolean(keyBusyProviders[provider.id]);
                     return (
                       <div
                         key={provider.id}

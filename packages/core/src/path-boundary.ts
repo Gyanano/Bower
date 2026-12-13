@@ -1,0 +1,193 @@
+import fs from "node:fs";
+import path from "node:path";
+import { BowerError } from "@bower/shared";
+
+const MAX_SYMLINK_HOPS = 40;
+
+function getErrnoCode(err: unknown): string | undefined {
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+export function normalizePathForComparison(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function resolveCanonicalPathInternal(targetPath: string, hops: number): string {
+  if (!targetPath || targetPath.includes("\0")) {
+    throw new BowerError("PATH_TRAVERSAL", "Path is empty or contains null byte", {
+      targetPath,
+    });
+  }
+
+  const tailSegments: string[] = [];
+  let current = path.resolve(targetPath);
+
+  while (true) {
+    try {
+      const realAncestor = fs.realpathSync.native(current);
+      return tailSegments.length === 0
+        ? realAncestor
+        : path.join(realAncestor, ...tailSegments.reverse());
+    } catch (err) {
+      if (getErrnoCode(err) !== "ENOENT") {
+        throw new BowerError("PATH_TRAVERSAL", `Failed to canonicalize path: ${targetPath}`, {
+          targetPath,
+          current,
+          cause: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      let linkStats: fs.Stats | null = null;
+      try {
+        linkStats = fs.lstatSync(current);
+      } catch (lstatErr) {
+        if (getErrnoCode(lstatErr) !== "ENOENT") {
+          throw new BowerError("PATH_TRAVERSAL", `Failed to inspect ancestor path: ${current}`, {
+            targetPath,
+            current,
+            cause: lstatErr instanceof Error ? lstatErr.message : String(lstatErr),
+          });
+        }
+      }
+
+      if (linkStats?.isSymbolicLink()) {
+        if (hops >= MAX_SYMLINK_HOPS) {
+          throw new BowerError("PATH_TRAVERSAL", `Exceeded symlink depth resolving ${targetPath}`, {
+            targetPath,
+          });
+        }
+        let rawLinkTarget: string;
+        try {
+          rawLinkTarget = fs.readlinkSync(current);
+        } catch (readlinkErr) {
+          throw new BowerError("PATH_TRAVERSAL", `Failed to read symlink target: ${current}`, {
+            targetPath,
+            current,
+            cause: readlinkErr instanceof Error ? readlinkErr.message : String(readlinkErr),
+          });
+        }
+        const cleanedTarget =
+          process.platform === "win32" && /^\\\?\?\\[A-Za-z]:/.test(rawLinkTarget)
+            ? rawLinkTarget.slice(4)
+            : rawLinkTarget;
+        const resolvedLink = path.resolve(path.dirname(current), cleanedTarget);
+        const canonicalLinkTarget = resolveCanonicalPathInternal(resolvedLink, hops + 1);
+        return tailSegments.length === 0
+          ? canonicalLinkTarget
+          : path.join(canonicalLinkTarget, ...tailSegments.reverse());
+      }
+
+      const parent = path.dirname(current);
+      if (parent === current) {
+        throw new BowerError(
+          "PATH_TRAVERSAL",
+          `No existing filesystem ancestor for ${targetPath}`,
+          {
+            targetPath,
+          },
+        );
+      }
+      tailSegments.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Resolves the canonical filesystem path by walking up to the nearest existing ancestor
+ * (following symlinks and Windows junctions, even when dangling) and re-attaching tail segments.
+ */
+export function resolveCanonicalPath(targetPath: string): string {
+  return resolveCanonicalPathInternal(targetPath, 0);
+}
+
+/**
+ * Checks whether `canonicalCandidate` is equal to or strictly inside `canonicalRoot` by full path segments.
+ */
+export function isCanonicalPathInsideOrEqual(
+  canonicalRoot: string,
+  canonicalCandidate: string,
+): boolean {
+  const normRoot = normalizePathForComparison(canonicalRoot);
+  const normCandidate = normalizePathForComparison(canonicalCandidate);
+  const rel = path.relative(normRoot, normCandidate);
+  if (rel === "") {
+    return true;
+  }
+  if (path.isAbsolute(rel)) {
+    return false;
+  }
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`);
+}
+
+/**
+ * Canonicalizes both paths and checks whether `candidatePath` is inside or equal to `rootDir`.
+ */
+export function isPathInsideOrEqual(rootDir: string, candidatePath: string): boolean {
+  const canonRoot = resolveCanonicalPath(rootDir);
+  const canonCandidate = resolveCanonicalPath(candidatePath);
+  return isCanonicalPathInsideOrEqual(canonRoot, canonCandidate);
+}
+
+/**
+ * Asserts `targetPath` resolves canonically inside `rootDir` (rejecting symlinks/junctions that escape).
+ */
+export function assertCanonicalPathInside(
+  rootDir: string,
+  targetPath: string,
+  options?: { allowSelf?: boolean },
+): string {
+  const canonRoot = resolveCanonicalPath(rootDir);
+  const canonTarget = resolveCanonicalPath(targetPath);
+
+  if (!isCanonicalPathInsideOrEqual(canonRoot, canonTarget)) {
+    throw new BowerError("PATH_TRAVERSAL", "Path escapes canonical root directory", {
+      rootDir: canonRoot,
+      targetPath: canonTarget,
+    });
+  }
+
+  const rel = path.relative(
+    normalizePathForComparison(canonRoot),
+    normalizePathForComparison(canonTarget),
+  );
+  if (rel === "" && !options?.allowSelf) {
+    throw new BowerError("PATH_TRAVERSAL", "Target path cannot equal root directory", {
+      rootDir: canonRoot,
+      targetPath: canonTarget,
+    });
+  }
+
+  return canonTarget;
+}
+
+/**
+ * Bidirectionally ensures `vaultDir` and `externalDir` do not overlap or nest inside each other.
+ */
+export function assertDirectoriesDisjoint(
+  vaultDir: string,
+  externalDir: string,
+  label = "Cache or credential directory",
+): void {
+  const canonVault = resolveCanonicalPath(vaultDir);
+  const canonExternal = resolveCanonicalPath(externalDir);
+
+  if (
+    isCanonicalPathInsideOrEqual(canonVault, canonExternal) ||
+    isCanonicalPathInsideOrEqual(canonExternal, canonVault)
+  ) {
+    throw new BowerError(
+      "CACHE_INSIDE_VAULT",
+      `${label} must not overlap with or reside inside the Vault directory`,
+      {
+        vaultDir: canonVault,
+        externalDir: canonExternal,
+      },
+    );
+  }
+}

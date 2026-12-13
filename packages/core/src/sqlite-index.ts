@@ -20,6 +20,7 @@ import {
 } from "@bower/shared";
 import { readJsonFile, resolveSafeVaultPath } from "./atomic-fs.js";
 import { assertCacheOutsideVault, getIndexDbPath } from "./cache-paths.js";
+import { assertCanonicalPathInside, resolveCanonicalPath } from "./path-boundary.js";
 
 type IndexedEntityType = "inspiration" | "board" | "taste" | "component";
 
@@ -71,10 +72,10 @@ export class SqliteIndexManager {
   private db: DatabaseSync | null = null;
 
   constructor(vaultDir: string, cacheDir: string) {
-    this.vaultDir = path.resolve(vaultDir);
-    this.cacheDir = path.resolve(cacheDir);
+    this.vaultDir = resolveCanonicalPath(vaultDir);
+    this.cacheDir = resolveCanonicalPath(cacheDir);
     assertCacheOutsideVault(this.vaultDir, this.cacheDir);
-    this.dbPath = getIndexDbPath(this.cacheDir);
+    this.dbPath = assertCanonicalPathInside(this.cacheDir, getIndexDbPath(this.cacheDir));
   }
 
   open(): void {
@@ -82,9 +83,13 @@ export class SqliteIndexManager {
       return;
     }
     assertCacheOutsideVault(this.vaultDir, this.cacheDir);
+    assertCanonicalPathInside(this.cacheDir, this.dbPath);
     fs.mkdirSync(this.cacheDir, { recursive: true });
+    assertCacheOutsideVault(this.vaultDir, this.cacheDir);
+    const canonicalCacheDir = resolveCanonicalPath(this.cacheDir);
+    const canonicalDbPath = assertCanonicalPathInside(canonicalCacheDir, this.dbPath);
 
-    const db = new DatabaseSync(this.dbPath);
+    const db = new DatabaseSync(canonicalDbPath);
     db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 5000;

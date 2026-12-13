@@ -6,10 +6,19 @@ import { registerIpcHandlers } from "./ipc-handlers.js";
 import { registerMediaProtocolHandler, registerMediaSchemePrivileges } from "./media-protocol.js";
 import { DeepLinkRouter, extractDeepLinkFromArgv, registerDeepLinkProtocol } from "./protocol.js";
 import { createElectronSecretStore } from "./safe-storage.js";
+import {
+  type AllowedRendererEntry,
+  isAllowedNavigationUrl,
+  resolveAllowedRendererEntry,
+} from "./security.js";
 
 registerMediaSchemePrivileges();
 
-const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL?.trim() || undefined;
+const ALLOWED_ENTRY = resolveAllowedRendererEntry({
+  isPackaged: app.isPackaged,
+  devServerUrl: process.env.VITE_DEV_SERVER_URL,
+  rendererIndexPath: path.resolve(__dirname, "../renderer/index.html"),
+});
 const SMOKE_EXIT_MS_RAW = process.env.BOWER_SMOKE_EXIT_MS?.trim();
 const SMOKE_EXIT_MS =
   SMOKE_EXIT_MS_RAW && /^\d+$/.test(SMOKE_EXIT_MS_RAW) ? Number.parseInt(SMOKE_EXIT_MS_RAW, 10) : 0;
@@ -33,12 +42,12 @@ function resolveDefaultVaultDir(): string {
   return path.join(app.getPath("documents"), "BowerVault");
 }
 
-function buildContentSecurityPolicy(devServerUrl?: string): string {
+function buildContentSecurityPolicy(allowedEntry: AllowedRendererEntry): string {
   const connectSources = ["'self'"];
   const scriptSources = ["'self'"];
-  if (devServerUrl) {
+  if (allowedEntry.kind === "dev") {
     try {
-      const parsed = new URL(devServerUrl);
+      const parsed = new URL(allowedEntry.origin);
       connectSources.push(parsed.origin, `ws://${parsed.host}`);
       // Vite React Refresh uses inline preamble in dev mode only.
       scriptSources.push("'unsafe-inline'");
@@ -60,8 +69,8 @@ function buildContentSecurityPolicy(devServerUrl?: string): string {
   ].join("; ");
 }
 
-function installSecurityPolicies(devServerUrl?: string): void {
-  const csp = buildContentSecurityPolicy(devServerUrl);
+function installSecurityPolicies(allowedEntry: AllowedRendererEntry): void {
+  const csp = buildContentSecurityPolicy(allowedEntry);
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     const responseHeaders = {
       ...details.responseHeaders,
@@ -94,11 +103,7 @@ function createMainWindow(): BrowserWindow {
 
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (event, targetUrl) => {
-    const allowedDevOrigin = DEV_SERVER_URL ? new URL(DEV_SERVER_URL).origin : null;
-    const isAllowed =
-      targetUrl.startsWith("file://") ||
-      (allowedDevOrigin !== null && targetUrl.startsWith(allowedDevOrigin));
-    if (!isAllowed) {
+    if (!isAllowedNavigationUrl(targetUrl, ALLOWED_ENTRY)) {
       event.preventDefault();
     }
   });
@@ -118,10 +123,10 @@ function createMainWindow(): BrowserWindow {
     }
   });
 
-  if (DEV_SERVER_URL) {
-    void win.loadURL(DEV_SERVER_URL);
+  if (ALLOWED_ENTRY.kind === "dev") {
+    void win.loadURL(ALLOWED_ENTRY.url);
   } else {
-    void win.loadFile(path.resolve(__dirname, "../renderer/index.html"));
+    void win.loadFile(ALLOWED_ENTRY.filePath);
   }
 
   mainWindow = win;
@@ -162,21 +167,25 @@ if (!singleInstanceLock) {
 
   app.whenReady().then(async () => {
     registerDeepLinkProtocol(app);
-    installSecurityPolicies(DEV_SERVER_URL);
+    installSecurityPolicies(ALLOWED_ENTRY);
 
     const vaultDir = resolveDefaultVaultDir();
+    const secretStore = createElectronSecretStore(app.getPath("userData"));
     await vaultManager.open(vaultDir, {
       createIfMissing: true,
       name: "Bower Vault",
+      credentialsDir: secretStore.credentialsDir,
+      onCommit: (committedVaultDir) => {
+        secretStore.setVaultDirGuard(committedVaultDir);
+      },
     });
 
-    const secretStore = createElectronSecretStore(app.getPath("userData"), vaultDir);
     registerMediaProtocolHandler(vaultManager);
     registerIpcHandlers({
       vaultManager,
       secretStore,
       getMainWindow: () => mainWindow,
-      devServerUrl: DEV_SERVER_URL,
+      allowedEntry: ALLOWED_ENTRY,
     });
 
     createMainWindow();

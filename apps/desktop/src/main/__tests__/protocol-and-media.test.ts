@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -219,5 +220,32 @@ describe("bower-media protocol handler", () => {
   ])("rejects %s with HTTP 400", async (_label, url) => {
     const response = await callMediaHandler(url);
     expect(response.status).toBe(400);
+  });
+
+  it("[S1] rejects blob or thumb shards symlinked/junctioned outside Vault or OS cache", async () => {
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    const externalDir = path.join(root, "external-secret");
+    await fsp.mkdir(externalDir, { recursive: true });
+    const fakeSha = `cc${"d".repeat(62)}`;
+    await fsp.writeFile(path.join(externalDir, `${fakeSha}.png`), "secret-outside");
+
+    const vaultStatus = vault?.getStatus();
+    if (!vaultStatus?.vaultDir || !vaultStatus.cacheDir) {
+      throw new Error("Expected open vault for S1 media test");
+    }
+
+    const evilBlobShard = path.join(vaultStatus.vaultDir, "inspirations", "blobs", "cc");
+    fs.symlinkSync(externalDir, evilBlobShard, linkType);
+
+    const blobResp = await callMediaHandler(`bower-media://blob/${fakeSha}`);
+    expect(blobResp.status).toBe(403);
+
+    const evilThumbShard = path.join(vaultStatus.cacheDir, "thumbs", sha.slice(0, 2));
+    await fsp.rm(evilThumbShard, { recursive: true, force: true });
+    await fsp.writeFile(path.join(externalDir, `${sha}_480.webp`), "fake-webp-outside");
+    fs.symlinkSync(externalDir, evilThumbShard, linkType);
+
+    const thumbResp = await callMediaHandler(`bower-media://thumb/${sha}`);
+    expect(thumbResp.status).toBe(403);
   });
 });

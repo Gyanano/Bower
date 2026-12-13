@@ -1,26 +1,13 @@
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { assertSafeId, BowerError } from "@bower/shared";
+import { assertSafeId } from "@bower/shared";
+import { assertDirectoriesDisjoint } from "./path-boundary.js";
 
 export interface ResolveCacheOptions {
   cacheRootOverride?: string;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
-}
-
-function normalizePathCase(targetPath: string, platform = process.platform): string {
-  const resolved = path.resolve(targetPath);
-  let canonical = resolved;
-  try {
-    if (fs.existsSync(resolved)) {
-      canonical = fs.realpathSync(resolved);
-    }
-  } catch {
-    canonical = resolved;
-  }
-  return platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
 /**
@@ -67,23 +54,17 @@ export function resolveVaultCacheDir(vaultId: string, options?: ResolveCacheOpti
 }
 
 /**
- * Hard boundary check: refuses to place rebuildable caches or secrets inside a Vault directory.
+ * Hard boundary check: refuses to place rebuildable caches inside or overlapping a Vault directory.
  */
 export function assertCacheOutsideVault(vaultDir: string, cacheDir: string): void {
-  const normVault = normalizePathCase(vaultDir);
-  const normCache = normalizePathCase(cacheDir);
-  const rel = path.relative(normVault, normCache);
+  assertDirectoriesDisjoint(vaultDir, cacheDir, "Cache directory");
+}
 
-  const isSameOrInside =
-    rel === "" || rel === "." || (!rel.startsWith("..") && !path.isAbsolute(rel));
-
-  if (isSameOrInside) {
-    throw new BowerError(
-      "CACHE_INSIDE_VAULT",
-      "Cache or credential directory must not reside inside the Vault directory",
-      { vaultDir: path.resolve(vaultDir), cacheDir: path.resolve(cacheDir) },
-    );
-  }
+/**
+ * Hard boundary check: refuses to place credentials inside or overlapping a Vault directory.
+ */
+export function assertCredentialsOutsideVault(vaultDir: string, credentialsDir: string): void {
+  assertDirectoriesDisjoint(vaultDir, credentialsDir, "Credentials directory");
 }
 
 export function getIndexDbPath(cacheDir: string): string {

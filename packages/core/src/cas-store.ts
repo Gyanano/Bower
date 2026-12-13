@@ -10,13 +10,9 @@ import {
   InspirationMetaSchema,
   SHA256_HEX_REGEX,
 } from "@bower/shared";
-import {
-  readJsonFile,
-  removeFileIfExists,
-  resolveSafeVaultPath,
-  writeFileAtomic,
-} from "./atomic-fs.js";
-import { getThumbPath } from "./cache-paths.js";
+import { readJsonFile, removeFileIfExists, writeFileAtomic } from "./atomic-fs.js";
+import { assertCacheOutsideVault, getThumbPath, getThumbsRootDir } from "./cache-paths.js";
+import { assertCanonicalPathInside, resolveCanonicalPath } from "./path-boundary.js";
 
 export const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const KNOWN_IMAGE_EXTS: readonly ImageExt[] = ["png", "jpg", "jpeg", "webp", "gif", "avif"];
@@ -133,7 +129,21 @@ export class CasStore {
   readonly vaultDir: string;
 
   constructor(vaultDir: string) {
-    this.vaultDir = path.resolve(vaultDir);
+    this.vaultDir = resolveCanonicalPath(vaultDir);
+  }
+
+  private getBlobsRootPath(): string {
+    return assertCanonicalPathInside(
+      this.vaultDir,
+      path.join(this.vaultDir, "inspirations", "blobs"),
+    );
+  }
+
+  private getMetaRootPath(): string {
+    return assertCanonicalPathInside(
+      this.vaultDir,
+      path.join(this.vaultDir, "inspirations", "meta"),
+    );
   }
 
   getBlobRelPath(sha256: string, ext: ImageExt): string {
@@ -143,24 +153,24 @@ export class CasStore {
 
   getBlobAbsPath(sha256: string, ext: ImageExt): string {
     const safeSha = assertSha256Hex(sha256, "blobSha256");
-    return resolveSafeVaultPath(
-      this.vaultDir,
-      "inspirations",
-      "blobs",
-      safeSha.slice(0, 2),
-      `${safeSha}.${ext}`,
+    const blobsRoot = this.getBlobsRootPath();
+    return assertCanonicalPathInside(
+      blobsRoot,
+      path.join(blobsRoot, safeSha.slice(0, 2), `${safeSha}.${ext}`),
     );
   }
 
   findBlobBySha256(sha256: string): FoundBlob | null {
     const safeSha = assertSha256Hex(sha256, "blobSha256");
+    const blobsRoot = this.getBlobsRootPath();
     for (const ext of KNOWN_IMAGE_EXTS) {
       const absPath = this.getBlobAbsPath(safeSha, ext);
       if (fs.existsSync(absPath)) {
+        const realPath = assertCanonicalPathInside(blobsRoot, fs.realpathSync.native(absPath));
         return {
           sha256: safeSha,
           ext,
-          absPath,
+          absPath: realPath,
           relPath: this.getBlobRelPath(safeSha, ext),
         };
       }
@@ -192,9 +202,10 @@ export class CasStore {
       };
     }
 
+    const blobsRoot = this.getBlobsRootPath();
     const absPath = this.getBlobAbsPath(sha256, format.ext);
     const relPath = this.getBlobRelPath(sha256, format.ext);
-    await writeFileAtomic(absPath, bytes);
+    await writeFileAtomic(absPath, bytes, { rootDir: blobsRoot });
     return {
       sha256,
       mimeType: format.mimeType,
@@ -208,7 +219,7 @@ export class CasStore {
 
   async computeRefCountsFromMeta(): Promise<Map<string, number>> {
     const counts = new Map<string, number>();
-    const metaDir = resolveSafeVaultPath(this.vaultDir, "inspirations", "meta");
+    const metaDir = this.getMetaRootPath();
     if (!fs.existsSync(metaDir)) {
       return counts;
     }
@@ -218,7 +229,7 @@ export class CasStore {
       if (!entry.isFile() || !entry.name.endsWith(".json")) {
         continue;
       }
-      const metaPath = resolveSafeVaultPath(this.vaultDir, "inspirations", "meta", entry.name);
+      const metaPath = assertCanonicalPathInside(metaDir, path.join(metaDir, entry.name));
       const raw = await readJsonFile(metaPath);
       const parsed = InspirationMetaSchema.safeParse(raw);
       if (!parsed.success) {
@@ -236,9 +247,12 @@ export class CasStore {
 
   async collectGarbage(options?: { cacheDir?: string }): Promise<GarbageCollectionResult> {
     const refCounts = await this.computeRefCountsFromMeta();
-    const blobsRoot = resolveSafeVaultPath(this.vaultDir, "inspirations", "blobs");
+    const blobsRoot = this.getBlobsRootPath();
     if (!fs.existsSync(blobsRoot)) {
       return { removedBlobs: [], removedBlobCount: 0 };
+    }
+    if (options?.cacheDir) {
+      assertCacheOutsideVault(this.vaultDir, options.cacheDir);
     }
 
     const removedBlobs: string[] = [];
@@ -247,7 +261,7 @@ export class CasStore {
       if (!shard.isDirectory()) {
         continue;
       }
-      const shardPath = resolveSafeVaultPath(this.vaultDir, "inspirations", "blobs", shard.name);
+      const shardPath = assertCanonicalPathInside(blobsRoot, path.join(blobsRoot, shard.name));
       const files = await fsp.readdir(shardPath, { withFileTypes: true });
       for (const file of files) {
         if (!file.isFile()) {
@@ -265,18 +279,17 @@ export class CasStore {
           continue;
         }
 
-        const blobAbs = resolveSafeVaultPath(
-          this.vaultDir,
-          "inspirations",
-          "blobs",
-          shard.name,
-          file.name,
-        );
+        const blobAbs = assertCanonicalPathInside(blobsRoot, path.join(shardPath, file.name));
         const removed = await removeFileIfExists(blobAbs);
         if (removed) {
           removedBlobs.push(sha);
           if (options?.cacheDir) {
-            await removeFileIfExists(getThumbPath(options.cacheDir, sha));
+            const thumbsRoot = getThumbsRootDir(options.cacheDir);
+            const thumbPath = assertCanonicalPathInside(
+              thumbsRoot,
+              getThumbPath(options.cacheDir, sha),
+            );
+            await removeFileIfExists(thumbPath);
           }
         }
       }

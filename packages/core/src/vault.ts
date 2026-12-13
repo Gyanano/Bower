@@ -46,6 +46,7 @@ import {
   VaultManifestSchema,
   type VaultStatus,
 } from "@bower/shared";
+import { AsyncMutex } from "./async-mutex.js";
 import {
   readJsonFile,
   removeFileIfExists,
@@ -53,18 +54,60 @@ import {
   writeFileAtomic,
   writeJsonAtomic,
 } from "./atomic-fs.js";
-import { assertCacheOutsideVault, resolveVaultCacheDir } from "./cache-paths.js";
-import { CasStore, mimeTypeFromExt } from "./cas-store.js";
+import {
+  assertCacheOutsideVault,
+  assertCredentialsOutsideVault,
+  resolveVaultCacheDir,
+} from "./cache-paths.js";
+import { CasStore, type GarbageCollectionResult, mimeTypeFromExt } from "./cas-store.js";
+import { assertCanonicalPathInside, resolveCanonicalPath } from "./path-boundary.js";
 import { SqliteIndexManager } from "./sqlite-index.js";
 import { ensureThumbForBlob, inspectAndGenerateThumb } from "./thumbnails.js";
+
+export interface VaultManagerTestHooks {
+  beforeImportMetaCommit?: (info: {
+    vaultDir: string;
+    id: string;
+    sha256: string;
+  }) => Promise<void> | void;
+  beforeBoardRefUpdate?: (info: {
+    slug: string;
+    inspirationId: string;
+    index: number;
+  }) => Promise<void> | void;
+  beforeBoardIndexSync?: (info: {
+    slug: string;
+    inspirationId: string;
+    index: number;
+  }) => Promise<void> | void;
+  beforeDemoRefUpdate?: (info: { inspirationId: string; index: number }) => Promise<void> | void;
+  beforeDemoInspirationDelete?: (info: {
+    inspirationId: string;
+    index: number;
+  }) => Promise<void> | void;
+}
 
 export interface OpenVaultOptions {
   createIfMissing?: boolean;
   name?: string;
+  credentialsDir?: string;
+  onCommit?: (vaultDir: string) => void;
 }
 
 export interface VaultManagerOptions {
   cacheRootOverride?: string;
+  credentialsDir?: string;
+  testHooks?: VaultManagerTestHooks;
+}
+
+interface VaultContext {
+  readonly vaultDir: string;
+  readonly cacheDir: string;
+  readonly manifest: VaultManifest;
+  readonly casStore: CasStore;
+  readonly indexManager: SqliteIndexManager;
+  readonly mutex: AsyncMutex;
+  closed: boolean;
 }
 
 /**
@@ -244,38 +287,52 @@ function ensureEndsWithNewline(text: string): string {
  */
 export class VaultManager {
   private readonly options: VaultManagerOptions;
-  private vaultDir: string | null = null;
-  private cacheDir: string | null = null;
-  private manifest: VaultManifest | null = null;
-  private casStore: CasStore | null = null;
-  private indexManager: SqliteIndexManager | null = null;
+  private readonly lifecycleMutex = new AsyncMutex();
+  private activeContext: VaultContext | null = null;
 
   constructor(options?: VaultManagerOptions) {
     this.options = options ?? {};
   }
 
-  private requireOpen(): {
-    vaultDir: string;
-    cacheDir: string;
-    manifest: VaultManifest;
-    casStore: CasStore;
-    indexManager: SqliteIndexManager;
-  } {
-    if (
-      !this.vaultDir ||
-      !this.cacheDir ||
-      !this.manifest ||
-      !this.casStore ||
-      !this.indexManager
-    ) {
+  private requireActiveContext(): VaultContext {
+    const ctx = this.activeContext;
+    if (!ctx || ctx.closed) {
       throw new BowerError("VAULT_NOT_OPEN", "No Vault is currently open");
     }
+    return ctx;
+  }
+
+  private async runWithContextLock<T>(work: (ctx: VaultContext) => Promise<T> | T): Promise<T> {
+    const ctx = this.requireActiveContext();
+    return ctx.mutex.runExclusive(async () => {
+      if (ctx.closed || this.activeContext !== ctx) {
+        throw new BowerError("VAULT_NOT_OPEN", "Vault was closed or switched before operation ran");
+      }
+      return work(ctx);
+    });
+  }
+
+  private buildStatus(ctx: VaultContext | null): VaultStatus {
+    if (!ctx || ctx.closed) {
+      return {
+        isOpen: false,
+        vaultDir: null,
+        cacheDir: null,
+        indexDbPath: null,
+        manifest: null,
+        counts: { inspirations: 0, boards: 0, tastes: 0, components: 0 },
+        lastReconciledAt: null,
+      };
+    }
+
     return {
-      vaultDir: this.vaultDir,
-      cacheDir: this.cacheDir,
-      manifest: this.manifest,
-      casStore: this.casStore,
-      indexManager: this.indexManager,
+      isOpen: true,
+      vaultDir: ctx.vaultDir,
+      cacheDir: ctx.cacheDir,
+      indexDbPath: ctx.indexManager.dbPath,
+      manifest: ctx.manifest,
+      counts: ctx.indexManager.getCounts(),
+      lastReconciledAt: ctx.indexManager.getLastReconciledAt(),
     };
   }
 
@@ -313,140 +370,179 @@ export class VaultManager {
     return boards;
   }
 
+  /**
+   * Two-phase vault opener: validates boundaries, manifest, and index on a candidate context
+   * before draining the previous context and committing the switch.
+   */
   async open(vaultDir: string, openOptions?: OpenVaultOptions): Promise<VaultStatus> {
-    const resolvedVault = path.resolve(vaultDir);
-    const createIfMissing = openOptions?.createIfMissing ?? true;
+    return this.lifecycleMutex.runExclusive(async () => {
+      const resolvedVault = resolveCanonicalPath(vaultDir);
+      const credentialsDir = openOptions?.credentialsDir ?? this.options.credentialsDir;
+      if (credentialsDir) {
+        assertCredentialsOutsideVault(resolvedVault, credentialsDir);
+      }
 
-    this.close();
+      const createIfMissing = openOptions?.createIfMissing ?? true;
+      const manifestPath = assertCanonicalPathInside(
+        resolvedVault,
+        path.join(resolvedVault, "vault.json"),
+      );
 
-    await fsp.mkdir(resolvedVault, { recursive: true });
-    await Promise.all([
-      fsp.mkdir(resolveSafeVaultPath(resolvedVault, "inspirations", "blobs"), { recursive: true }),
-      fsp.mkdir(resolveSafeVaultPath(resolvedVault, "inspirations", "meta"), { recursive: true }),
-      fsp.mkdir(resolveSafeVaultPath(resolvedVault, "boards"), { recursive: true }),
-      fsp.mkdir(resolveSafeVaultPath(resolvedVault, "tastes"), { recursive: true }),
-      fsp.mkdir(resolveSafeVaultPath(resolvedVault, "components"), { recursive: true }),
-    ]);
+      let manifest: VaultManifest;
+      let shouldWriteNewManifest = false;
 
-    const manifestPath = resolveSafeVaultPath(resolvedVault, "vault.json");
-    let manifest: VaultManifest;
+      if (fs.existsSync(manifestPath)) {
+        let raw: unknown;
+        try {
+          raw = await readJsonFile(manifestPath);
+        } catch (err) {
+          throw new BowerError("VAULT_CORRUPT_MANIFEST", "Failed to parse vault.json", {
+            cause: err instanceof Error ? err.message : String(err),
+          });
+        }
+        const parsed = VaultManifestSchema.safeParse(raw);
+        if (!parsed.success) {
+          throw new BowerError("VAULT_CORRUPT_MANIFEST", "vault.json failed strict validation", {
+            issues: parsed.error.issues,
+          });
+        }
+        manifest = parsed.data;
+      } else if (createIfMissing) {
+        const now = new Date().toISOString();
+        manifest = VaultManifestSchema.parse({
+          schemaVersion: 1,
+          vaultId: crypto.randomUUID(),
+          name: openOptions?.name ?? (path.basename(resolvedVault) || "Bower Vault"),
+          createdAt: now,
+          updatedAt: now,
+        });
+        shouldWriteNewManifest = true;
+      } else {
+        throw new BowerError("VAULT_INVALID", `vault.json not found in ${resolvedVault}`, {
+          vaultDir: resolvedVault,
+        });
+      }
 
-    if (fs.existsSync(manifestPath)) {
-      let raw: unknown;
+      const cacheDir = resolveVaultCacheDir(manifest.vaultId, {
+        cacheRootOverride: this.options.cacheRootOverride,
+      });
+      assertCacheOutsideVault(resolvedVault, cacheDir);
+
+      await fsp.mkdir(resolvedVault, { recursive: true });
+      await Promise.all([
+        fsp.mkdir(path.join(resolvedVault, "inspirations", "blobs"), { recursive: true }),
+        fsp.mkdir(path.join(resolvedVault, "inspirations", "meta"), { recursive: true }),
+        fsp.mkdir(path.join(resolvedVault, "boards"), { recursive: true }),
+        fsp.mkdir(path.join(resolvedVault, "tastes"), { recursive: true }),
+        fsp.mkdir(path.join(resolvedVault, "components"), { recursive: true }),
+      ]);
+
+      if (shouldWriteNewManifest) {
+        await writeJsonAtomic(manifestPath, manifest, { rootDir: resolvedVault });
+      }
+
+      const casStore = new CasStore(resolvedVault);
+      const indexManager = new SqliteIndexManager(resolvedVault, cacheDir);
       try {
-        raw = await readJsonFile(manifestPath);
+        indexManager.open();
+        await indexManager.reconcileFromVault();
       } catch (err) {
-        throw new BowerError("VAULT_CORRUPT_MANIFEST", "Failed to parse vault.json", {
-          cause: err instanceof Error ? err.message : String(err),
-        });
+        indexManager.close();
+        throw err;
       }
-      const parsed = VaultManifestSchema.safeParse(raw);
-      if (!parsed.success) {
-        throw new BowerError("VAULT_CORRUPT_MANIFEST", "vault.json failed strict validation", {
-          issues: parsed.error.issues,
-        });
-      }
-      manifest = parsed.data;
-    } else if (createIfMissing) {
-      const now = new Date().toISOString();
-      manifest = VaultManifestSchema.parse({
-        schemaVersion: 1,
-        vaultId: crypto.randomUUID(),
-        name: openOptions?.name ?? (path.basename(resolvedVault) || "Bower Vault"),
-        createdAt: now,
-        updatedAt: now,
-      });
-      await writeJsonAtomic(manifestPath, manifest);
-    } else {
-      throw new BowerError("VAULT_INVALID", `vault.json not found in ${resolvedVault}`, {
+
+      const candidateCtx: VaultContext = {
         vaultDir: resolvedVault,
-      });
-    }
+        cacheDir,
+        manifest,
+        casStore,
+        indexManager,
+        mutex: new AsyncMutex(),
+        closed: false,
+      };
 
-    const cacheDir = resolveVaultCacheDir(manifest.vaultId, {
-      cacheRootOverride: this.options.cacheRootOverride,
+      const previousCtx = this.activeContext;
+      if (previousCtx && !previousCtx.closed) {
+        await previousCtx.mutex.runExclusive(async () => {
+          try {
+            openOptions?.onCommit?.(candidateCtx.vaultDir);
+          } catch (err) {
+            candidateCtx.indexManager.close();
+            throw err;
+          }
+          previousCtx.closed = true;
+          this.activeContext = candidateCtx;
+          previousCtx.indexManager.close();
+        });
+      } else {
+        try {
+          openOptions?.onCommit?.(candidateCtx.vaultDir);
+        } catch (err) {
+          candidateCtx.indexManager.close();
+          throw err;
+        }
+        this.activeContext = candidateCtx;
+      }
+
+      return this.buildStatus(candidateCtx);
     });
-    assertCacheOutsideVault(resolvedVault, cacheDir);
-
-    const casStore = new CasStore(resolvedVault);
-    const indexManager = new SqliteIndexManager(resolvedVault, cacheDir);
-    indexManager.open();
-    await indexManager.reconcileFromVault();
-
-    this.vaultDir = resolvedVault;
-    this.cacheDir = cacheDir;
-    this.manifest = manifest;
-    this.casStore = casStore;
-    this.indexManager = indexManager;
-
-    return this.getStatus();
   }
 
   close(): void {
-    if (this.indexManager) {
-      this.indexManager.close();
-      this.indexManager = null;
+    const ctx = this.activeContext;
+    if (!ctx) {
+      return;
     }
-    this.vaultDir = null;
-    this.cacheDir = null;
-    this.manifest = null;
-    this.casStore = null;
+    ctx.closed = true;
+    this.activeContext = null;
+    ctx.indexManager.close();
   }
 
   getStatus(): VaultStatus {
-    if (!this.vaultDir || !this.cacheDir || !this.manifest || !this.indexManager) {
-      return {
-        isOpen: false,
-        vaultDir: null,
-        cacheDir: null,
-        indexDbPath: null,
-        manifest: null,
-        counts: { inspirations: 0, boards: 0, tastes: 0, components: 0 },
-        lastReconciledAt: null,
-      };
-    }
-
-    return {
-      isOpen: true,
-      vaultDir: this.vaultDir,
-      cacheDir: this.cacheDir,
-      indexDbPath: this.indexManager.dbPath,
-      manifest: this.manifest,
-      counts: this.indexManager.getCounts(),
-      lastReconciledAt: this.indexManager.getLastReconciledAt(),
-    };
+    const ctx = this.activeContext;
+    return this.buildStatus(ctx);
   }
 
   getIndexJournalMode(): string | null {
-    return this.indexManager ? this.indexManager.getJournalMode() : null;
+    const ctx = this.activeContext;
+    return ctx && !ctx.closed ? ctx.indexManager.getJournalMode() : null;
   }
 
   async rebuildIndex(): Promise<RebuildIndexResult> {
-    const { indexManager } = this.requireOpen();
-    const start = performance.now();
-    const { rebuiltAt, counts } = await indexManager.rebuildFromVault();
-    const durationMs = Math.round((performance.now() - start) * 100) / 100;
-    return {
-      rebuiltAt,
-      durationMs,
-      counts,
-    };
+    return this.runWithContextLock(async (ctx) => {
+      const start = performance.now();
+      const { rebuiltAt, counts } = await ctx.indexManager.rebuildFromVault();
+      const durationMs = Math.round((performance.now() - start) * 100) / 100;
+      return {
+        rebuiltAt,
+        durationMs,
+        counts,
+      };
+    });
+  }
+
+  async collectGarbage(): Promise<GarbageCollectionResult> {
+    return this.runWithContextLock((ctx) =>
+      ctx.casStore.collectGarbage({ cacheDir: ctx.cacheDir }),
+    );
   }
 
   listInspirations(query?: ListInspirationsQuery): InspirationMeta[] {
-    const { indexManager } = this.requireOpen();
-    return indexManager.listInspirations(query);
+    const ctx = this.requireActiveContext();
+    return ctx.indexManager.listInspirations(query);
   }
 
   searchInspirations(input: SearchInspirationsInput): InspirationMeta[] {
-    const { indexManager } = this.requireOpen();
-    return indexManager.searchInspirations(input);
+    const ctx = this.requireActiveContext();
+    return ctx.indexManager.searchInspirations(input);
   }
 
-  async getInspiration(id: string): Promise<InspirationMeta | null> {
-    const { vaultDir } = this.requireOpen();
+  private async getInspirationOnContext(
+    ctx: VaultContext,
+    id: string,
+  ): Promise<InspirationMeta | null> {
     const safeId = assertSafeId(id, "inspirationId");
-    const metaPath = resolveSafeVaultPath(vaultDir, "inspirations", "meta", `${safeId}.json`);
+    const metaPath = resolveSafeVaultPath(ctx.vaultDir, "inspirations", "meta", `${safeId}.json`);
     if (!fs.existsSync(metaPath)) {
       return null;
     }
@@ -454,14 +550,18 @@ export class VaultManager {
     return InspirationMetaSchema.parse(raw);
   }
 
+  async getInspiration(id: string): Promise<InspirationMeta | null> {
+    const ctx = this.requireActiveContext();
+    return this.getInspirationOnContext(ctx, id);
+  }
+
   async importImage(rawInput: ImportImageInput): Promise<ImportImageResult> {
-    const { vaultDir, cacheDir, casStore, indexManager } = this.requireOpen();
     const input = ImportImageInputSchema.parse(rawInput);
 
     let bytes: Uint8Array;
     let derivedName = input.fileName;
     if (input.filePath) {
-      const resolvedFile = path.resolve(input.filePath);
+      const resolvedFile = resolveCanonicalPath(input.filePath);
       if (!fs.existsSync(resolvedFile)) {
         throw new BowerError("NOT_FOUND", `Source image file not found: ${resolvedFile}`);
       }
@@ -475,55 +575,66 @@ export class VaultManager {
       throw new BowerError("VALIDATION_ERROR", "Either filePath or bytesBase64 is required");
     }
 
-    const stored = await casStore.putBlob(bytes);
-    const thumbResult = await inspectAndGenerateThumb({
-      source: stored.absPath,
-      sha256: stored.sha256,
-      vaultDir,
-      cacheDir,
+    return this.runWithContextLock(async (ctx) => {
+      const stored = await ctx.casStore.putBlob(bytes);
+      const thumbResult = await inspectAndGenerateThumb({
+        source: stored.absPath,
+        sha256: stored.sha256,
+        vaultDir: ctx.vaultDir,
+        cacheDir: ctx.cacheDir,
+        sourceRootDir: path.join(ctx.vaultDir, "inspirations", "blobs"),
+      });
+
+      const id = `insp_${crypto.randomBytes(8).toString("hex")}`;
+      const now = new Date().toISOString();
+      const fallbackTitle = derivedName?.trim() || `Inspiration ${stored.sha256.slice(0, 8)}`;
+
+      const meta = InspirationMetaSchema.parse({
+        id,
+        blobSha256: stored.sha256,
+        mimeType: stored.mimeType,
+        ext: stored.ext,
+        sizeBytes: stored.sizeBytes,
+        width: thumbResult.width,
+        height: thumbResult.height,
+        title: input.title ?? fallbackTitle,
+        notes: input.notes ?? "",
+        sourcePageUrl: input.sourcePageUrl,
+        sourceImageUrl: input.sourceImageUrl,
+        captureSource: input.captureSource,
+        boardSlugs: [...new Set(input.boardSlugs)],
+        tags: [...new Set(input.tags)],
+        paletteOklch: input.paletteOklch,
+        isDemo: input.isDemo,
+        status: "active",
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      await this.options.testHooks?.beforeImportMetaCommit?.({
+        vaultDir: ctx.vaultDir,
+        id,
+        sha256: stored.sha256,
+      });
+
+      const metaPath = resolveSafeVaultPath(ctx.vaultDir, "inspirations", "meta", `${id}.json`);
+      await writeJsonAtomic(metaPath, meta, { rootDir: ctx.vaultDir });
+      await ctx.indexManager.syncInspirationFile(meta, metaPath);
+
+      return {
+        inspiration: meta,
+        deduplicated: stored.deduplicated,
+        thumbGenerated: thumbResult.generated,
+      };
     });
-
-    const id = `insp_${crypto.randomBytes(8).toString("hex")}`;
-    const now = new Date().toISOString();
-    const fallbackTitle = derivedName?.trim() || `Inspiration ${stored.sha256.slice(0, 8)}`;
-
-    const meta = InspirationMetaSchema.parse({
-      id,
-      blobSha256: stored.sha256,
-      mimeType: stored.mimeType,
-      ext: stored.ext,
-      sizeBytes: stored.sizeBytes,
-      width: thumbResult.width,
-      height: thumbResult.height,
-      title: input.title ?? fallbackTitle,
-      notes: input.notes ?? "",
-      sourcePageUrl: input.sourcePageUrl,
-      sourceImageUrl: input.sourceImageUrl,
-      captureSource: input.captureSource,
-      boardSlugs: [...new Set(input.boardSlugs)],
-      tags: [...new Set(input.tags)],
-      paletteOklch: input.paletteOklch,
-      isDemo: input.isDemo,
-      status: "active",
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    const metaPath = resolveSafeVaultPath(vaultDir, "inspirations", "meta", `${id}.json`);
-    await writeJsonAtomic(metaPath, meta);
-    await indexManager.syncInspirationFile(meta, metaPath);
-
-    return {
-      inspiration: meta,
-      deduplicated: stored.deduplicated,
-      thumbGenerated: thumbResult.generated,
-    };
   }
 
-  async updateInspiration(rawInput: UpdateInspirationInput): Promise<InspirationMeta> {
-    const { vaultDir, indexManager } = this.requireOpen();
+  private async updateInspirationOnContext(
+    ctx: VaultContext,
+    rawInput: UpdateInspirationInput,
+  ): Promise<InspirationMeta> {
     const input = UpdateInspirationInputSchema.parse(rawInput);
-    const existing = await this.getInspiration(input.id);
+    const existing = await this.getInspirationOnContext(ctx, input.id);
     if (!existing) {
       throw new BowerError("INSPIRATION_NOT_FOUND", `Inspiration not found: ${input.id}`, {
         id: input.id,
@@ -547,119 +658,166 @@ export class VaultManager {
       updatedAt: new Date().toISOString(),
     });
 
-    const metaPath = resolveSafeVaultPath(vaultDir, "inspirations", "meta", `${next.id}.json`);
-    await writeJsonAtomic(metaPath, next);
-    await indexManager.syncInspirationFile(next, metaPath);
+    const metaPath = resolveSafeVaultPath(ctx.vaultDir, "inspirations", "meta", `${next.id}.json`);
+    await writeJsonAtomic(metaPath, next, { rootDir: ctx.vaultDir });
+    await ctx.indexManager.syncInspirationFile(next, metaPath);
     return next;
+  }
+
+  async updateInspiration(rawInput: UpdateInspirationInput): Promise<InspirationMeta> {
+    return this.runWithContextLock((ctx) => this.updateInspirationOnContext(ctx, rawInput));
   }
 
   async deleteInspiration(options: {
     id: string;
     collectGarbage?: boolean;
   }): Promise<{ deletedId: string; removedBlobCount: number }> {
-    const { vaultDir, cacheDir, casStore, indexManager } = this.requireOpen();
     const safeId = assertSafeId(options.id, "inspirationId");
-    const metaPath = resolveSafeVaultPath(vaultDir, "inspirations", "meta", `${safeId}.json`);
-    const removed = await removeFileIfExists(metaPath);
-    if (!removed) {
-      throw new BowerError("INSPIRATION_NOT_FOUND", `Inspiration not found: ${safeId}`, {
-        id: safeId,
-      });
-    }
+    return this.runWithContextLock(async (ctx) => {
+      const metaPath = resolveSafeVaultPath(ctx.vaultDir, "inspirations", "meta", `${safeId}.json`);
+      const removed = await removeFileIfExists(metaPath);
+      if (!removed) {
+        throw new BowerError("INSPIRATION_NOT_FOUND", `Inspiration not found: ${safeId}`, {
+          id: safeId,
+        });
+      }
 
-    indexManager.removeInspiration(safeId);
+      ctx.indexManager.removeInspiration(safeId);
 
-    let removedBlobCount = 0;
-    if (options.collectGarbage ?? true) {
-      const gc = await casStore.collectGarbage({ cacheDir });
-      removedBlobCount = gc.removedBlobCount;
-    }
+      let removedBlobCount = 0;
+      if (options.collectGarbage ?? true) {
+        const gc = await ctx.casStore.collectGarbage({ cacheDir: ctx.cacheDir });
+        removedBlobCount = gc.removedBlobCount;
+      }
 
-    return {
-      deletedId: safeId,
-      removedBlobCount,
-    };
+      return {
+        deletedId: safeId,
+        removedBlobCount,
+      };
+    });
   }
 
   listBoards(): BoardEntity[] {
-    const { indexManager } = this.requireOpen();
-    return indexManager.listBoards();
+    const ctx = this.requireActiveContext();
+    return ctx.indexManager.listBoards();
   }
 
-  async getBoard(slug: string): Promise<BoardEntity | null> {
-    const { vaultDir } = this.requireOpen();
+  private async getBoardOnContext(ctx: VaultContext, slug: string): Promise<BoardEntity | null> {
     const safeSlug = assertSafeSlug(slug, "boardSlug");
-    const boardPath = resolveSafeVaultPath(vaultDir, "boards", `${safeSlug}.json`);
+    const boardPath = resolveSafeVaultPath(ctx.vaultDir, "boards", `${safeSlug}.json`);
     if (!fs.existsSync(boardPath)) {
       return null;
     }
     return BoardEntitySchema.parse(await readJsonFile(boardPath));
   }
 
-  async upsertBoard(rawInput: UpsertBoardInput): Promise<BoardEntity> {
-    const { vaultDir, indexManager } = this.requireOpen();
-    const input = UpsertBoardInputSchema.parse(rawInput);
-    const existing = await this.getBoard(input.slug);
-    const now = new Date().toISOString();
-
-    const board = BoardEntitySchema.parse({
-      slug: input.slug,
-      name: input.name,
-      description: input.description ?? existing?.description,
-      isDemo: input.isDemo ?? existing?.isDemo,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    });
-
-    const boardPath = resolveSafeVaultPath(vaultDir, "boards", `${board.slug}.json`);
-    await writeJsonAtomic(boardPath, board);
-    await indexManager.syncBoardFile(board, boardPath);
-    return board;
+  async getBoard(slug: string): Promise<BoardEntity | null> {
+    const ctx = this.requireActiveContext();
+    return this.getBoardOnContext(ctx, slug);
   }
 
+  async upsertBoard(rawInput: UpsertBoardInput): Promise<BoardEntity> {
+    const input = UpsertBoardInputSchema.parse(rawInput);
+    return this.runWithContextLock(async (ctx) => {
+      const existing = await this.getBoardOnContext(ctx, input.slug);
+      const now = new Date().toISOString();
+
+      const board = BoardEntitySchema.parse({
+        slug: input.slug,
+        name: input.name,
+        description: input.description ?? existing?.description,
+        isDemo: input.isDemo ?? existing?.isDemo,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      });
+
+      const boardPath = resolveSafeVaultPath(ctx.vaultDir, "boards", `${board.slug}.json`);
+      await writeJsonAtomic(boardPath, board, { rootDir: ctx.vaultDir });
+      await ctx.indexManager.syncBoardFile(board, boardPath);
+      return board;
+    });
+  }
+
+  /**
+   * Removes a board idempotently: strips all inspiration references first and deletes
+   * `boards/<slug>.json` last so partial failures can always be retried cleanly.
+   */
   async deleteBoard(slug: string): Promise<{ deletedSlug: string }> {
-    const { vaultDir, indexManager } = this.requireOpen();
     const safeSlug = assertSafeSlug(slug, "boardSlug");
-    const boardPath = resolveSafeVaultPath(vaultDir, "boards", `${safeSlug}.json`);
-    const removed = await removeFileIfExists(boardPath);
-    if (!removed) {
-      throw new BowerError("BOARD_NOT_FOUND", `Board not found: ${safeSlug}`, {
-        slug: safeSlug,
-      });
-    }
-
-    indexManager.removeBoard(safeSlug);
-
-    // Scan full SSOT rather than paginated index queries so >500-item vaults never retain stale boardSlugs.
-    const allInspirations = await this.readAllInspirationsFromSsot(vaultDir);
-    for (const insp of allInspirations) {
-      if (!insp.boardSlugs.includes(safeSlug)) {
-        continue;
+    return this.runWithContextLock(async (ctx) => {
+      const boardPath = resolveSafeVaultPath(ctx.vaultDir, "boards", `${safeSlug}.json`);
+      if (!fs.existsSync(boardPath)) {
+        throw new BowerError("BOARD_NOT_FOUND", `Board not found: ${safeSlug}`, {
+          slug: safeSlug,
+        });
       }
-      await this.updateInspiration({
-        id: insp.id,
-        boardSlugs: insp.boardSlugs.filter((item) => item !== safeSlug),
-      });
-    }
 
-    return { deletedSlug: safeSlug };
+      const allInspirations = await this.readAllInspirationsFromSsot(ctx.vaultDir);
+      let refIndex = 0;
+      for (const insp of allInspirations) {
+        if (!insp.boardSlugs.includes(safeSlug)) {
+          continue;
+        }
+        await this.options.testHooks?.beforeBoardRefUpdate?.({
+          slug: safeSlug,
+          inspirationId: insp.id,
+          index: refIndex,
+        });
+
+        const next = InspirationMetaSchema.parse({
+          ...insp,
+          boardSlugs: insp.boardSlugs.filter((item) => item !== safeSlug),
+          updatedAt: new Date().toISOString(),
+        });
+        const metaPath = resolveSafeVaultPath(
+          ctx.vaultDir,
+          "inspirations",
+          "meta",
+          `${next.id}.json`,
+        );
+        await writeJsonAtomic(metaPath, next, { rootDir: ctx.vaultDir });
+
+        await this.options.testHooks?.beforeBoardIndexSync?.({
+          slug: safeSlug,
+          inspirationId: insp.id,
+          index: refIndex,
+        });
+        await ctx.indexManager.syncInspirationFile(next, metaPath);
+        refIndex += 1;
+      }
+
+      // Recover any index entry left stale if a prior attempt wrote SSOT JSON before failing index sync.
+      if (
+        ctx.indexManager.listInspirations({
+          boardSlug: safeSlug,
+          includeDemo: true,
+          limit: 1,
+        }).length > 0
+      ) {
+        await ctx.indexManager.rebuildFromVault();
+      }
+
+      await removeFileIfExists(boardPath);
+      ctx.indexManager.removeBoard(safeSlug);
+
+      return { deletedSlug: safeSlug };
+    });
   }
 
   listTastes(): TasteManifest[] {
-    const { indexManager } = this.requireOpen();
-    return indexManager.listTastes();
+    const ctx = this.requireActiveContext();
+    return ctx.indexManager.listTastes();
   }
 
-  async getTaste(slug: string): Promise<TasteDetail | null> {
-    const { vaultDir } = this.requireOpen();
+  private async getTasteOnContext(ctx: VaultContext, slug: string): Promise<TasteDetail | null> {
     const safeSlug = assertSafeSlug(slug, "tasteSlug");
-    const manifestPath = resolveSafeVaultPath(vaultDir, "tastes", safeSlug, "manifest.json");
+    const manifestPath = resolveSafeVaultPath(ctx.vaultDir, "tastes", safeSlug, "manifest.json");
     if (!fs.existsSync(manifestPath)) {
       return null;
     }
 
-    const tokensPath = resolveSafeVaultPath(vaultDir, "tastes", safeSlug, "tokens.json");
-    const designMdPath = resolveSafeVaultPath(vaultDir, "tastes", safeSlug, "DESIGN.md");
+    const tokensPath = resolveSafeVaultPath(ctx.vaultDir, "tastes", safeSlug, "tokens.json");
+    const designMdPath = resolveSafeVaultPath(ctx.vaultDir, "tastes", safeSlug, "DESIGN.md");
     const manifest = TasteManifestSchema.parse(await readJsonFile(manifestPath));
     const tokens = DesignTokensDtcgSchema.parse(await readJsonFile(tokensPath));
     const designMd = fs.existsSync(designMdPath)
@@ -669,177 +827,246 @@ export class VaultManager {
     return { manifest, tokens, designMd };
   }
 
+  async getTaste(slug: string): Promise<TasteDetail | null> {
+    const ctx = this.requireActiveContext();
+    return this.getTasteOnContext(ctx, slug);
+  }
+
   async upsertTaste(rawInput: UpsertTasteInput): Promise<TasteDetail> {
-    const { vaultDir, indexManager } = this.requireOpen();
     const input = UpsertTasteInputSchema.parse(rawInput);
-    const existing = await this.getTaste(input.slug);
-    const now = new Date().toISOString();
+    return this.runWithContextLock(async (ctx) => {
+      const existing = await this.getTasteOnContext(ctx, input.slug);
+      const now = new Date().toISOString();
 
-    if (existing) {
-      const snapshotPath = resolveSafeVaultPath(
-        vaultDir,
+      if (existing) {
+        const snapshotPath = resolveSafeVaultPath(
+          ctx.vaultDir,
+          "tastes",
+          input.slug,
+          "history",
+          `${formatHistoryTimestamp(now)}.json`,
+        );
+        await writeJsonAtomic(snapshotPath, existing.tokens, { rootDir: ctx.vaultDir });
+      }
+
+      const manifest = TasteManifestSchema.parse({
+        slug: input.slug,
+        name: input.name,
+        summary: input.summary,
+        sourceInspirationIds: [...new Set(input.sourceInspirationIds)],
+        tags: [...new Set(input.tags)],
+        version: existing ? existing.manifest.version + 1 : 1,
+        createdAt: existing?.manifest.createdAt ?? now,
+        updatedAt: now,
+      });
+      const tokens = DesignTokensDtcgSchema.parse(input.tokens);
+      const designMd = renderTasteDesignMd(manifest, tokens, existing?.designMd, input.customNotes);
+
+      const manifestPath = resolveSafeVaultPath(
+        ctx.vaultDir,
         "tastes",
-        input.slug,
-        "history",
-        `${formatHistoryTimestamp(now)}.json`,
+        manifest.slug,
+        "manifest.json",
       );
-      await writeJsonAtomic(snapshotPath, existing.tokens);
-    }
+      const tokensPath = resolveSafeVaultPath(ctx.vaultDir, "tastes", manifest.slug, "tokens.json");
+      const designMdPath = resolveSafeVaultPath(ctx.vaultDir, "tastes", manifest.slug, "DESIGN.md");
 
-    const manifest = TasteManifestSchema.parse({
-      slug: input.slug,
-      name: input.name,
-      summary: input.summary,
-      sourceInspirationIds: [...new Set(input.sourceInspirationIds)],
-      tags: [...new Set(input.tags)],
-      version: existing ? existing.manifest.version + 1 : 1,
-      createdAt: existing?.manifest.createdAt ?? now,
-      updatedAt: now,
+      await writeJsonAtomic(manifestPath, manifest, { rootDir: ctx.vaultDir });
+      await writeJsonAtomic(tokensPath, tokens, { rootDir: ctx.vaultDir });
+      await writeFileAtomic(designMdPath, designMd, { rootDir: ctx.vaultDir });
+      await ctx.indexManager.syncTasteFile(manifest, manifestPath);
+
+      return { manifest, tokens, designMd };
     });
-    const tokens = DesignTokensDtcgSchema.parse(input.tokens);
-    const designMd = renderTasteDesignMd(manifest, tokens, existing?.designMd, input.customNotes);
-
-    const manifestPath = resolveSafeVaultPath(vaultDir, "tastes", manifest.slug, "manifest.json");
-    const tokensPath = resolveSafeVaultPath(vaultDir, "tastes", manifest.slug, "tokens.json");
-    const designMdPath = resolveSafeVaultPath(vaultDir, "tastes", manifest.slug, "DESIGN.md");
-
-    await writeJsonAtomic(manifestPath, manifest);
-    await writeJsonAtomic(tokensPath, tokens);
-    await writeFileAtomic(designMdPath, designMd);
-    await indexManager.syncTasteFile(manifest, manifestPath);
-
-    return { manifest, tokens, designMd };
   }
 
   async deleteTaste(slug: string): Promise<{ deletedSlug: string }> {
-    const { vaultDir, indexManager } = this.requireOpen();
     const safeSlug = assertSafeSlug(slug, "tasteSlug");
-    const tasteDir = resolveSafeVaultPath(vaultDir, "tastes", safeSlug);
-    if (!fs.existsSync(tasteDir)) {
-      throw new BowerError("TASTE_NOT_FOUND", `Taste not found: ${safeSlug}`, {
-        slug: safeSlug,
-      });
-    }
-    await fsp.rm(tasteDir, { recursive: true, force: true });
-    indexManager.removeTaste(safeSlug);
-    return { deletedSlug: safeSlug };
+    return this.runWithContextLock(async (ctx) => {
+      const tasteDir = resolveSafeVaultPath(ctx.vaultDir, "tastes", safeSlug);
+      if (!fs.existsSync(tasteDir)) {
+        throw new BowerError("TASTE_NOT_FOUND", `Taste not found: ${safeSlug}`, {
+          slug: safeSlug,
+        });
+      }
+      await fsp.rm(tasteDir, { recursive: true, force: true });
+      ctx.indexManager.removeTaste(safeSlug);
+      return { deletedSlug: safeSlug };
+    });
   }
 
   listComponents(): ComponentMeta[] {
-    const { indexManager } = this.requireOpen();
-    return indexManager.listComponents();
+    const ctx = this.requireActiveContext();
+    return ctx.indexManager.listComponents();
   }
 
-  async getComponent(slug: string): Promise<ComponentDetail | null> {
-    const { vaultDir } = this.requireOpen();
+  private async getComponentOnContext(
+    ctx: VaultContext,
+    slug: string,
+  ): Promise<ComponentDetail | null> {
     const safeSlug = assertSafeSlug(slug, "componentSlug");
-    const metaPath = resolveSafeVaultPath(vaultDir, "components", safeSlug, "meta.json");
+    const metaPath = resolveSafeVaultPath(ctx.vaultDir, "components", safeSlug, "meta.json");
     if (!fs.existsSync(metaPath)) {
       return null;
     }
 
-    const codePath = resolveSafeVaultPath(vaultDir, "components", safeSlug, "Component.tsx");
+    const codePath = resolveSafeVaultPath(ctx.vaultDir, "components", safeSlug, "Component.tsx");
     const meta = ComponentMetaSchema.parse(await readJsonFile(metaPath));
     const code = fs.existsSync(codePath) ? await fsp.readFile(codePath, "utf8") : "";
     return { meta, code };
   }
 
+  async getComponent(slug: string): Promise<ComponentDetail | null> {
+    const ctx = this.requireActiveContext();
+    return this.getComponentOnContext(ctx, slug);
+  }
+
   async upsertComponent(rawInput: UpsertComponentInput): Promise<ComponentDetail> {
-    const { vaultDir, indexManager } = this.requireOpen();
     const input = UpsertComponentInputSchema.parse(rawInput);
-    const existing = await this.getComponent(input.slug);
-    const now = new Date().toISOString();
+    return this.runWithContextLock(async (ctx) => {
+      const existing = await this.getComponentOnContext(ctx, input.slug);
+      const now = new Date().toISOString();
 
-    const meta = ComponentMetaSchema.parse({
-      slug: input.slug,
-      name: input.name,
-      category: input.category,
-      framework: "react-tailwind",
-      tasteSlug: input.tasteSlug,
-      sourceInspirationIds: [...new Set(input.sourceInspirationIds)],
-      isStarterTemplate: input.isStarterTemplate ?? existing?.meta.isStarterTemplate,
-      status: input.status,
-      version: existing ? existing.meta.version + 1 : 1,
-      createdAt: existing?.meta.createdAt ?? now,
-      updatedAt: now,
+      const meta = ComponentMetaSchema.parse({
+        slug: input.slug,
+        name: input.name,
+        category: input.category,
+        framework: "react-tailwind",
+        tasteSlug: input.tasteSlug,
+        sourceInspirationIds: [...new Set(input.sourceInspirationIds)],
+        isStarterTemplate: input.isStarterTemplate ?? existing?.meta.isStarterTemplate,
+        status: input.status,
+        version: existing ? existing.meta.version + 1 : 1,
+        createdAt: existing?.meta.createdAt ?? now,
+        updatedAt: now,
+      });
+
+      const metaPath = resolveSafeVaultPath(ctx.vaultDir, "components", meta.slug, "meta.json");
+      const codePath = resolveSafeVaultPath(ctx.vaultDir, "components", meta.slug, "Component.tsx");
+      const normalizedCode = ensureEndsWithNewline(input.code);
+
+      await writeJsonAtomic(metaPath, meta, { rootDir: ctx.vaultDir });
+      await writeFileAtomic(codePath, normalizedCode, { rootDir: ctx.vaultDir });
+      await ctx.indexManager.syncComponentFile(meta, metaPath);
+
+      return { meta, code: normalizedCode };
     });
-
-    const metaPath = resolveSafeVaultPath(vaultDir, "components", meta.slug, "meta.json");
-    const codePath = resolveSafeVaultPath(vaultDir, "components", meta.slug, "Component.tsx");
-    const normalizedCode = ensureEndsWithNewline(input.code);
-
-    await writeJsonAtomic(metaPath, meta);
-    await writeFileAtomic(codePath, normalizedCode);
-    await indexManager.syncComponentFile(meta, metaPath);
-
-    return { meta, code: normalizedCode };
   }
 
   async deleteComponent(slug: string): Promise<{ deletedSlug: string }> {
-    const { vaultDir, indexManager } = this.requireOpen();
     const safeSlug = assertSafeSlug(slug, "componentSlug");
-    const componentDir = resolveSafeVaultPath(vaultDir, "components", safeSlug);
-    if (!fs.existsSync(componentDir)) {
-      throw new BowerError("COMPONENT_NOT_FOUND", `Component not found: ${safeSlug}`, {
-        slug: safeSlug,
-      });
-    }
-    await fsp.rm(componentDir, { recursive: true, force: true });
-    indexManager.removeComponent(safeSlug);
-    return { deletedSlug: safeSlug };
+    return this.runWithContextLock(async (ctx) => {
+      const componentDir = resolveSafeVaultPath(ctx.vaultDir, "components", safeSlug);
+      if (!fs.existsSync(componentDir)) {
+        throw new BowerError("COMPONENT_NOT_FOUND", `Component not found: ${safeSlug}`, {
+          slug: safeSlug,
+        });
+      }
+      await fsp.rm(componentDir, { recursive: true, force: true });
+      ctx.indexManager.removeComponent(safeSlug);
+      return { deletedSlug: safeSlug };
+    });
   }
 
   /**
-   * Removes demo boards and demo inspirations, scrubs stale board references, and runs CAS GC.
+   * Removes demo boards and demo inspirations idempotently: scrubs references and deletes demo
+   * inspirations before deleting `isDemo` board files so retries finish any interrupted sweep.
    */
   async clearDemoBoard(): Promise<ClearDemoBoardResult> {
-    const { vaultDir, cacheDir, casStore, indexManager } = this.requireOpen();
+    return this.runWithContextLock(async (ctx) => {
+      const demoBoards = (await this.readAllBoardsFromSsot(ctx.vaultDir)).filter(
+        (board) => board.isDemo === true,
+      );
+      const demoBoardSlugSet = new Set(demoBoards.map((board) => board.slug));
+      const allInspirations = await this.readAllInspirationsFromSsot(ctx.vaultDir);
 
-    const demoBoards = (await this.readAllBoardsFromSsot(vaultDir)).filter(
-      (board) => board.isDemo === true,
-    );
-    const removedBoardSlugs: string[] = [];
-    for (const board of demoBoards) {
-      const boardPath = resolveSafeVaultPath(vaultDir, "boards", `${board.slug}.json`);
-      await removeFileIfExists(boardPath);
-      indexManager.removeBoard(board.slug);
-      removedBoardSlugs.push(board.slug);
-    }
-
-    // Scan full SSOT rather than paginated index queries so >500-item vaults clean every demo record.
-    const allInspirations = await this.readAllInspirationsFromSsot(vaultDir);
-    const removedInspirationIds: string[] = [];
-    const demoBoardSlugSet = new Set(removedBoardSlugs);
-
-    for (const insp of allInspirations) {
-      if (insp.isDemo === true) {
-        const metaPath = resolveSafeVaultPath(vaultDir, "inspirations", "meta", `${insp.id}.json`);
-        await removeFileIfExists(metaPath);
-        indexManager.removeInspiration(insp.id);
-        removedInspirationIds.push(insp.id);
-      } else if (
-        demoBoardSlugSet.size > 0 &&
-        insp.boardSlugs.some((slug) => demoBoardSlugSet.has(slug))
-      ) {
-        await this.updateInspiration({
-          id: insp.id,
-          boardSlugs: insp.boardSlugs.filter((slug) => !demoBoardSlugSet.has(slug)),
-        });
+      // 1. Scrub demo board slugs from non-demo inspirations first.
+      let refUpdateIndex = 0;
+      for (const insp of allInspirations) {
+        if (
+          insp.isDemo !== true &&
+          demoBoardSlugSet.size > 0 &&
+          insp.boardSlugs.some((slug) => demoBoardSlugSet.has(slug))
+        ) {
+          await this.options.testHooks?.beforeDemoRefUpdate?.({
+            inspirationId: insp.id,
+            index: refUpdateIndex,
+          });
+          await this.updateInspirationOnContext(ctx, {
+            id: insp.id,
+            boardSlugs: insp.boardSlugs.filter((slug) => !demoBoardSlugSet.has(slug)),
+          });
+          refUpdateIndex += 1;
+        }
       }
-    }
 
-    const gc = await casStore.collectGarbage({ cacheDir });
-    return {
-      removedBoardSlugs,
-      removedInspirationIds,
-      removedBlobCount: gc.removedBlobCount,
-    };
+      // 2. Delete all demo inspirations before touching the retryable demo board markers.
+      const removedInspirationIds: string[] = [];
+      let demoDeleteIndex = 0;
+      for (const insp of allInspirations) {
+        if (insp.isDemo === true) {
+          await this.options.testHooks?.beforeDemoInspirationDelete?.({
+            inspirationId: insp.id,
+            index: demoDeleteIndex,
+          });
+          const metaPath = resolveSafeVaultPath(
+            ctx.vaultDir,
+            "inspirations",
+            "meta",
+            `${insp.id}.json`,
+          );
+          await removeFileIfExists(metaPath);
+          ctx.indexManager.removeInspiration(insp.id);
+          removedInspirationIds.push(insp.id);
+          demoDeleteIndex += 1;
+        }
+      }
+
+      // 3. Collect unreferenced blobs and thumbnails.
+      const gc = await ctx.casStore.collectGarbage({ cacheDir: ctx.cacheDir });
+
+      // 4. Reconcile if any deleted demo inspiration or stale demo board ref remained in index.
+      const expectedCount = allInspirations.length - removedInspirationIds.length;
+      let needsRebuild = ctx.indexManager.getCounts().inspirations !== expectedCount;
+      if (!needsRebuild) {
+        for (const slug of demoBoardSlugSet) {
+          if (
+            ctx.indexManager.listInspirations({
+              boardSlug: slug,
+              includeDemo: true,
+              limit: 1,
+            }).length > 0
+          ) {
+            needsRebuild = true;
+            break;
+          }
+        }
+      }
+      if (needsRebuild) {
+        await ctx.indexManager.rebuildFromVault();
+      }
+
+      // 5. Finally remove demo board files and index rows.
+      const removedBoardSlugs: string[] = [];
+      for (const board of demoBoards) {
+        const boardPath = resolveSafeVaultPath(ctx.vaultDir, "boards", `${board.slug}.json`);
+        await removeFileIfExists(boardPath);
+        ctx.indexManager.removeBoard(board.slug);
+        removedBoardSlugs.push(board.slug);
+      }
+
+      return {
+        removedBoardSlugs,
+        removedInspirationIds,
+        removedBlobCount: gc.removedBlobCount,
+      };
+    });
   }
 
   resolveBlobFile(sha256: string): { absPath: string; mimeType: ImageMimeType; ext: ImageExt } {
-    const { casStore } = this.requireOpen();
+    const ctx = this.requireActiveContext();
     const safeSha = assertSha256Hex(sha256, "blobSha256");
-    const found = casStore.findBlobBySha256(safeSha);
+    const found = ctx.casStore.findBlobBySha256(safeSha);
     if (!found) {
       throw new BowerError("BLOB_NOT_FOUND", `Blob not found: ${safeSha}`, { sha256: safeSha });
     }
@@ -851,17 +1078,17 @@ export class VaultManager {
   }
 
   async resolveOrGenerateThumbFile(sha256: string): Promise<string> {
-    const { vaultDir, cacheDir, casStore } = this.requireOpen();
+    const ctx = this.requireActiveContext();
     const safeSha = assertSha256Hex(sha256, "thumbSha256");
-    const found = casStore.findBlobBySha256(safeSha);
+    const found = ctx.casStore.findBlobBySha256(safeSha);
     if (!found) {
       throw new BowerError("BLOB_NOT_FOUND", `Blob not found for thumb: ${safeSha}`, {
         sha256: safeSha,
       });
     }
     return ensureThumbForBlob({
-      vaultDir,
-      cacheDir,
+      vaultDir: ctx.vaultDir,
+      cacheDir: ctx.cacheDir,
       blobAbsPath: found.absPath,
       sha256: safeSha,
     });

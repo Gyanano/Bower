@@ -1,5 +1,12 @@
+import fs from "node:fs";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { VaultManager } from "@bower/core";
+import {
+  assertCacheOutsideVault,
+  assertCanonicalPathInside,
+  resolveCanonicalPath,
+  type VaultManager,
+} from "@bower/core";
 import { BOWER_MEDIA_SCHEME, BowerError, SHA256_HEX_REGEX } from "@bower/shared";
 import { net, protocol } from "electron";
 
@@ -31,6 +38,9 @@ function errorToHttpStatus(err: unknown): number {
     case "INVALID_SHA256":
     case "VALIDATION_ERROR":
       return 400;
+    case "PATH_TRAVERSAL":
+    case "CACHE_INSIDE_VAULT":
+      return 403;
     case "BLOB_NOT_FOUND":
     case "NOT_FOUND":
       return 404;
@@ -65,19 +75,33 @@ export function registerMediaProtocolHandler(vaultManager: VaultManager): void {
     }
 
     try {
-      let absPath: string;
+      const vaultStatus = vaultManager.getStatus();
+      if (!vaultStatus.isOpen || !vaultStatus.vaultDir || !vaultStatus.cacheDir) {
+        throw new BowerError("VAULT_NOT_OPEN", "No Vault is currently open");
+      }
+
+      let realFilePath: string;
       let contentType: string;
 
       if (kind === "blob") {
         const resolved = vaultManager.resolveBlobFile(sha256);
-        absPath = resolved.absPath;
+        const blobsRoot = resolveCanonicalPath(
+          path.join(vaultStatus.vaultDir, "inspirations", "blobs"),
+        );
+        realFilePath = assertCanonicalPathInside(
+          blobsRoot,
+          fs.realpathSync.native(resolved.absPath),
+        );
         contentType = resolved.mimeType;
       } else {
-        absPath = await vaultManager.resolveOrGenerateThumbFile(sha256);
+        assertCacheOutsideVault(vaultStatus.vaultDir, vaultStatus.cacheDir);
+        const absThumbPath = await vaultManager.resolveOrGenerateThumbFile(sha256);
+        const thumbsRoot = resolveCanonicalPath(path.join(vaultStatus.cacheDir, "thumbs"));
+        realFilePath = assertCanonicalPathInside(thumbsRoot, fs.realpathSync.native(absThumbPath));
         contentType = "image/webp";
       }
 
-      const fileResponse = await net.fetch(pathToFileURL(absPath).href);
+      const fileResponse = await net.fetch(pathToFileURL(realFilePath).href);
       const headers = new Headers(fileResponse.headers);
       headers.set("Content-Type", contentType);
       headers.set("Cache-Control", "public, max-age=31536000, immutable");

@@ -3,16 +3,17 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { BowerError } from "@bower/shared";
+import {
+  assertCanonicalPathInside,
+  isCanonicalPathInsideOrEqual,
+  normalizePathForComparison,
+  resolveCanonicalPath,
+} from "./path-boundary.js";
 
 const RETRYABLE_RENAME_ERRORS = new Set(["EPERM", "EBUSY", "EACCES"]);
 
-function normalizeForComparison(targetPath: string): string {
-  const resolved = path.resolve(targetPath);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
 /**
- * Ensures `targetPath` resolves inside `rootDir` (blocks traversal, NUL bytes, and cross-drive escapes).
+ * Ensures `targetPath` resolves canonically inside `rootDir` (blocks traversal, escaping symlinks/junctions, and NUL bytes).
  */
 export function assertPathInside(
   rootDir: string,
@@ -23,31 +24,31 @@ export function assertPathInside(
     throw new BowerError("PATH_TRAVERSAL", "Path contains null byte", { rootDir, targetPath });
   }
 
-  const resolvedRoot = path.resolve(rootDir);
-  const resolvedTarget = path.resolve(targetPath);
-  const normRoot = normalizeForComparison(resolvedRoot);
-  const normTarget = normalizeForComparison(resolvedTarget);
-  const rel = path.relative(normRoot, normTarget);
+  const canonRoot = resolveCanonicalPath(rootDir);
+  const canonTarget = resolveCanonicalPath(targetPath);
 
-  const isSame = rel === "" || rel === ".";
-  if (isSame) {
+  if (!isCanonicalPathInsideOrEqual(canonRoot, canonTarget)) {
+    throw new BowerError("PATH_TRAVERSAL", "Path escapes root directory", {
+      rootDir: canonRoot,
+      targetPath: canonTarget,
+    });
+  }
+
+  const normRoot = normalizePathForComparison(canonRoot);
+  const normTarget = normalizePathForComparison(canonTarget);
+  if (path.relative(normRoot, normTarget) === "") {
     if (options?.allowSelf) {
-      return resolvedTarget;
+      return path.resolve(rootDir);
     }
     throw new BowerError("PATH_TRAVERSAL", "Target path cannot equal root directory", {
-      rootDir: resolvedRoot,
-      targetPath: resolvedTarget,
+      rootDir: canonRoot,
+      targetPath: canonTarget,
     });
   }
 
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
-    throw new BowerError("PATH_TRAVERSAL", "Path escapes root directory", {
-      rootDir: resolvedRoot,
-      targetPath: resolvedTarget,
-    });
-  }
-
-  return resolvedTarget;
+  // Preserve exact filename casing (e.g. DESIGN.md, Component.tsx) using non-lowercased paths.
+  const rel = path.relative(canonRoot, canonTarget);
+  return path.resolve(rootDir, rel);
 }
 
 /**
@@ -97,14 +98,25 @@ async function withWindowsFsRetry<T>(work: () => Promise<T>): Promise<T> {
  * Writes `data` atomically using a unique `.tmp.<pid>.<rand>` sibling file, fsync, and rename.
  * Cleans up any leftover temp file if writing or renaming fails.
  */
-export async function writeFileAtomic(filePath: string, data: string | Uint8Array): Promise<void> {
+export async function writeFileAtomic(
+  filePath: string,
+  data: string | Uint8Array,
+  options?: { rootDir?: string },
+): Promise<void> {
   if (filePath.includes("\0")) {
     throw new BowerError("PATH_TRAVERSAL", "File path contains null byte", { filePath });
   }
 
-  const resolvedPath = path.resolve(filePath);
+  let resolvedPath = path.resolve(filePath);
+  if (options?.rootDir) {
+    resolvedPath = assertCanonicalPathInside(options.rootDir, resolvedPath);
+  }
   const dir = path.dirname(resolvedPath);
   await fsp.mkdir(dir, { recursive: true });
+  if (options?.rootDir) {
+    assertCanonicalPathInside(options.rootDir, dir, { allowSelf: true });
+    resolvedPath = assertCanonicalPathInside(options.rootDir, resolvedPath);
+  }
 
   const suffix = `${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
   const tempPath = `${resolvedPath}.tmp.${suffix}`;
@@ -141,9 +153,13 @@ export async function writeFileAtomic(filePath: string, data: string | Uint8Arra
   }
 }
 
-export async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
+export async function writeJsonAtomic(
+  filePath: string,
+  value: unknown,
+  options?: { rootDir?: string },
+): Promise<void> {
   const json = `${JSON.stringify(value, null, 2)}\n`;
-  await writeFileAtomic(filePath, json);
+  await writeFileAtomic(filePath, json, options);
 }
 
 export async function readJsonFile(filePath: string): Promise<unknown> {
