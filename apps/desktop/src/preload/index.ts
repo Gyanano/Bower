@@ -7,6 +7,7 @@ import {
   buildMediaThumbUrl,
   IPC_CHANNELS,
   type IpcResult,
+  type VaultEvent,
 } from "@bower/shared";
 import { contextBridge, type IpcRendererEvent, ipcRenderer } from "electron";
 
@@ -31,6 +32,18 @@ const bowerBridge: BowerHostBridge = {
         ipcRenderer.removeListener(IPC_CHANNELS.app.deepLink, handler);
       };
     },
+    signalDeepLinkReady: () => invokeIpc(IPC_CHANNELS.app.signalDeepLinkReady),
+  },
+  events: {
+    onVaultEvent: (listener) => {
+      const handler = (_event: IpcRendererEvent, event: VaultEvent) => {
+        listener(event);
+      };
+      ipcRenderer.on(IPC_CHANNELS.events.vaultEvent, handler);
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.events.vaultEvent, handler);
+      };
+    },
   },
   vault: {
     getStatus: () => invokeIpc(IPC_CHANNELS.vault.getStatus),
@@ -39,6 +52,7 @@ const bowerBridge: BowerHostBridge = {
     selectVaultDirectory: () => invokeIpc(IPC_CHANNELS.vault.selectVaultDirectory),
     rebuildIndex: () => invokeIpc(IPC_CHANNELS.vault.rebuildIndex),
     clearDemoBoard: () => invokeIpc(IPC_CHANNELS.vault.clearDemoBoard),
+    restoreDemoBoard: (input) => invokeIpc(IPC_CHANNELS.vault.restoreDemoBoard, input),
   },
   inspirations: {
     list: (query) => invokeIpc(IPC_CHANNELS.inspirations.list, query),
@@ -47,6 +61,9 @@ const bowerBridge: BowerHostBridge = {
     update: (input) => invokeIpc(IPC_CHANNELS.inspirations.update, input),
     delete: (input) => invokeIpc(IPC_CHANNELS.inspirations.delete, input),
     search: (input) => invokeIpc(IPC_CHANNELS.inspirations.search, input),
+    filterByColor: (input) => invokeIpc(IPC_CHANNELS.inspirations.filterByColor, input),
+    batchUpdateDimensions: (input) =>
+      invokeIpc(IPC_CHANNELS.inspirations.batchUpdateDimensions, input),
   },
   boards: {
     list: () => invokeIpc(IPC_CHANNELS.boards.list),
@@ -58,6 +75,7 @@ const bowerBridge: BowerHostBridge = {
     get: (slug) => invokeIpc(IPC_CHANNELS.tastes.get, { slug }),
     upsert: (input) => invokeIpc(IPC_CHANNELS.tastes.upsert, input),
     delete: (slug) => invokeIpc(IPC_CHANNELS.tastes.delete, { slug }),
+    applyAiProposal: (input) => invokeIpc(IPC_CHANNELS.tastes.applyAiProposal, input),
   },
   components: {
     list: () => invokeIpc(IPC_CHANNELS.components.list),
@@ -72,6 +90,20 @@ const bowerBridge: BowerHostBridge = {
       invokeIpc(IPC_CHANNELS.secrets.setAiApiKey, { provider, apiKey }),
     deleteAiApiKey: (provider: AiProviderId) =>
       invokeIpc(IPC_CHANNELS.secrets.deleteAiApiKey, { provider }),
+  },
+  ai: {
+    getSettings: () => invokeIpc(IPC_CHANNELS.ai.getSettings),
+    updateSettings: (input) => invokeIpc(IPC_CHANNELS.ai.updateSettings, input),
+    startImageAnalysis: (input) => invokeIpc(IPC_CHANNELS.ai.startImageAnalysis, input),
+    startTasteDistillation: (input) => invokeIpc(IPC_CHANNELS.ai.startTasteDistillation, input),
+    cancelJob: (jobId) => invokeIpc(IPC_CHANNELS.ai.cancelJob, { jobId }),
+    listJobs: (input) => invokeIpc(IPC_CHANNELS.ai.listJobs, input),
+  },
+  extensionBridge: {
+    getStatus: () => invokeIpc(IPC_CHANNELS.extensionBridge.getStatus),
+    getPairingCode: () => invokeIpc(IPC_CHANNELS.extensionBridge.getPairingCode),
+    setPort: (port) => invokeIpc(IPC_CHANNELS.extensionBridge.setPort, { port }),
+    rotatePairingToken: () => invokeIpc(IPC_CHANNELS.extensionBridge.rotatePairingToken),
   },
   media: {
     getBlobUrl: (sha256: string) => buildMediaBlobUrl(sha256),

@@ -3,25 +3,48 @@ import type { BowerErrorCode } from "./errors.js";
 import {
   AiProviderIdSchema,
   type BoardEntity,
+  BoardEntitySchema,
   CaptureSourceSchema,
   type ComponentDetail,
   type ComponentMeta,
+  ComponentMetaSchema,
   ComponentStatusSchema,
   DesignTokensDtcgSchema,
+  DimensionTagSchema,
+  ElevationScaleSchema,
   HttpUrlSchema,
+  InspirationAiAnalysisSchema,
   type InspirationMeta,
+  InspirationMetaSchema,
   InspirationStatusSchema,
+  IsoDateTimeSchema,
+  NeutralWarmthSchema,
+  RadiusScaleSchema,
   SafeIdSchema,
   SafeSlugSchema,
+  Sha256HexSchema,
+  SpacingScaleSchema,
   type TasteDetail,
   type TasteManifest,
+  TasteManifestSchema,
+  TasteSwatchOverridesSchema,
   type VaultManifest,
 } from "./schemas.js";
+
+export const BowerPlatformSchema = z.enum(["win32", "darwin", "linux", "other"]);
+export type BowerPlatform = z.infer<typeof BowerPlatformSchema>;
+
+export function normalizeBowerPlatform(raw: string): BowerPlatform {
+  if (raw === "win32" || raw === "darwin" || raw === "linux") {
+    return raw;
+  }
+  return "other";
+}
 
 export interface AppInfo {
   name: string;
   version: string;
-  platform: NodeJS.Platform;
+  platform: BowerPlatform;
   arch: string;
   electronVersion: string;
   nodeVersion: string;
@@ -33,12 +56,19 @@ export const OpenExternalInputSchema = z.strictObject({
 });
 export type OpenExternalInput = z.infer<typeof OpenExternalInputSchema>;
 
-export interface VaultCounts {
-  inspirations: number;
-  boards: number;
-  tastes: number;
-  components: number;
-}
+export const VaultSessionRefSchema = z.strictObject({
+  vaultInstanceKey: Sha256HexSchema,
+  vaultEpoch: z.number().int().nonnegative(),
+});
+export type VaultSessionRef = z.infer<typeof VaultSessionRefSchema>;
+
+export const VaultCountsSchema = z.strictObject({
+  inspirations: z.number().int().nonnegative(),
+  boards: z.number().int().nonnegative(),
+  tastes: z.number().int().nonnegative(),
+  components: z.number().int().nonnegative(),
+});
+export type VaultCounts = z.infer<typeof VaultCountsSchema>;
 
 export interface VaultStatus {
   isOpen: boolean;
@@ -48,6 +78,9 @@ export interface VaultStatus {
   manifest: VaultManifest | null;
   counts: VaultCounts;
   lastReconciledAt: string | null;
+  vaultInstanceKey: string;
+  vaultEpoch: number;
+  demoClearGeneration: number;
 }
 
 export type VaultStartupState =
@@ -83,13 +116,47 @@ export interface RebuildIndexResult {
 export interface ClearDemoBoardResult {
   removedBoardSlugs: string[];
   removedInspirationIds: string[];
+  removedTasteSlugs: string[];
+  removedComponentSlugs: string[];
   removedBlobCount: number;
+  clearedCount: number;
+  vaultInstanceKey: string;
+  vaultEpoch: number;
+  clearGeneration: number;
 }
+
+export const RestoreDemoBoardInputSchema = z.strictObject({
+  expectedSession: VaultSessionRefSchema.optional(),
+  expectedClearGeneration: z.number().int().nonnegative().optional(),
+});
+export type RestoreDemoBoardInput = z.input<typeof RestoreDemoBoardInputSchema>;
+
+export type RestoreDemoBoardResult =
+  | {
+      restored: true;
+      restoredBoardSlugs: string[];
+      restoredInspirationIds: string[];
+      restoredTasteSlugs: string[];
+      restoredComponentSlugs: string[];
+      vaultInstanceKey: string;
+      vaultEpoch: number;
+      clearGeneration: number;
+    }
+  | {
+      restored: false;
+      skippedReason: "DEMO_SEED_OCCUPIED";
+      occupiedTargets: string[];
+      vaultInstanceKey: string;
+      vaultEpoch: number;
+      clearGeneration: number;
+    };
 
 export const ListInspirationsQuerySchema = z.strictObject({
   boardSlug: SafeSlugSchema.optional(),
   status: InspirationStatusSchema.optional(),
   tag: z.string().trim().min(1).max(64).optional(),
+  dimension: DimensionTagSchema.optional(),
+  excludedFromTaste: z.boolean().optional(),
   includeDemo: z.boolean().default(true),
   limit: z.number().int().min(1).max(500).default(200),
   offset: z.number().int().min(0).default(0),
@@ -112,6 +179,9 @@ export const ImportImageInputSchema = z
     captureSource: CaptureSourceSchema.default("manual"),
     boardSlugs: z.array(SafeSlugSchema).default([]),
     tags: z.array(z.string().trim().min(1).max(64)).default([]),
+    dimensions: z.array(DimensionTagSchema).default([]),
+    excludedFromTaste: z.boolean().optional(),
+    clientClipId: SafeIdSchema.optional(),
     paletteOklch: z.array(z.string().trim().min(1).max(64)).default([]),
     isDemo: z.boolean().optional(),
   })
@@ -132,6 +202,8 @@ export const UpdateInspirationInputSchema = z.strictObject({
   notes: z.string().max(10000).optional(),
   boardSlugs: z.array(SafeSlugSchema).optional(),
   tags: z.array(z.string().trim().min(1).max(64)).optional(),
+  dimensions: z.array(DimensionTagSchema).optional(),
+  excludedFromTaste: z.boolean().optional(),
   paletteOklch: z.array(z.string().trim().min(1).max(64)).optional(),
   status: InspirationStatusSchema.optional(),
   sourcePageUrl: HttpUrlSchema.nullable().optional(),
@@ -158,6 +230,41 @@ export const SearchInspirationsInputSchema = z.strictObject({
 });
 export type SearchInspirationsInput = z.input<typeof SearchInspirationsInputSchema>;
 
+export const FilterInspirationsByColorInputSchema = z.strictObject({
+  targetOklch: z.string().trim().min(1).max(64),
+  maxDistance: z.number().positive().max(2).default(0.16),
+  boardSlug: SafeSlugSchema.optional(),
+  status: InspirationStatusSchema.optional(),
+  dimension: DimensionTagSchema.optional(),
+  includeDemo: z.boolean().default(true),
+  limit: z.number().int().min(1).max(500).default(200),
+});
+export type FilterInspirationsByColorInput = z.input<typeof FilterInspirationsByColorInputSchema>;
+
+export interface ColorFilteredInspirationItem {
+  inspiration: InspirationMeta;
+  minDistance: number;
+  matchedColorOklch: string;
+}
+
+export const DimensionBatchModeSchema = z.enum(["set", "add", "remove"]);
+export type DimensionBatchMode = z.infer<typeof DimensionBatchModeSchema>;
+
+export const BatchUpdateInspirationDimensionsInputSchema = z.strictObject({
+  session: VaultSessionRefSchema,
+  inspirationIds: z.array(SafeIdSchema).min(1).max(500),
+  dimensions: z.array(DimensionTagSchema).max(4),
+  mode: DimensionBatchModeSchema.default("set"),
+});
+export type BatchUpdateInspirationDimensionsInput = z.input<
+  typeof BatchUpdateInspirationDimensionsInputSchema
+>;
+
+export interface BatchUpdateInspirationDimensionsResult {
+  updatedIds: string[];
+  inspirations: InspirationMeta[];
+}
+
 export const UpsertBoardInputSchema = z.strictObject({
   slug: SafeSlugSchema,
   name: z.string().trim().min(1).max(120),
@@ -180,14 +287,51 @@ export const UpsertTasteInputSchema = z.strictObject({
   summary: z.string().max(2000).default(""),
   sourceInspirationIds: z.array(SafeIdSchema).default([]),
   tags: z.array(z.string().trim().min(1).max(64)).default([]),
+  isDemo: z.boolean().optional(),
+  swatchOverrides: TasteSwatchOverridesSchema.optional(),
   tokens: DesignTokensDtcgSchema,
   customNotes: z.string().max(20000).optional(),
+  session: VaultSessionRefSchema.optional(),
+  expectedInstanceUid: z.uuid().optional(),
+  expectedVersion: z.number().int().min(1).optional(),
 });
 export type UpsertTasteInput = z.input<typeof UpsertTasteInputSchema>;
 
 export const DeleteTasteInputSchema = z.strictObject({
   slug: SafeSlugSchema,
 });
+
+export const TasteAiProposalPatchSchema = z.strictObject({
+  name: z.string().trim().min(1).max(120).optional(),
+  summary: z.string().max(2000).optional(),
+  sourceInspirationIds: z.array(SafeIdSchema).optional(),
+  tags: z.array(z.string().trim().min(1).max(64)).optional(),
+  swatchOverrides: TasteSwatchOverridesSchema.nullable().optional(),
+  tokens: DesignTokensDtcgSchema,
+  personalDo: z.array(z.string().trim().min(1).max(300)).optional(),
+  personalDont: z.array(z.string().trim().min(1).max(300)).optional(),
+  customNotes: z.string().max(20000).optional(),
+});
+export type TasteAiProposalPatch = z.input<typeof TasteAiProposalPatchSchema>;
+
+export const ApplyTasteAiProposalInputSchema = z.strictObject({
+  session: VaultSessionRefSchema,
+  slug: SafeSlugSchema,
+  expectedInstanceUid: z.uuid(),
+  expectedVersion: z.number().int().min(1),
+  patch: TasteAiProposalPatchSchema,
+});
+export type ApplyTasteAiProposalInput = z.input<typeof ApplyTasteAiProposalInputSchema>;
+
+export const ApplyInspirationAiAnalysisInputSchema = z.strictObject({
+  session: VaultSessionRefSchema,
+  inspirationId: SafeIdSchema,
+  expectedInstanceUid: z.uuid(),
+  aiAnalysis: InspirationAiAnalysisSchema,
+  mergeSuggestedTags: z.boolean().default(true),
+  mergeSuggestedDimensions: z.boolean().default(true),
+});
+export type ApplyInspirationAiAnalysisInput = z.input<typeof ApplyInspirationAiAnalysisInputSchema>;
 
 export const GetComponentInputSchema = z.strictObject({
   slug: SafeSlugSchema,
@@ -200,6 +344,7 @@ export const UpsertComponentInputSchema = z.strictObject({
   tasteSlug: SafeSlugSchema.optional(),
   sourceInspirationIds: z.array(SafeIdSchema).default([]),
   isStarterTemplate: z.boolean().optional(),
+  isDemo: z.boolean().optional(),
   status: ComponentStatusSchema.default("draft"),
   code: z.string().min(1).max(500000),
 });
@@ -229,6 +374,235 @@ export type SetAiApiKeyInput = z.infer<typeof SetAiApiKeyInputSchema>;
 export const DeleteAiApiKeyInputSchema = z.strictObject({
   provider: AiProviderIdSchema,
 });
+
+export const OpenAiCompatibleSettingsSchema = z.strictObject({
+  baseUrl: HttpUrlSchema.default("https://api.openai.com/v1"),
+  model: z.string().trim().min(1).max(160).default("gpt-4.1-mini"),
+  allowLocalLoopback: z.boolean().default(false),
+});
+export type OpenAiCompatibleSettings = z.infer<typeof OpenAiCompatibleSettingsSchema>;
+
+export const GeminiSettingsSchema = z.strictObject({
+  model: z.string().trim().min(1).max(160).default("gemini-2.5-flash"),
+});
+export type GeminiSettings = z.infer<typeof GeminiSettingsSchema>;
+
+export const AiSettingsSchema = z.strictObject({
+  activeProvider: AiProviderIdSchema.default("gemini"),
+  openaiCompatible: OpenAiCompatibleSettingsSchema.default({
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4.1-mini",
+    allowLocalLoopback: false,
+  }),
+  gemini: GeminiSettingsSchema.default({
+    model: "gemini-2.5-flash",
+  }),
+});
+export type AiSettings = z.infer<typeof AiSettingsSchema>;
+
+export const UpdateAiSettingsInputSchema = z.strictObject({
+  activeProvider: AiProviderIdSchema.optional(),
+  openaiCompatible: OpenAiCompatibleSettingsSchema.partial().optional(),
+  gemini: GeminiSettingsSchema.partial().optional(),
+});
+export type UpdateAiSettingsInput = z.input<typeof UpdateAiSettingsInputSchema>;
+
+export const AiJobKindSchema = z.enum(["image-analysis", "taste-distillation"]);
+export type AiJobKind = z.infer<typeof AiJobKindSchema>;
+
+export const AiJobStatusSchema = z.enum(["queued", "running", "succeeded", "failed", "cancelled"]);
+export type AiJobStatus = z.infer<typeof AiJobStatusSchema>;
+
+export const AiTasteDistillationProposalSchema = z.strictObject({
+  suggestedName: z.string().trim().min(1).max(120).optional(),
+  summary: z.string().trim().min(1).max(2000),
+  tags: z.array(z.string().trim().min(1).max(64)).max(24).default([]),
+  spacingScale: SpacingScaleSchema,
+  radiusScale: RadiusScaleSchema,
+  elevationScale: ElevationScaleSchema,
+  neutralWarmth: NeutralWarmthSchema,
+  primaryColorHexOrOklch: z.string().trim().min(1).max(64).optional(),
+  backgroundColorHexOrOklch: z.string().trim().min(1).max(64).optional(),
+  personalDo: z.array(z.string().trim().min(1).max(300)).max(12).default([]),
+  personalDont: z.array(z.string().trim().min(1).max(300)).max(12).default([]),
+});
+export type AiTasteDistillationProposal = z.infer<typeof AiTasteDistillationProposalSchema>;
+
+export const AiJobRecordSchema = z.strictObject({
+  jobId: SafeIdSchema,
+  kind: AiJobKindSchema,
+  status: AiJobStatusSchema,
+  provider: AiProviderIdSchema,
+  model: z.string().trim().min(1).max(160),
+  vaultInstanceKey: Sha256HexSchema,
+  vaultEpoch: z.number().int().nonnegative(),
+  targetIdOrSlug: z.string().trim().min(1).max(128),
+  targetInstanceUid: z.uuid(),
+  targetBaseVersion: z.number().int().min(1).optional(),
+  sourceInspirationIds: z.array(SafeIdSchema).max(8).default([]),
+  createdAt: IsoDateTimeSchema,
+  updatedAt: IsoDateTimeSchema,
+  startedAt: IsoDateTimeSchema.optional(),
+  completedAt: IsoDateTimeSchema.optional(),
+  errorCode: z.string().optional(),
+  errorMessage: z.string().optional(),
+  imageAnalysisResult: InspirationAiAnalysisSchema.optional(),
+  tasteDistillationResult: AiTasteDistillationProposalSchema.optional(),
+});
+export type AiJobRecord = z.infer<typeof AiJobRecordSchema>;
+
+export const StartImageAnalysisInputSchema = z.strictObject({
+  session: VaultSessionRefSchema,
+  inspirationId: SafeIdSchema,
+  provider: AiProviderIdSchema.optional(),
+});
+export type StartImageAnalysisInput = z.input<typeof StartImageAnalysisInputSchema>;
+
+export const StartTasteDistillationInputSchema = z.strictObject({
+  session: VaultSessionRefSchema,
+  tasteSlug: SafeSlugSchema,
+  inspirationIds: z.array(SafeIdSchema).min(1).max(8),
+  provider: AiProviderIdSchema.optional(),
+});
+export type StartTasteDistillationInput = z.input<typeof StartTasteDistillationInputSchema>;
+
+export const CancelAiJobInputSchema = z.strictObject({
+  jobId: SafeIdSchema,
+});
+export type CancelAiJobInput = z.infer<typeof CancelAiJobInputSchema>;
+
+export const ListAiJobsInputSchema = z.strictObject({
+  session: VaultSessionRefSchema.optional(),
+  kind: AiJobKindSchema.optional(),
+  limit: z.number().int().min(1).max(200).default(50),
+});
+export type ListAiJobsInput = z.input<typeof ListAiJobsInputSchema>;
+
+export const ExtensionBridgeStatusSchema = z.strictObject({
+  running: z.boolean(),
+  host: z.literal("127.0.0.1"),
+  port: z.number().int().min(1024).max(65535),
+  serverId: SafeIdSchema,
+  activeClientCount: z.number().int().nonnegative(),
+  vaultOpen: z.boolean(),
+  lastClipAt: IsoDateTimeSchema.nullable(),
+  lastError: z.string().nullable(),
+});
+export type ExtensionBridgeStatus = z.infer<typeof ExtensionBridgeStatusSchema>;
+
+export const ExtensionBridgePairingCodeSchema = z.strictObject({
+  pairingCode: z.string().min(1),
+  port: z.number().int().min(1024).max(65535),
+  serverId: SafeIdSchema,
+  rotatedAt: IsoDateTimeSchema,
+});
+export type ExtensionBridgePairingCode = z.infer<typeof ExtensionBridgePairingCodeSchema>;
+
+export const SetExtensionBridgePortInputSchema = z.strictObject({
+  port: z.number().int().min(1024).max(65535),
+});
+export type SetExtensionBridgePortInput = z.infer<typeof SetExtensionBridgePortInputSchema>;
+
+export const VaultEventSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("inspiration:created"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+    inspiration: InspirationMetaSchema,
+  }),
+  z.strictObject({
+    type: z.literal("inspiration:updated"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+    inspiration: InspirationMetaSchema,
+  }),
+  z.strictObject({
+    type: z.literal("inspiration:deleted"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+    id: SafeIdSchema,
+  }),
+  z.strictObject({
+    type: z.literal("board:upserted"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+    board: BoardEntitySchema,
+  }),
+  z.strictObject({
+    type: z.literal("board:deleted"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+    slug: SafeSlugSchema,
+  }),
+  z.strictObject({
+    type: z.literal("taste:upserted"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+    taste: TasteManifestSchema,
+  }),
+  z.strictObject({
+    type: z.literal("taste:deleted"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+    slug: SafeSlugSchema,
+  }),
+  z.strictObject({
+    type: z.literal("component:upserted"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+    component: ComponentMetaSchema,
+  }),
+  z.strictObject({
+    type: z.literal("component:deleted"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+    slug: SafeSlugSchema,
+  }),
+  z.strictObject({
+    type: z.literal("vault:switched"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+    vaultDir: z.string().min(1),
+    vaultId: z.uuid(),
+    demoClearGeneration: z.number().int().nonnegative(),
+  }),
+  z.strictObject({
+    type: z.literal("vault:reconciled"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+    backfilledReceipts: z.number().int().nonnegative(),
+    counts: VaultCountsSchema,
+  }),
+  z.strictObject({
+    type: z.literal("ai:job:updated"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+    job: AiJobRecordSchema,
+  }),
+  z.strictObject({
+    type: z.literal("extension:activity"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+    kind: z.enum(["paired", "clip:created", "clip:deduped", "status_changed"]),
+    inspirationId: SafeIdSchema.optional(),
+    clientClipId: SafeIdSchema.optional(),
+    message: z.string().optional(),
+  }),
+]);
+export type VaultEvent = z.infer<typeof VaultEventSchema>;
 
 export type {
   BoardEntity,

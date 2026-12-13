@@ -11,6 +11,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/mock-bridge.d.ts",
+      "import": "./dist/testing/mock-bridge.js",
+      "default": "./dist/testing/mock-bridge.js"
     }
   },
   "scripts": {

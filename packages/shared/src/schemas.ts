@@ -16,6 +16,23 @@ export const HttpUrlSchema = z.string().refine((value) => {
   }
 }, "Expected an http:// or https:// URL");
 
+export const AiProviderIdSchema = z.enum(AI_PROVIDER_IDS);
+export type AiProviderId = z.infer<typeof AiProviderIdSchema>;
+
+export const DimensionTagSchema = z.enum(["color", "layout", "texture", "component"]);
+export type DimensionTag = z.infer<typeof DimensionTagSchema>;
+
+export const InspirationAiAnalysisSchema = z.strictObject({
+  summary: z.string().trim().min(1).max(2000),
+  suggestedTags: z.array(z.string().trim().min(1).max(64)).max(24).default([]),
+  suggestedDimensions: z.array(DimensionTagSchema).max(4).default([]),
+  notes: z.string().max(4000).default(""),
+  provider: AiProviderIdSchema,
+  model: z.string().trim().min(1).max(160),
+  analyzedAt: IsoDateTimeSchema,
+});
+export type InspirationAiAnalysis = z.infer<typeof InspirationAiAnalysisSchema>;
+
 /**
  * Vault root manifest (`vault.json`). `.strict()` forbids credentials or unknown fields.
  */
@@ -23,6 +40,7 @@ export const VaultManifestSchema = z.strictObject({
   schemaVersion: z.literal(1),
   vaultId: z.uuid(),
   name: z.string().trim().min(1).max(120),
+  starterDemoSeeded: z.boolean().optional(),
   createdAt: IsoDateTimeSchema,
   updatedAt: IsoDateTimeSchema,
 });
@@ -51,6 +69,7 @@ export type ImageExt = z.infer<typeof ImageExtSchema>;
  */
 export const InspirationMetaSchema = z.strictObject({
   id: SafeIdSchema,
+  instanceUid: z.uuid().optional(),
   blobSha256: Sha256HexSchema,
   mimeType: ImageMimeTypeSchema,
   ext: ImageExtSchema,
@@ -64,13 +83,33 @@ export const InspirationMetaSchema = z.strictObject({
   captureSource: CaptureSourceSchema,
   boardSlugs: z.array(SafeSlugSchema).default([]),
   tags: z.array(z.string().trim().min(1).max(64)).default([]),
+  dimensions: z.array(DimensionTagSchema).optional(),
+  excludedFromTaste: z.boolean().optional(),
+  clientClipId: SafeIdSchema.optional(),
   paletteOklch: z.array(z.string().trim().min(1).max(64)).default([]),
+  aiAnalysis: InspirationAiAnalysisSchema.optional(),
   isDemo: z.boolean().optional(),
   status: InspirationStatusSchema.default("active"),
   createdAt: IsoDateTimeSchema,
   updatedAt: IsoDateTimeSchema,
 });
 export type InspirationMeta = z.infer<typeof InspirationMetaSchema>;
+
+/**
+ * Extension clip idempotency receipt (`inspirations/clip-receipts/<clientClipId>.json`).
+ */
+export const ClipReceiptOutcomeSchema = z.enum(["created", "deduped_existing"]);
+export type ClipReceiptOutcome = z.infer<typeof ClipReceiptOutcomeSchema>;
+
+export const ClipReceiptSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  clientClipId: SafeIdSchema,
+  contentSha256: Sha256HexSchema,
+  outcome: ClipReceiptOutcomeSchema,
+  inspirationId: SafeIdSchema,
+  createdAt: IsoDateTimeSchema,
+});
+export type ClipReceipt = z.infer<typeof ClipReceiptSchema>;
 
 /**
  * Board entity (`boards/<slug>.json`).
@@ -88,13 +127,13 @@ export type BoardEntity = z.infer<typeof BoardEntitySchema>;
 export const NeutralWarmthSchema = z.enum(["cool", "neutral", "warm"]);
 export type NeutralWarmth = z.infer<typeof NeutralWarmthSchema>;
 
-export const SpacingScaleSchema = z.enum(["compact", "comfortable", "spacious"]);
+export const SpacingScaleSchema = z.enum(["compact", "balanced", "airy"]);
 export type SpacingScale = z.infer<typeof SpacingScaleSchema>;
 
-export const RadiusScaleSchema = z.enum(["sharp", "subtle", "rounded", "pill"]);
+export const RadiusScaleSchema = z.enum(["sharp", "restrained", "soft", "rounded"]);
 export type RadiusScale = z.infer<typeof RadiusScaleSchema>;
 
-export const ElevationScaleSchema = z.enum(["flat", "subtle", "layered", "elevated"]);
+export const ElevationScaleSchema = z.enum(["flat", "glass", "elevated"]);
 export type ElevationScale = z.infer<typeof ElevationScaleSchema>;
 
 export const DtcgTokenLeafSchema = z.strictObject({
@@ -124,15 +163,25 @@ export const DesignTokensDtcgSchema = z.strictObject({
 export type DesignTokensDtcg = z.infer<typeof DesignTokensDtcgSchema>;
 export type DesignTokensDtcgInput = z.input<typeof DesignTokensDtcgSchema>;
 
+export const TasteSwatchOverridesSchema = z.strictObject({
+  primary: z.string().trim().min(1).max(64).optional(),
+  background: z.string().trim().min(1).max(64).optional(),
+});
+export type TasteSwatchOverrides = z.infer<typeof TasteSwatchOverridesSchema>;
+
 /**
  * Taste manifest (`tastes/<slug>/manifest.json`).
+ * Note: Personal Do/Don't rules live solely in `DESIGN.md` — never duplicated here.
  */
 export const TasteManifestSchema = z.strictObject({
   slug: SafeSlugSchema,
+  instanceUid: z.uuid().optional(),
   name: z.string().trim().min(1).max(120),
   summary: z.string().max(2000).default(""),
   sourceInspirationIds: z.array(SafeIdSchema).default([]),
   tags: z.array(z.string().trim().min(1).max(64)).default([]),
+  isDemo: z.boolean().optional(),
+  swatchOverrides: TasteSwatchOverridesSchema.optional(),
   version: z.number().int().min(1).default(1),
   createdAt: IsoDateTimeSchema,
   updatedAt: IsoDateTimeSchema,
@@ -160,6 +209,7 @@ export const ComponentMetaSchema = z.strictObject({
   tasteSlug: SafeSlugSchema.optional(),
   sourceInspirationIds: z.array(SafeIdSchema).default([]),
   isStarterTemplate: z.boolean().optional(),
+  isDemo: z.boolean().optional(),
   status: ComponentStatusSchema.default("draft"),
   version: z.number().int().min(1).default(1),
   createdAt: IsoDateTimeSchema,
@@ -173,9 +223,6 @@ export const ComponentDetailSchema = z.strictObject({
 });
 export type ComponentDetail = z.infer<typeof ComponentDetailSchema>;
 
-export const AiProviderIdSchema = z.enum(AI_PROVIDER_IDS);
-export type AiProviderId = z.infer<typeof AiProviderIdSchema>;
-
 export const BowerDeepLinkActionSchema = z.enum([
   "open",
   "inspiration",
@@ -184,6 +231,7 @@ export const BowerDeepLinkActionSchema = z.enum([
   "component",
   "import",
   "settings",
+  "pair",
 ]);
 export type BowerDeepLinkAction = z.infer<typeof BowerDeepLinkActionSchema>;
 

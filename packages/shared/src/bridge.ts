@@ -1,26 +1,42 @@
 import type {
+  AiJobRecord,
   AiKeyStatus,
+  AiSettings,
   AppInfo,
+  ApplyTasteAiProposalInput,
+  BatchUpdateInspirationDimensionsInput,
+  BatchUpdateInspirationDimensionsResult,
   BoardEntity,
   ClearDemoBoardResult,
+  ColorFilteredInspirationItem,
   ComponentDetail,
   ComponentMeta,
   DeleteInspirationInput,
   DeleteInspirationResult,
+  ExtensionBridgePairingCode,
+  ExtensionBridgeStatus,
+  FilterInspirationsByColorInput,
   ImportImageInput,
   ImportImageResult,
   InspirationMeta,
+  ListAiJobsInput,
   ListInspirationsQuery,
   OpenVaultInput,
   RebuildIndexResult,
+  RestoreDemoBoardInput,
+  RestoreDemoBoardResult,
   SearchInspirationsInput,
   SelectVaultDirectoryResult,
+  StartImageAnalysisInput,
+  StartTasteDistillationInput,
   TasteDetail,
   TasteManifest,
+  UpdateAiSettingsInput,
   UpdateInspirationInput,
   UpsertBoardInput,
   UpsertComponentInput,
   UpsertTasteInput,
+  VaultEvent,
   VaultStartupState,
   VaultStatus,
 } from "./ipc-schemas.js";
@@ -35,6 +51,10 @@ export interface BowerHostBridge {
     getInfo(): Promise<AppInfo>;
     openExternal(url: string): Promise<void>;
     onDeepLink(listener: (link: BowerDeepLink) => void): () => void;
+    signalDeepLinkReady(): Promise<void>;
+  };
+  events: {
+    onVaultEvent(listener: (event: VaultEvent) => void): () => void;
   };
   vault: {
     getStatus(): Promise<VaultStatus>;
@@ -43,6 +63,7 @@ export interface BowerHostBridge {
     selectVaultDirectory(): Promise<SelectVaultDirectoryResult>;
     rebuildIndex(): Promise<RebuildIndexResult>;
     clearDemoBoard(): Promise<ClearDemoBoardResult>;
+    restoreDemoBoard(input?: RestoreDemoBoardInput): Promise<RestoreDemoBoardResult>;
   };
   inspirations: {
     list(query?: ListInspirationsQuery): Promise<InspirationMeta[]>;
@@ -51,6 +72,10 @@ export interface BowerHostBridge {
     update(input: UpdateInspirationInput): Promise<InspirationMeta>;
     delete(input: DeleteInspirationInput): Promise<DeleteInspirationResult>;
     search(input: SearchInspirationsInput): Promise<InspirationMeta[]>;
+    filterByColor(input: FilterInspirationsByColorInput): Promise<ColorFilteredInspirationItem[]>;
+    batchUpdateDimensions(
+      input: BatchUpdateInspirationDimensionsInput,
+    ): Promise<BatchUpdateInspirationDimensionsResult>;
   };
   boards: {
     list(): Promise<BoardEntity[]>;
@@ -62,6 +87,7 @@ export interface BowerHostBridge {
     get(slug: string): Promise<TasteDetail | null>;
     upsert(input: UpsertTasteInput): Promise<TasteDetail>;
     delete(slug: string): Promise<{ deletedSlug: string }>;
+    applyAiProposal(input: ApplyTasteAiProposalInput): Promise<TasteDetail>;
   };
   components: {
     list(): Promise<ComponentMeta[]>;
@@ -73,6 +99,20 @@ export interface BowerHostBridge {
     getAiKeyStatus(provider: AiProviderId): Promise<AiKeyStatus>;
     setAiApiKey(provider: AiProviderId, apiKey: string): Promise<AiKeyStatus>;
     deleteAiApiKey(provider: AiProviderId): Promise<AiKeyStatus>;
+  };
+  ai: {
+    getSettings(): Promise<AiSettings>;
+    updateSettings(input: UpdateAiSettingsInput): Promise<AiSettings>;
+    startImageAnalysis(input: StartImageAnalysisInput): Promise<AiJobRecord>;
+    startTasteDistillation(input: StartTasteDistillationInput): Promise<AiJobRecord>;
+    cancelJob(jobId: string): Promise<AiJobRecord>;
+    listJobs(input?: ListAiJobsInput): Promise<AiJobRecord[]>;
+  };
+  extensionBridge: {
+    getStatus(): Promise<ExtensionBridgeStatus>;
+    getPairingCode(): Promise<ExtensionBridgePairingCode>;
+    setPort(port: number): Promise<ExtensionBridgeStatus>;
+    rotatePairingToken(): Promise<ExtensionBridgePairingCode>;
   };
   media: {
     getBlobUrl(sha256: string): string;

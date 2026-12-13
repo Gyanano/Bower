@@ -1,0 +1,631 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import {
+  BowerError,
+  ClipReceiptSchema,
+  type DesignTokensDtcgInput,
+  deriveTasteTokens,
+  InspirationMetaSchema,
+  TasteManifestSchema,
+  type VaultEvent,
+  type VaultManifest,
+} from "@bower/shared";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  computeSha256,
+  DEFAULT_PERSONAL_TASTE_NAME,
+  DEFAULT_PERSONAL_TASTE_SLUG,
+  STARTER_DEMO_BOARD_SLUG,
+  STARTER_DEMO_COMPONENT_SLUGS,
+  STARTER_DEMO_INSPIRATION_IDS,
+  STARTER_DEMO_TASTE_SLUG,
+  VaultManager,
+} from "../index.js";
+import {
+  cleanupTestEnvironment,
+  createSamplePng,
+  createTempWorkspace,
+  openTestVault,
+  readJson,
+} from "./test-fixtures.js";
+
+afterEach(async () => {
+  await cleanupTestEnvironment();
+});
+
+function makeBaseTokens(overrides: Partial<DesignTokensDtcgInput> = {}): DesignTokensDtcgInput {
+  return {
+    spacingScale: "balanced",
+    radiusScale: "restrained",
+    elevationScale: "glass",
+    neutralWarmth: "neutral",
+    ...overrides,
+  };
+}
+
+describe("[B3] instanceUid, optimistic version locks, legacy backfill, and demo AI readonly", () => {
+  it("blocks stale AI updates after same-slug delete+recreate via fresh instanceUid and enforces session/version/demo checks", async () => {
+    const workspace = await createTempWorkspace();
+    const vault = await openTestVault(workspace, { name: "B3 Vault" });
+
+    const created = await vault.upsertTaste({
+      slug: "editorial-taste",
+      name: "Editorial Taste",
+      tokens: makeBaseTokens(),
+    });
+    const firstUid = created.manifest.instanceUid;
+    expect(firstUid).toBeTruthy();
+    if (!firstUid) throw new Error("Expected instanceUid on created taste");
+
+    const session = vault.getSessionRef();
+
+    // Delete and recreate with the exact same slug -> fresh instanceUid
+    await vault.deleteTaste("editorial-taste");
+    const recreated = await vault.upsertTaste({
+      slug: "editorial-taste",
+      name: "Editorial Taste Recreated",
+      tokens: makeBaseTokens(),
+    });
+    expect(recreated.manifest.instanceUid).toBeTruthy();
+    expect(recreated.manifest.instanceUid).not.toBe(firstUid);
+    expect(recreated.manifest.version).toBe(1);
+
+    // Stale instanceUid from pre-delete entity must fail even with matching session & version=1
+    await expect(
+      vault.applyTasteAiProposal({
+        session,
+        slug: "editorial-taste",
+        expectedInstanceUid: firstUid,
+        expectedVersion: 1,
+        patch: {
+          summary: "Stale write",
+          tokens: makeBaseTokens({ spacingScale: "airy" }),
+        },
+      }),
+    ).rejects.toMatchObject({ code: "ENTITY_INSTANCE_MISMATCH" });
+
+    // Valid apply bumps version to 2
+    const currentUid = recreated.manifest.instanceUid;
+    if (!currentUid) throw new Error("Expected current instanceUid");
+    const applied = await vault.applyTasteAiProposal({
+      session,
+      slug: "editorial-taste",
+      expectedInstanceUid: currentUid,
+      expectedVersion: 1,
+      patch: {
+        summary: "Updated by AI",
+        tokens: makeBaseTokens({ spacingScale: "airy" }),
+        personalDo: ["Use airy card gaps"],
+        personalDont: ["Avoid flat borders"],
+      },
+    });
+    expect(applied.manifest.version).toBe(2);
+    expect(applied.designMd).toContain("Use airy card gaps");
+
+    // Version 1 replay fails with VERSION_CONFLICT
+    await expect(
+      vault.applyTasteAiProposal({
+        session,
+        slug: "editorial-taste",
+        expectedInstanceUid: currentUid,
+        expectedVersion: 1,
+        patch: {
+          summary: "Conflicting version",
+          tokens: makeBaseTokens(),
+        },
+      }),
+    ).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+
+    // Stale vault session fails with VAULT_TARGET_MISMATCH
+    await expect(
+      vault.applyTasteAiProposal({
+        session: { ...session, vaultEpoch: session.vaultEpoch + 1 },
+        slug: "editorial-taste",
+        expectedInstanceUid: currentUid,
+        expectedVersion: 2,
+        patch: {
+          summary: "Wrong epoch",
+          tokens: makeBaseTokens(),
+        },
+      }),
+    ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+
+    // Demo assets are readonly for AI
+    const demoTaste = await vault.upsertTaste({
+      slug: "demo-readonly-taste",
+      name: "Demo Taste",
+      isDemo: true,
+      tokens: makeBaseTokens(),
+    });
+    await expect(
+      vault.applyTasteAiProposal({
+        session,
+        slug: "demo-readonly-taste",
+        expectedInstanceUid: demoTaste.manifest.instanceUid ?? crypto.randomUUID(),
+        expectedVersion: 1,
+        patch: { summary: "Should fail", tokens: makeBaseTokens() },
+      }),
+    ).rejects.toMatchObject({ code: "DEMO_ASSET_READONLY_FOR_AI" });
+  });
+
+  it("backfills Phase 0 legacy records missing instanceUid before AI snapshot and never matches undefined === undefined", async () => {
+    const workspace = await createTempWorkspace();
+    const vault = await openTestVault(workspace, { name: "Legacy Backfill Vault" });
+
+    const taste = await vault.upsertTaste({
+      slug: "legacy-taste",
+      name: "Legacy Taste",
+      tokens: makeBaseTokens(),
+    });
+    // Strip instanceUid on disk to simulate a Phase 0 vault record
+    const manifestPath = path.join(workspace.vaultDir, "tastes", "legacy-taste", "manifest.json");
+    const legacyManifest = { ...taste.manifest };
+    delete legacyManifest.instanceUid;
+    await fsp.writeFile(manifestPath, `${JSON.stringify(legacyManifest, null, 2)}\n`, "utf8");
+
+    const session = vault.getSessionRef();
+    await expect(
+      vault.applyTasteAiProposal({
+        session,
+        slug: "legacy-taste",
+        expectedInstanceUid: crypto.randomUUID(),
+        expectedVersion: 1,
+        patch: { summary: "Cannot match undefined", tokens: makeBaseTokens() },
+      }),
+    ).rejects.toMatchObject({ code: "ENTITY_INSTANCE_MISMATCH" });
+
+    const backfilled = await vault.ensureEntityInstanceUid("taste", "legacy-taste", {
+      rejectDemoForAi: true,
+    });
+    expect(backfilled.backfilled).toBe(true);
+    expect(backfilled.entity.manifest.instanceUid).toBeTruthy();
+
+    const diskManifest = TasteManifestSchema.parse(await readJson(manifestPath));
+    expect(diskManifest.instanceUid).toBe(backfilled.entity.manifest.instanceUid);
+
+    // Also test legacy inspiration backfill & demo readonly rejection
+    const demoPng = await createSamplePng({ width: 120, height: 90, rgb: [120, 40, 200] });
+    const legacyInsp = await vault.importImage({
+      bytesBase64: demoPng.toString("base64"),
+      title: "Legacy Insp",
+    });
+    const legacyInspPath = path.join(
+      workspace.vaultDir,
+      "inspirations",
+      "meta",
+      `${legacyInsp.inspiration.id}.json`,
+    );
+    const strippedInsp = { ...legacyInsp.inspiration };
+    delete strippedInsp.instanceUid;
+    await fsp.writeFile(legacyInspPath, `${JSON.stringify(strippedInsp, null, 2)}\n`, "utf8");
+
+    const backfilledInsp = await vault.ensureEntityInstanceUid(
+      "inspiration",
+      legacyInsp.inspiration.id,
+      { rejectDemoForAi: true },
+    );
+    expect(backfilledInsp.backfilled).toBe(true);
+    expect(backfilledInsp.entity.instanceUid).toBeTruthy();
+
+    const demoInsp = await vault.importImage({
+      bytesBase64: demoPng.toString("base64"),
+      title: "Demo Insp",
+      isDemo: true,
+      captureSource: "demo",
+    });
+    await expect(
+      vault.ensureEntityInstanceUid("inspiration", demoInsp.inspiration.id, {
+        rejectDemoForAi: true,
+      }),
+    ).rejects.toMatchObject({ code: "DEMO_ASSET_READONLY_FOR_AI" });
+  });
+});
+
+describe("[B4] pre-write dirty state stop-write, in-process self-healing, and concurrent extension clip replay", () => {
+  it("blocks writes with VAULT_RECOVERY_REQUIRED while receipt write fault persists, then heals and deduplicates concurrent replays without restarting", async () => {
+    const workspace = await createTempWorkspace();
+    let failReceiptWrite = false;
+    const events: VaultEvent[] = [];
+
+    const vault = new VaultManager({
+      cacheRootOverride: workspace.cacheRoot,
+      testHooks: {
+        beforeClipReceiptWrite: () => {
+          if (failReceiptWrite) {
+            throw new BowerError("ATOMIC_WRITE_FAILED", "Injected clip receipt disk fault");
+          }
+        },
+      },
+    });
+    vault.onVaultEvent((ev) => events.push(ev));
+
+    await vault.open(workspace.vaultDir, { name: "B4 Recovery Vault", createIfMissing: true });
+    const png1 = new Uint8Array(
+      await createSamplePng({ width: 240, height: 180, rgb: [30, 120, 220] }),
+    );
+    const sha1 = computeSha256(png1);
+
+    // 1. Fail receipt write mid-operation (meta written, receipt missing -> ctx.needsReconcile = true)
+    failReceiptWrite = true;
+    events.length = 0;
+    await expect(
+      vault.importExtensionClip({
+        clientClipId: "clip_b4_01",
+        bytes: png1,
+        expectedSha256: sha1,
+        title: "Clip B4 One",
+      }),
+    ).rejects.toMatchObject({ code: "ATOMIC_WRITE_FAILED" });
+    expect(events).toEqual([]);
+
+    // 2. Subsequent write while fault persists is rejected with VAULT_RECOVERY_REQUIRED (stop-write)
+    await expect(
+      vault.upsertBoard({ slug: "blocked-board", name: "Blocked Board" }),
+    ).rejects.toMatchObject({ code: "VAULT_RECOVERY_REQUIRED" });
+    expect(fs.existsSync(path.join(workspace.vaultDir, "boards", "blocked-board.json"))).toBe(
+      false,
+    );
+    expect(events).toEqual([]);
+
+    // 3. Clear fault in-process (NO restart!) and launch concurrent replay + board write
+    failReceiptWrite = false;
+    const [replayA, replayB, boardRes] = await Promise.all([
+      vault.importExtensionClip({
+        clientClipId: "clip_b4_01",
+        bytes: png1,
+        expectedSha256: sha1,
+        title: "Clip B4 One",
+      }),
+      vault.importExtensionClip({
+        clientClipId: "clip_b4_01",
+        bytes: png1,
+        expectedSha256: sha1,
+        title: "Clip B4 One",
+      }),
+      vault.upsertBoard({ slug: "recovered-board", name: "Recovered Board" }),
+    ]);
+
+    expect(boardRes.slug).toBe("recovered-board");
+    expect(replayA.idempotentHit).toBe(true);
+    expect(replayB.idempotentHit).toBe(true);
+    expect(replayA.inspiration.id).toBe(replayB.inspiration.id);
+    expect(vault.listInspirations({ includeDemo: true })).toHaveLength(1);
+
+    // Backfilled receipt exists on disk and reconciler emitted vault:reconciled exactly once
+    const receiptPath = path.join(
+      workspace.vaultDir,
+      "inspirations",
+      "clip-receipts",
+      "clip_b4_01.json",
+    );
+    expect(fs.existsSync(receiptPath)).toBe(true);
+    const receipt = ClipReceiptSchema.parse(await readJson(receiptPath));
+    expect(receipt.inspirationId).toBe(replayA.inspiration.id);
+    expect(events.filter((e) => e.type === "vault:reconciled")).toHaveLength(1);
+
+    // 4. Reusing same clientClipId with different image bytes throws IDEMPOTENCY_KEY_CONFLICT
+    const png2 = new Uint8Array(
+      await createSamplePng({ width: 200, height: 140, rgb: [220, 60, 40] }),
+    );
+    await expect(
+      vault.importExtensionClip({
+        clientClipId: "clip_b4_01",
+        bytes: png2,
+        title: "Conflicting Payload",
+      }),
+    ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_CONFLICT" });
+
+    // 5. Demo & archived inspirations are NOT treated as live personal dedup matches
+    const demoPng = new Uint8Array(
+      await createSamplePng({ width: 200, height: 150, rgb: [80, 190, 90] }),
+    );
+    await vault.importImage({
+      bytesBase64: Buffer.from(demoPng).toString("base64"),
+      title: "Demo Matching Hash",
+      isDemo: true,
+      captureSource: "demo",
+    });
+    const personalFromDemoBytes = await vault.importExtensionClip({
+      clientClipId: "clip_against_demo",
+      bytes: demoPng,
+      title: "Personal Copy",
+    });
+    expect(personalFromDemoBytes.receipt.outcome).toBe("created");
+    expect(personalFromDemoBytes.inspiration.isDemo).toBe(false);
+
+    // Archive it, then clip with a new clientClipId -> must NOT dedup against archived item
+    await vault.updateInspiration({
+      id: personalFromDemoBytes.inspiration.id,
+      status: "archived",
+    });
+    const afterArchived = await vault.importExtensionClip({
+      clientClipId: "clip_against_archived",
+      bytes: demoPng,
+      title: "Live Again",
+    });
+    expect(afterArchived.receipt.outcome).toBe("created");
+    expect(afterArchived.inspiration.id).not.toBe(personalFromDemoBytes.inspiration.id);
+
+    // While live, a third new clientClipId with same bytes hits deduped_existing
+    const dedupedLive = await vault.importExtensionClip({
+      clientClipId: "clip_live_dedup",
+      bytes: demoPng,
+      title: "Should Dedup",
+    });
+    expect(dedupedLive.receipt.outcome).toBe("deduped_existing");
+    expect(dedupedLive.inspiration.id).toBe(afterArchived.inspiration.id);
+
+    vault.close();
+  });
+
+  it("throws VAULT_CONFLICT_DETECTED and preserves originals when two meta files claim the same clientClipId", async () => {
+    const workspace = await createTempWorkspace();
+    let failReceipt = true;
+    const vault = new VaultManager({
+      cacheRootOverride: workspace.cacheRoot,
+      testHooks: {
+        beforeClipReceiptWrite: () => {
+          if (failReceipt) {
+            throw new BowerError("ATOMIC_WRITE_FAILED", "Injected receipt fault");
+          }
+        },
+      },
+    });
+    await vault.open(workspace.vaultDir, { name: "Clip Conflict Vault", createIfMissing: true });
+
+    const png = new Uint8Array(
+      await createSamplePng({ width: 180, height: 140, rgb: [14, 98, 212] }),
+    );
+    await expect(
+      vault.importExtensionClip({
+        clientClipId: "clip_shared_conflict",
+        bytes: png,
+        title: "Original Clip",
+      }),
+    ).rejects.toMatchObject({ code: "ATOMIC_WRITE_FAILED" });
+
+    // Simulate a second meta file synced from another device claiming the exact same clientClipId
+    const metaDir = path.join(workspace.vaultDir, "inspirations", "meta");
+    const files = await fsp.readdir(metaDir);
+    const firstFile = files[0];
+    if (!firstFile) throw new Error("Expected first meta file");
+    const firstPath = path.join(metaDir, firstFile);
+    const firstMeta = InspirationMetaSchema.parse(await readJson(firstPath));
+    const conflictPath = path.join(metaDir, "insp_conflict_copy.json");
+    await fsp.writeFile(
+      conflictPath,
+      `${JSON.stringify({ ...firstMeta, id: "insp_conflict_copy", title: "Conflict Copy" }, null, 2)}\n`,
+      "utf8",
+    );
+
+    const firstBytes = await fsp.readFile(firstPath);
+    const conflictBytes = await fsp.readFile(conflictPath);
+
+    failReceipt = false;
+    await expect(
+      vault.upsertBoard({ slug: "conflict-blocked", name: "Blocked" }),
+    ).rejects.toMatchObject({ code: "VAULT_CONFLICT_DETECTED" });
+
+    expect((await fsp.readFile(firstPath)).equals(firstBytes)).toBe(true);
+    expect((await fsp.readFile(conflictPath)).equals(conflictBytes)).toBe(true);
+    vault.close();
+  });
+});
+
+describe("[B5] starter demo seed occupancy guard, idempotent double-clear, interrupted retry, and shared CAS retention", () => {
+  it("skips whole restoreDemoBoard when user occupies starter-demo, preserves shared CAS blobs on clear, and enforces Undo triplet", async () => {
+    const workspace = await createTempWorkspace();
+    const vault = await openTestVault(workspace, { name: "B5 Vault" });
+
+    // User creates their own board occupying "starter-demo"
+    await vault.upsertBoard({ slug: STARTER_DEMO_BOARD_SLUG, name: "My Own Starter Board" });
+    const userBoardBytesBefore = await fsp.readFile(
+      path.join(workspace.vaultDir, "boards", `${STARTER_DEMO_BOARD_SLUG}.json`),
+    );
+
+    const skipped = await vault.restoreDemoBoard();
+    expect(skipped.restored).toBe(false);
+    if (!skipped.restored) {
+      expect(skipped.skippedReason).toBe("DEMO_SEED_OCCUPIED");
+      expect(skipped.occupiedTargets).toEqual([`board:${STARTER_DEMO_BOARD_SLUG}`]);
+    }
+    // Zero writes occurred: user board untouched and zero demo inspirations/tastes/components created
+    expect(
+      (
+        await fsp.readFile(
+          path.join(workspace.vaultDir, "boards", `${STARTER_DEMO_BOARD_SLUG}.json`),
+        )
+      ).equals(userBoardBytesBefore),
+    ).toBe(true);
+    expect(vault.getStatus().counts).toEqual({
+      inspirations: 0,
+      boards: 1,
+      tastes: 0,
+      components: 0,
+    });
+
+    // Remove user's board so demo can restore cleanly
+    await vault.deleteBoard(STARTER_DEMO_BOARD_SLUG);
+    const restored = await vault.restoreDemoBoard();
+    expect(restored.restored).toBe(true);
+    if (restored.restored) {
+      expect(restored.restoredBoardSlugs).toEqual([STARTER_DEMO_BOARD_SLUG]);
+      expect(restored.restoredInspirationIds).toEqual([...STARTER_DEMO_INSPIRATION_IDS]);
+      expect(restored.restoredTasteSlugs).toEqual([STARTER_DEMO_TASTE_SLUG]);
+      expect(restored.restoredComponentSlugs).toEqual([...STARTER_DEMO_COMPONENT_SLUGS]);
+    }
+
+    // Import a personal inspiration that shares the EXACT blob of demo-insp-01 AND references starter-demo
+    const demoInsp01 = await vault.getInspiration("demo-insp-01");
+    if (!demoInsp01) throw new Error("Expected demo-insp-01");
+    const sharedBlobFile = vault.resolveBlobFile(demoInsp01.blobSha256);
+    const sharedBytes = await fsp.readFile(sharedBlobFile.absPath);
+    const personal = await vault.importImage({
+      bytesBase64: sharedBytes.toString("base64"),
+      fileName: "personal-shared.webp",
+      title: "Personal Shared Blob",
+      boardSlugs: [STARTER_DEMO_BOARD_SLUG],
+    });
+    expect(personal.deduplicated).toBe(true);
+
+    // Clear demo twice -> first clears all demo entities while keeping shared blob & scrubbing demo slug
+    const clear1 = await vault.clearDemoBoard();
+    expect(clear1.removedBoardSlugs).toEqual([STARTER_DEMO_BOARD_SLUG]);
+    expect(clear1.removedInspirationIds.sort()).toEqual([...STARTER_DEMO_INSPIRATION_IDS].sort());
+    expect(clear1.removedTasteSlugs).toEqual([STARTER_DEMO_TASTE_SLUG]);
+    expect(clear1.removedComponentSlugs.sort()).toEqual([...STARTER_DEMO_COMPONENT_SLUGS].sort());
+    expect(clear1.clearedCount).toBe(1 + 5 + 1 + 3);
+    expect(fs.existsSync(sharedBlobFile.absPath)).toBe(true);
+
+    const personalAfterClear = await vault.getInspiration(personal.inspiration.id);
+    expect(personalAfterClear?.boardSlugs).toEqual([]);
+
+    const vaultManifest = await readJson<VaultManifest>(
+      path.join(workspace.vaultDir, "vault.json"),
+    );
+    expect(vaultManifest.starterDemoSeeded).toBe(true);
+
+    // Double clear is an idempotent no-op
+    const clear2 = await vault.clearDemoBoard();
+    expect(clear2.clearedCount).toBe(0);
+    expect(clear2.removedBlobCount).toBe(0);
+
+    // Undo with wrong clearGeneration fails with VAULT_TARGET_MISMATCH
+    const session = vault.getSessionRef();
+    await expect(
+      vault.restoreDemoBoard({
+        expectedSession: session,
+        expectedClearGeneration: clear1.clearGeneration, // stale (now clear2 bumped demoOpGen)
+      }),
+    ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+
+    // Undo with current generation succeeds
+    const undoOk = await vault.restoreDemoBoard({
+      expectedSession: session,
+      expectedClearGeneration: clear2.clearGeneration,
+    });
+    expect(undoOk.restored).toBe(true);
+
+    // Reopen with seedStarterDemo: true after clearing -> never re-seeds when starterDemoSeeded === true
+    await vault.clearDemoBoard();
+    vault.close();
+    const reopened = new VaultManager({ cacheRootOverride: workspace.cacheRoot });
+    await reopened.open(workspace.vaultDir, { createIfMissing: false, seedStarterDemo: true });
+    expect(reopened.listBoards()).toEqual([]);
+    expect(reopened.listInspirations({ includeDemo: true }).map((i) => i.id)).toEqual([
+      personal.inspiration.id,
+    ]);
+    reopened.close();
+  });
+
+  it("recovers starter-demo clear cleanly after interruption + restart", async () => {
+    const workspace = await createTempWorkspace();
+    let failOnDeleteIndex: number | null = 2;
+
+    const firstMgr = new VaultManager({
+      cacheRootOverride: workspace.cacheRoot,
+      testHooks: {
+        beforeDemoInspirationDelete: ({ index }) => {
+          if (failOnDeleteIndex !== null && index === failOnDeleteIndex) {
+            throw new BowerError("INTERNAL_ERROR", "Simulated crash mid clearDemoBoard");
+          }
+        },
+      },
+    });
+    await firstMgr.open(workspace.vaultDir, { createIfMissing: true, seedStarterDemo: true });
+    await expect(firstMgr.clearDemoBoard()).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+    expect(fs.existsSync(path.join(workspace.vaultDir, "boards", "starter-demo.json"))).toBe(true);
+    firstMgr.close();
+
+    failOnDeleteIndex = null;
+    const secondMgr = new VaultManager({ cacheRootOverride: workspace.cacheRoot });
+    await secondMgr.open(workspace.vaultDir, { createIfMissing: false, seedStarterDemo: true });
+    const cleared = await secondMgr.clearDemoBoard();
+    expect(cleared.removedBoardSlugs).toEqual([STARTER_DEMO_BOARD_SLUG]);
+    expect(secondMgr.getStatus().counts).toEqual({
+      inspirations: 0,
+      boards: 0,
+      tastes: 0,
+      components: 0,
+    });
+    secondMgr.close();
+  });
+});
+
+describe("[T-B1] first personal image auto-creates personal Taste and batchUpdateInspirationDimensions", () => {
+  it("auto-creates my-taste silently on first personal image even alongside starter demo, and ignores second personal import", async () => {
+    const workspace = await createTempWorkspace();
+    const vault = new VaultManager({ cacheRootOverride: workspace.cacheRoot });
+    await vault.open(workspace.vaultDir, {
+      name: "T-B1 Vault",
+      createIfMissing: true,
+      seedStarterDemo: true,
+    });
+
+    // Only starter-demo-taste (isDemo: true) exists before first personal import
+    expect(vault.listTastes().map((t) => t.slug)).toEqual([STARTER_DEMO_TASTE_SLUG]);
+
+    const personalPng = await createSamplePng({ width: 320, height: 240, rgb: [28, 92, 224] });
+    const firstPersonal = await vault.importImage({
+      bytesBase64: personalPng.toString("base64"),
+      fileName: "first-personal.png",
+      title: "First Personal",
+      tags: ["cobalt", "clean"],
+    });
+
+    const myTaste = await vault.getTaste(DEFAULT_PERSONAL_TASTE_SLUG);
+    expect(myTaste).not.toBeNull();
+    expect(myTaste?.manifest.name).toBe(DEFAULT_PERSONAL_TASTE_NAME);
+    expect(myTaste?.manifest.isDemo).toBe(false);
+    expect(myTaste?.manifest.version).toBe(1);
+    expect(myTaste?.manifest.instanceUid).toBeTruthy();
+    expect(myTaste?.manifest.sourceInspirationIds).toEqual([firstPersonal.inspiration.id]);
+    expect(myTaste?.tokens.color["accent.primary"]?.$value).toBe(
+      deriveTasteTokens({ paletteOklch: firstPersonal.inspiration.paletteOklch }).tokens.color[
+        "accent.primary"
+      ]?.$value,
+    );
+
+    // Second personal image must NOT recreate or overwrite my-taste
+    const secondPng = await createSamplePng({ width: 200, height: 160, rgb: [215, 70, 50] });
+    const secondPersonal = await vault.importImage({
+      bytesBase64: secondPng.toString("base64"),
+      fileName: "second-personal.png",
+      title: "Second Personal",
+    });
+
+    const myTasteAfterSecond = await vault.getTaste(DEFAULT_PERSONAL_TASTE_SLUG);
+    expect(myTasteAfterSecond?.manifest.version).toBe(1);
+    expect(myTasteAfterSecond?.manifest.sourceInspirationIds).toEqual([
+      firstPersonal.inspiration.id,
+    ]);
+
+    // Batch update dimensions with strict session check
+    const session = vault.getSessionRef();
+    const batchResult = await vault.batchUpdateInspirationDimensions({
+      session,
+      inspirationIds: [firstPersonal.inspiration.id, secondPersonal.inspiration.id],
+      dimensions: ["color", "layout"],
+      mode: "set",
+    });
+    expect(batchResult.updatedIds).toEqual([
+      firstPersonal.inspiration.id,
+      secondPersonal.inspiration.id,
+    ]);
+    const reloadedSecond = InspirationMetaSchema.parse(
+      await readJson(
+        path.join(
+          workspace.vaultDir,
+          "inspirations",
+          "meta",
+          `${secondPersonal.inspiration.id}.json`,
+        ),
+      ),
+    );
+    expect(reloadedSecond.dimensions).toEqual(["color", "layout"]);
+
+    vault.close();
+  });
+});

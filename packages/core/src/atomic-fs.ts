@@ -1,5 +1,4 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { BowerError } from "@bower/shared";
@@ -75,13 +74,15 @@ function getErrnoCode(err: unknown): string | undefined {
   return undefined;
 }
 
-async function withWindowsFsRetry<T>(work: () => Promise<T>): Promise<T> {
+export async function withWindowsFsRetry<T>(work: () => Promise<T>): Promise<T> {
   const maxAttempts = 6;
   let delayMs = 15;
+  let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       return await work();
     } catch (err) {
+      lastError = err;
       const code = getErrnoCode(err);
       if (attempt < maxAttempts && code !== undefined && RETRYABLE_RENAME_ERRORS.has(code)) {
         await sleep(delayMs);
@@ -91,7 +92,7 @@ async function withWindowsFsRetry<T>(work: () => Promise<T>): Promise<T> {
       throw err;
     }
   }
-  throw new Error("Unreachable retry loop exit");
+  throw lastError;
 }
 
 /**
@@ -137,9 +138,7 @@ export async function writeFileAtomic(
     await withWindowsFsRetry(() => fsp.rename(tempPath, resolvedPath));
   } catch (err) {
     try {
-      if (fs.existsSync(tempPath)) {
-        await fsp.unlink(tempPath);
-      }
+      await removeFileIfExists(tempPath);
     } catch {
       // Ignore cleanup failures after primary write error.
     }

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { VaultManager } from "@bower/core";
-import { BOWER_MEDIA_SCHEME } from "@bower/shared";
+import { BOWER_MEDIA_SCHEME, IPC_CHANNELS } from "@bower/shared";
 import { app, BrowserWindow, session } from "electron";
 import { bootstrapDesktopVault, DesktopStartupState } from "./bootstrap.js";
 import { registerIpcHandlers } from "./ipc-handlers.js";
@@ -182,12 +182,18 @@ if (!singleInstanceLock) {
     });
 
     registerMediaProtocolHandler(vaultManager);
+    vaultManager.onVaultEvent((vaultEvent) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(IPC_CHANNELS.events.vaultEvent, vaultEvent);
+      }
+    });
     registerIpcHandlers({
       vaultManager,
       secretStore,
       startupState,
       getMainWindow: () => mainWindow,
       allowedEntry: ALLOWED_ENTRY,
+      deepLinkRouter,
     });
 
     createMainWindow();

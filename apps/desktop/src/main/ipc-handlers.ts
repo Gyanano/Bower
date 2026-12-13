@@ -5,12 +5,19 @@ import {
   type VaultManager,
 } from "@bower/core";
 import {
+  type AiSettings,
+  AiSettingsSchema,
+  ApplyTasteAiProposalInputSchema,
+  BatchUpdateInspirationDimensionsInputSchema,
   BowerError,
+  CancelAiJobInputSchema,
   DeleteAiApiKeyInputSchema,
   DeleteBoardInputSchema,
   DeleteComponentInputSchema,
   DeleteInspirationInputSchema,
   DeleteTasteInputSchema,
+  type ExtensionBridgeStatus,
+  FilterInspirationsByColorInputSchema,
   GetAiKeyStatusInputSchema,
   GetComponentInputSchema,
   GetInspirationInputSchema,
@@ -18,11 +25,18 @@ import {
   ImportImageInputSchema,
   IPC_CHANNELS,
   type IpcResult,
+  ListAiJobsInputSchema,
   ListInspirationsQuerySchema,
+  normalizeBowerPlatform,
   OpenExternalInputSchema,
   OpenVaultInputSchema,
+  RestoreDemoBoardInputSchema,
   SearchInspirationsInputSchema,
   SetAiApiKeyInputSchema,
+  SetExtensionBridgePortInputSchema,
+  StartImageAnalysisInputSchema,
+  StartTasteDistillationInputSchema,
+  UpdateAiSettingsInputSchema,
   UpdateInspirationInputSchema,
   UpsertBoardInputSchema,
   UpsertComponentInputSchema,
@@ -31,6 +45,7 @@ import {
 import { app, type BrowserWindow, dialog, type IpcMainInvokeEvent, ipcMain, shell } from "electron";
 import { ZodError } from "zod";
 import type { DesktopStartupState } from "./bootstrap.js";
+import type { DeepLinkRouter } from "./protocol.js";
 import { type AllowedRendererEntry, assertTrustedIpcEvent } from "./security.js";
 
 function toBowerError(err: unknown): BowerError {
@@ -89,13 +104,29 @@ export function registerIpcHandlers(deps: {
   startupState: DesktopStartupState;
   getMainWindow: () => BrowserWindow | null;
   allowedEntry: AllowedRendererEntry;
+  deepLinkRouter?: DeepLinkRouter;
 }): void {
-  const { vaultManager, secretStore, startupState, getMainWindow, allowedEntry } = deps;
+  const { vaultManager, secretStore, startupState, getMainWindow, allowedEntry, deepLinkRouter } =
+    deps;
+
+  let stubAiSettings: AiSettings = AiSettingsSchema.parse({});
+  let stubBridgePort = 39482;
+
+  const getStubBridgeStatus = (): ExtensionBridgeStatus => ({
+    running: false,
+    host: "127.0.0.1",
+    port: stubBridgePort,
+    serverId: "srv_stage1_stub",
+    activeClientCount: 0,
+    vaultOpen: vaultManager.getStatus().isOpen,
+    lastClipAt: null,
+    lastError: null,
+  });
 
   registerIpc(IPC_CHANNELS.app.getInfo, getMainWindow, allowedEntry, () => ({
     name: app.getName(),
     version: app.getVersion(),
-    platform: process.platform,
+    platform: normalizeBowerPlatform(process.platform),
     arch: process.arch,
     electronVersion: process.versions.electron ?? "unknown",
     nodeVersion: process.versions.node,
@@ -111,6 +142,10 @@ export function registerIpcHandlers(deps: {
       await shell.openExternal(parsed.url);
     },
   );
+
+  registerIpc(IPC_CHANNELS.app.signalDeepLinkReady, getMainWindow, allowedEntry, () => {
+    deepLinkRouter?.markRendererReady();
+  });
 
   registerIpc(IPC_CHANNELS.vault.getStatus, getMainWindow, allowedEntry, () =>
     vaultManager.getStatus(),
@@ -181,6 +216,16 @@ export function registerIpcHandlers(deps: {
   registerIpc(IPC_CHANNELS.vault.clearDemoBoard, getMainWindow, allowedEntry, () =>
     vaultManager.clearDemoBoard(),
   );
+  registerIpc(
+    IPC_CHANNELS.vault.restoreDemoBoard,
+    getMainWindow,
+    allowedEntry,
+    (_event, rawInput) => {
+      const input =
+        rawInput === undefined ? undefined : RestoreDemoBoardInputSchema.parse(rawInput);
+      return vaultManager.restoreDemoBoard(input);
+    },
+  );
 
   registerIpc(IPC_CHANNELS.inspirations.list, getMainWindow, allowedEntry, (_event, rawQuery) => {
     const query = rawQuery === undefined ? undefined : ListInspirationsQuerySchema.parse(rawQuery);
@@ -217,6 +262,26 @@ export function registerIpcHandlers(deps: {
     return vaultManager.searchInspirations(input);
   });
 
+  registerIpc(
+    IPC_CHANNELS.inspirations.filterByColor,
+    getMainWindow,
+    allowedEntry,
+    (_event, rawInput) => {
+      const input = FilterInspirationsByColorInputSchema.parse(rawInput);
+      return vaultManager.filterInspirationsByColor(input);
+    },
+  );
+
+  registerIpc(
+    IPC_CHANNELS.inspirations.batchUpdateDimensions,
+    getMainWindow,
+    allowedEntry,
+    (_event, rawInput) => {
+      const input = BatchUpdateInspirationDimensionsInputSchema.parse(rawInput);
+      return vaultManager.batchUpdateInspirationDimensions(input);
+    },
+  );
+
   registerIpc(IPC_CHANNELS.boards.list, getMainWindow, allowedEntry, () =>
     vaultManager.listBoards(),
   );
@@ -249,6 +314,16 @@ export function registerIpcHandlers(deps: {
     const { slug } = DeleteTasteInputSchema.parse(rawInput);
     return vaultManager.deleteTaste(slug);
   });
+
+  registerIpc(
+    IPC_CHANNELS.tastes.applyAiProposal,
+    getMainWindow,
+    allowedEntry,
+    (_event, rawInput) => {
+      const input = ApplyTasteAiProposalInputSchema.parse(rawInput);
+      return vaultManager.applyTasteAiProposal(input);
+    },
+  );
 
   registerIpc(IPC_CHANNELS.components.list, getMainWindow, allowedEntry, () =>
     vaultManager.listComponents(),
@@ -295,4 +370,83 @@ export function registerIpcHandlers(deps: {
       return secretStore.deleteAiApiKey(provider);
     },
   );
+
+  registerIpc(IPC_CHANNELS.ai.getSettings, getMainWindow, allowedEntry, () => stubAiSettings);
+
+  registerIpc(IPC_CHANNELS.ai.updateSettings, getMainWindow, allowedEntry, (_event, rawInput) => {
+    const input = UpdateAiSettingsInputSchema.parse(rawInput);
+    stubAiSettings = AiSettingsSchema.parse({
+      activeProvider: input.activeProvider ?? stubAiSettings.activeProvider,
+      openaiCompatible: {
+        ...stubAiSettings.openaiCompatible,
+        ...input.openaiCompatible,
+      },
+      gemini: {
+        ...stubAiSettings.gemini,
+        ...input.gemini,
+      },
+    });
+    return stubAiSettings;
+  });
+
+  registerIpc(
+    IPC_CHANNELS.ai.startImageAnalysis,
+    getMainWindow,
+    allowedEntry,
+    (_event, rawInput) => {
+      StartImageAnalysisInputSchema.parse(rawInput);
+      throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is not wired until Stage 2a");
+    },
+  );
+
+  registerIpc(
+    IPC_CHANNELS.ai.startTasteDistillation,
+    getMainWindow,
+    allowedEntry,
+    (_event, rawInput) => {
+      StartTasteDistillationInputSchema.parse(rawInput);
+      throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is not wired until Stage 2a");
+    },
+  );
+
+  registerIpc(IPC_CHANNELS.ai.cancelJob, getMainWindow, allowedEntry, (_event, rawInput) => {
+    const { jobId } = CancelAiJobInputSchema.parse(rawInput);
+    throw new BowerError("NOT_FOUND", `AI job not found: ${jobId}`);
+  });
+
+  registerIpc(IPC_CHANNELS.ai.listJobs, getMainWindow, allowedEntry, (_event, rawInput) => {
+    if (rawInput !== undefined) {
+      ListAiJobsInputSchema.parse(rawInput);
+    }
+    return [];
+  });
+
+  registerIpc(IPC_CHANNELS.extensionBridge.getStatus, getMainWindow, allowedEntry, () =>
+    getStubBridgeStatus(),
+  );
+
+  registerIpc(IPC_CHANNELS.extensionBridge.getPairingCode, getMainWindow, allowedEntry, () => {
+    throw new BowerError(
+      "BRIDGE_AUTH_FAILED",
+      "Extension bridge server is not started until Stage 2b",
+    );
+  });
+
+  registerIpc(
+    IPC_CHANNELS.extensionBridge.setPort,
+    getMainWindow,
+    allowedEntry,
+    (_event, rawInput) => {
+      const { port } = SetExtensionBridgePortInputSchema.parse(rawInput);
+      stubBridgePort = port;
+      return getStubBridgeStatus();
+    },
+  );
+
+  registerIpc(IPC_CHANNELS.extensionBridge.rotatePairingToken, getMainWindow, allowedEntry, () => {
+    throw new BowerError(
+      "BRIDGE_AUTH_FAILED",
+      "Extension bridge server is not started until Stage 2b",
+    );
+  });
 }

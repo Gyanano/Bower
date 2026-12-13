@@ -16,6 +16,10 @@ export const IPC_CHANNELS = {
     getInfo: "bower:app:getInfo",
     openExternal: "bower:app:openExternal",
     deepLink: "bower:app:deepLink",
+    signalDeepLinkReady: "bower:app:signalDeepLinkReady",
+  },
+  events: {
+    vaultEvent: "bower:events:vaultEvent",
   },
   vault: {
     getStatus: "bower:vault:getStatus",
@@ -24,6 +28,7 @@ export const IPC_CHANNELS = {
     selectVaultDirectory: "bower:vault:selectVaultDirectory",
     rebuildIndex: "bower:vault:rebuildIndex",
     clearDemoBoard: "bower:vault:clearDemoBoard",
+    restoreDemoBoard: "bower:vault:restoreDemoBoard",
   },
   inspirations: {
     list: "bower:inspirations:list",
@@ -32,6 +37,8 @@ export const IPC_CHANNELS = {
     update: "bower:inspirations:update",
     delete: "bower:inspirations:delete",
     search: "bower:inspirations:search",
+    filterByColor: "bower:inspirations:filterByColor",
+    batchUpdateDimensions: "bower:inspirations:batchUpdateDimensions",
   },
   boards: {
     list: "bower:boards:list",
@@ -43,6 +50,7 @@ export const IPC_CHANNELS = {
     get: "bower:tastes:get",
     upsert: "bower:tastes:upsert",
     delete: "bower:tastes:delete",
+    applyAiProposal: "bower:tastes:applyAiProposal",
   },
   components: {
     list: "bower:components:list",
@@ -54,6 +62,20 @@ export const IPC_CHANNELS = {
     getAiKeyStatus: "bower:secrets:getAiKeyStatus",
     setAiApiKey: "bower:secrets:setAiApiKey",
     deleteAiApiKey: "bower:secrets:deleteAiApiKey",
+  },
+  ai: {
+    getSettings: "bower:ai:getSettings",
+    updateSettings: "bower:ai:updateSettings",
+    startImageAnalysis: "bower:ai:startImageAnalysis",
+    startTasteDistillation: "bower:ai:startTasteDistillation",
+    cancelJob: "bower:ai:cancelJob",
+    listJobs: "bower:ai:listJobs",
+  },
+  extensionBridge: {
+    getStatus: "bower:extensionBridge:getStatus",
+    getPairingCode: "bower:extensionBridge:getPairingCode",
+    setPort: "bower:extensionBridge:setPort",
+    rotatePairingToken: "bower:extensionBridge:rotatePairingToken",
   },
 } as const;
 

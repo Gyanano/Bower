@@ -33,9 +33,9 @@ export function makeDesignTokens(
   overrides: Partial<DesignTokensDtcgInput> = {},
 ): DesignTokensDtcgInput {
   return {
-    spacingScale: "comfortable",
-    radiusScale: "subtle",
-    elevationScale: "layered",
+    spacingScale: "balanced",
+    radiusScale: "restrained",
+    elevationScale: "glass",
     neutralWarmth: "neutral",
     minContrastRatio: 4.5,
     color: {

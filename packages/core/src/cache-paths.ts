@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import { assertSafeId, assertSha256Hex } from "@bower/shared";
+import { assertSafeId, assertSha256Hex, type BowerPlatform } from "@bower/shared";
 import {
   assertCanonicalPathInside,
   assertDirectoriesDisjoint,
@@ -10,7 +10,7 @@ import {
 
 export interface ResolveCacheOptions {
   cacheRootOverride?: string;
-  platform?: NodeJS.Platform;
+  platform?: BowerPlatform | string;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
 }
@@ -19,7 +19,7 @@ export interface ResolveCacheOptions {
  * Resolves the OS-appropriate external cache root outside any user Vault directory.
  */
 export function resolveOsCacheBaseDir(
-  platform: NodeJS.Platform = process.platform,
+  platform: BowerPlatform | string = process.platform,
   env: NodeJS.ProcessEnv = process.env,
   homeDir: string = os.homedir(),
 ): string {
