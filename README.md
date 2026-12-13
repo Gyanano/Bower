@@ -1,0 +1,93 @@
+# Bower v3
+
+Bower 是一个**免登录、单机优先**的视觉灵感与设计品味工作台。
+
+它把日常收集的视觉灵感沉淀为可检索的个人资产，再从这些灵感中提炼出稳定的审美偏好（Taste），最终把偏好固化为一套可复用的 React + Tailwind 组件库。整个过程不需要账号、不依赖云端，所有数据都在你自己的磁盘上。
+
+> 当前分支处于 **Phase 0（工程与存储底座）**。桌面端只提供最小可运行的壳，业务界面在 Phase 1 起逐步补齐。
+
+## 核心能力（v3 目标）
+
+1. **收集**：截图、粘贴、拖入或浏览器扩展导入图片，按看板（Board）与标签组织，支持全文检索。
+2. **沉淀**：把多张灵感归纳为一个 Taste（DTCG 设计令牌 + `DESIGN.md` 设计说明 + 版本历史快照），并带有对比度等可量化护栏。
+3. **固化**：把 Taste 落地为固定化、可复用的组件源码（`Component.tsx` + `meta.json`），实现"从灵感到组件"的闭环。
+
+## 三层数据分离（安全边界）
+
+Bower v3 的数据模型刻意拆成三层，**互不污染**：
+
+| 层                   | 位置                                                                                                | 内容                                                                            | 是否可重建                              |
+| -------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | --------------------------------------- |
+| **L1 Vault（SSOT）** | 用户自选目录                                                                                        | `vault.json`、明文 JSON 实体、CAS 图片 blob、Taste 令牌与 `DESIGN.md`、组件源码 | 否，唯一事实源，可直接用 Git / 网盘同步 |
+| **L2 OS Cache**      | `%LOCALAPPDATA%\Bower\cache\<vault-id>`（Windows）<br/>`~/Library/Caches/Bower/<vault-id>`（macOS） | `index.sqlite`（WAL + FTS5）、480px WebP 缩略图                                 | 是，删掉即可全量重建                    |
+| **L3 凭据**          | 系统用户数据目录（Electron `userData/credentials`）                                                 | 经 OS `safeStorage`（Windows DPAPI / macOS Keychain）加密的 AI API Key          | 否，但**永不写入 Vault**                |
+
+硬性约束（由 `@bower/core` 在运行时强制校验）：
+
+- 缓存与凭据目录不得位于 Vault 内（`CACHE_INSIDE_VAULT`）。
+- 所有文件路径必须落在 Vault 根目录内（`PATH_TRAVERSAL`），且文件名只能是安全 slug / id / 64 位小写 hex。
+- 图片按内容寻址（`sha256`）存储，天然去重；引用计数归零后才由 GC 回收 blob 与缩略图。
+- API Key 明文不会出现在任何 Vault 明文文件里（有专门的泄漏巡检测试）。
+
+详细设计见 [docs/architecture-v3.md](docs/architecture-v3.md)。
+
+## 仓库结构
+
+```
+bower/
+├── apps/
+│   └── desktop/           # Electron 主进程 / preload / React 渲染层
+├── packages/
+│   ├── shared/            # 纯类型 + Zod schema + IPC 契约（无 Node/Electron 依赖）
+│   └── core/              # 三层存储引擎：atomic-fs / CAS / SQLite / thumbnails / vault
+├── docs/
+│   └── architecture-v3.md
+└── .github/workflows/ci.yml
+```
+
+## 本地开发
+
+前置条件：Node.js `>= 22.14`（CI 使用 24），并启用 Corepack。仓库使用 `pnpm@10.17.1`，**裸 `pnpm` 不在 PATH 中，请统一使用 `corepack pnpm`**。
+
+```powershell
+# 安装依赖
+corepack pnpm install
+
+# 启动桌面端（先构建 shared/core，再起 vite + electron）
+corepack pnpm dev
+```
+
+> Windows + PowerShell 5.1 下不要使用 bash 风格的 `&&`；需要串联命令时请分开执行，或使用 `corepack pnpm run <script>`。
+
+### 质量门禁
+
+```powershell
+corepack pnpm typecheck   # tsc 全量类型检查（shared + core + desktop）
+corepack pnpm lint        # Biome：格式 + lint + import 排序
+corepack pnpm test        # Vitest 单元测试（存储引擎 / schema / 协议）
+corepack pnpm build       # 构建 shared + core + renderer + Electron main
+```
+
+### 打包
+
+```powershell
+# 生成未签名的 unpacked 目录，用于本地验证（CI 也跑这一条）
+corepack pnpm build:desktop:dir
+
+# 生成安装包（本地发布用）
+corepack pnpm build:desktop
+```
+
+CI（`.github/workflows/ci.yml`）在 **Windows + macOS** 双平台矩阵上依次执行 `typecheck → lint → test → build → build:desktop:dir`，不需要任何代码签名凭据。
+
+## 版本与分支
+
+- `main`：稳定主线。
+- `feat/**`：阶段性功能分支。
+- `archive/v2-wip-20261116`：v2 WIP 归档分支，只作为历史参考，**不再合并回主线**。
+
+v2 的云端同步、账号体系与旧数据模型已在 v3 的 clean-slate 重构中全部移除；迁移策略与边界见架构文档。
+
+## 许可
+
+[MIT](LICENSE)
