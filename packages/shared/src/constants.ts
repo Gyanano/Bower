@@ -3,6 +3,16 @@ import { assertSha256Hex } from "./validation.js";
 
 export const BOWER_DEEP_LINK_SCHEME = "bower";
 export const BOWER_MEDIA_SCHEME = "bower-media";
+export const BOWER_SANDBOX_SCHEME = "bower-sandbox";
+export const PREVIEW_SCHEME = BOWER_SANDBOX_SCHEME;
+
+export const SANDBOX_PREVIEW_ASSETS = [
+  "index.html",
+  "bundle.js",
+  "tokens.css",
+  "preview-base.css",
+] as const;
+export type SandboxPreviewAsset = (typeof SANDBOX_PREVIEW_ASSETS)[number];
 
 export const GEMINI_API_ORIGIN = "https://generativelanguage.googleapis.com" as const;
 
@@ -39,6 +49,21 @@ export type ThumbSize = (typeof THUMB_SIZES)[number];
 export const DEFAULT_THUMB_SIZE: ThumbSize = 480;
 export const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 export const MAX_IMAGE_BASE64_CHARS = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 64;
+export const MAX_GIF_BYTES = MAX_IMAGE_BYTES;
+export const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
+export const MAX_VIDEO_DURATION_MS = 60_000;
+export const MAX_VIDEO_EDGE = 3840;
+export const VIDEO_PROBE_TIMEOUT_MS = 8_000;
+export const MAX_COMPONENT_SOURCE_CHARS = 64 * 1024;
+export const MAX_COMPONENT_BUNDLE_BYTES = 1_572_864;
+export const COMPONENT_COMPILE_TIMEOUT_MS = 5_000;
+
+export const COMPONENT_RUNTIME_DEPENDENCIES = [
+  "react",
+  "react-dom",
+  "lucide-react",
+  "motion",
+] as const;
 
 export function isThumbSize(value: unknown): value is ThumbSize {
   return value === 96 || value === 240 || value === 480 || value === 960;
@@ -77,6 +102,7 @@ export const IPC_CHANNELS = {
     listPage: "bower:inspirations:list-page",
     get: "bower:inspirations:get",
     importImage: "bower:inspirations:importImage",
+    importMedia: "bower:inspirations:importMedia",
     update: "bower:inspirations:update",
     delete: "bower:inspirations:delete",
     search: "bower:inspirations:search",
@@ -100,6 +126,9 @@ export const IPC_CHANNELS = {
     get: "bower:components:get",
     upsert: "bower:components:upsert",
     delete: "bower:components:delete",
+    compilePreview: "bower:components:compilePreview",
+    applyAiProposal: "bower:components:applyAiProposal",
+    exportBundle: "bower:components:exportBundle",
   },
   secrets: {
     getAiKeyStatus: "bower:secrets:getAiKeyStatus",
@@ -111,6 +140,8 @@ export const IPC_CHANNELS = {
     updateSettings: "bower:ai:updateSettings",
     startImageAnalysis: "bower:ai:startImageAnalysis",
     startTasteDistillation: "bower:ai:startTasteDistillation",
+    startComponentReplication: "bower:ai:startComponentReplication",
+    startComponentRefine: "bower:ai:startComponentRefine",
     cancelJob: "bower:ai:cancelJob",
     listJobs: "bower:ai:listJobs",
   },
@@ -188,4 +219,26 @@ export function buildThumbUrl(sha256: string, size?: ThumbSize, sessionKey?: str
 
 export function buildMediaThumbUrl(sha256: string, size?: ThumbSize, sessionKey?: string): string {
   return buildThumbUrl(sha256, size, sessionKey);
+}
+
+export function isSandboxPreviewAsset(value: unknown): value is SandboxPreviewAsset {
+  return typeof value === "string" && (SANDBOX_PREVIEW_ASSETS as readonly string[]).includes(value);
+}
+
+export function buildSandboxPreviewUrl(
+  cacheKey: string,
+  asset: SandboxPreviewAsset = "index.html",
+): string {
+  const safeKey = assertSha256Hex(cacheKey, "previewCacheKey");
+  if (!isSandboxPreviewAsset(asset)) {
+    throw new BowerError(
+      "VALIDATION_ERROR",
+      `Unsupported sandbox preview asset: ${String(asset)}`,
+      {
+        asset,
+        supportedAssets: SANDBOX_PREVIEW_ASSETS,
+      },
+    );
+  }
+  return `${BOWER_SANDBOX_SCHEME}://preview/${safeKey}/${asset}`;
 }

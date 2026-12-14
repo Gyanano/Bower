@@ -4,6 +4,8 @@ import type {
   AiKeyStatus,
   AiSettings,
   AppInfo,
+  ApplyComponentAiProposalInput,
+  ApplyComponentAiProposalResult,
   ApplyTasteAiProposalInput,
   AppThemePreference,
   AppThemeState,
@@ -13,15 +15,21 @@ import type {
   ClearDemoBoardInput,
   ClearDemoBoardResult,
   ColorFilteredInspirationItem,
+  CompileComponentPreviewInput,
+  CompileComponentPreviewResult,
   ComponentDetail,
   ComponentMeta,
   DeleteInspirationInput,
   DeleteInspirationResult,
+  ExportComponentBundleInput,
+  ExportComponentBundleResult,
   ExtensionBridgePairingCode,
   ExtensionBridgeStatus,
   FilterInspirationsByColorInput,
   ImportImageInput,
   ImportImageResult,
+  ImportMediaInput,
+  ImportMediaResult,
   InspirationListPageInput,
   InspirationListPageOutput,
   InspirationMeta,
@@ -34,6 +42,8 @@ import type {
   RestoreDemoBoardResult,
   SearchInspirationsInput,
   SelectVaultDirectoryResult,
+  StartComponentRefineInput,
+  StartComponentReplicationInput,
   StartImageAnalysisInput,
   StartTasteDistillationInput,
   TasteDetail,
@@ -80,6 +90,7 @@ export interface BowerHostBridge {
     listPage(input?: InspirationListPageInput): Promise<InspirationListPageOutput>;
     get(id: string): Promise<InspirationMeta | null>;
     importImage(input: ImportImageInput): Promise<ImportImageResult>;
+    importMedia(input: ImportMediaInput): Promise<ImportMediaResult>;
     update(input: UpdateInspirationInput): Promise<InspirationMeta>;
     delete(input: DeleteInspirationInput): Promise<DeleteInspirationResult>;
     search(input: SearchInspirationsInput): Promise<InspirationMeta[]>;
@@ -105,6 +116,9 @@ export interface BowerHostBridge {
     get(slug: string): Promise<ComponentDetail | null>;
     upsert(input: UpsertComponentInput): Promise<ComponentDetail>;
     delete(slug: string): Promise<{ deletedSlug: string }>;
+    compilePreview(input: CompileComponentPreviewInput): Promise<CompileComponentPreviewResult>;
+    applyAiProposal(input: ApplyComponentAiProposalInput): Promise<ApplyComponentAiProposalResult>;
+    exportBundle(input: ExportComponentBundleInput): Promise<ExportComponentBundleResult>;
   };
   secrets: {
     getAiKeyStatus(provider: AiProviderId): Promise<AiKeyStatus>;
@@ -120,6 +134,8 @@ export interface BowerHostBridge {
     updateSettings(input: UpdateAiSettingsInput): Promise<AiSettings>;
     startImageAnalysis(input: StartImageAnalysisInput): Promise<AiJobRecord>;
     startTasteDistillation(input: StartTasteDistillationInput): Promise<AiJobRecord>;
+    startComponentReplication(input: StartComponentReplicationInput): Promise<AiJobRecord>;
+    startComponentRefine(input: StartComponentRefineInput): Promise<AiJobRecord>;
     cancelJob(jobId: string): Promise<AiJobRecord>;
     listJobs(input?: ListAiJobsInput): Promise<AiJobRecord[]>;
   };

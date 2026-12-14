@@ -63,6 +63,7 @@ const bowerBridge: BowerHostBridge = {
     listPage: (input) => invokeIpc(IPC_CHANNELS.inspirations.listPage, input),
     get: (id) => invokeIpc(IPC_CHANNELS.inspirations.get, { id }),
     importImage: (input) => invokeIpc(IPC_CHANNELS.inspirations.importImage, input),
+    importMedia: (input) => invokeIpc(IPC_CHANNELS.inspirations.importMedia, input),
     update: (input) => invokeIpc(IPC_CHANNELS.inspirations.update, input),
     delete: (input) => invokeIpc(IPC_CHANNELS.inspirations.delete, input),
     search: (input) => invokeIpc(IPC_CHANNELS.inspirations.search, input),
@@ -87,6 +88,9 @@ const bowerBridge: BowerHostBridge = {
     get: (slug) => invokeIpc(IPC_CHANNELS.components.get, { slug }),
     upsert: (input) => invokeIpc(IPC_CHANNELS.components.upsert, input),
     delete: (slug) => invokeIpc(IPC_CHANNELS.components.delete, { slug }),
+    compilePreview: (input) => invokeIpc(IPC_CHANNELS.components.compilePreview, input),
+    applyAiProposal: (input) => invokeIpc(IPC_CHANNELS.components.applyAiProposal, input),
+    exportBundle: (input) => invokeIpc(IPC_CHANNELS.components.exportBundle, input),
   },
   secrets: {
     getAiKeyStatus: (provider: AiProviderId) =>
@@ -101,6 +105,9 @@ const bowerBridge: BowerHostBridge = {
     updateSettings: (input) => invokeIpc(IPC_CHANNELS.ai.updateSettings, input),
     startImageAnalysis: (input) => invokeIpc(IPC_CHANNELS.ai.startImageAnalysis, input),
     startTasteDistillation: (input) => invokeIpc(IPC_CHANNELS.ai.startTasteDistillation, input),
+    startComponentReplication: (input) =>
+      invokeIpc(IPC_CHANNELS.ai.startComponentReplication, input),
+    startComponentRefine: (input) => invokeIpc(IPC_CHANNELS.ai.startComponentRefine, input),
     cancelJob: (jobId) => invokeIpc(IPC_CHANNELS.ai.cancelJob, { jobId }),
     listJobs: (input) => invokeIpc(IPC_CHANNELS.ai.listJobs, input),
   },

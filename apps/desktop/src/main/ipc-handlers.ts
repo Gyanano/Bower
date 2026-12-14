@@ -11,6 +11,7 @@ import {
 import {
   type AiSettings,
   AiSettingsSchema,
+  ApplyComponentAiProposalInputSchema,
   ApplyTasteAiProposalInputSchema,
   type AppThemePreference,
   type AppThemeState,
@@ -18,11 +19,13 @@ import {
   BowerError,
   CancelAiJobInputSchema,
   ClearDemoBoardInputSchema,
+  CompileComponentPreviewInputSchema,
   DeleteAiApiKeyInputSchema,
   DeleteBoardInputSchema,
   DeleteComponentInputSchema,
   DeleteInspirationInputSchema,
   DeleteTasteInputSchema,
+  ExportComponentBundleInputSchema,
   type ExtensionBridgeStatus,
   FilterInspirationsByColorInputSchema,
   GetAiKeyStatusInputSchema,
@@ -30,6 +33,7 @@ import {
   GetInspirationInputSchema,
   GetTasteInputSchema,
   ImportImageInputSchema,
+  ImportMediaInputSchema,
   InspirationListPageInputSchema,
   IPC_CHANNELS,
   type IpcResult,
@@ -46,6 +50,8 @@ import {
   SetAiApiKeyInputSchema,
   SetAppThemeInputSchema,
   SetExtensionBridgePortInputSchema,
+  StartComponentRefineInputSchema,
+  StartComponentReplicationInputSchema,
   StartImageAnalysisInputSchema,
   StartTasteDistillationInputSchema,
   UpdateAiSettingsInputSchema,
@@ -417,6 +423,11 @@ export function registerIpcHandlers(deps: {
     return vaultManager.importImage(input);
   });
 
+  registerTrackedIpc(IPC_CHANNELS.inspirations.importMedia, async (_event, rawInput) => {
+    ImportMediaInputSchema.parse(rawInput);
+    throw new BowerError("NOT_IMPLEMENTED", "inspirations.importMedia is not implemented yet");
+  });
+
   registerTrackedIpc(IPC_CHANNELS.inspirations.update, async (_event, rawInput) => {
     await ensureBootstrapped();
     const input = UpdateInspirationInputSchema.parse(rawInput);
@@ -519,6 +530,21 @@ export function registerIpcHandlers(deps: {
     return vaultManager.deleteComponent(slug);
   });
 
+  registerTrackedIpc(IPC_CHANNELS.components.compilePreview, async (_event, rawInput) => {
+    CompileComponentPreviewInputSchema.parse(rawInput);
+    throw new BowerError("NOT_IMPLEMENTED", "components.compilePreview is not implemented yet");
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.components.applyAiProposal, async (_event, rawInput) => {
+    ApplyComponentAiProposalInputSchema.parse(rawInput);
+    throw new BowerError("NOT_IMPLEMENTED", "components.applyAiProposal is not implemented yet");
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.components.exportBundle, async (_event, rawInput) => {
+    ExportComponentBundleInputSchema.parse(rawInput);
+    throw new BowerError("NOT_IMPLEMENTED", "components.exportBundle is not implemented yet");
+  });
+
   registerTrackedIpc(IPC_CHANNELS.secrets.getAiKeyStatus, async (_event, rawInput) => {
     await ensureBootstrapped();
     const { provider } = GetAiKeyStatusInputSchema.parse(rawInput);
@@ -618,6 +644,16 @@ export function registerIpcHandlers(deps: {
       throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is unavailable");
     }
     return aiJobManager.startTasteDistillation(input);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.ai.startComponentReplication, async (_event, rawInput) => {
+    StartComponentReplicationInputSchema.parse(rawInput);
+    throw new BowerError("NOT_IMPLEMENTED", "ai.startComponentReplication is not implemented yet");
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.ai.startComponentRefine, async (_event, rawInput) => {
+    StartComponentRefineInputSchema.parse(rawInput);
+    throw new BowerError("NOT_IMPLEMENTED", "ai.startComponentRefine is not implemented yet");
   });
 
   registerTrackedIpc(IPC_CHANNELS.ai.cancelJob, async (_event, rawInput) => {

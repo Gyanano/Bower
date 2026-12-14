@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AI_PROVIDER_IDS } from "./constants.js";
+import { AI_PROVIDER_IDS, COMPONENT_RUNTIME_DEPENDENCIES } from "./constants.js";
 import { SAFE_ID_REGEX, SAFE_SLUG_REGEX, SHA256_HEX_REGEX } from "./validation.js";
 
 export const SafeSlugSchema = z.string().regex(SAFE_SLUG_REGEX, "Invalid slug");
@@ -60,17 +60,28 @@ export type CaptureSource = z.infer<typeof CaptureSourceSchema>;
 export const InspirationStatusSchema = z.enum(["active", "archived"]);
 export type InspirationStatus = z.infer<typeof InspirationStatusSchema>;
 
-export const ImageMimeTypeSchema = z.enum([
+export const MediaKindSchema = z.enum(["image", "gif", "video"]);
+export type MediaKind = z.infer<typeof MediaKindSchema>;
+
+export const MediaMimeTypeSchema = z.enum([
   "image/png",
   "image/jpeg",
   "image/webp",
   "image/gif",
   "image/avif",
+  "video/mp4",
+  "video/webm",
 ]);
-export type ImageMimeType = z.infer<typeof ImageMimeTypeSchema>;
+export type MediaMimeType = z.infer<typeof MediaMimeTypeSchema>;
 
-export const ImageExtSchema = z.enum(["png", "jpg", "jpeg", "webp", "gif", "avif"]);
-export type ImageExt = z.infer<typeof ImageExtSchema>;
+export const MediaExtSchema = z.enum(["png", "jpg", "jpeg", "webp", "gif", "avif", "mp4", "webm"]);
+export type MediaExt = z.infer<typeof MediaExtSchema>;
+
+export const ImageMimeTypeSchema = MediaMimeTypeSchema;
+export type ImageMimeType = MediaMimeType;
+
+export const ImageExtSchema = MediaExtSchema;
+export type ImageExt = MediaExt;
 
 /**
  * Per-inspiration SSOT metadata (`inspirations/meta/<id>.json`).
@@ -79,11 +90,16 @@ export const InspirationMetaSchema = z.strictObject({
   id: SafeIdSchema,
   instanceUid: z.uuid().optional(),
   blobSha256: Sha256HexSchema,
-  mimeType: ImageMimeTypeSchema,
-  ext: ImageExtSchema,
+  mimeType: MediaMimeTypeSchema,
+  ext: MediaExtSchema,
   sizeBytes: z.number().int().positive(),
   width: z.number().int().positive().optional(),
   height: z.number().int().positive().optional(),
+  mediaKind: MediaKindSchema.optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  frameCount: z.number().int().positive().optional(),
+  posterSha256: Sha256HexSchema.optional(),
+  hasAudio: z.boolean().optional(),
   title: z.string().trim().min(1).max(200),
   notes: z.string().max(10000).default(""),
   sourcePageUrl: HttpUrlSchema.optional(),
@@ -208,16 +224,93 @@ export type TasteDetail = z.infer<typeof TasteDetailSchema>;
 export const ComponentStatusSchema = z.enum(["draft", "canonical", "archived"]);
 export type ComponentStatus = z.infer<typeof ComponentStatusSchema>;
 
+export const ComponentRuntimeDepSchema = z.enum(COMPONENT_RUNTIME_DEPENDENCIES);
+export type ComponentRuntimeDep = z.infer<typeof ComponentRuntimeDepSchema>;
+
+export const ComponentPreviewViewportSchema = z.strictObject({
+  width: z.number().int().min(160).max(1920).default(720),
+  height: z.number().int().min(120).max(1200).default(480),
+});
+export type ComponentPreviewViewport = z.infer<typeof ComponentPreviewViewportSchema>;
+
+export const ComponentPreviewBackgroundSchema = z.enum(["host", "light", "dark", "taste"]);
+export type ComponentPreviewBackground = z.infer<typeof ComponentPreviewBackgroundSchema>;
+
+export const ComponentPreviewPropValueSchema = z.union([
+  z.string().max(500),
+  z.number().finite(),
+  z.boolean(),
+  z.null(),
+]);
+export type ComponentPreviewPropValue = z.infer<typeof ComponentPreviewPropValueSchema>;
+
+export const ComponentPreviewParamsSchema = z.strictObject({
+  viewport: ComponentPreviewViewportSchema.default({ width: 720, height: 480 }),
+  background: ComponentPreviewBackgroundSchema.default("taste"),
+  scale: z.number().min(0.25).max(2).default(1),
+  defaultProps: z.record(z.string().max(64), ComponentPreviewPropValueSchema).default({}),
+  autoplay: z.boolean().default(true),
+  respectReducedMotion: z.boolean().default(true),
+});
+export type ComponentPreviewParams = z.infer<typeof ComponentPreviewParamsSchema>;
+
+export const ComponentAiSourceFrameSchema = z.strictObject({
+  inspirationId: SafeIdSchema,
+  timeMs: z.number().int().nonnegative().optional(),
+});
+export type ComponentAiSourceFrame = z.infer<typeof ComponentAiSourceFrameSchema>;
+
+export const ComponentAiReplicationSchema = z.strictObject({
+  sourceInspirationIds: z.array(SafeIdSchema).min(1).max(8),
+  sourceFrames: z.array(ComponentAiSourceFrameSchema).max(8).optional(),
+  provider: AiProviderIdSchema,
+  model: z.string().trim().min(1).max(160),
+  promptHash: Sha256HexSchema,
+  promptVersion: z.string().trim().min(1).max(32).optional(),
+  brief: z.string().trim().min(1).max(500).optional(),
+  createdAt: IsoDateTimeSchema,
+  baseComponentSlug: SafeSlugSchema.optional(),
+  baseComponentVersion: z.number().int().min(1).optional(),
+  jobId: SafeIdSchema.optional(),
+});
+export type ComponentAiReplication = z.infer<typeof ComponentAiReplicationSchema>;
+
+export const ComponentPublicationVisibilitySchema = z.enum(["private", "public"]);
+export type ComponentPublicationVisibility = z.infer<typeof ComponentPublicationVisibilitySchema>;
+
+export const ComponentPricingTierSchema = z.enum(["free", "pro"]);
+export type ComponentPricingTier = z.infer<typeof ComponentPricingTierSchema>;
+
+export const ComponentPublicationSchema = z.strictObject({
+  visibility: ComponentPublicationVisibilitySchema.default("private"),
+  slug: SafeSlugSchema.optional(),
+  freeCopyQuota: z.number().int().min(0).max(100).optional(),
+  pricingTier: ComponentPricingTierSchema.default("free"),
+  publishedAt: IsoDateTimeSchema.optional(),
+});
+export type ComponentPublication = z.infer<typeof ComponentPublicationSchema>;
+
+export const ComponentOriginSchema = z.enum(["manual", "ai-replicate", "starter"]);
+export type ComponentOrigin = z.infer<typeof ComponentOriginSchema>;
+
 /**
  * Component metadata (`components/<slug>/meta.json`).
  */
 export const ComponentMetaSchema = z.strictObject({
   slug: SafeSlugSchema,
+  instanceUid: z.uuid().optional(),
   name: z.string().trim().min(1).max(120),
   category: z.string().trim().min(1).max(80),
   framework: z.literal("react-tailwind"),
   tasteSlug: SafeSlugSchema.optional(),
   sourceInspirationIds: z.array(SafeIdSchema).default([]),
+  summary: z.string().max(1000).optional(),
+  tags: z.array(z.string().trim().min(1).max(64)).max(24).optional(),
+  origin: ComponentOriginSchema.optional(),
+  runtimeDeps: z.array(ComponentRuntimeDepSchema).max(8).optional(),
+  previewParams: ComponentPreviewParamsSchema.optional(),
+  aiReplication: ComponentAiReplicationSchema.optional(),
+  publication: ComponentPublicationSchema.optional(),
   isStarterTemplate: z.boolean().optional(),
   isDemo: z.boolean().optional(),
   status: ComponentStatusSchema.default("draft"),

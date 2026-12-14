@@ -8,6 +8,7 @@ import {
 } from "../color-oklch.js";
 import {
   buildBlobUrl,
+  buildSandboxPreviewUrl,
   buildThumbUrl,
   DESIGN_MD_DERIVED_END,
   DESIGN_MD_DERIVED_START,
@@ -22,6 +23,9 @@ import {
   type AiSettings,
   AiSettingsSchema,
   type AppInfo,
+  type ApplyComponentAiProposalInput,
+  ApplyComponentAiProposalInputSchema,
+  type ApplyComponentAiProposalResult,
   type ApplyTasteAiProposalInput,
   type AppThemePreference,
   type BatchUpdateInspirationDimensionsInput,
@@ -29,13 +33,22 @@ import {
   ClearDemoBoardInputSchema,
   type ClearDemoBoardResult,
   type ColorFilteredInspirationItem,
+  type CompileComponentPreviewInput,
+  CompileComponentPreviewInputSchema,
+  type CompileComponentPreviewResult,
   type ComponentDetail,
   type ComponentMeta,
+  type ExportComponentBundleInput,
+  ExportComponentBundleInputSchema,
+  type ExportComponentBundleResult,
   type ExtensionBridgePairingCode,
   type ExtensionBridgeStatus,
   type FilterInspirationsByColorInput,
   type ImportImageInput,
   ImportImageInputSchema,
+  type ImportMediaInput,
+  ImportMediaInputSchema,
+  type ImportMediaResult,
   type InspirationListPageInput,
   InspirationListPageInputSchema,
   type InspirationMeta,
@@ -51,6 +64,10 @@ import {
   type SearchInspirationsInput,
   SetAiApiKeyInputSchema,
   SetAppThemeInputSchema,
+  type StartComponentRefineInput,
+  StartComponentRefineInputSchema,
+  type StartComponentReplicationInput,
+  StartComponentReplicationInputSchema,
   type StartImageAnalysisInput,
   type StartTasteDistillationInput,
   type TasteDetail,
@@ -60,16 +77,19 @@ import {
   type UpdateInspirationInput,
   type UpsertBoardInput,
   type UpsertComponentInput,
+  UpsertComponentInputSchema,
   type UpsertTasteInput,
   type VaultEvent,
   type VaultStatus,
 } from "../ipc-schemas.js";
-import type {
-  AiProviderId,
-  BoardEntity,
-  BowerDeepLink,
-  DesignTokensDtcg,
-  VaultManifest,
+import {
+  type AiProviderId,
+  type BoardEntity,
+  type BowerDeepLink,
+  ComponentMetaSchema,
+  type DesignTokensDtcg,
+  SafeSlugSchema,
+  type VaultManifest,
 } from "../schemas.js";
 import { deriveTasteTokens } from "../taste-engine.js";
 
@@ -97,6 +117,32 @@ export interface MockBowerBridgeController {
 const DEFAULT_INSTANCE_KEY = "a".repeat(64);
 const FIXED_SEED_TIME = "2026-12-14T00:00:00.000Z";
 const SEED_BRIDGE_SECRET = "MockBridgeSecret1234567890abcd";
+
+function mockHexDigest(seed: string): string {
+  const parts: string[] = [];
+  for (let round = 0; round < 8; round += 1) {
+    let hash = 2166136261 ^ round;
+    for (let index = 0; index < seed.length; index += 1) {
+      hash ^= seed.charCodeAt(index) + round;
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    parts.push(hash.toString(16).padStart(8, "0"));
+  }
+  return parts.join("").slice(0, 64);
+}
+
+function inferMediaKind(item: InspirationMeta): "image" | "gif" | "video" {
+  if (item.mediaKind) {
+    return item.mediaKind;
+  }
+  if (item.ext === "gif") {
+    return "gif";
+  }
+  if (item.ext === "mp4" || item.ext === "webm") {
+    return "video";
+  }
+  return "image";
+}
 
 function makeMockDesignMd(manifest: TasteManifest, tokens: DesignTokensDtcg): string {
   return [
@@ -588,6 +634,9 @@ export function createMockBowerHostBridge(options?: {
           ) {
             return false;
           }
+          if (query?.mediaKind && inferMediaKind(item) !== query.mediaKind) {
+            return false;
+          }
           return true;
         });
         return items.slice(query?.offset ?? 0, (query?.offset ?? 0) + (query?.limit ?? 200));
@@ -605,6 +654,9 @@ export function createMockBowerHostBridge(options?: {
             query.excludedFromTaste !== undefined &&
             Boolean(item.excludedFromTaste) !== query.excludedFromTaste
           ) {
+            return false;
+          }
+          if (query.mediaKind && inferMediaKind(item) !== query.mediaKind) {
             return false;
           }
           return true;
@@ -650,6 +702,77 @@ export function createMockBowerHostBridge(options?: {
           paletteOklch: input.paletteOklch?.length
             ? [...input.paletteOklch]
             : ["oklch(0.55 0.2 255)"],
+          isDemo: input.isDemo,
+          status: "active",
+          createdAt: now,
+          updatedAt: now,
+        };
+        inspirations.set(id, item);
+        return { inspiration: item, deduplicated: false, thumbGenerated: true };
+      },
+      importMedia: async (rawInput: ImportMediaInput): Promise<ImportMediaResult> => {
+        const input = ImportMediaInputSchema.parse(rawInput);
+        if (input.expectedSession) {
+          assertSession(input.expectedSession);
+        }
+        seq += 1;
+        const id = `insp_mock_${seq}`;
+        const sha = `${String(seq).padStart(8, "0")}${"a".repeat(56)}`;
+        const now = nowIso();
+        const sourceName = (input.fileName ?? input.filePath).toLowerCase();
+        const ext: InspirationMeta["ext"] = sourceName.endsWith(".mp4")
+          ? "mp4"
+          : sourceName.endsWith(".webm")
+            ? "webm"
+            : sourceName.endsWith(".gif")
+              ? "gif"
+              : sourceName.endsWith(".webp")
+                ? "webp"
+                : sourceName.endsWith(".avif")
+                  ? "avif"
+                  : sourceName.endsWith(".jpg") || sourceName.endsWith(".jpeg")
+                    ? "jpg"
+                    : "png";
+        const mimeType: InspirationMeta["mimeType"] =
+          ext === "mp4"
+            ? "video/mp4"
+            : ext === "webm"
+              ? "video/webm"
+              : ext === "gif"
+                ? "image/gif"
+                : ext === "webp"
+                  ? "image/webp"
+                  : ext === "avif"
+                    ? "image/avif"
+                    : ext === "jpg"
+                      ? "image/jpeg"
+                      : "image/png";
+        const mediaKind: InspirationMeta["mediaKind"] =
+          ext === "mp4" || ext === "webm" ? "video" : ext === "gif" ? "gif" : "image";
+        const item: InspirationMeta = {
+          id,
+          instanceUid: `00000000-0000-4000-8000-${String(seq).padStart(12, "0")}`,
+          blobSha256: sha,
+          mimeType,
+          ext,
+          mediaKind,
+          sizeBytes: 1024,
+          width: mediaKind === "video" ? 1920 : 800,
+          height: mediaKind === "video" ? 1080 : 600,
+          durationMs: mediaKind === "video" ? 5000 : mediaKind === "gif" ? 1200 : undefined,
+          frameCount: mediaKind === "gif" ? 24 : undefined,
+          posterSha256: mediaKind === "video" ? sha : undefined,
+          hasAudio: mediaKind === "video" ? false : undefined,
+          title: input.title ?? input.fileName ?? id,
+          notes: input.notes ?? "",
+          sourcePageUrl: input.sourcePageUrl,
+          sourceImageUrl: input.sourceImageUrl,
+          captureSource: input.captureSource ?? "manual",
+          boardSlugs: [...(input.boardSlugs ?? [])],
+          tags: [...(input.tags ?? [])],
+          dimensions: input.dimensions?.length ? [...input.dimensions] : undefined,
+          excludedFromTaste: input.excludedFromTaste,
+          paletteOklch: ["oklch(0.55 0.2 255)"],
           isDemo: input.isDemo,
           status: "active",
           createdAt: now,
@@ -906,24 +1029,36 @@ export function createMockBowerHostBridge(options?: {
       list: async (): Promise<ComponentMeta[]> => [...components.values()].map((c) => c.meta),
       get: async (slug) => components.get(slug) ?? null,
       upsert: async (input: UpsertComponentInput) => {
-        const existing = components.get(input.slug);
+        const parsed = UpsertComponentInputSchema.parse(input);
+        const existing = components.get(parsed.slug);
         const now = nowIso();
         const meta: ComponentMeta = {
-          slug: input.slug,
-          name: input.name,
-          category: input.category,
+          slug: parsed.slug,
+          instanceUid:
+            existing?.meta.instanceUid ??
+            parsed.instanceUid ??
+            `44444444-4444-4444-8444-${String(components.size + 1).padStart(12, "0")}`,
+          name: parsed.name,
+          category: parsed.category,
           framework: "react-tailwind",
-          tasteSlug: input.tasteSlug,
-          sourceInspirationIds: [...(input.sourceInspirationIds ?? [])],
-          isStarterTemplate: input.isStarterTemplate ?? existing?.meta.isStarterTemplate,
-          isDemo: input.isDemo ?? existing?.meta.isDemo,
-          status: input.status ?? "draft",
+          tasteSlug: parsed.tasteSlug ?? existing?.meta.tasteSlug,
+          sourceInspirationIds: [...(parsed.sourceInspirationIds ?? [])],
+          summary: parsed.summary ?? existing?.meta.summary,
+          tags: parsed.tags ? [...parsed.tags] : existing?.meta.tags,
+          origin: parsed.origin ?? existing?.meta.origin,
+          runtimeDeps: parsed.runtimeDeps ? [...parsed.runtimeDeps] : existing?.meta.runtimeDeps,
+          previewParams: parsed.previewParams ?? existing?.meta.previewParams,
+          aiReplication: parsed.aiReplication ?? existing?.meta.aiReplication,
+          publication: parsed.publication ?? existing?.meta.publication,
+          isStarterTemplate: parsed.isStarterTemplate ?? existing?.meta.isStarterTemplate,
+          isDemo: parsed.isDemo ?? existing?.meta.isDemo,
+          status: parsed.status ?? "draft",
           version: existing ? existing.meta.version + 1 : 1,
           createdAt: existing?.meta.createdAt ?? now,
           updatedAt: now,
         };
-        const detail: ComponentDetail = { meta, code: input.code };
-        components.set(input.slug, detail);
+        const detail: ComponentDetail = { meta, code: parsed.code };
+        components.set(parsed.slug, detail);
         return detail;
       },
       delete: async (slug) => {
@@ -931,6 +1066,137 @@ export function createMockBowerHostBridge(options?: {
           throw new BowerError("COMPONENT_NOT_FOUND", `Component not found: ${slug}`);
         }
         return { deletedSlug: slug };
+      },
+      compilePreview: async (
+        input: CompileComponentPreviewInput,
+      ): Promise<CompileComponentPreviewResult> => {
+        const parsed = CompileComponentPreviewInputSchema.parse(input);
+        const existing = parsed.slug ? components.get(parsed.slug) : undefined;
+        if (parsed.slug && !existing) {
+          throw new BowerError("COMPONENT_NOT_FOUND", `Component not found: ${parsed.slug}`);
+        }
+        const code = parsed.code ?? existing?.code;
+        if (!code) {
+          throw new BowerError("VALIDATION_ERROR", "Either slug or code must be provided");
+        }
+        const seed = [
+          code,
+          (parsed.runtimeDeps ?? existing?.meta.runtimeDeps ?? []).join(","),
+          JSON.stringify(parsed.previewParams ?? existing?.meta.previewParams ?? {}),
+          parsed.tasteSlug ?? existing?.meta.tasteSlug ?? "",
+        ].join("\0");
+        const cacheKey = mockHexDigest(seed);
+        return {
+          cacheKey,
+          previewUrl: buildSandboxPreviewUrl(cacheKey),
+          compiledAt: nowIso(),
+          durationMs: 1,
+          bundleBytes: Math.max(1, code.length),
+          warnings: [],
+        };
+      },
+      applyAiProposal: async (
+        input: ApplyComponentAiProposalInput,
+      ): Promise<ApplyComponentAiProposalResult> => {
+        const parsed = ApplyComponentAiProposalInputSchema.parse(input);
+        assertSession(parsed.session);
+        const job = aiJobs.get(parsed.proposalId);
+        if (!job) {
+          throw new BowerError("NOT_FOUND", `AI proposal not found: ${parsed.proposalId}`);
+        }
+        const proposal = job.componentReplicationResult ?? job.componentRefineResult;
+        if (!proposal) {
+          throw new BowerError(
+            "NOT_FOUND",
+            `AI job has no component proposal: ${parsed.proposalId}`,
+          );
+        }
+        const slug = SafeSlugSchema.parse(parsed.slug ?? job.targetIdOrSlug);
+        const existing = components.get(slug);
+        if (existing?.meta.isDemo) {
+          throw new BowerError(
+            "DEMO_ASSET_READONLY_FOR_AI",
+            "Demo components cannot be edited by AI",
+          );
+        }
+        if (
+          parsed.expectedInstanceUid !== undefined &&
+          existing?.meta.instanceUid !== parsed.expectedInstanceUid
+        ) {
+          throw new BowerError("ENTITY_INSTANCE_MISMATCH", "Component instanceUid mismatch");
+        }
+        if (
+          parsed.expectedVersion !== undefined &&
+          existing?.meta.version !== parsed.expectedVersion
+        ) {
+          throw new BowerError("VERSION_CONFLICT", "Component version conflict");
+        }
+        const now = nowIso();
+        const existingSourceIds = existing?.meta.sourceInspirationIds ?? [];
+        const jobSourceIds = job.sourceInspirationIds;
+        const sourceIds =
+          jobSourceIds.length > 0
+            ? jobSourceIds
+            : existingSourceIds.length > 0
+              ? existingSourceIds
+              : [job.jobId];
+        const mergedTags = [
+          ...new Set([...(existing?.meta.tags ?? []), ...proposal.aestheticTags]),
+        ].slice(0, 24);
+        const meta = ComponentMetaSchema.parse({
+          slug,
+          instanceUid:
+            existing?.meta.instanceUid ??
+            `55555555-5555-4555-8555-${String(components.size + 1).padStart(12, "0")}`,
+          name: existing?.meta.name ?? slug,
+          category: existing?.meta.category ?? "micro-interaction",
+          framework: "react-tailwind",
+          tasteSlug: existing?.meta.tasteSlug,
+          sourceInspirationIds: [...sourceIds],
+          summary: proposal.summary,
+          tags: mergedTags,
+          origin: "ai-replicate",
+          runtimeDeps: [...proposal.runtimeDeps],
+          previewParams: proposal.previewParams ?? existing?.meta.previewParams,
+          aiReplication: {
+            sourceInspirationIds: [...sourceIds],
+            provider: job.provider,
+            model: job.model,
+            promptHash: mockHexDigest(`${job.jobId}\0${proposal.code}`),
+            promptVersion: "component-v1",
+            createdAt: now,
+            baseComponentSlug: existing?.meta.slug,
+            baseComponentVersion: existing?.meta.version,
+            jobId: job.jobId,
+          },
+          publication: existing?.meta.publication,
+          isStarterTemplate: existing?.meta.isStarterTemplate,
+          isDemo: existing?.meta.isDemo,
+          status: existing?.meta.status ?? "draft",
+          version: existing ? existing.meta.version + 1 : 1,
+          createdAt: existing?.meta.createdAt ?? now,
+          updatedAt: now,
+        });
+        const detail: ComponentDetail = { meta, code: proposal.code };
+        components.set(slug, detail);
+        return detail;
+      },
+      exportBundle: async (
+        input: ExportComponentBundleInput,
+      ): Promise<ExportComponentBundleResult> => {
+        const parsed = ExportComponentBundleInputSchema.parse(input);
+        assertSession(parsed.session);
+        const existing = components.get(parsed.slug);
+        if (!existing) {
+          throw new BowerError("COMPONENT_NOT_FOUND", `Component not found: ${parsed.slug}`);
+        }
+        const baseDir = parsed.targetDir.replace(/[\\/]+$/u, "");
+        return {
+          slug: parsed.slug,
+          exportDir: `${baseDir}/${parsed.slug}`,
+          files: ["index.html", "bundle.js", "tokens.css", "preview-base.css", "meta.json"],
+          exportedAt: nowIso(),
+        };
       },
     },
     secrets: {
@@ -1054,6 +1320,129 @@ export function createMockBowerHostBridge(options?: {
           targetInstanceUid: taste.manifest.instanceUid ?? "00000000-0000-4000-8000-000000000000",
           targetBaseVersion: taste.manifest.version,
           sourceInspirationIds: [...input.inspirationIds],
+          createdAt: now,
+          updatedAt: now,
+        };
+        aiJobs.set(jobId, job);
+        return job;
+      },
+      startComponentReplication: async (
+        input: StartComponentReplicationInput,
+      ): Promise<AiJobRecord> => {
+        const parsed = StartComponentReplicationInputSchema.parse(input);
+        assertSession(parsed.session);
+        for (const inspirationId of parsed.sourceInspirationIds) {
+          const inspiration = inspirations.get(inspirationId);
+          if (!inspiration) {
+            throw new BowerError(
+              "INSPIRATION_NOT_FOUND",
+              `Inspiration not found: ${inspirationId}`,
+            );
+          }
+          if (inspiration.isDemo) {
+            throw new BowerError(
+              "DEMO_ASSET_READONLY_FOR_AI",
+              "Demo assets cannot trigger AI replication",
+            );
+          }
+        }
+        if (parsed.tasteSlug && !tastes.has(parsed.tasteSlug)) {
+          throw new BowerError("TASTE_NOT_FOUND", `Taste not found: ${parsed.tasteSlug}`);
+        }
+        const targetExisting = parsed.targetSlug ? components.get(parsed.targetSlug) : undefined;
+        if (parsed.targetSlug) {
+          if (parsed.targetSlug && !targetExisting) {
+            throw new BowerError(
+              "COMPONENT_NOT_FOUND",
+              `Component not found: ${parsed.targetSlug}`,
+            );
+          }
+          if (targetExisting?.meta.isDemo) {
+            throw new BowerError(
+              "DEMO_ASSET_READONLY_FOR_AI",
+              "Demo components cannot be edited by AI",
+            );
+          }
+          if (
+            parsed.expectedInstanceUid !== undefined &&
+            targetExisting?.meta.instanceUid !== parsed.expectedInstanceUid
+          ) {
+            throw new BowerError("ENTITY_INSTANCE_MISMATCH", "Component instanceUid mismatch");
+          }
+          if (
+            parsed.expectedVersion !== undefined &&
+            targetExisting?.meta.version !== parsed.expectedVersion
+          ) {
+            throw new BowerError("VERSION_CONFLICT", "Component version conflict");
+          }
+        }
+        const provider = parsed.provider ?? aiSettings.activeProvider;
+        const jobId = `job_mock_${++seq}`;
+        const now = nowIso();
+        const job: AiJobRecord = {
+          jobId,
+          kind: "component-replication",
+          status: "queued",
+          provider,
+          model:
+            provider === "gemini" ? aiSettings.gemini.model : aiSettings.openaiCompatible.model,
+          vaultInstanceKey: parsed.session.vaultInstanceKey,
+          vaultEpoch: parsed.session.vaultEpoch,
+          targetIdOrSlug: parsed.targetSlug ?? `ai-component-${seq}`,
+          targetInstanceUid:
+            targetExisting?.meta.instanceUid ?? "00000000-0000-4000-8000-000000000000",
+          targetBaseVersion: targetExisting?.meta.version,
+          sourceInspirationIds: [...parsed.sourceInspirationIds],
+          createdAt: now,
+          updatedAt: now,
+        };
+        aiJobs.set(jobId, job);
+        return job;
+      },
+      startComponentRefine: async (input: StartComponentRefineInput): Promise<AiJobRecord> => {
+        const parsed = StartComponentRefineInputSchema.parse(input);
+        assertSession(parsed.session);
+        const existing = components.get(parsed.componentSlug);
+        if (!existing) {
+          throw new BowerError(
+            "COMPONENT_NOT_FOUND",
+            `Component not found: ${parsed.componentSlug}`,
+          );
+        }
+        if (existing.meta.isDemo) {
+          throw new BowerError(
+            "DEMO_ASSET_READONLY_FOR_AI",
+            "Demo components cannot be edited by AI",
+          );
+        }
+        if (
+          parsed.expectedInstanceUid !== undefined &&
+          existing.meta.instanceUid !== parsed.expectedInstanceUid
+        ) {
+          throw new BowerError("ENTITY_INSTANCE_MISMATCH", "Component instanceUid mismatch");
+        }
+        if (
+          parsed.expectedVersion !== undefined &&
+          existing.meta.version !== parsed.expectedVersion
+        ) {
+          throw new BowerError("VERSION_CONFLICT", "Component version conflict");
+        }
+        const provider = parsed.provider ?? aiSettings.activeProvider;
+        const jobId = `job_mock_${++seq}`;
+        const now = nowIso();
+        const job: AiJobRecord = {
+          jobId,
+          kind: "component-refine",
+          status: "queued",
+          provider,
+          model:
+            provider === "gemini" ? aiSettings.gemini.model : aiSettings.openaiCompatible.model,
+          vaultInstanceKey: parsed.session.vaultInstanceKey,
+          vaultEpoch: parsed.session.vaultEpoch,
+          targetIdOrSlug: existing.meta.slug,
+          targetInstanceUid: existing.meta.instanceUid ?? "00000000-0000-4000-8000-000000000000",
+          targetBaseVersion: existing.meta.version,
+          sourceInspirationIds: [...existing.meta.sourceInspirationIds],
           createdAt: now,
           updatedAt: now,
         };

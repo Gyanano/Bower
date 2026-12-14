@@ -2,8 +2,10 @@ import { z } from "zod";
 import { paletteOklchToDisplayHex } from "./color-oklch.js";
 import {
   APP_THEME_BACKGROUND_COLORS,
+  MAX_COMPONENT_SOURCE_CHARS,
   MAX_IMAGE_BASE64_CHARS,
   MAX_IMAGE_BYTES,
+  SANDBOX_PREVIEW_ASSETS,
 } from "./constants.js";
 import type { BowerErrorCode } from "./errors.js";
 import {
@@ -12,9 +14,15 @@ import {
   BoardEntitySchema,
   type BoardMeta,
   CaptureSourceSchema,
+  ComponentAiReplicationSchema,
   type ComponentDetail,
+  ComponentDetailSchema,
   type ComponentMeta,
   ComponentMetaSchema,
+  ComponentOriginSchema,
+  ComponentPreviewParamsSchema,
+  ComponentPublicationSchema,
+  ComponentRuntimeDepSchema,
   ComponentStatusSchema,
   DesignTokensDtcgSchema,
   DimensionTagSchema,
@@ -25,6 +33,7 @@ import {
   InspirationMetaSchema,
   InspirationStatusSchema,
   IsoDateTimeSchema,
+  MediaKindSchema,
   NeutralWarmthSchema,
   RadiusScaleSchema,
   SafeIdSchema,
@@ -263,6 +272,7 @@ export const ListInspirationsQuerySchema = z.strictObject({
   tag: z.string().trim().min(1).max(64).optional(),
   dimension: DimensionTagSchema.optional(),
   excludedFromTaste: z.boolean().optional(),
+  mediaKind: MediaKindSchema.optional(),
   includeDemo: z.boolean().default(true),
   limit: z.number().int().min(1).max(500).default(200),
   offset: z.number().int().min(0).default(0),
@@ -302,6 +312,7 @@ export const InspirationListPageInputSchema = z.strictObject({
   tag: z.string().trim().min(1).max(64).optional(),
   dimension: DimensionTagSchema.optional(),
   excludedFromTaste: z.boolean().optional(),
+  mediaKind: MediaKindSchema.optional(),
   includeDemo: z.boolean().default(true),
   offset: z.number().int().min(0).default(0),
   limit: z.number().int().min(1).max(500).default(60),
@@ -379,6 +390,24 @@ export interface ImportImageResult {
   deduplicated: boolean;
   thumbGenerated: boolean;
 }
+
+export const ImportMediaInputSchema = z.strictObject({
+  filePath: z.string().min(1).max(4096),
+  fileName: z.string().max(255).optional(),
+  title: z.string().trim().min(1).max(200).optional(),
+  notes: z.string().max(10000).optional(),
+  sourcePageUrl: HttpUrlSchema.optional(),
+  sourceImageUrl: HttpUrlSchema.optional(),
+  captureSource: CaptureSourceSchema.default("manual"),
+  boardSlugs: z.array(SafeSlugSchema).default([]),
+  tags: z.array(z.string().trim().min(1).max(64)).default([]),
+  dimensions: z.array(DimensionTagSchema).default([]),
+  excludedFromTaste: z.boolean().optional(),
+  isDemo: z.boolean().optional(),
+  expectedSession: VaultSessionRefSchema.optional(),
+});
+export type ImportMediaInput = z.input<typeof ImportMediaInputSchema>;
+export type ImportMediaResult = ImportImageResult;
 
 export const UpdateInspirationInputSchema = z.strictObject({
   id: SafeIdSchema,
@@ -524,10 +553,18 @@ export const GetComponentInputSchema = z.strictObject({
 
 export const UpsertComponentInputSchema = z.strictObject({
   slug: SafeSlugSchema,
+  instanceUid: z.uuid().optional(),
   name: z.string().trim().min(1).max(120),
   category: z.string().trim().min(1).max(80),
   tasteSlug: SafeSlugSchema.optional(),
   sourceInspirationIds: z.array(SafeIdSchema).default([]),
+  summary: z.string().max(1000).optional(),
+  tags: z.array(z.string().trim().min(1).max(64)).max(24).optional(),
+  origin: ComponentOriginSchema.optional(),
+  runtimeDeps: z.array(ComponentRuntimeDepSchema).max(8).optional(),
+  previewParams: ComponentPreviewParamsSchema.optional(),
+  aiReplication: ComponentAiReplicationSchema.optional(),
+  publication: ComponentPublicationSchema.optional(),
   isStarterTemplate: z.boolean().optional(),
   isDemo: z.boolean().optional(),
   status: ComponentStatusSchema.default("draft"),
@@ -538,6 +575,95 @@ export type UpsertComponentInput = z.input<typeof UpsertComponentInputSchema>;
 export const DeleteComponentInputSchema = z.strictObject({
   slug: SafeSlugSchema,
 });
+
+export const CompileComponentPreviewInputSchema = z
+  .strictObject({
+    session: VaultSessionRefSchema.optional(),
+    slug: SafeSlugSchema.optional(),
+    code: z.string().min(1).max(MAX_COMPONENT_SOURCE_CHARS).optional(),
+    runtimeDeps: z.array(ComponentRuntimeDepSchema).max(8).optional(),
+    previewParams: ComponentPreviewParamsSchema.optional(),
+    tasteSlug: SafeSlugSchema.optional(),
+    forceRecompile: z.boolean().default(false),
+  })
+  .refine((value) => Boolean(value.slug || value.code), {
+    message: "Either slug or code must be provided",
+  });
+export type CompileComponentPreviewInput = z.input<typeof CompileComponentPreviewInputSchema>;
+
+export const CompileComponentPreviewResultSchema = z.strictObject({
+  cacheKey: Sha256HexSchema,
+  previewUrl: z.string().regex(/^bower-sandbox:\/\/preview\/[0-9a-f]{64}\/index\.html$/),
+  compiledAt: IsoDateTimeSchema,
+  durationMs: z.number().nonnegative(),
+  bundleBytes: z.number().int().positive(),
+  warnings: z.array(z.string().max(500)).max(16).default([]),
+});
+export type CompileComponentPreviewResult = z.infer<typeof CompileComponentPreviewResultSchema>;
+
+export const ComponentExportFileNameSchema = z.enum([...SANDBOX_PREVIEW_ASSETS, "meta.json"]);
+export type ComponentExportFileName = z.infer<typeof ComponentExportFileNameSchema>;
+
+export const ExportComponentBundleInputSchema = z.strictObject({
+  session: VaultSessionRefSchema,
+  slug: SafeSlugSchema,
+  targetDir: z.string().min(1).max(4096),
+});
+export type ExportComponentBundleInput = z.input<typeof ExportComponentBundleInputSchema>;
+
+export const ExportComponentBundleResultSchema = z.strictObject({
+  slug: SafeSlugSchema,
+  exportDir: z.string().min(1),
+  files: z.array(ComponentExportFileNameSchema).min(1),
+  exportedAt: IsoDateTimeSchema,
+});
+export type ExportComponentBundleResult = z.infer<typeof ExportComponentBundleResultSchema>;
+
+export const AiComponentProposalSchema = z.strictObject({
+  summary: z.string().trim().min(1).max(1000),
+  code: z.string().min(1).max(MAX_COMPONENT_SOURCE_CHARS),
+  runtimeDeps: z.array(ComponentRuntimeDepSchema).min(1).max(8),
+  previewParams: ComponentPreviewParamsSchema.optional(),
+  aestheticTags: z.array(z.string().trim().min(1).max(64)).max(24).default([]),
+  designNotes: z.string().max(2000).optional(),
+  warnings: z.array(z.string().trim().min(1).max(500)).max(16).default([]),
+});
+export type AiComponentProposal = z.infer<typeof AiComponentProposalSchema>;
+
+export const StartComponentReplicationInputSchema = z.strictObject({
+  session: VaultSessionRefSchema,
+  sourceInspirationIds: z.array(SafeIdSchema).min(1).max(4),
+  brief: z.string().trim().min(1).max(500),
+  tasteSlug: SafeSlugSchema.optional(),
+  provider: AiProviderIdSchema.optional(),
+  keyframeTimes: z.array(z.number().int().nonnegative()).max(8).optional(),
+  targetSlug: SafeSlugSchema.optional(),
+  expectedInstanceUid: z.uuid().optional(),
+  expectedVersion: z.number().int().min(1).optional(),
+});
+export type StartComponentReplicationInput = z.input<typeof StartComponentReplicationInputSchema>;
+
+export const StartComponentRefineInputSchema = z.strictObject({
+  session: VaultSessionRefSchema,
+  componentSlug: SafeSlugSchema,
+  instruction: z.string().trim().min(1).max(500),
+  provider: AiProviderIdSchema.optional(),
+  expectedInstanceUid: z.uuid().optional(),
+  expectedVersion: z.number().int().min(1).optional(),
+});
+export type StartComponentRefineInput = z.input<typeof StartComponentRefineInputSchema>;
+
+export const ApplyComponentAiProposalInputSchema = z.strictObject({
+  session: VaultSessionRefSchema,
+  proposalId: SafeIdSchema,
+  slug: SafeSlugSchema.optional(),
+  expectedInstanceUid: z.uuid().optional(),
+  expectedVersion: z.number().int().min(1).optional(),
+});
+export type ApplyComponentAiProposalInput = z.input<typeof ApplyComponentAiProposalInputSchema>;
+
+export const ApplyComponentAiProposalResultSchema = ComponentDetailSchema;
+export type ApplyComponentAiProposalResult = ComponentDetail;
 
 export interface AiKeyStatus {
   provider: z.infer<typeof AiProviderIdSchema>;
@@ -593,7 +719,12 @@ export const UpdateAiSettingsInputSchema = z.strictObject({
 });
 export type UpdateAiSettingsInput = z.input<typeof UpdateAiSettingsInputSchema>;
 
-export const AiJobKindSchema = z.enum(["image-analysis", "taste-distillation"]);
+export const AiJobKindSchema = z.enum([
+  "image-analysis",
+  "taste-distillation",
+  "component-replication",
+  "component-refine",
+]);
 export type AiJobKind = z.infer<typeof AiJobKindSchema>;
 
 export const AiJobStatusSchema = z.enum(["queued", "running", "succeeded", "failed", "cancelled"]);
@@ -634,6 +765,8 @@ export const AiJobRecordSchema = z.strictObject({
   errorMessage: z.string().optional(),
   imageAnalysisResult: InspirationAiAnalysisSchema.optional(),
   tasteDistillationResult: AiTasteDistillationProposalSchema.optional(),
+  componentReplicationResult: AiComponentProposalSchema.optional(),
+  componentRefineResult: AiComponentProposalSchema.optional(),
 });
 export type AiJobRecord = z.infer<typeof AiJobRecordSchema>;
 
