@@ -5,7 +5,7 @@ import * as React from "react";
 import { Button, Pill } from "@/components/ui";
 import { InspirationCard } from "@/components/workbench/inspiration-card";
 import { type CaptureScope, DIMENSION_ITEMS, isDemoBoard } from "@/lib/capture-routing";
-import type { InspirationViewItem } from "@/lib/host-bridge-adapter";
+import { type InspirationViewItem, isVideoFile } from "@/lib/host-bridge-adapter";
 
 export interface InspirationWorkspaceProps {
   scope: CaptureScope;
@@ -36,6 +36,57 @@ export interface InspirationWorkspaceProps {
 }
 
 const GRID_GAP_PX = 22;
+const HOVER_VIDEO_DELAY_MS = 120;
+
+interface HoverVideoState {
+  item: InspirationViewItem;
+  rect: { left: number; top: number; width: number; height: number };
+}
+
+export function deriveBlobUrlFromThumbUrl(thumbUrl: string, sha256: string): string {
+  if (!thumbUrl || !sha256) {
+    return "";
+  }
+  const queryIndex = thumbUrl.indexOf("?");
+  const query = queryIndex >= 0 ? thumbUrl.slice(queryIndex) : "";
+  return `bower-media://blob/${sha256}${query}`;
+}
+
+function HoverVideoPreview({ state, thumbUrl }: { state: HoverVideoState; thumbUrl: string }) {
+  const videoRef = React.useRef<HTMLVideoElement | null>(null);
+  const { item, rect } = state;
+  const blobUrl = deriveBlobUrlFromThumbUrl(thumbUrl, item.blobSha256);
+
+  React.useEffect(() => {
+    return () => {
+      const video = videoRef.current;
+      if (video) {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      }
+    };
+  }, []);
+
+  return (
+    <div
+      className="pointer-events-none fixed z-30 flex items-center justify-center overflow-hidden rounded-[var(--bower-host-well-radius)] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-well)] p-2.5 shadow-[var(--bower-host-elevated-shadow)]"
+      style={{ left: rect.left, top: rect.top, width: rect.width, height: rect.height }}
+    >
+      <video
+        ref={videoRef}
+        src={blobUrl || undefined}
+        poster={thumbUrl || undefined}
+        muted
+        playsInline
+        loop
+        autoPlay
+        preload="metadata"
+        className="h-full w-full object-contain"
+      />
+    </div>
+  );
+}
 
 export function computeColumnCount(widthPx: number): number {
   if (widthPx >= 960) return 3;
@@ -80,6 +131,90 @@ export function InspirationWorkspace({
   const gridHostRef = React.useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = React.useState(1060);
   const [scrollMargin, setScrollMargin] = React.useState(0);
+  const [hoverVideo, setHoverVideo] = React.useState<HoverVideoState | null>(null);
+  const hoverTimerRef = React.useRef<number | null>(null);
+
+  const clearHoverVideo = React.useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    setHoverVideo(null);
+  }, []);
+
+  const handleHoverVideoChange = React.useCallback(
+    (item: InspirationViewItem | null, anchor: HTMLElement | null) => {
+      if (hoverTimerRef.current !== null) {
+        window.clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = null;
+      }
+      if (!item || !anchor) {
+        setHoverVideo(null);
+        return;
+      }
+      const rect = anchor.getBoundingClientRect();
+      hoverTimerRef.current = window.setTimeout(() => {
+        hoverTimerRef.current = null;
+        setHoverVideo({
+          item,
+          rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+        });
+      }, HOVER_VIDEO_DELAY_MS);
+    },
+    [],
+  );
+
+  const handleOpenQuickLook = React.useCallback(
+    (item: InspirationViewItem) => {
+      clearHoverVideo();
+      onOpenQuickLook(item);
+    },
+    [clearHoverVideo, onOpenQuickLook],
+  );
+
+  React.useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current !== null) {
+        window.clearTimeout(hoverTimerRef.current);
+      }
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!hoverVideo) {
+      return;
+    }
+    const onScroll = () => clearHoverVideo();
+    const onVisibility = () => {
+      if (document.hidden) {
+        clearHoverVideo();
+      }
+    };
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    window.addEventListener("blur", onScroll);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("scroll", onScroll, { capture: true });
+      window.removeEventListener("blur", onScroll);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [hoverVideo, clearHoverVideo]);
+
+  React.useEffect(() => {
+    const handleVideoDropCapture = (event: DragEvent) => {
+      const fileList = event.dataTransfer?.files;
+      if (!fileList || fileList.length === 0) {
+        return;
+      }
+      const videos = Array.from(fileList).filter((file) => isVideoFile(file));
+      if (videos.length === 0) {
+        return;
+      }
+      onImportFiles(videos);
+    };
+    window.addEventListener("drop", handleVideoDropCapture, { capture: true });
+    return () => window.removeEventListener("drop", handleVideoDropCapture, { capture: true });
+  }, [onImportFiles]);
 
   const measureGeometry = React.useCallback(() => {
     const el = gridHostRef.current;
@@ -193,7 +328,7 @@ export function InspirationWorkspace({
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+        accept="image/png,image/jpeg,image/webp,image/gif,image/avif,video/mp4,video/webm"
         multiple
         className="sr-only"
         onChange={(e) => {
@@ -336,8 +471,9 @@ export function InspirationWorkspace({
                     fallbackThumbUrl={getThumb480Url(item.blobSha256)}
                     isSelected={selectedItemId === item.id}
                     onOpenInspector={onOpenInspector}
-                    onOpenQuickLook={onOpenQuickLook}
+                    onOpenQuickLook={handleOpenQuickLook}
                     onQuickSetAccent={onQuickSetAccent}
+                    onHoverVideoChange={handleHoverVideoChange}
                   />
                 )),
               )}
@@ -367,8 +503,9 @@ export function InspirationWorkspace({
                       fallbackThumbUrl={getThumb480Url(item.blobSha256)}
                       isSelected={selectedItemId === item.id}
                       onOpenInspector={onOpenInspector}
-                      onOpenQuickLook={onOpenQuickLook}
+                      onOpenQuickLook={handleOpenQuickLook}
                       onQuickSetAccent={onQuickSetAccent}
+                      onHoverVideoChange={handleHoverVideoChange}
                     />
                   ))}
                 </div>
@@ -377,6 +514,12 @@ export function InspirationWorkspace({
           </div>
         )}
       </div>
+      {hoverVideo && (
+        <HoverVideoPreview
+          state={hoverVideo}
+          thumbUrl={getThumb480Url(hoverVideo.item.blobSha256)}
+        />
+      )}
     </div>
   );
 }

@@ -8,11 +8,13 @@ import {
   type ComponentMeta,
   type DimensionTag,
   type ImportImageResult,
+  type ImportMediaInput,
   type InspirationListItem,
   type InspirationListPageInput,
   type InspirationMeta,
   type InspirationScopeCounts,
   type InspirationStatus,
+  type MediaKind,
   oklchToDisplayHex,
   type PerfDiagnostics,
   type TasteManifest,
@@ -35,6 +37,7 @@ export interface ListInspirationsPageInput {
   status?: InspirationStatus;
   tag?: string;
   dimension?: DimensionTag;
+  mediaKind?: MediaKind;
   excludedFromTaste?: boolean;
   includeDemo?: boolean;
   limit?: number;
@@ -134,12 +137,79 @@ function isSameInspirationPayload(prev: InspirationViewItem, next: InspirationMe
     prev.status === next.status &&
     prev.excludedFromTaste === next.excludedFromTaste &&
     prev.isDemo === next.isDemo &&
+    prev.mediaKind === next.mediaKind &&
+    prev.mimeType === next.mimeType &&
+    prev.ext === next.ext &&
+    prev.durationMs === next.durationMs &&
+    prev.frameCount === next.frameCount &&
+    prev.posterSha256 === next.posterSha256 &&
+    prev.hasAudio === next.hasAudio &&
+    prev.width === next.width &&
+    prev.height === next.height &&
     prev.aiAnalysis?.analyzedAt === next.aiAnalysis?.analyzedAt &&
     arraysEqual(prev.boardSlugs, next.boardSlugs) &&
     arraysEqual(prev.dimensions, next.dimensions) &&
     arraysEqual(prev.tags, next.tags) &&
     arraysEqual(prev.paletteOklch, next.paletteOklch)
   );
+}
+
+const MAX_MEDIA_KIND_CACHE_ENTRIES = 4096;
+const mediaKindByBlobSha = new Map<string, MediaKind>();
+
+export function resolveMediaBadgeKind(
+  item: Pick<InspirationMeta, "mediaKind" | "mimeType" | "ext">,
+): MediaKind {
+  return inferInspirationMediaKind(item);
+}
+
+export function inferInspirationMediaKind(
+  item: Pick<InspirationMeta, "mediaKind" | "mimeType" | "ext">,
+): MediaKind {
+  if (item.mediaKind) {
+    return item.mediaKind;
+  }
+  if (
+    item.mimeType === "video/mp4" ||
+    item.mimeType === "video/webm" ||
+    item.ext === "mp4" ||
+    item.ext === "webm"
+  ) {
+    return "video";
+  }
+  if (item.mimeType === "image/gif" || item.ext === "gif") {
+    return "gif";
+  }
+  return "image";
+}
+
+function rememberMediaKind(
+  item: Pick<InspirationMeta, "blobSha256" | "mediaKind" | "mimeType" | "ext">,
+): MediaKind {
+  const kind = inferInspirationMediaKind(item);
+  if (mediaKindByBlobSha.has(item.blobSha256)) {
+    mediaKindByBlobSha.delete(item.blobSha256);
+  }
+  mediaKindByBlobSha.set(item.blobSha256, kind);
+  if (mediaKindByBlobSha.size > MAX_MEDIA_KIND_CACHE_ENTRIES) {
+    const oldestKey = mediaKindByBlobSha.keys().next().value;
+    if (oldestKey !== undefined) {
+      mediaKindByBlobSha.delete(oldestKey);
+    }
+  }
+  return kind;
+}
+
+export function resolveMediaKindForBlobUrl(url: string | null | undefined): MediaKind | null {
+  if (!url) {
+    return null;
+  }
+  const match = /^bower-media:\/\/blob\/([0-9a-f]{64})(?:[/?]|$)/i.exec(url);
+  const sha = match?.[1]?.toLowerCase();
+  if (!sha) {
+    return null;
+  }
+  return mediaKindByBlobSha.get(sha) ?? null;
 }
 
 /**
@@ -176,6 +246,7 @@ export function hydrateInspiration(
   item: InspirationMeta | InspirationListItem,
   prev?: InspirationViewItem,
 ): InspirationViewItem {
+  rememberMediaKind(item);
   const serverPaletteHex = "paletteHex" in item ? item.paletteHex : undefined;
   if (prev && isSameInspirationPayload(prev, item)) {
     if (!serverPaletteHex || arraysEqual(prev.paletteHex, serverPaletteHex)) {
@@ -272,6 +343,7 @@ export async function listInspirationsPage(
       ...(input.boardSlug !== undefined ? { boardSlug: input.boardSlug } : {}),
       ...(input.unassignedOnly !== undefined ? { unassignedOnly: input.unassignedOnly } : {}),
       ...(input.dimension !== undefined ? { dimension: input.dimension } : {}),
+      ...(input.mediaKind !== undefined ? { mediaKind: input.mediaKind } : {}),
       includeDemo: input.includeDemo ?? true,
       offset,
       limit,
@@ -293,6 +365,7 @@ export async function listInspirationsPage(
     status: input.status,
     tag: input.tag,
     dimension: input.dimension,
+    mediaKind: input.mediaKind,
     excludedFromTaste: input.excludedFromTaste,
     includeDemo: input.includeDemo ?? true,
     limit,
@@ -337,12 +410,96 @@ function isBinaryPayloadRejectedError(error: unknown): boolean {
   );
 }
 
+const VIDEO_FILE_EXT_REGEX = /\.(mp4|webm)$/i;
+const VIDEO_MIME_TYPES = new Set(["video/mp4", "video/webm"]);
+
+export function isVideoFile(file: Pick<File, "type" | "name">): boolean {
+  const type = typeof file.type === "string" ? file.type.toLowerCase() : "";
+  if (VIDEO_MIME_TYPES.has(type)) {
+    return true;
+  }
+  const name = typeof file.name === "string" ? file.name : "";
+  return VIDEO_FILE_EXT_REGEX.test(name);
+}
+
+export function getNativeFilePathForFile(
+  bridge: Pick<BowerHostBridge, "inspirations">,
+  file: File,
+): string | null {
+  const bridgeWithPaths = bridge as unknown as {
+    getPathForFile?: (target: File) => string;
+  };
+  if (typeof bridgeWithPaths.getPathForFile === "function") {
+    try {
+      const resolved = bridgeWithPaths.getPathForFile(file);
+      if (typeof resolved === "string" && resolved.trim().length > 0) {
+        return resolved;
+      }
+    } catch {
+      // Fall back to legacy File.path support below.
+    }
+  }
+  const legacyPath = (file as File & { path?: string }).path;
+  if (typeof legacyPath === "string" && legacyPath.trim().length > 0) {
+    return legacyPath;
+  }
+  return null;
+}
+
+export async function importVideoFile(
+  bridge: Pick<BowerHostBridge, "inspirations">,
+  file: File,
+  meta: Omit<ImportImageBinaryMeta, "paletteOklch"> = {},
+  options?: { isSessionActive?: () => boolean },
+): Promise<ImportImageResult> {
+  const assertSessionStillActive = () => {
+    if (options?.isSessionActive && !options.isSessionActive()) {
+      throw new BowerError(
+        "VAULT_TARGET_MISMATCH",
+        "Active Vault session changed before video import completed",
+      );
+    }
+  };
+  assertSessionStillActive();
+  const filePath = getNativeFilePathForFile(bridge, file);
+  if (!filePath) {
+    throw new BowerError(
+      "VALIDATION_ERROR",
+      "Video import requires a local file path from the desktop host",
+    );
+  }
+  if (typeof bridge.inspirations.importMedia !== "function") {
+    throw new BowerError("NOT_IMPLEMENTED", "Host bridge does not support media import");
+  }
+  const input: ImportMediaInput = {
+    filePath,
+    ...(meta.fileName ? { fileName: meta.fileName } : {}),
+    ...(meta.title ? { title: meta.title } : {}),
+    ...(meta.notes !== undefined ? { notes: meta.notes } : {}),
+    ...(meta.sourcePageUrl ? { sourcePageUrl: meta.sourcePageUrl } : {}),
+    ...(meta.sourceImageUrl ? { sourceImageUrl: meta.sourceImageUrl } : {}),
+    ...(meta.captureSource ? { captureSource: meta.captureSource } : {}),
+    boardSlugs: meta.boardSlugs ?? [],
+    tags: meta.tags ?? [],
+    dimensions: meta.dimensions ?? [],
+    ...(meta.excludedFromTaste !== undefined ? { excludedFromTaste: meta.excludedFromTaste } : {}),
+    ...(meta.isDemo !== undefined ? { isDemo: meta.isDemo } : {}),
+    ...(meta.expectedSession ? { expectedSession: meta.expectedSession } : {}),
+  };
+  assertSessionStillActive();
+  return await bridge.inspirations.importMedia(input);
+}
+
 export async function importImageBinary(
   bridge: Pick<BowerHostBridge, "inspirations">,
   file: File,
   meta: ImportImageBinaryMeta = {},
   options?: { isSessionActive?: () => boolean },
 ): Promise<ImportImageResult> {
+  if (isVideoFile(file)) {
+    const { paletteOklch: _unusedPalette, ...videoMeta } = meta;
+    return await importVideoFile(bridge, file, videoMeta, options);
+  }
   const assertSessionStillActive = () => {
     if (options?.isSessionActive && !options.isSessionActive()) {
       throw new BowerError(

@@ -1,3 +1,4 @@
+import type { MediaKind } from "@bower/shared";
 import {
   Check,
   ChevronLeft,
@@ -13,6 +14,7 @@ import {
 import { AnimatePresence, motion, useMotionValue, useReducedMotion } from "motion/react";
 import * as React from "react";
 import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
+import { resolveMediaKindForBlobUrl } from "@/lib/host-bridge-adapter";
 import { cn } from "@/lib/utils";
 import { CopyPromptButton, type CopyPromptVariant } from "./copy-prompt-button";
 
@@ -59,6 +61,8 @@ export interface QuickLookItem {
   original_filename?: string;
   imageUrl: string;
   previewUrl?: string;
+  mediaKind?: MediaKind;
+  durationMs?: number;
   boardName?: string | null;
   summary?: string | null;
   promptEn?: string | null;
@@ -359,13 +363,26 @@ export function QuickLookModal({
   const resolvedTags = (activeItem?.tags ?? []).slice(0, 8);
   const resolvedColors = (activeItem?.colors ?? []).slice(0, 8);
 
+  const activeMediaKind: MediaKind = activeItem
+    ? (activeItem.mediaKind ??
+      resolveMediaKindForBlobUrl(activeItem.imageUrl) ??
+      resolveMediaKindForBlobUrl(activeItem.previewUrl) ??
+      "image")
+    : "image";
+  const isVideoActive = activeMediaKind === "video";
+  const isGifActive = activeMediaKind === "gif";
   const hasSeparatePreview = Boolean(
-    activeItem?.previewUrl && activeItem.previewUrl !== activeItem.imageUrl,
+    activeItem?.previewUrl &&
+      activeItem.previewUrl !== activeItem.imageUrl &&
+      !isVideoActive &&
+      !isGifActive,
   );
   const displayImageSrc = activeItem
-    ? showOriginal || !activeItem.previewUrl
+    ? isGifActive
       ? activeItem.imageUrl
-      : activeItem.previewUrl
+      : showOriginal || !activeItem.previewUrl
+        ? activeItem.imageUrl
+        : activeItem.previewUrl
     : "";
 
   return (
@@ -448,31 +465,33 @@ export function QuickLookModal({
                 </button>
               )}
 
-              <div className="inline-flex h-8 items-center rounded-[8px] border border-white/12 bg-white/8 p-0.5 text-white/85">
-                <button
-                  type="button"
-                  disabled={zoom <= 1}
-                  onClick={() => applyZoom((z) => z - 0.35)}
-                  aria-label={labels?.zoomOut ?? (language === "zh-CN" ? "缩小" : "Zoom out")}
-                  className="flex size-7 cursor-pointer items-center justify-center rounded-[6px] transition-colors duration-150 hover:bg-white/14 disabled:pointer-events-none disabled:opacity-35"
-                >
-                  <ZoomOut className="size-3.5" />
-                </button>
-                <span className="min-w-[3.1rem] text-center font-mono text-[11px] tabular-nums text-white/90">
-                  {Math.round(zoom * 100)}%
-                </span>
-                <button
-                  type="button"
-                  disabled={zoom >= 4}
-                  onClick={() => applyZoom((z) => z + 0.35)}
-                  aria-label={labels?.zoomIn ?? (language === "zh-CN" ? "放大" : "Zoom in")}
-                  className="flex size-7 cursor-pointer items-center justify-center rounded-[6px] transition-colors duration-150 hover:bg-white/14 disabled:pointer-events-none disabled:opacity-35"
-                >
-                  <ZoomIn className="size-3.5" />
-                </button>
-              </div>
+              {!isVideoActive && (
+                <div className="inline-flex h-8 items-center rounded-[8px] border border-white/12 bg-white/8 p-0.5 text-white/85">
+                  <button
+                    type="button"
+                    disabled={zoom <= 1}
+                    onClick={() => applyZoom((z) => z - 0.35)}
+                    aria-label={labels?.zoomOut ?? (language === "zh-CN" ? "缩小" : "Zoom out")}
+                    className="flex size-7 cursor-pointer items-center justify-center rounded-[6px] transition-colors duration-150 hover:bg-white/14 disabled:pointer-events-none disabled:opacity-35"
+                  >
+                    <ZoomOut className="size-3.5" />
+                  </button>
+                  <span className="min-w-[3.1rem] text-center font-mono text-[11px] tabular-nums text-white/90">
+                    {Math.round(zoom * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    disabled={zoom >= 4}
+                    onClick={() => applyZoom((z) => z + 0.35)}
+                    aria-label={labels?.zoomIn ?? (language === "zh-CN" ? "放大" : "Zoom in")}
+                    className="flex size-7 cursor-pointer items-center justify-center rounded-[6px] transition-colors duration-150 hover:bg-white/14 disabled:pointer-events-none disabled:opacity-35"
+                  >
+                    <ZoomIn className="size-3.5" />
+                  </button>
+                </div>
+              )}
 
-              {zoom > 1 && (
+              {zoom > 1 && !isVideoActive && (
                 <button
                   type="button"
                   onClick={() => applyZoom(1)}
@@ -543,63 +562,81 @@ export function QuickLookModal({
               </button>
             )}
 
-            <button
-              type="button"
-              ref={stageRef}
-              aria-label={
-                language === "zh-CN" ? "图片预览，点击缩放" : "Image stage, click to zoom"
-              }
-              onPointerDown={handleStagePointerDown}
-              onPointerMove={handleStagePointerMove}
-              onPointerUp={handleStagePointerEnd}
-              onPointerCancel={handleStagePointerEnd}
-              onWheel={handleStageWheel}
-              onClick={(event) => {
-                event.stopPropagation();
-                suppressBackdropCloseRef.current = false;
-                if (dragRef.current.moved) {
-                  dragRef.current.moved = false;
-                  return;
-                }
-                if (zoom === 1) {
-                  lastZoomFromOneAtRef.current = Date.now();
-                  applyZoom(1.75);
-                }
-              }}
-              onDoubleClick={(event) => {
-                event.stopPropagation();
-                dragRef.current.moved = false;
-                if (Date.now() - lastZoomFromOneAtRef.current < 320) {
-                  lastZoomFromOneAtRef.current = 0;
-                  applyZoom(2);
-                  return;
-                }
-                applyZoom(zoom > 1 ? 1 : 2);
-              }}
-              className={cn(
-                "relative flex h-[62vh] w-full max-w-5xl items-center justify-center overflow-hidden rounded-[16px] select-none",
-                zoom > 1 && "touch-none",
-                zoom === 1 ? "cursor-zoom-in" : isDragging ? "cursor-grabbing" : "cursor-grab",
-              )}
-            >
-              <AnimatePresence mode="wait" initial={false}>
-                <motion.img
-                  key={`${activeItem.id}:${showOriginal ? "orig" : "prev"}`}
-                  src={displayImageSrc}
-                  alt={resolvedTitle}
-                  decoding="async"
-                  initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.99 }}
-                  animate={{ opacity: 1, scale: zoom }}
-                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.99 }}
-                  transition={
-                    isDragging || prefersReducedMotion ? { duration: 0 } : MODAL_TRANSITION
-                  }
-                  style={{ x: panX, y: panY }}
+            {isVideoActive ? (
+              <div className="relative flex h-[62vh] w-full max-w-5xl items-center justify-center overflow-hidden rounded-[16px] select-none">
+                <video
+                  key={activeItem.id}
+                  src={activeItem.imageUrl}
+                  poster={activeItem.previewUrl}
+                  controls
+                  autoPlay
+                  muted
+                  loop
+                  playsInline
+                  preload="metadata"
+                  onClick={(event) => event.stopPropagation()}
                   className="max-h-[60vh] max-w-full rounded-[10px] border border-white/12 object-contain shadow-2xl select-none"
-                  draggable={false}
                 />
-              </AnimatePresence>
-            </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                ref={stageRef}
+                aria-label={
+                  language === "zh-CN" ? "图片预览，点击缩放" : "Image stage, click to zoom"
+                }
+                onPointerDown={handleStagePointerDown}
+                onPointerMove={handleStagePointerMove}
+                onPointerUp={handleStagePointerEnd}
+                onPointerCancel={handleStagePointerEnd}
+                onWheel={handleStageWheel}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  suppressBackdropCloseRef.current = false;
+                  if (dragRef.current.moved) {
+                    dragRef.current.moved = false;
+                    return;
+                  }
+                  if (zoom === 1) {
+                    lastZoomFromOneAtRef.current = Date.now();
+                    applyZoom(1.75);
+                  }
+                }}
+                onDoubleClick={(event) => {
+                  event.stopPropagation();
+                  dragRef.current.moved = false;
+                  if (Date.now() - lastZoomFromOneAtRef.current < 320) {
+                    lastZoomFromOneAtRef.current = 0;
+                    applyZoom(2);
+                    return;
+                  }
+                  applyZoom(zoom > 1 ? 1 : 2);
+                }}
+                className={cn(
+                  "relative flex h-[62vh] w-full max-w-5xl items-center justify-center overflow-hidden rounded-[16px] select-none",
+                  zoom > 1 && "touch-none",
+                  zoom === 1 ? "cursor-zoom-in" : isDragging ? "cursor-grabbing" : "cursor-grab",
+                )}
+              >
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.img
+                    key={`${activeItem.id}:${isGifActive ? "gif" : showOriginal ? "orig" : "prev"}`}
+                    src={displayImageSrc}
+                    alt={resolvedTitle}
+                    decoding="async"
+                    initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.99 }}
+                    animate={{ opacity: 1, scale: zoom }}
+                    exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.99 }}
+                    transition={
+                      isDragging || prefersReducedMotion ? { duration: 0 } : MODAL_TRANSITION
+                    }
+                    style={{ x: panX, y: panY }}
+                    className="max-h-[60vh] max-w-full rounded-[10px] border border-white/12 object-contain shadow-2xl select-none"
+                    draggable={false}
+                  />
+                </AnimatePresence>
+              </button>
+            )}
 
             {items.length > 1 && (
               <button

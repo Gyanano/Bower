@@ -96,6 +96,7 @@ function buildContentSecurityPolicy(allowedEntry: AllowedRendererEntry): string 
     `script-src ${scriptSources.join(" ")}`,
     "style-src 'self' 'unsafe-inline'",
     `img-src 'self' ${BOWER_MEDIA_SCHEME}: data: blob:`,
+    `media-src 'self' ${BOWER_MEDIA_SCHEME}: blob:`,
     "font-src 'self' data:",
     `connect-src ${connectSources.join(" ")}`,
     "object-src 'none'",

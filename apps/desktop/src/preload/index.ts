@@ -10,7 +10,7 @@ import {
   type ThumbSize,
   type VaultEvent,
 } from "@bower/shared";
-import { contextBridge, type IpcRendererEvent, ipcRenderer } from "electron";
+import { contextBridge, type IpcRendererEvent, ipcRenderer, webUtils } from "electron";
 
 async function invokeIpc<T>(channel: string, ...args: unknown[]): Promise<T> {
   const result = (await ipcRenderer.invoke(channel, ...args)) as IpcResult<T>;
@@ -124,4 +124,19 @@ const bowerBridge: BowerHostBridge = {
   },
 };
 
-contextBridge.exposeInMainWorld("bowerBridge", bowerBridge);
+const bowerBridgeWithFilePaths = {
+  ...bowerBridge,
+  getPathForFile: (file: File): string => {
+    try {
+      if (!webUtils || typeof webUtils.getPathForFile !== "function") {
+        return "";
+      }
+      const resolved = webUtils.getPathForFile(file);
+      return typeof resolved === "string" ? resolved : "";
+    } catch {
+      return "";
+    }
+  },
+} as BowerHostBridge & { getPathForFile: (file: File) => string };
+
+contextBridge.exposeInMainWorld("bowerBridge", bowerBridgeWithFilePaths);
