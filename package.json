@@ -12,7 +12,8 @@
     "typecheck": "corepack pnpm --filter @bower/shared build && corepack pnpm --filter @bower/shared typecheck && corepack pnpm --filter @bower/core build && corepack pnpm --filter @bower/core typecheck && corepack pnpm --filter @bower/desktop typecheck",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
-    "test": "vitest run",
+    "test": "vitest run --maxWorkers=4 --exclude \"**/phase1-benchmarks.test.ts\" && vitest run packages/core/src/__tests__/phase1-benchmarks.test.ts --maxWorkers=1 && vitest run --config browser-extension/vitest.config.ts --maxWorkers=4",
+    "test:extension": "vitest run --config browser-extension/vitest.config.ts",
     "build:desktop:dir": "corepack pnpm run build && corepack pnpm --filter @bower/desktop pack:dir",
     "build:desktop": "corepack pnpm run build && corepack pnpm --filter @bower/desktop pack"
   },

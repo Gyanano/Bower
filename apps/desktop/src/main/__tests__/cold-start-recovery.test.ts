@@ -10,6 +10,7 @@ import {
 } from "@bower/core";
 import {
   type BowerErrorPayload,
+  GEMINI_API_ORIGIN,
   IPC_CHANNELS,
   type IpcResult,
   type VaultStartupState,
@@ -18,9 +19,11 @@ import {
 import sharp from "sharp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { bootstrapDesktopVault, DesktopStartupState } from "../bootstrap.js";
+import { BridgeCredentialsStore } from "../bridge-credentials.js";
 import { registerIpcHandlers } from "../ipc-handlers.js";
 import { registerMediaProtocolHandler } from "../media-protocol.js";
 import { type AllowedRendererEntry, resolveAllowedRendererEntry } from "../security.js";
+import { AppSettingsStore } from "../settings-store.js";
 
 const mockState = vi.hoisted(() => ({
   handlers: new Map<string, (event: unknown, ...args: unknown[]) => Promise<unknown>>(),
@@ -252,6 +255,7 @@ describe("[Blocker 1] cold-start conflict vault recovery without weakening secre
       const setKeyWhileClosed = await invoke(IPC_CHANNELS.secrets.setAiApiKey, {
         provider: "openai-compatible",
         apiKey: "sk-blocked-before-vault",
+        expectedOrigin: "https://api.openai.com",
       });
       expect(setKeyWhileClosed.ok).toBe(false);
       if (!setKeyWhileClosed.ok) {
@@ -317,6 +321,7 @@ describe("[Blocker 1] cold-start conflict vault recovery without weakening secre
       const saveSecretRes = await invoke(IPC_CHANNELS.secrets.setAiApiKey, {
         provider: "openai-compatible",
         apiKey: "sk-healthy-vault-1234",
+        expectedOrigin: "https://api.openai.com",
       });
       expect(saveSecretRes.ok).toBe(true);
 
@@ -419,6 +424,7 @@ describe("[Blocker 1] cold-start conflict vault recovery without weakening secre
       const saveSecret = await invoke(IPC_CHANNELS.secrets.setAiApiKey, {
         provider: "gemini",
         apiKey: "AIza-recovered-vault-99",
+        expectedOrigin: GEMINI_API_ORIGIN,
       });
       expect(saveSecret.ok).toBe(true);
       expect(mockState.mediaHandler).not.toBeNull();
@@ -426,6 +432,541 @@ describe("[Blocker 1] cold-start conflict vault recovery without weakening secre
         url: `bower-media://blob/${seeded.sha256}`,
       });
       expect(mediaRes?.status).toBe(200);
+    } finally {
+      vaultManager.close();
+    }
+  });
+
+  it("[STD-B1] rejects opening userData/credentials copies (both same-vaultId and different-vaultId) before any mkdir, vaultEpoch increment, or index swap", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-std-b1-"));
+    tempRoots.push(root);
+
+    const cacheRoot = path.join(root, "cache");
+    const vaultADir = path.join(root, "vault-a");
+    const userDataDir = path.join(root, "user-data");
+    const credentialsDir = path.join(userDataDir, "credentials");
+    const bridgeCredsDir = path.join(userDataDir, "bridge-credentials");
+    const rendererIndexPath = path.join(root, "dist", "renderer", "index.html");
+    await fsp.mkdir(path.dirname(rendererIndexPath), { recursive: true });
+    await fsp.writeFile(rendererIndexPath, "<html><body></body></html>", "utf8");
+
+    const cipher = createMockCipher();
+    const forbiddenDirs = [userDataDir, credentialsDir, bridgeCredsDir];
+    const vaultManager = new VaultManager({
+      cacheRootOverride: cacheRoot,
+      credentialsDir,
+      forbiddenDirs,
+    });
+    const secretStore = new EncryptedFileSecretStore({
+      credentialsDir,
+      cipher,
+      guardVaultDir: vaultADir,
+    });
+    const settingsStore = new AppSettingsStore(userDataDir, vaultADir);
+    const bridgeCredentialsStore = new BridgeCredentialsStore({
+      credentialsDir: bridgeCredsDir,
+      cipher,
+      guardVaultDir: vaultADir,
+    });
+    const startupState = new DesktopStartupState();
+    const { allowedEntry, mainWindow, invoke } = createIpcInvoker(rendererIndexPath);
+
+    try {
+      const boot = await bootstrapDesktopVault({
+        vaultManager,
+        secretStore,
+        startupState,
+        defaultVaultDir: vaultADir,
+        name: "Vault A Primary",
+        forbiddenDirs,
+        seedStarterDemo: false,
+        onVaultCommitted: (committed) => {
+          secretStore.setVaultDirGuard(committed);
+          settingsStore.setVaultDirGuard(committed);
+          bridgeCredentialsStore.setVaultDirGuard(committed);
+        },
+      });
+      expect(boot.status).toBe("ready");
+
+      registerIpcHandlers({
+        vaultManager,
+        secretStore,
+        startupState,
+        getMainWindow: () => mainWindow as never,
+        allowedEntry,
+        settingsStore,
+        bridgeCredentialsStore,
+      });
+
+      const png = await sharp({
+        create: { width: 120, height: 90, channels: 3, background: { r: 22, g: 130, b: 225 } },
+      })
+        .png()
+        .toBuffer();
+      const imported = await vaultManager.importImage({
+        bytesBase64: png.toString("base64"),
+        title: "Vault A Sentinel",
+      });
+
+      const statusBefore = vaultManager.getStatus();
+      expect(statusBefore.vaultEpoch).toBe(1);
+
+      // (a) Same-vaultId copy placed inside userDataDir MUST fail BEFORE any write or switch
+      const sameIdCandidate = path.join(userDataDir, "vault-a-copy");
+      await fsp.mkdir(sameIdCandidate, { recursive: true });
+      const copiedManifestBytes = await fsp.readFile(path.join(vaultADir, "vault.json"));
+      await fsp.writeFile(path.join(sameIdCandidate, "vault.json"), copiedManifestBytes);
+
+      const sameIdRes = await invoke(IPC_CHANNELS.vault.openVault, {
+        vaultDir: sameIdCandidate,
+        createIfMissing: false,
+      });
+      expect(sameIdRes.ok).toBe(false);
+      if (!sameIdRes.ok) {
+        expect(sameIdRes.error.code).toBe("CACHE_INSIDE_VAULT");
+      }
+      expect(await fsp.readdir(sameIdCandidate)).toEqual(["vault.json"]);
+      expect(
+        (await fsp.readFile(path.join(sameIdCandidate, "vault.json"))).equals(copiedManifestBytes),
+      ).toBe(true);
+
+      // (b) Different-vaultId candidate placed inside credentialsDir MUST fail with zero dir creation
+      const diffIdCandidate = path.join(credentialsDir, "nested-new-vault");
+      expect(fs.existsSync(diffIdCandidate)).toBe(false);
+      const diffIdRes = await invoke(IPC_CHANNELS.vault.openVault, {
+        vaultDir: diffIdCandidate,
+        createIfMissing: true,
+        name: "Should Never Be Created",
+      });
+      expect(diffIdRes.ok).toBe(false);
+      if (!diffIdRes.ok) {
+        expect(diffIdRes.error.code).toBe("CACHE_INSIDE_VAULT");
+      }
+      expect(fs.existsSync(diffIdCandidate)).toBe(false);
+
+      // Vault A epoch, instanceKey, SQLite search/list, and guards stay untouched
+      const statusAfter = vaultManager.getStatus();
+      expect(statusAfter.vaultEpoch).toBe(statusBefore.vaultEpoch);
+      expect(statusAfter.vaultInstanceKey).toBe(statusBefore.vaultInstanceKey);
+      expect(statusAfter.vaultDir).toBe(statusBefore.vaultDir);
+      expect(vaultManager.listInspirations({ includeDemo: true }).map((i) => i.id)).toEqual([
+        imported.inspiration.id,
+      ]);
+      expect(secretStore.getVaultDirGuard()).toBe(resolveCanonicalPath(vaultADir));
+      expect(settingsStore.getVaultDirGuard()).toBe(resolveCanonicalPath(vaultADir));
+    } finally {
+      vaultManager.close();
+    }
+  });
+
+  it("[STD-B1] rejects directory junctions under userData pointing to external valid vaults and external junctions pointing into userData with zero writes", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-std-b1-junction-"));
+    tempRoots.push(root);
+
+    const cacheRoot = path.join(root, "cache");
+    const vaultADir = path.join(root, "vault-a");
+    const userDataDir = path.join(root, "user-data");
+    const credentialsDir = path.join(userDataDir, "credentials");
+    const bridgeCredsDir = path.join(userDataDir, "bridge-credentials");
+    const rendererIndexPath = path.join(root, "dist", "renderer", "index.html");
+    await fsp.mkdir(path.dirname(rendererIndexPath), { recursive: true });
+    await fsp.writeFile(rendererIndexPath, "<html><body></body></html>", "utf8");
+
+    const cipher = createMockCipher();
+    const forbiddenDirs = [userDataDir, credentialsDir, bridgeCredsDir];
+    const vaultManager = new VaultManager({
+      cacheRootOverride: cacheRoot,
+      credentialsDir,
+      forbiddenDirs,
+    });
+    const secretStore = new EncryptedFileSecretStore({
+      credentialsDir,
+      cipher,
+      guardVaultDir: vaultADir,
+    });
+    const settingsStore = new AppSettingsStore(userDataDir, vaultADir);
+    const bridgeCredentialsStore = new BridgeCredentialsStore({
+      credentialsDir: bridgeCredsDir,
+      cipher,
+      guardVaultDir: vaultADir,
+    });
+    const startupState = new DesktopStartupState();
+    const { allowedEntry, mainWindow, invoke } = createIpcInvoker(rendererIndexPath);
+
+    try {
+      const boot = await bootstrapDesktopVault({
+        vaultManager,
+        secretStore,
+        startupState,
+        defaultVaultDir: vaultADir,
+        name: "Vault A Primary",
+        forbiddenDirs,
+        seedStarterDemo: false,
+        onVaultCommitted: (committed) => {
+          secretStore.setVaultDirGuard(committed);
+          settingsStore.setVaultDirGuard(committed);
+          bridgeCredentialsStore.setVaultDirGuard(committed);
+        },
+      });
+      expect(boot.status).toBe("ready");
+
+      registerIpcHandlers({
+        vaultManager,
+        secretStore,
+        startupState,
+        getMainWindow: () => mainWindow as never,
+        allowedEntry,
+        settingsStore,
+        bridgeCredentialsStore,
+      });
+
+      const png = await sharp({
+        create: { width: 120, height: 90, channels: 3, background: { r: 30, g: 110, b: 220 } },
+      })
+        .png()
+        .toBuffer();
+      const imported = await vaultManager.importImage({
+        bytesBase64: png.toString("base64"),
+        title: "Vault A Junction Sentinel",
+      });
+      const statusBefore = vaultManager.getStatus();
+      const vaultAManifestBytes = await fsp.readFile(path.join(vaultADir, "vault.json"));
+
+      // 1. Directory junction placed under userDataDir pointing OUT to an external valid Vault
+      const externalValidVault = path.join(root, "external-valid-vault");
+      await fsp.mkdir(externalValidVault, { recursive: true });
+      await fsp.mkdir(userDataDir, { recursive: true });
+      await fsp.writeFile(path.join(externalValidVault, "vault.json"), vaultAManifestBytes);
+      const junctionUnderUserData = path.join(userDataDir, "vault-junction-out");
+      fs.symlinkSync(
+        externalValidVault,
+        junctionUnderUserData,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+
+      const junctionOutRes = await invoke(IPC_CHANNELS.vault.openVault, {
+        vaultDir: junctionUnderUserData,
+        createIfMissing: false,
+      });
+      expect(junctionOutRes.ok).toBe(false);
+      if (!junctionOutRes.ok) {
+        expect(junctionOutRes.error.code).toBe("CACHE_INSIDE_VAULT");
+      }
+      expect(await fsp.readdir(externalValidVault)).toEqual(["vault.json"]);
+      expect(
+        (await fsp.readFile(path.join(externalValidVault, "vault.json"))).equals(
+          vaultAManifestBytes,
+        ),
+      ).toBe(true);
+
+      // 2. External directory junction pointing IN to a Vault inside userDataDir
+      const insideUserDataTarget = path.join(userDataDir, "vault-inside-target");
+      await fsp.mkdir(insideUserDataTarget, { recursive: true });
+      await fsp.writeFile(path.join(insideUserDataTarget, "vault.json"), vaultAManifestBytes);
+      const externalJunctionToUserData = path.join(root, "external-junction-in");
+      fs.symlinkSync(
+        insideUserDataTarget,
+        externalJunctionToUserData,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+
+      const junctionInRes = await invoke(IPC_CHANNELS.vault.openVault, {
+        vaultDir: externalJunctionToUserData,
+        createIfMissing: false,
+      });
+      expect(junctionInRes.ok).toBe(false);
+      if (!junctionInRes.ok) {
+        expect(junctionInRes.error.code).toBe("CACHE_INSIDE_VAULT");
+      }
+      expect(await fsp.readdir(insideUserDataTarget)).toEqual(["vault.json"]);
+      expect(
+        (await fsp.readFile(path.join(insideUserDataTarget, "vault.json"))).equals(
+          vaultAManifestBytes,
+        ),
+      ).toBe(true);
+
+      // Active Vault A epoch, instanceKey, index, and store guards stay untouched
+      const statusAfter = vaultManager.getStatus();
+      expect(statusAfter.vaultEpoch).toBe(statusBefore.vaultEpoch);
+      expect(statusAfter.vaultInstanceKey).toBe(statusBefore.vaultInstanceKey);
+      expect(statusAfter.vaultDir).toBe(statusBefore.vaultDir);
+      expect(vaultManager.listInspirations({ includeDemo: true }).map((i) => i.id)).toEqual([
+        imported.inspiration.id,
+      ]);
+      expect(secretStore.getVaultDirGuard()).toBe(resolveCanonicalPath(vaultADir));
+      expect(settingsStore.getVaultDirGuard()).toBe(resolveCanonicalPath(vaultADir));
+    } finally {
+      vaultManager.close();
+    }
+  });
+
+  it("[STD-R2-1] rejects creating or opening a candidate vault inside Vault A cacheDir (direct path or junction alias) before any mkdir, vault.json write, or epoch change", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-std-r2-1-cache-"));
+    tempRoots.push(root);
+
+    const cacheRoot = path.join(root, "cache");
+    const vaultADir = path.join(root, "vault-a");
+    const userDataDir = path.join(root, "user-data");
+    const credentialsDir = path.join(userDataDir, "credentials");
+    const bridgeCredsDir = path.join(userDataDir, "bridge-credentials");
+    const rendererIndexPath = path.join(root, "dist", "renderer", "index.html");
+    await fsp.mkdir(path.dirname(rendererIndexPath), { recursive: true });
+    await fsp.writeFile(rendererIndexPath, "<html><body></body></html>", "utf8");
+
+    const cipher = createMockCipher();
+    const forbiddenDirs = [userDataDir, credentialsDir, bridgeCredsDir];
+    const vaultManager = new VaultManager({
+      cacheRootOverride: cacheRoot,
+      credentialsDir,
+      forbiddenDirs,
+    });
+    const secretStore = new EncryptedFileSecretStore({
+      credentialsDir,
+      cipher,
+      guardVaultDir: vaultADir,
+    });
+    const settingsStore = new AppSettingsStore(userDataDir, vaultADir);
+    const bridgeCredentialsStore = new BridgeCredentialsStore({
+      credentialsDir: bridgeCredsDir,
+      cipher,
+      guardVaultDir: vaultADir,
+    });
+    const startupState = new DesktopStartupState();
+    const { allowedEntry, mainWindow, invoke } = createIpcInvoker(rendererIndexPath);
+
+    try {
+      const boot = await bootstrapDesktopVault({
+        vaultManager,
+        secretStore,
+        startupState,
+        defaultVaultDir: vaultADir,
+        name: "Vault A Primary",
+        forbiddenDirs,
+        seedStarterDemo: false,
+        onVaultCommitted: (committed) => {
+          secretStore.setVaultDirGuard(committed);
+          settingsStore.setVaultDirGuard(committed);
+          bridgeCredentialsStore.setVaultDirGuard(committed);
+        },
+      });
+      expect(boot.status).toBe("ready");
+
+      registerIpcHandlers({
+        vaultManager,
+        secretStore,
+        startupState,
+        getMainWindow: () => mainWindow as never,
+        allowedEntry,
+        settingsStore,
+        bridgeCredentialsStore,
+      });
+
+      const png = await sharp({
+        create: { width: 120, height: 90, channels: 3, background: { r: 22, g: 130, b: 225 } },
+      })
+        .png()
+        .toBuffer();
+      const imported = await vaultManager.importImage({
+        bytesBase64: png.toString("base64"),
+        title: "Vault A Cache Guard Sentinel",
+      });
+      const statusBefore = vaultManager.getStatus();
+      expect(statusBefore.cacheDir).toBeTruthy();
+      const vaultACacheDir = statusBefore.cacheDir as string;
+
+      // 1. Direct path inside Vault A's cacheDir
+      const directCandidate = path.join(vaultACacheDir, "new-vault");
+      expect(fs.existsSync(directCandidate)).toBe(false);
+      const directRes = await invoke(IPC_CHANNELS.vault.openVault, {
+        vaultDir: directCandidate,
+        createIfMissing: true,
+        name: "Nested Cache Vault",
+      });
+      expect(directRes.ok).toBe(false);
+      if (!directRes.ok) {
+        expect(directRes.error.code).toBe("CACHE_INSIDE_VAULT");
+      }
+      expect(fs.existsSync(directCandidate)).toBe(false);
+
+      // 2. Windows directory junction alias pointing into Vault A's cacheDir
+      const cacheAliasLink = path.join(root, "cache-alias-junction");
+      fs.symlinkSync(
+        vaultACacheDir,
+        cacheAliasLink,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      const aliasCandidate = path.join(cacheAliasLink, "new-vault-via-alias");
+      const aliasRes = await invoke(IPC_CHANNELS.vault.openVault, {
+        vaultDir: aliasCandidate,
+        createIfMissing: true,
+        name: "Alias Cache Vault",
+      });
+      expect(aliasRes.ok).toBe(false);
+      if (!aliasRes.ok) {
+        expect(aliasRes.error.code).toBe("CACHE_INSIDE_VAULT");
+      }
+      expect(fs.existsSync(aliasCandidate)).toBe(false);
+      expect(fs.existsSync(path.join(vaultACacheDir, "new-vault-via-alias"))).toBe(false);
+
+      // Vault A session, SQLite index, and path guards stay completely unchanged
+      const statusAfter = vaultManager.getStatus();
+      expect(statusAfter.vaultInstanceKey).toBe(statusBefore.vaultInstanceKey);
+      expect(statusAfter.vaultEpoch).toBe(statusBefore.vaultEpoch);
+      expect(vaultManager.listInspirations({ includeDemo: true }).map((i) => i.id)).toEqual([
+        imported.inspiration.id,
+      ]);
+      expect(secretStore.getVaultDirGuard()).toBe(resolveCanonicalPath(vaultADir));
+      expect(settingsStore.getVaultDirGuard()).toBe(resolveCanonicalPath(vaultADir));
+    } finally {
+      vaultManager.close();
+    }
+  });
+
+  it("[SPEC-R3-3] openVault IPC succeeds and returns prebuilt VaultStatus even if post-switch getStatus() throws after vault:switched", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-spec-r3-3-ipc-"));
+    tempRoots.push(root);
+
+    const cacheRoot = path.join(root, "cache");
+    const vaultADir = path.join(root, "vault-a");
+    const vaultBDir = path.join(root, "vault-b");
+    const userDataDir = path.join(root, "user-data");
+    const credentialsDir = path.join(userDataDir, "credentials");
+    const bridgeCredsDir = path.join(userDataDir, "bridge-credentials");
+    const rendererIndexPath = path.join(root, "dist", "renderer", "index.html");
+    await fsp.mkdir(path.dirname(rendererIndexPath), { recursive: true });
+    await fsp.writeFile(rendererIndexPath, "<html><body></body></html>", "utf8");
+
+    const cipher = createMockCipher();
+    const forbiddenDirs = [userDataDir, credentialsDir, bridgeCredsDir];
+
+    // Seed Vault B externally with 1 personal item
+    const seedMgr = new VaultManager({ cacheRootOverride: cacheRoot });
+    await seedMgr.open(vaultBDir, { name: "Vault B Prebuilt", createIfMissing: true });
+    const pngB = await sharp({
+      create: { width: 100, height: 80, channels: 3, background: { r: 220, g: 85, b: 60 } },
+    })
+      .png()
+      .toBuffer();
+    await seedMgr.importImage({
+      bytesBase64: pngB.toString("base64"),
+      title: "Vault B Prebuilt Item",
+    });
+    await seedMgr.close();
+
+    const vaultManager = new VaultManager({
+      cacheRootOverride: cacheRoot,
+      credentialsDir,
+      forbiddenDirs,
+    });
+    const secretStore = new EncryptedFileSecretStore({
+      credentialsDir,
+      cipher,
+      guardVaultDir: vaultADir,
+    });
+    const settingsStore = new AppSettingsStore(userDataDir, vaultADir);
+    const bridgeCredentialsStore = new BridgeCredentialsStore({
+      credentialsDir: bridgeCredsDir,
+      cipher,
+      guardVaultDir: vaultADir,
+    });
+    const startupState = new DesktopStartupState();
+    const { allowedEntry, mainWindow, invoke } = createIpcInvoker(rendererIndexPath);
+
+    const switchedVaultDirs: string[] = [];
+    vaultManager.onVaultEvent((ev) => {
+      if (ev.type === "vault:switched") {
+        switchedVaultDirs.push(ev.vaultDir);
+      }
+    });
+
+    try {
+      await bootstrapDesktopVault({
+        vaultManager,
+        secretStore,
+        startupState,
+        defaultVaultDir: vaultADir,
+        name: "Vault A Primary",
+        forbiddenDirs,
+        seedStarterDemo: false,
+        onVaultCommitted: (committed) => {
+          secretStore.setVaultDirGuard(committed);
+          settingsStore.setVaultDirGuard(committed);
+          bridgeCredentialsStore.setVaultDirGuard(committed);
+        },
+      });
+      registerIpcHandlers({
+        vaultManager,
+        secretStore,
+        startupState,
+        getMainWindow: () => mainWindow as never,
+        allowedEntry,
+        settingsStore,
+        bridgeCredentialsStore,
+      });
+
+      const canonicalB = resolveCanonicalPath(vaultBDir);
+      switchedVaultDirs.length = 0;
+
+      const origGetStatus = vaultManager.getStatus.bind(vaultManager);
+      const getStatusSpy = vi.spyOn(vaultManager, "getStatus").mockImplementation(() => {
+        if (switchedVaultDirs.includes(canonicalB)) {
+          throw new Error("Simulated post-switch getStatus SQL failure");
+        }
+        return origGetStatus();
+      });
+
+      const res = await invoke<VaultStatus>(IPC_CHANNELS.vault.openVault, {
+        vaultDir: vaultBDir,
+        createIfMissing: false,
+      });
+      getStatusSpy.mockRestore();
+
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.data.vaultDir).toBe(canonicalB);
+        expect(res.data.counts.inspirations).toBe(1);
+      }
+      expect(switchedVaultDirs).toEqual([canonicalB]);
+      expect(secretStore.getVaultDirGuard()).toBe(canonicalB);
+      expect(settingsStore.getVaultDirGuard()).toBe(canonicalB);
+      expect(bridgeCredentialsStore.getVaultDirGuard()).toBe(canonicalB);
+    } finally {
+      await vaultManager.close();
+    }
+  });
+
+  it("reports an overlapping defaultVaultDir through DesktopStartupState instead of throwing before recovery", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-startup-overlap-"));
+    tempRoots.push(root);
+    const userDataDir = root;
+    const credentialsDir = path.join(userDataDir, "credentials");
+    const cacheRoot = path.join(root, "cache");
+    const forbiddenDirs = [userDataDir, credentialsDir];
+    const vaultManager = new VaultManager({ cacheRootOverride: cacheRoot });
+    const secretStore = new EncryptedFileSecretStore({
+      credentialsDir,
+      cipher: createMockCipher(),
+    });
+    const startupState = new DesktopStartupState();
+    try {
+      const boot = await bootstrapDesktopVault({
+        vaultManager,
+        secretStore,
+        startupState,
+        defaultVaultDir: userDataDir,
+        forbiddenDirs,
+        seedStarterDemo: false,
+      });
+      expect(boot.status).toBe("error");
+      if (boot.status === "error") {
+        expect(boot.vaultDir).toBe(resolveCanonicalPath(userDataDir));
+        expect(boot.code).toBe("CACHE_INSIDE_VAULT");
+      }
+      expect(vaultManager.getStatus().isOpen).toBe(false);
+      expect(startupState.getState(vaultManager)).toMatchObject({
+        status: "error",
+        code: "CACHE_INSIDE_VAULT",
+      });
     } finally {
       vaultManager.close();
     }

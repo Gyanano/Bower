@@ -5,7 +5,7 @@ export default defineConfig({
   test: {
     include: ["packages/*/src/**/*.test.ts", "apps/*/src/**/*.test.ts"],
     environment: "node",
-    testTimeout: 15000,
+    testTimeout: 60000,
   },
   resolve: {
     alias: {

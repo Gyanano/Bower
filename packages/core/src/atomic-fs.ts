@@ -1,5 +1,4 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { BowerError } from "@bower/shared";
@@ -75,13 +74,25 @@ function getErrnoCode(err: unknown): string | undefined {
   return undefined;
 }
 
-async function withWindowsFsRetry<T>(work: () => Promise<T>): Promise<T> {
+export interface AtomicWriteOptions {
+  rootDir?: string;
+  sync?: boolean;
+  beforeRenameAttempt?: () => void;
+}
+
+export async function withWindowsFsRetry<T>(
+  work: () => Promise<T>,
+  options?: { beforeAttempt?: () => void },
+): Promise<T> {
   const maxAttempts = 6;
   let delayMs = 15;
+  let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    options?.beforeAttempt?.();
     try {
       return await work();
     } catch (err) {
+      lastError = err;
       const code = getErrnoCode(err);
       if (attempt < maxAttempts && code !== undefined && RETRYABLE_RENAME_ERRORS.has(code)) {
         await sleep(delayMs);
@@ -91,7 +102,7 @@ async function withWindowsFsRetry<T>(work: () => Promise<T>): Promise<T> {
       throw err;
     }
   }
-  throw new Error("Unreachable retry loop exit");
+  throw lastError;
 }
 
 /**
@@ -101,7 +112,7 @@ async function withWindowsFsRetry<T>(work: () => Promise<T>): Promise<T> {
 export async function writeFileAtomic(
   filePath: string,
   data: string | Uint8Array,
-  options?: { rootDir?: string },
+  options?: AtomicWriteOptions,
 ): Promise<void> {
   if (filePath.includes("\0")) {
     throw new BowerError("PATH_TRAVERSAL", "File path contains null byte", { filePath });
@@ -129,17 +140,19 @@ export async function writeFileAtomic(
       } else {
         await handle.writeFile(data);
       }
-      await handle.sync();
+      if (options?.sync !== false) {
+        await handle.sync();
+      }
     } finally {
       await handle.close();
     }
 
-    await withWindowsFsRetry(() => fsp.rename(tempPath, resolvedPath));
+    await withWindowsFsRetry(() => fsp.rename(tempPath, resolvedPath), {
+      beforeAttempt: options?.beforeRenameAttempt,
+    });
   } catch (err) {
     try {
-      if (fs.existsSync(tempPath)) {
-        await fsp.unlink(tempPath);
-      }
+      await removeFileIfExists(tempPath);
     } catch {
       // Ignore cleanup failures after primary write error.
     }
@@ -156,7 +169,7 @@ export async function writeFileAtomic(
 export async function writeJsonAtomic(
   filePath: string,
   value: unknown,
-  options?: { rootDir?: string },
+  options?: AtomicWriteOptions,
 ): Promise<void> {
   const json = `${JSON.stringify(value, null, 2)}\n`;
   await writeFileAtomic(filePath, json, options);

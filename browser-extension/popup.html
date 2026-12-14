@@ -1,59 +1,45 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Bower Studio Control Center</title>
-    <link rel="icon" type="image/png" href="BowerLogo.png" />
+    <title>Bower Clipper</title>
+    <link rel="icon" type="image/png" href="icons/icon-32.png" />
     <style>
       :root {
         color-scheme: light dark;
         --bg: #f5f5f7;
-        --bg-glow: radial-gradient(circle at 10% 0%, rgba(0, 113, 227, 0.14), transparent 54%),
-          radial-gradient(circle at 90% 100%, rgba(88, 86, 214, 0.1), transparent 55%);
-        --card: rgba(255, 255, 255, 0.86);
-        --group-bg: rgba(255, 255, 255, 0.72);
-        --group-hover: rgba(0, 113, 227, 0.055);
-        --group-active: rgba(0, 113, 227, 0.1);
+        --card: #ffffff;
+        --muted-bg: #f0f1f4;
         --ink: #1d1d1f;
         --muted: #6e6e73;
-        --line: rgba(0, 0, 0, 0.085);
-        --line-strong: rgba(0, 113, 227, 0.35);
+        --line: rgba(0, 0, 0, 0.09);
         --accent: #0071e3;
         --accent-hover: #0077ed;
-        --accent-soft: rgba(0, 113, 227, 0.12);
-        --saved-bg: rgba(52, 199, 89, 0.14);
-        --saved-ink: #19873d;
-        --online: #34c759;
-        --offline: #ff3b30;
-        --offline-bg: rgba(255, 59, 48, 0.12);
-        --checking: #ff9f0a;
-        --shadow-card: 0 12px 32px -14px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.04);
+        --ok: #19873d;
+        --ok-bg: rgba(52, 199, 89, 0.14);
+        --warn: #b45309;
+        --warn-bg: rgba(245, 158, 11, 0.16);
+        --danger: #d92d20;
+        --danger-bg: rgba(255, 59, 48, 0.12);
       }
 
       @media (prefers-color-scheme: dark) {
         :root {
-          --bg: #0a0a0c;
-          --bg-glow: radial-gradient(circle at 12% 0%, rgba(41, 151, 255, 0.2), transparent 56%),
-            radial-gradient(circle at 90% 100%, rgba(88, 86, 214, 0.14), transparent 55%);
-          --card: rgba(22, 22, 26, 0.86);
-          --group-bg: rgba(30, 30, 35, 0.82);
-          --group-hover: rgba(41, 151, 255, 0.09);
-          --group-active: rgba(41, 151, 255, 0.16);
+          --bg: #0c0c0f;
+          --card: #17171c;
+          --muted-bg: #222229;
           --ink: #f5f5f7;
-          --muted: #8e8e93;
+          --muted: #98989d;
           --line: rgba(255, 255, 255, 0.11);
-          --line-strong: rgba(41, 151, 255, 0.45);
           --accent: #2997ff;
-          --accent-hover: #4ba8ff;
-          --accent-soft: rgba(41, 151, 255, 0.18);
-          --saved-bg: rgba(48, 209, 88, 0.15);
-          --saved-ink: #30d158;
-          --online: #34c759;
-          --offline: #ff453a;
-          --offline-bg: rgba(255, 69, 58, 0.16);
-          --checking: #ffd60a;
-          --shadow-card: 0 18px 40px -14px rgba(0, 0, 0, 0.65), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+          --accent-hover: #4aa8ff;
+          --ok: #30d158;
+          --ok-bg: rgba(48, 209, 88, 0.16);
+          --warn: #fbbf24;
+          --warn-bg: rgba(245, 158, 11, 0.2);
+          --danger: #ff6961;
+          --danger-bg: rgba(255, 69, 58, 0.16);
         }
       }
 
@@ -63,14 +49,10 @@
 
       body {
         margin: 0;
-        width: 400px;
-        min-width: 392px;
-        background-color: var(--bg);
-        background-image: var(--bg-glow);
+        width: 392px;
+        background: var(--bg);
         color: var(--ink);
-        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI Variable Display",
-          "PingFang SC", "Microsoft YaHei UI", sans-serif;
-        -webkit-font-smoothing: antialiased;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
       }
 
       .shell {
@@ -80,679 +62,337 @@
         gap: 10px;
       }
 
-      .hero,
       .card {
         padding: 13px 14px;
-        border-radius: 17px;
+        border-radius: 16px;
         background: var(--card);
         border: 1px solid var(--line);
-        box-shadow: var(--shadow-card);
-        backdrop-filter: blur(26px) saturate(180%);
-        -webkit-backdrop-filter: blur(26px) saturate(180%);
-      }
-
-      .hero {
         display: flex;
         flex-direction: column;
-        gap: 10px;
+        gap: 8px;
       }
 
       .brand-row {
         display: flex;
         align-items: center;
-        gap: 11px;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .brand-left {
+        display: flex;
+        align-items: center;
+        gap: 10px;
       }
 
       .brand-logo {
-        width: 36px;
-        height: 36px;
-        border-radius: 10px;
-        object-fit: cover;
-        box-shadow: 0 3px 10px rgba(0, 0, 0, 0.14);
-        border: 1px solid var(--line);
-        flex-shrink: 0;
-      }
-
-      .brand-meta {
-        min-width: 0;
-        flex: 1;
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-      }
-
-      .eyebrow {
-        display: inline-flex;
-        align-items: center;
-        align-self: flex-start;
-        font-size: 10px;
-        font-weight: 700;
-        letter-spacing: 0.06em;
-        text-transform: uppercase;
-        color: var(--accent);
-        background: var(--accent-soft);
-        padding: 2px 7px;
-        border-radius: 999px;
+        width: 34px;
+        height: 34px;
+        border-radius: 9px;
       }
 
       h1 {
         margin: 0;
-        font-size: 17px;
-        font-weight: 650;
-        letter-spacing: -0.025em;
-        line-height: 1.2;
+        font-size: 16px;
+        font-weight: 700;
       }
 
       .subhead {
         margin: 0;
-        font-size: 12px;
-        line-height: 1.48;
+        font-size: 11.5px;
         color: var(--muted);
       }
 
-      /* Quick Launch Bar */
-      .quick-launch {
-        display: flex;
-      }
-
-      .launch-btn {
-        appearance: none;
-        -webkit-appearance: none;
-        width: 100%;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        gap: 6px;
-        padding: 8px 11px;
-        border-radius: 12px;
-        border: 1px solid var(--line);
-        background: var(--group-bg);
-        color: var(--ink);
-        font-family: inherit;
-        font-size: 12.5px;
-        font-weight: 600;
-        letter-spacing: -0.01em;
-        cursor: pointer;
-        transition:
-          transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
-          background-color 160ms ease,
-          border-color 160ms ease;
-      }
-
-      .launch-btn.is-primary {
-        background: var(--accent);
-        border-color: transparent;
-        color: #ffffff;
-        box-shadow: 0 4px 12px rgba(0, 113, 227, 0.28);
-      }
-
-      .launch-btn:hover {
-        transform: translateY(-1px);
-      }
-
-      .launch-btn.is-primary:hover {
-        background: var(--accent-hover);
-      }
-
-      .launch-btn:not(.is-primary):hover {
-        background: var(--group-hover);
-        border-color: var(--line-strong);
-      }
-
-      .launch-btn svg {
-        width: 13px;
-        height: 13px;
-        flex: none;
-      }
-
-      /* Live Engine Status Card */
-      .engine-card {
+      .status-row {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 10px;
+        gap: 8px;
       }
 
-      .engine-left {
+      .status-left {
         display: flex;
         align-items: center;
-        gap: 10px;
+        gap: 9px;
         min-width: 0;
       }
 
-      .engine-dot {
+      .status-dot {
         width: 10px;
         height: 10px;
         border-radius: 999px;
+        background: #98989d;
         flex: none;
-        background: var(--checking);
-        box-shadow: 0 0 0 4px rgba(255, 159, 10, 0.18);
-        transition: background-color 200ms ease, box-shadow 200ms ease;
       }
 
-      .engine-dot.is-online {
-        background: var(--online);
-        box-shadow: 0 0 0 4px rgba(52, 199, 89, 0.22);
+      .status-dot.is-online {
+        background: var(--ok);
       }
 
-      .engine-dot.is-offline {
-        background: var(--offline);
-        box-shadow: 0 0 0 4px rgba(255, 59, 48, 0.2);
+      .status-dot.is-offline {
+        background: var(--danger);
       }
 
-      .engine-copy {
-        min-width: 0;
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
+      .status-dot.is-warning {
+        background: var(--warn);
       }
 
-      .engine-title-row {
-        display: flex;
+      .pill {
+        display: inline-flex;
         align-items: center;
-        gap: 6px;
-      }
-
-      .engine-title {
-        font-size: 13px;
-        font-weight: 600;
-        letter-spacing: -0.01em;
-      }
-
-      .engine-badge {
-        font-size: 10.5px;
-        font-weight: 650;
-        padding: 1px 7px;
+        padding: 2px 8px;
         border-radius: 999px;
-        background: var(--group-bg);
-        color: var(--muted);
-        border: 1px solid var(--line);
-      }
-
-      .engine-badge.is-online {
-        background: var(--saved-bg);
-        border-color: transparent;
-        color: var(--saved-ink);
-      }
-
-      .engine-badge.is-offline {
-        background: var(--offline-bg);
-        border-color: transparent;
-        color: var(--offline);
-      }
-
-      .engine-meta {
         font-size: 11px;
+        font-weight: 600;
+        background: var(--muted-bg);
         color: var(--muted);
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
       }
 
-      .engine-meta code {
-        font-family: "Cascadia Mono", "SF Mono", "JetBrains Mono", "Consolas", monospace;
-        font-size: 10.5px;
+      .pill.is-online {
+        background: var(--ok-bg);
+        color: var(--ok);
+      }
+
+      .pill.is-offline {
+        background: var(--danger-bg);
+        color: var(--danger);
+      }
+
+      .pill.is-warning {
+        background: var(--warn-bg);
+        color: var(--warn);
+      }
+
+      .detail-text {
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .primary-btn,
+      .primary-link {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 8px 12px;
+        border-radius: 10px;
+        border: 0;
+        background: var(--accent);
+        color: #ffffff;
+        font-family: inherit;
+        font-size: 12.5px;
+        font-weight: 600;
+        text-decoration: none;
+        cursor: pointer;
+      }
+
+      .primary-btn:hover,
+      .primary-link:hover {
+        background: var(--accent-hover);
+      }
+
+      .primary-link[hidden],
+      .card[hidden],
+      .mini-btn[hidden] {
+        display: none;
       }
 
       .mini-btn {
-        appearance: none;
-        -webkit-appearance: none;
-        display: inline-flex;
-        align-items: center;
-        gap: 4px;
         padding: 5px 10px;
         border-radius: 999px;
         border: 1px solid var(--line);
-        background: var(--group-bg);
+        background: var(--muted-bg);
         color: var(--ink);
         font-family: inherit;
         font-size: 11.5px;
         font-weight: 600;
         cursor: pointer;
-        flex-shrink: 0;
-        transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
-      }
-
-      .mini-btn:hover {
-        background: var(--group-hover);
-        border-color: var(--line-strong);
-      }
-
-      .mini-btn.is-copied {
-        background: var(--saved-bg);
-        border-color: transparent;
-        color: var(--saved-ink);
-      }
-
-      .mini-btn.is-danger:hover {
-        background: var(--offline-bg);
-        border-color: transparent;
-        color: var(--offline);
       }
 
       .mini-btn:disabled {
-        opacity: 0.48;
+        opacity: 0.45;
         cursor: default;
       }
 
-      /* Section Headers & Cache List */
-      .section-top {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
+      .mini-btn.is-danger {
+        color: var(--danger);
       }
 
-      .section-header {
-        display: flex;
-        flex-direction: column;
-        gap: 3px;
-      }
-
-      .label {
-        font-size: 11px;
-        font-weight: 700;
-        letter-spacing: 0.05em;
-        text-transform: uppercase;
-        color: var(--muted);
-      }
-
-      .description {
-        font-size: 11.5px;
-        line-height: 1.45;
-        color: var(--muted);
-      }
-
-      .cache-list {
-        margin-top: 10px;
-        display: flex;
-        flex-direction: column;
-        gap: 7px;
-      }
-
-      .cache-item {
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-        padding: 10px 11px;
-        border-radius: 12px;
-        border: 1px solid var(--line);
-        background: var(--group-bg);
-      }
-
-      .cache-snippet {
-        margin: 0;
-        font-size: 12px;
-        line-height: 1.45;
-        color: var(--ink);
-        display: -webkit-box;
-        -webkit-line-clamp: 2;
-        -webkit-box-orient: vertical;
-        overflow: hidden;
-      }
-
-      .cache-footer {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-      }
-
-      .cache-swatches {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-      }
-
-      .swatch-dot {
-        width: 13px;
-        height: 13px;
-        border-radius: 999px;
-        border: 1px solid rgba(128, 128, 128, 0.28);
-        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
-      }
-
-      .cache-empty {
-        margin-top: 8px;
-        padding: 12px;
-        border-radius: 12px;
-        border: 1px dashed var(--line);
-        font-size: 11.5px;
-        line-height: 1.45;
-        color: var(--muted);
-        text-align: center;
-      }
-
-      /* System Language Selector */
-      .option-list {
-        display: flex;
-        flex-direction: column;
-        margin-top: 10px;
-        border-radius: 13px;
-        border: 1px solid var(--line);
-        background: var(--group-bg);
-        overflow: hidden;
-      }
-
-      .option {
-        position: relative;
-        display: flex;
-        align-items: flex-start;
-        gap: 10px;
-        padding: 9px 11px;
-        cursor: pointer;
-        transition: background-color 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
-      }
-
-      .option + .option {
-        border-top: 1px solid var(--line);
-      }
-
-      .option:hover {
-        background-color: var(--group-hover);
-      }
-
-      .option:has(input:checked) {
-        background-color: var(--group-active);
-      }
-
-      .option input {
-        appearance: none;
-        -webkit-appearance: none;
-        margin: 2px 0 0;
-        width: 15px;
-        height: 15px;
-        border-radius: 999px;
-        border: 1.5px solid var(--muted);
-        background: transparent;
-        flex-shrink: 0;
-        position: relative;
-        transition: border-color 150ms ease, background-color 150ms ease, transform 150ms ease;
-      }
-
-      .option input:checked {
-        border-color: var(--accent);
-        background-color: var(--accent);
-      }
-
-      .option input:checked::after {
-        content: "";
-        position: absolute;
-        inset: 3.5px;
-        border-radius: 999px;
-        background: #ffffff;
-      }
-
-      .option:active input {
-        transform: scale(0.92);
-      }
-
-      .option-copy {
-        flex: 1;
-        min-width: 0;
-      }
-
-      .option-title {
-        font-size: 13px;
-        font-weight: 600;
-        letter-spacing: -0.01em;
-        color: var(--ink);
-      }
-
-      .option-description {
-        margin-top: 1px;
-        font-size: 11px;
-        line-height: 1.4;
-        color: var(--muted);
-      }
-
-      .status {
-        margin-top: 8px;
-        min-height: 22px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        border-radius: 999px;
-        font-size: 11.5px;
-        font-weight: 550;
-        color: var(--muted);
-        padding: 3px 10px;
-        opacity: 0;
-        transform: translateY(2px);
-        transition: opacity 180ms ease, transform 180ms ease, background-color 180ms ease, color 180ms ease;
-      }
-
-      .status.is-saved {
-        opacity: 1;
-        transform: translateY(0);
-        background: var(--saved-bg);
-        color: var(--saved-ink);
-      }
-
-      /* Collapsible Server Endpoint Setting */
-      .endpoint-details {
-        border-radius: 17px;
-        background: var(--card);
-        border: 1px solid var(--line);
-        box-shadow: var(--shadow-card);
-        backdrop-filter: blur(26px) saturate(180%);
-        -webkit-backdrop-filter: blur(26px) saturate(180%);
-        overflow: hidden;
-      }
-
-      .endpoint-summary {
-        list-style: none;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        padding: 11px 14px;
-        cursor: pointer;
-        user-select: none;
-      }
-
-      .endpoint-summary::-webkit-details-marker {
-        display: none;
-      }
-
-      .endpoint-summary-title {
-        font-size: 12px;
-        font-weight: 600;
-        color: var(--ink);
-      }
-
-      .endpoint-summary-right {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        min-width: 0;
-      }
-
-      .endpoint-pill {
-        max-width: 170px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        font-family: "Cascadia Mono", "SF Mono", "JetBrains Mono", "Consolas", monospace;
-        font-size: 10.5px;
-        color: var(--muted);
-        padding: 2px 7px;
-        border-radius: 999px;
-        border: 1px solid var(--line);
-        background: var(--group-bg);
-      }
-
-      .chevron {
-        font-size: 11px;
-        color: var(--muted);
-        transition: transform 180ms ease;
-      }
-
-      .endpoint-details[open] .chevron {
-        transform: rotate(90deg);
-      }
-
-      .endpoint-body {
-        padding: 0 14px 13px;
-        border-top: 1px solid var(--line);
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-      }
-
-      .endpoint-hint {
-        margin: 10px 0 0;
-        font-size: 11px;
-        line-height: 1.45;
-        color: var(--muted);
-      }
-
-      .endpoint-row {
+      .row {
         display: flex;
         align-items: center;
         gap: 6px;
       }
 
-      .endpoint-input {
+      .input {
         flex: 1;
         min-width: 0;
-        padding: 7px 10px;
+        padding: 8px 10px;
         border-radius: 10px;
         border: 1px solid var(--line);
-        background: var(--group-bg);
+        background: var(--muted-bg);
         color: var(--ink);
-        font-family: "Cascadia Mono", "SF Mono", "JetBrains Mono", "Consolas", monospace;
+        font-family: "Cascadia Mono", "SF Mono", Consolas, monospace;
         font-size: 11.5px;
-        outline: none;
-        transition: border-color 150ms ease, box-shadow 150ms ease;
       }
 
-      .endpoint-input:focus {
-        border-color: var(--accent);
-        box-shadow: 0 0 0 3px var(--accent-soft);
-      }
-
-      .endpoint-feedback {
+      .feedback {
         min-height: 16px;
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+
+      .feedback.is-ok {
+        color: var(--ok);
+      }
+
+      .feedback.is-error {
+        color: var(--danger);
+      }
+
+      .queue-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        max-height: 180px;
+        overflow-y: auto;
+      }
+
+      .queue-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: var(--muted-bg);
+      }
+
+      .queue-meta {
+        min-width: 0;
+        flex: 1;
+      }
+
+      .queue-title {
+        font-size: 12px;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .queue-sub {
         font-size: 11px;
         color: var(--muted);
       }
 
-      .endpoint-feedback.is-ok {
-        color: var(--saved-ink);
+      .queue-actions {
+        display: flex;
+        gap: 4px;
+        flex-shrink: 0;
       }
 
-      .endpoint-feedback.is-error {
-        color: var(--offline);
+      .empty-box {
+        padding: 10px;
+        border-radius: 10px;
+        border: 1px dashed var(--line);
+        text-align: center;
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+
+      .mismatch-card {
+        border-color: rgba(245, 158, 11, 0.45);
       }
     </style>
   </head>
   <body>
     <main class="shell">
-      <section class="hero">
+      <section class="card">
         <div class="brand-row">
-          <img src="BowerLogo.png" alt="Bower" class="brand-logo" />
-          <div class="brand-meta">
-            <div class="eyebrow" id="eyebrow">Bower Extension</div>
-            <h1 id="title">Control Center</h1>
+          <div class="brand-left">
+            <img src="icons/icon-48.png" alt="Bower" class="brand-logo" />
+            <div>
+              <h1>Bower 灵感采集</h1>
+              <p class="subhead">端到端 AEAD 加密本地回环同步</p>
+            </div>
           </div>
+          <span class="pill" id="synced-count-badge">本次已同步 0</span>
         </div>
-        <p class="subhead" id="subhead"></p>
-        <div class="quick-launch">
-          <button type="button" class="launch-btn is-primary" id="open-workspace-btn">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <rect x="3" y="3" width="7" height="7" rx="1.5" />
-              <rect x="14" y="3" width="7" height="7" rx="1.5" />
-              <rect x="3" y="14" width="7" height="7" rx="1.5" />
-              <rect x="14" y="14" width="7" height="7" rx="1.5" />
-            </svg>
-            <span id="open-workspace-label">Bower Workspace</span>
-          </button>
+
+        <div class="status-row">
+          <div class="status-left">
+            <span class="status-dot" id="status-dot" aria-hidden="true"></span>
+            <span class="pill" id="status-badge">连接中...</span>
+          </div>
+          <button type="button" class="mini-btn is-danger" id="unpair-btn" hidden>取消配对</button>
+        </div>
+        <div class="detail-text" id="status-detail"></div>
+        <a
+          class="primary-link"
+          id="open-bower-link"
+          href="bower://open?source=extension&action=sync"
+          hidden
+        >打开 Bower</a>
+      </section>
+
+      <section class="card" id="pairing-section" hidden>
+        <strong>1 步配对 Bower 桌面端</strong>
+        <div class="detail-text">从 Bower 设置中复制配对码并粘贴到下方即可自动完成双向验签。</div>
+        <div class="row">
+          <input
+            type="text"
+            class="input"
+            id="pairing-code-input"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="bower-pair:v1:19471:srv_...:secret"
+          />
+          <button type="button" class="primary-btn" id="pair-submit-btn">配对</button>
+        </div>
+        <div class="feedback" id="pairing-feedback" role="status" aria-live="polite"></div>
+      </section>
+
+      <section class="card" id="pair-confirm-card" hidden>
+        <strong>确认暂存队列投递目标</strong>
+        <div class="detail-text" id="pair-confirm-vault-label"></div>
+        <div class="row">
+          <button type="button" class="primary-btn" id="pair-confirm-btn">确认绑定并同步</button>
+          <button type="button" class="mini-btn" id="pair-cancel-btn">取消</button>
         </div>
       </section>
 
-      <section class="card engine-card" aria-live="polite">
-        <div class="engine-left">
-          <span class="engine-dot" id="engine-dot" aria-hidden="true"></span>
-          <div class="engine-copy">
-            <div class="engine-title-row">
-              <span class="engine-title" id="engine-title">Local Engine</span>
-              <span class="engine-badge" id="engine-badge">Checking...</span>
-            </div>
-            <div class="engine-meta" id="engine-meta">
-              <code id="engine-url">http://127.0.0.1:8000</code>
-            </div>
-          </div>
+      <section class="card mismatch-card" id="mismatch-card" hidden>
+        <strong>桌面已切换 Vault</strong>
+        <div class="detail-text" id="mismatch-message"></div>
+        <div class="row">
+          <button type="button" class="mini-btn" id="resume-original-vault-btn">切回原库继续同步</button>
+          <button type="button" class="primary-btn" id="retarget-vault-btn">显式改投当前库</button>
         </div>
-        <button type="button" class="mini-btn" id="engine-retry-btn">Retry</button>
       </section>
 
       <section class="card">
-        <div class="section-top">
-          <div class="section-header">
-            <div class="label" id="cache-label">Recent Analysis</div>
+        <div class="status-row">
+          <div class="row">
+            <strong>待同步队列</strong>
+            <span class="pill" id="outbox-count-pill">0</span>
           </div>
-          <button type="button" class="mini-btn is-danger" id="clear-cache-btn">Clear Cache</button>
+          <button type="button" class="mini-btn" id="retry-all-btn">全部重试</button>
         </div>
-        <div class="cache-list" id="cache-list"></div>
+        <div class="queue-list" id="outbox-list"></div>
       </section>
 
-      <section class="card">
-        <div class="section-header">
-          <div class="label" id="language-label">System Language</div>
-          <div class="description" id="language-description"></div>
-        </div>
-        <div class="option-list">
-          <label class="option">
-            <input type="radio" name="ui-language" value="auto" />
-            <div class="option-copy">
-              <div class="option-title" id="option-auto-title"></div>
-              <div class="option-description" id="option-auto-description"></div>
-            </div>
-          </label>
-          <label class="option">
-            <input type="radio" name="ui-language" value="zh" />
-            <div class="option-copy">
-              <div class="option-title" id="option-zh-title"></div>
-              <div class="option-description" id="option-zh-description"></div>
-            </div>
-          </label>
-          <label class="option">
-            <input type="radio" name="ui-language" value="en" />
-            <div class="option-copy">
-              <div class="option-title" id="option-en-title"></div>
-              <div class="option-description" id="option-en-description"></div>
-            </div>
-          </label>
-        </div>
-        <div class="status" id="status" role="status" aria-live="polite"></div>
-      </section>
-
-      <details class="endpoint-details" id="endpoint-details">
-        <summary class="endpoint-summary">
-          <span class="endpoint-summary-title" id="endpoint-summary-label">Server Endpoint</span>
-          <span class="endpoint-summary-right">
-            <span class="endpoint-pill" id="endpoint-summary-pill">http://127.0.0.1:8000</span>
-            <span class="chevron" aria-hidden="true">›</span>
-          </span>
+      <details class="card">
+        <summary class="status-row" style="cursor: pointer">
+          <span>本地桥接端口</span>
+          <span class="pill" id="port-pill">127.0.0.1:19471</span>
         </summary>
-        <div class="endpoint-body">
-          <p class="endpoint-hint" id="endpoint-hint"></p>
-          <div class="endpoint-row">
-            <input
-              type="url"
-              class="endpoint-input"
-              id="endpoint-input"
-              spellcheck="false"
-              placeholder="http://127.0.0.1:8000"
-            />
-            <button type="button" class="mini-btn" id="endpoint-save-btn">Save</button>
-            <button type="button" class="mini-btn" id="endpoint-reset-btn">Reset</button>
-          </div>
-          <div class="endpoint-feedback" id="endpoint-feedback" role="status" aria-live="polite"></div>
+        <div class="row" style="margin-top: 8px">
+          <input type="number" class="input" id="port-input" min="1024" max="65535" />
+          <button type="button" class="mini-btn" id="port-save-btn">保存端口</button>
         </div>
+        <div class="feedback" id="port-feedback" role="status" aria-live="polite"></div>
       </details>
     </main>
-    <script src="popup.js"></script>
+    <script type="module" src="popup.js"></script>
   </body>
 </html>

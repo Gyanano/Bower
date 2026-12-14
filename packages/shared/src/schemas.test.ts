@@ -35,9 +35,9 @@ describe("@bower/shared schemas & validation", () => {
 
   it("enforces DesignTokensDtcgSchema discrete scales and contrast guardrail", () => {
     const valid = DesignTokensDtcgSchema.parse({
-      spacingScale: "comfortable",
-      radiusScale: "subtle",
-      elevationScale: "layered",
+      spacingScale: "balanced",
+      radiusScale: "restrained",
+      elevationScale: "glass",
       neutralWarmth: "neutral",
       color: {
         primary: { $value: "oklch(0.55 0.2 255)", $type: "color" },

@@ -392,19 +392,23 @@ describe("[B4] idempotent retry for deleteBoard and clearDemoBoard after failure
     }
 
     failRefUpdateIdx = 1;
-    await expect(vault.clearDemoBoard()).rejects.toMatchObject({ code: "ATOMIC_WRITE_FAILED" });
+    await expect(vault.clearDemoBoard({ session: vault.getSessionRef() })).rejects.toMatchObject({
+      code: "ATOMIC_WRITE_FAILED",
+    });
     expect(fs.existsSync(path.join(workspace.vaultDir, "boards", "demo-board.json"))).toBe(true);
 
     failRefUpdateIdx = null;
     failDemoDeleteIdx = 1;
-    await expect(vault.clearDemoBoard()).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+    await expect(vault.clearDemoBoard({ session: vault.getSessionRef() })).rejects.toMatchObject({
+      code: "INTERNAL_ERROR",
+    });
     expect(fs.existsSync(path.join(workspace.vaultDir, "boards", "demo-board.json"))).toBe(true);
     vault.close();
 
     failDemoDeleteIdx = null;
     const reopened = makeManager();
     await reopened.open(workspace.vaultDir, { createIfMissing: false });
-    const finalClear = await reopened.clearDemoBoard();
+    const finalClear = await reopened.clearDemoBoard({ session: reopened.getSessionRef() });
     expect(finalClear.removedBoardSlugs).toEqual(["demo-board"]);
     expect(finalClear.removedBlobCount).toBe(1);
 
@@ -884,5 +888,272 @@ describe("[B2b] same-vaultId copy switch prevents index contamination", () => {
       manager.close();
       await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
+  });
+});
+
+describe("[A-N5] VaultManager.close() active-write drain and vault:closed emission", () => {
+  it("emits vault:closed immediately, drains active write lock before closing SQLite, and rejects subsequent reads", async () => {
+    const workspace = await createTempWorkspace();
+    const hookEntered = createDeferred();
+    const hookRelease = createDeferred();
+
+    const vault = new VaultManager({
+      cacheRootOverride: workspace.cacheRoot,
+      testHooks: {
+        beforeImportMetaCommit: async () => {
+          hookEntered.resolve();
+          await hookRelease.promise;
+        },
+      },
+    });
+    const events: string[] = [];
+    vault.onVaultEvent((ev) => {
+      events.push(ev.type);
+    });
+
+    await vault.open(workspace.vaultDir, { name: "Drain Close Vault", createIfMissing: true });
+    const pngBytes = await createSamplePng({ width: 220, height: 180, rgb: [35, 110, 210] });
+
+    const importPromise = vault.importImage({
+      bytesBase64: pngBytes.toString("base64"),
+      fileName: "inflight-close.png",
+      title: "Inflight Before Close",
+    });
+
+    await hookEntered.promise;
+    let closeFinished = false;
+    const closePromise = vault.close().then(() => {
+      closeFinished = true;
+    });
+
+    // vault:closed fires immediately while SQLite remains open until the active write finishes
+    expect(events).toContain("vault:closed");
+    expect(vault.getStatus().isOpen).toBe(false);
+    await Promise.resolve();
+    expect(closeFinished).toBe(false);
+
+    hookRelease.resolve();
+    const imported = await importPromise;
+    await closePromise;
+    expect(closeFinished).toBe(true);
+    expect(() => vault.listBoards()).toThrow();
+
+    const reopened = await openTestVault(workspace, { createIfMissing: false });
+    expect((await reopened.getInspiration(imported.inspiration.id))?.title).toBe(
+      "Inflight Before Close",
+    );
+    await reopened.close();
+  });
+
+  it("[R2-N3] rejects concurrent open() racing with close() without emitting vault:switched after vault:closed, while serial reopen works", async () => {
+    const workspaceA = await createTempWorkspace();
+    const workspaceB = await createTempWorkspace();
+    const importEntered = createDeferred();
+    const importRelease = createDeferred();
+    const prevWaitEntered = createDeferred();
+
+    let blockImport = true;
+    const vault = new VaultManager({
+      cacheRootOverride: workspaceA.cacheRoot,
+      testHooks: {
+        beforeImportMetaCommit: async () => {
+          if (blockImport) {
+            importEntered.resolve();
+            await importRelease.promise;
+          }
+        },
+        onPreviousLockWait: () => {
+          prevWaitEntered.resolve();
+        },
+      },
+    });
+    const events: string[] = [];
+    vault.onVaultEvent((ev) => {
+      events.push(ev.type);
+    });
+
+    await vault.open(workspaceA.vaultDir, { name: "Vault A Race", createIfMissing: true });
+    const pngBytes = await createSamplePng({ width: 160, height: 120, rgb: [90, 40, 200] });
+
+    const importPromise = vault.importImage({
+      bytesBase64: pngBytes.toString("base64"),
+      fileName: "race-import.png",
+      title: "Race Import",
+    });
+    await importEntered.promise;
+
+    const openPromise = vault.open(workspaceB.vaultDir, {
+      name: "Vault B Race",
+      createIfMissing: true,
+    });
+    await prevWaitEntered.promise;
+
+    const closePromise = vault.close();
+    importRelease.resolve();
+
+    await expect(openPromise).rejects.toMatchObject({ code: "VAULT_NOT_OPEN" });
+    await importPromise;
+    await closePromise;
+
+    const closedIndex = events.indexOf("vault:closed");
+    expect(closedIndex).toBeGreaterThanOrEqual(0);
+    expect(events.slice(closedIndex + 1)).not.toContain("vault:switched");
+    expect(vault.getStatus().isOpen).toBe(false);
+
+    // Concurrent open() initiated after close() starts draining is also rejected, while serial reopen works
+    blockImport = false;
+    await vault.open(workspaceA.vaultDir, { createIfMissing: false });
+    blockImport = true;
+    const importEntered2 = createDeferred();
+    const importRelease2 = createDeferred();
+    const hookVault = new VaultManager({
+      cacheRootOverride: workspaceB.cacheRoot,
+      testHooks: {
+        beforeImportMetaCommit: async () => {
+          importEntered2.resolve();
+          await importRelease2.promise;
+        },
+      },
+    });
+    const events2: string[] = [];
+    hookVault.onVaultEvent((ev) => events2.push(ev.type));
+    await hookVault.open(workspaceB.vaultDir, { name: "Vault B 2", createIfMissing: true });
+    const imp2 = hookVault.importImage({
+      bytesBase64: pngBytes.toString("base64"),
+      fileName: "race2.png",
+    });
+    await importEntered2.promise;
+    const closePromise2 = hookVault.close();
+    const openDuringDrain = hookVault.open(workspaceA.vaultDir, { createIfMissing: false });
+    await expect(openDuringDrain).rejects.toMatchObject({ code: "VAULT_NOT_OPEN" });
+    importRelease2.resolve();
+    await imp2;
+    await closePromise2;
+    const closedIndex2 = events2.indexOf("vault:closed");
+    expect(events2.slice(closedIndex2 + 1)).not.toContain("vault:switched");
+
+    // Serial close -> open must succeed cleanly
+    await hookVault.open(workspaceB.vaultDir, { createIfMissing: false });
+    expect(hookVault.getStatus().isOpen).toBe(true);
+    await hookVault.close();
+    await vault.close();
+  });
+
+  it("[SPEC-R2-3] closing while same-vaultId open() is paused in clip-receipt repair rejects VAULT_NOT_OPEN, emits exactly one vault:closed, zero vault:switched, and releases all SQLite handles for Windows cleanup", async () => {
+    const tempRoot = await fsp.realpath(
+      await fsp.mkdtemp(path.join(os.tmpdir(), "bower-spec-r2-3-close-")),
+    );
+    const cacheRoot = path.join(tempRoot, "cache");
+    const vaultADir = path.join(tempRoot, "vault-a");
+    const vaultBDir = path.join(tempRoot, "vault-b");
+
+    const repairEntered = createDeferred();
+    const repairRelease = createDeferred();
+    let pauseBRepair = false;
+
+    const vault = new VaultManager({
+      cacheRootOverride: cacheRoot,
+      testHooks: {
+        beforeClipReceiptWrite: async ({ vaultDir }) => {
+          if (pauseBRepair && path.resolve(vaultDir) === path.resolve(vaultBDir)) {
+            repairEntered.resolve();
+            await repairRelease.promise;
+          }
+        },
+      },
+    });
+    const events: string[] = [];
+    vault.onVaultEvent((ev) => events.push(ev.type));
+
+    await vault.open(vaultADir, { name: "Vault A", createIfMissing: true });
+    const pngBytes = await createSamplePng({ width: 128, height: 96, rgb: [40, 130, 210] });
+    await vault.importImage({
+      bytesBase64: pngBytes.toString("base64"),
+      fileName: "a.png",
+      title: "Vault A Item",
+    });
+
+    // Seed same-vaultId Vault B sharing cacheRoot with missing clip receipt
+    const helper = new VaultManager({ cacheRootOverride: cacheRoot });
+    await helper.open(vaultBDir, { name: "Vault B", createIfMissing: true });
+    await helper.importExtensionClip({
+      clientClipId: "clip_close_during_repair",
+      bytes: new Uint8Array(pngBytes),
+      expectedSha256: computeSha256(new Uint8Array(pngBytes)),
+      title: "Vault B Missing Receipt",
+    });
+    await helper.close();
+    await fsp.unlink(
+      path.join(vaultBDir, "inspirations", "clip-receipts", "clip_close_during_repair.json"),
+    );
+    await fsp.copyFile(path.join(vaultADir, "vault.json"), path.join(vaultBDir, "vault.json"));
+
+    events.length = 0;
+    pauseBRepair = true;
+    const openBPromise = vault.open(vaultBDir, { createIfMissing: false });
+    await repairEntered.promise;
+
+    const closePromise = vault.close();
+    repairRelease.resolve();
+
+    await expect(openBPromise).rejects.toMatchObject({ code: "VAULT_NOT_OPEN" });
+    await closePromise;
+
+    expect(events.filter((e) => e === "vault:closed")).toHaveLength(1);
+    expect(events.filter((e) => e === "vault:switched")).toHaveLength(0);
+    expect(vault.getStatus().isOpen).toBe(false);
+
+    // Zero leaked SQLite handles on Windows: plain recursive rm without retries succeeds immediately
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+    expect(fs.existsSync(tempRoot)).toBe(false);
+  });
+
+  it("[R1-B4] importImage rejects cross-vault switch and same-path epoch increment with zero writes", async () => {
+    const workspaceA = await createTempWorkspace();
+    const workspaceB = await createTempWorkspace();
+    const sourceImagePath = path.join(workspaceA.root, "source-import.png");
+    const pngBytes = await createSamplePng({ width: 120, height: 90, rgb: [90, 160, 230] });
+    await fsp.writeFile(sourceImagePath, pngBytes);
+
+    const vault = new VaultManager({ cacheRootOverride: workspaceA.cacheRoot });
+    const statusA1 = await vault.open(workspaceA.vaultDir, {
+      name: "Vault A",
+      createIfMissing: true,
+    });
+    const sessionA1 = {
+      vaultInstanceKey: statusA1.vaultInstanceKey,
+      vaultEpoch: statusA1.vaultEpoch,
+    };
+
+    // 1) Cross-vault switch A -> B before importImage runs (with A's boardSlugs) -> zero writes to A or B
+    await vault.open(workspaceB.vaultDir, { name: "Vault B", createIfMissing: true });
+    await expect(
+      vault.importImage({
+        bytes: new Uint8Array(pngBytes),
+        fileName: "stale-a.png",
+        title: "Stale A",
+        boardSlugs: ["a-board"],
+        expectedSession: sessionA1,
+      }),
+    ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+    expect(vault.listInspirations()).toHaveLength(0);
+    expect(vault.listBoards()).toHaveLength(0);
+
+    // 2) Same-path close + reopen (same vaultInstanceKey, vaultEpoch incremented) -> rejects stale epoch
+    await vault.close();
+    const statusA2 = await vault.open(workspaceA.vaultDir, { createIfMissing: false });
+    expect(statusA2.vaultInstanceKey).toBe(sessionA1.vaultInstanceKey);
+    expect(statusA2.vaultEpoch).toBeGreaterThan(sessionA1.vaultEpoch);
+    await expect(
+      vault.importImage({
+        filePath: sourceImagePath,
+        fileName: "stale-epoch.png",
+        title: "Stale Epoch",
+        boardSlugs: ["a-board"],
+        expectedSession: sessionA1,
+      }),
+    ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+    expect(vault.listInspirations()).toHaveLength(0);
+    await vault.close();
   });
 });

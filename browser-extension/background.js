@@ -1,589 +1,783 @@
-const CONTEXT_MENU_ID = "bower-analyze-image";
-const CONTEXT_MENU_OPEN_BOWER_ID = "bower-open-workspace";
-const LANGUAGE_STORAGE_KEY = "uiLanguage";
-const ANALYSIS_CACHE_STORAGE_KEY = "analysisCache";
-const ANALYSIS_CACHE_LIMIT = 5;
-const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
-const DEFAULT_WEB_BASE_URL = "http://localhost:3000";
-const ANALYZE_ENDPOINT = "/api/v1/image-analysis/analyze";
-const CLIP_ENDPOINT = "/api/v1/image-analysis/clip";
+import { BridgeClient } from "./lib/bridge-client.js";
+import { CAPTURE_FAILURE_MESSAGE, CaptureEngine, validateContentSender } from "./lib/capture.js";
+import { OUTBOX_STATUS, OutboxStore } from "./lib/outbox.js";
+import { BridgeError, computeSha256Hex, SHA256_HEX_REGEX } from "./lib/protocol.js";
+import {
+  assertTrustedStorageAccess,
+  clearPairingConfig,
+  getBridgePort,
+  getPairedVault,
+  getPairingConfig,
+  getUnpairedConfirmationRequired,
+  savePairedVault,
+  setUnpairedConfirmationRequired,
+} from "./lib/storage.js";
 
-function createContextMenu() {
-  chrome.contextMenus.removeAll(() => {
-    void chrome.runtime.lastError;
-    chrome.contextMenus.create({
-      id: CONTEXT_MENU_ID,
-      title: "分析图片 / Analyze Image",
-      contexts: ["image"],
-    });
-    chrome.contextMenus.create({
-      id: CONTEXT_MENU_OPEN_BOWER_ID,
-      title: "打开 Bower 工作台 / Open Bower Workspace",
-      contexts: ["page", "image"],
-    });
-  });
+export const CONTEXT_MENU_CLIP_ID = "bower-clip-image";
+export const FLUSH_ALARM_NAME = "bower-outbox-flush";
+export const BADGE_WARNING_COLOR = "#F59E0B";
+export const BADGE_QUEUE_COLOR = "#0071E3";
+
+const PERMANENT_ERROR_CODES = new Set([
+  "VALIDATION_ERROR",
+  "UNSUPPORTED_IMAGE_FORMAT",
+  "FILE_TOO_LARGE",
+  "IDEMPOTENCY_KEY_CONFLICT",
+]);
+
+function isTrustedExtensionPopupSender(sender, runtimeId) {
+  if (!sender || typeof sender !== "object") {
+    return false;
+  }
+  if (runtimeId && sender.id !== runtimeId) {
+    return false;
+  }
+  if (sender.tab) {
+    return false;
+  }
+  if (typeof sender.url !== "string") {
+    return false;
+  }
+  return sender.url.startsWith("chrome-extension://");
 }
 
-function getStorage(keys) {
-  return new Promise((resolve, reject) => {
-    chrome.storage.local.get(keys, (result) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-        return;
-      }
-      resolve(result);
-    });
-  });
-}
-
-function setStorage(values) {
-  return new Promise((resolve, reject) => {
-    chrome.storage.local.set(values, () => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-        return;
-      }
-      resolve();
-    });
-  });
-}
-
-function openExtensionTab(url) {
-  return new Promise((resolve, reject) => {
-    chrome.tabs.create({ url }, (tab) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-        return;
-      }
-      resolve(tab || null);
-    });
-  });
-}
-
-function sendToTab(tabId, message, frameId, options = {}) {
+function resolveTabContextImage(chromeApi, tabId, frameId) {
+  const sendMessage = chromeApi?.tabs?.sendMessage;
+  if (typeof sendMessage !== "function") {
+    return Promise.resolve(null);
+  }
   return new Promise((resolve) => {
-    const sendOptions = typeof frameId === "number" && frameId >= 0 ? { frameId } : undefined;
-    chrome.tabs.sendMessage(tabId, message, sendOptions, (response) => {
-      if (chrome.runtime.lastError) {
-        const errorMessage = chrome.runtime.lastError.message || "";
-        if (!options.requireResponse && errorMessage.includes("The message port closed before a response was received")) {
-          resolve({
-            delivered: true,
-            error: null,
-            response: null,
-          });
-          return;
-        }
-        resolve({
-          delivered: false,
-          error: errorMessage,
-          response: null,
-        });
-        return;
+    const opts = Number.isInteger(frameId) && frameId >= 0 ? { frameId } : undefined;
+    try {
+      const maybePromise = sendMessage.call(
+        chromeApi.tabs,
+        tabId,
+        { type: "bower:resolve-context-image" },
+        opts,
+        (response) => {
+          void chromeApi?.runtime?.lastError;
+          resolve(response && typeof response === "object" ? response : null);
+        },
+      );
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(
+          (res) => resolve(res && typeof res === "object" ? res : null),
+          () => resolve(null),
+        );
       }
-      resolve({
-        delivered: true,
-        error: null,
-        response: response ?? null,
-      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function sendFeedbackToTab(chromeApi, tabId, frameId, feedback) {
+  const sendMessage = chromeApi?.tabs?.sendMessage;
+  if (typeof sendMessage !== "function" || !Number.isInteger(tabId) || tabId < 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const opts = Number.isInteger(frameId) && frameId >= 0 ? { frameId } : undefined;
+    try {
+      const maybePromise = sendMessage.call(
+        chromeApi.tabs,
+        tabId,
+        { type: "bower:clip-feedback", feedback },
+        opts,
+        () => {
+          void chromeApi?.runtime?.lastError;
+          resolve();
+        },
+      );
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(
+          () => resolve(),
+          () => resolve(),
+        );
+      }
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function alarmGet(chromeApi, name) {
+  const fn = chromeApi?.alarms?.get;
+  if (typeof fn !== "function") {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const cb = (alarm) => {
+      if (!settled) {
+        settled = true;
+        resolve(alarm ?? null);
+      }
+    };
+    try {
+      const maybePromise = fn.call(chromeApi.alarms, name, cb);
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(
+          (val) => {
+            if (!settled) {
+              settled = true;
+              resolve(val ?? null);
+            }
+          },
+          () => {
+            if (!settled) {
+              settled = true;
+              resolve(null);
+            }
+          },
+        );
+      }
+    } catch {
+      if (!settled) {
+        settled = true;
+        resolve(null);
+      }
+    }
+  });
+}
+
+function sanitizeOutboxItemForPopup(item) {
+  return {
+    clientClipId: item.clientClipId,
+    targetVaultInstanceKey: item.targetVaultInstanceKey,
+    contentSha256: item.contentSha256,
+    sizeBytes: item.sizeBytes,
+    mimeType: item.mimeType,
+    ext: item.ext,
+    fileName: item.fileName,
+    title: item.title,
+    sourcePageUrl: item.sourcePageUrl,
+    sourceImageUrl: item.sourceImageUrl,
+    capturedAt: item.capturedAt,
+    status: item.status,
+    retryCount: item.retryCount,
+    nextRetryAt: item.nextRetryAt,
+    lastError: item.lastError,
+  };
+}
+
+/**
+ * Creates the MV3 Service Worker controller with dependency injection for unit/integration tests.
+ */
+export function createExtensionServiceWorker(deps = {}) {
+  const chromeApi = deps.chromeApi ?? globalThis.chrome;
+  const bridgeClient = deps.bridgeClient ?? new BridgeClient({ fetchImpl: deps.fetchImpl });
+  const outbox = deps.outbox ?? new OutboxStore({ indexedDB: deps.indexedDB });
+  const captureEngine =
+    deps.captureEngine ??
+    new CaptureEngine({
+      chromeApi,
+      fetchImpl: deps.fetchImpl,
     });
-  });
-}
+  const nowFn = deps.nowFn ?? (() => Date.now());
 
-function ensureContentScript(tabId, frameId) {
-  return new Promise((resolve, reject) => {
-    const target = { tabId };
-    if (typeof frameId === "number" && frameId >= 0) {
-      target.frameIds = [frameId];
+  let lastMismatch = null;
+  let flushInFlight = null;
+  let flushRequestedAgain = false;
+  let bootPromise = null;
+
+  async function ensureFlushAlarm() {
+    if (!chromeApi?.alarms?.create) {
+      return false;
     }
+    const existing = await alarmGet(chromeApi, FLUSH_ALARM_NAME);
+    if (!existing) {
+      await chromeApi.alarms.create(FLUSH_ALARM_NAME, { periodInMinutes: 1 });
+      return true;
+    }
+    return false;
+  }
 
-    chrome.scripting.executeScript(
-      {
-        target,
-        files: ["content.js"],
-      },
-      () => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-          return;
+  function createContextMenu() {
+    if (!chromeApi?.contextMenus?.create) {
+      return;
+    }
+    const createMenu = () => {
+      chromeApi.contextMenus.create({
+        id: CONTEXT_MENU_CLIP_ID,
+        title: "收进 Bower / Clip to Bower",
+        contexts: ["image"],
+      });
+    };
+    if (typeof chromeApi.contextMenus.removeAll === "function") {
+      try {
+        const res = chromeApi.contextMenus.removeAll(() => {
+          void chromeApi?.runtime?.lastError;
+          createMenu();
+        });
+        if (res && typeof res.then === "function") {
+          res.then(createMenu, createMenu);
         }
-        resolve();
+      } catch {
+        createMenu();
       }
-    );
-  });
-}
-
-async function dispatchToContent(tabId, message, frameId) {
-  const ping = await sendToTab(tabId, { type: "analysis:ping" }, frameId, { requireResponse: true });
-  if (!ping.delivered) {
-    await ensureContentScript(tabId, frameId);
+    } else {
+      createMenu();
+    }
   }
 
-  const result = await sendToTab(tabId, message, frameId, { requireResponse: true });
-  if (!result.delivered) {
-    throw new Error(result.error || "Unable to communicate with the page");
+  async function refreshBadge() {
+    const summary = await outbox.getSummary().catch(() => ({
+      totalCount: 0,
+      pausedCount: 0,
+    }));
+    const action = chromeApi?.action;
+    if (!action) {
+      return summary;
+    }
+    if (summary.pausedCount > 0) {
+      await action.setBadgeText?.({ text: "!" });
+      await action.setBadgeBackgroundColor?.({ color: BADGE_WARNING_COLOR });
+    } else if (summary.totalCount > 0) {
+      await action.setBadgeText?.({ text: String(summary.totalCount) });
+      await action.setBadgeBackgroundColor?.({ color: BADGE_QUEUE_COLOR });
+    } else {
+      await action.setBadgeText?.({ text: "" });
+    }
+    return summary;
   }
 
-  return result.response;
-}
-
-async function postToContent(tabId, message, frameId) {
-  const ping = await sendToTab(tabId, { type: "analysis:ping" }, frameId, { requireResponse: true });
-  if (!ping.delivered) {
-    await ensureContentScript(tabId, frameId);
-  }
-
-  const result = await sendToTab(tabId, message, frameId, { requireResponse: false });
-  if (!result.delivered) {
-    throw new Error(result.error || "Unable to communicate with the page");
-  }
-}
-
-function requestContentImage(tabId, srcUrl, frameId) {
-  return new Promise((resolve, reject) => {
-    dispatchToContent(tabId, { type: "analysis:extract-image", srcUrl }, frameId)
-      .then((response) => {
-        if (!response?.ok) {
-          reject(new Error(response?.error || "Unable to access the selected image"));
-          return;
+  async function boot() {
+    if (!bootPromise) {
+      const promise = (async () => {
+        await assertTrustedStorageAccess(chromeApi);
+        await captureEngine.init();
+        await ensureFlushAlarm();
+        await refreshBadge();
+      })();
+      bootPromise = promise;
+      promise.catch(() => {
+        if (bootPromise === promise) {
+          bootPromise = null;
         }
-        resolve(response);
-      })
-      .catch(reject);
-  });
-}
-
-async function getPreferredLanguage() {
-  const { [LANGUAGE_STORAGE_KEY]: storedLanguage } = await getStorage([LANGUAGE_STORAGE_KEY]);
-  if (storedLanguage === "zh" || storedLanguage === "en") {
-    return storedLanguage;
-  }
-
-  const uiLanguage = (chrome.i18n.getUILanguage() || "").toLowerCase();
-  return uiLanguage.startsWith("zh") ? "zh" : "en";
-}
-
-async function getApiBaseUrl() {
-  const { bowerApiBaseUrl } = await getStorage(["bowerApiBaseUrl"]);
-  if (typeof bowerApiBaseUrl === "string" && bowerApiBaseUrl.trim()) {
-    return bowerApiBaseUrl.trim().replace(/\/+$/, "");
-  }
-  return DEFAULT_API_BASE_URL;
-}
-
-async function getWebBaseUrl() {
-  const { bowerWebBaseUrl } = await getStorage(["bowerWebBaseUrl"]);
-  if (typeof bowerWebBaseUrl === "string" && bowerWebBaseUrl.trim()) {
-    return bowerWebBaseUrl.trim().replace(/\/+$/, "");
-  }
-  return DEFAULT_WEB_BASE_URL;
-}
-
-function buildWorkspaceUrl(baseUrl, path = "/inspirations", inspirationId = "") {
-  const safeBase = String(baseUrl || DEFAULT_WEB_BASE_URL).trim().replace(/\/+$/, "");
-  const safePath = typeof path === "string" && path.startsWith("/") ? path : "/inspirations";
-  if (typeof inspirationId === "string" && inspirationId.trim()) {
-    const separator = safePath.includes("?") ? "&" : "?";
-    return `${safeBase}${safePath}${separator}selected=${encodeURIComponent(inspirationId.trim())}`;
-  }
-  return `${safeBase}${safePath}`;
-}
-
-async function readCacheEntries() {
-  const { [ANALYSIS_CACHE_STORAGE_KEY]: entries } = await getStorage([ANALYSIS_CACHE_STORAGE_KEY]);
-  return Array.isArray(entries) ? entries : [];
-}
-
-async function writeCacheEntries(entries) {
-  await setStorage({
-    [ANALYSIS_CACHE_STORAGE_KEY]: entries.slice(0, ANALYSIS_CACHE_LIMIT),
-  });
-}
-
-function normalizeSourceKey(srcUrl) {
-  if (typeof srcUrl !== "string" || !srcUrl.trim()) {
-    return "";
-  }
-
-  try {
-    const parsed = new URL(srcUrl);
-    parsed.hash = "";
-    return parsed.toString();
-  } catch (_error) {
-    void _error;
-    return srcUrl.trim();
-  }
-}
-
-function findCachedEntry(entries, { sourceKey, contentHash }) {
-  if (sourceKey) {
-    const sourceMatch = entries.find((entry) => entry.sourceKey === sourceKey);
-    if (sourceMatch) {
-      return sourceMatch;
+      });
     }
+    return bootPromise;
   }
 
-  if (contentHash) {
-    return entries.find((entry) => entry.contentHash === contentHash) || null;
-  }
+  async function runFlushPass() {
+    await assertTrustedStorageAccess(chromeApi);
+    const pairing = await getPairingConfig(chromeApi);
+    let pairedVault = await getPairedVault(chromeApi);
+    const outcomesByClipId = new Map();
 
-  return null;
-}
-
-async function persistCacheEntry(entry) {
-  const entries = await readCacheEntries();
-  const deduped = entries.filter((item) => {
-    if (entry.sourceKey && item.sourceKey === entry.sourceKey) {
-      return false;
+    if (!pairing) {
+      const summary = await refreshBadge();
+      return {
+        pairingPresent: false,
+        authFailed: false,
+        offline: false,
+        vaultMismatch: null,
+        outcomesByClipId,
+        summary,
+      };
     }
-    if (entry.contentHash && item.contentHash === entry.contentHash) {
-      return false;
+
+    let authFailed = false;
+    let offline = false;
+    let vaultMismatch = null;
+
+    if (pairedVault?.vaultInstanceKey) {
+      await outbox.bindUnpairedItemsToVault(pairedVault.vaultInstanceKey);
+    } else {
+      const unpairedSummary = await outbox.getSummary();
+      if (unpairedSummary.unpairedCount > 0) {
+        const confirmationRequired = await getUnpairedConfirmationRequired(chromeApi);
+        if (!confirmationRequired) {
+          try {
+            const session = await bridgeClient.openSession(pairing);
+            if (session?.vaultOpen && session.vaultInstanceKey) {
+              pairedVault = await savePairedVault(
+                {
+                  vaultInstanceKey: session.vaultInstanceKey,
+                  vaultLabel: session.vaultLabel,
+                },
+                chromeApi,
+              );
+              await outbox.bindUnpairedItemsToVault(session.vaultInstanceKey);
+            }
+          } catch (err) {
+            if (
+              err instanceof BridgeError &&
+              (err.code === "SERVER_AUTH_FAILED" || err.code === "BRIDGE_AUTH_FAILED")
+            ) {
+              bridgeClient.resetSession();
+              authFailed = true;
+            } else {
+              offline = true;
+            }
+          }
+        }
+      }
     }
-    return true;
-  });
 
-  deduped.unshift(entry);
-  await writeCacheEntries(deduped);
-}
+    while (true) {
+      const claimed = await outbox.claimNextDue({ now: nowFn() });
+      if (!claimed) {
+        break;
+      }
 
-function makeRequestId() {
-  if (globalThis.crypto?.randomUUID) {
-    return globalThis.crypto.randomUUID();
-  }
-  return `req_${Date.now()}_${Math.random().toString(16).slice(2)}`;
-}
+      try {
+        const rawBuffer = await claimed.bytes.arrayBuffer();
+        const rawBytes = new Uint8Array(rawBuffer);
+        const receipt = await bridgeClient.uploadClip(pairing, {
+          targetVaultInstanceKey: claimed.targetVaultInstanceKey,
+          meta: {
+            clientClipId: claimed.clientClipId,
+            contentSha256: claimed.contentSha256,
+            fileName: claimed.fileName,
+            title: claimed.title,
+            sourcePageUrl: claimed.sourcePageUrl,
+            sourceImageUrl: claimed.sourceImageUrl,
+          },
+          rawBytes,
+        });
 
-function filenameFromUrl(urlString, mimeType) {
-  try {
-    const url = new URL(urlString);
-    const lastSegment = url.pathname.split("/").filter(Boolean).pop();
-    if (lastSegment && /\.[a-z0-9]{2,8}$/i.test(lastSegment)) {
-      return lastSegment;
+        const completion = await outbox.completeClaimed({
+          clientClipId: receipt.clientClipId,
+          leaseId: claimed.leaseId,
+          targetVaultInstanceKey: receipt.targetVaultInstanceKey,
+          contentSha256: receipt.contentSha256,
+        });
+        outcomesByClipId.set(claimed.clientClipId, {
+          outcome: receipt.outcome,
+          alreadyExists: receipt.alreadyExists,
+          idempotentHit: receipt.idempotentHit,
+          inspirationId: receipt.inspirationId,
+          deleted: completion.deleted,
+        });
+      } catch (err) {
+        if (err instanceof BridgeError && err.code === "VAULT_TARGET_MISMATCH") {
+          const activeVaultInstanceKey = err.details?.activeVaultInstanceKey ?? null;
+          const activeVaultLabel = err.details?.activeVaultLabel ?? null;
+          await outbox.pauseForVaultMismatch({
+            clientClipId: claimed.clientClipId,
+            leaseId: claimed.leaseId,
+            errorMessage: err.message,
+          });
+          vaultMismatch = {
+            targetVaultInstanceKey: claimed.targetVaultInstanceKey,
+            activeVaultInstanceKey,
+            activeVaultLabel,
+            message: err.message,
+          };
+          lastMismatch = vaultMismatch;
+          break;
+        }
+
+        if (
+          err instanceof BridgeError &&
+          (err.code === "SERVER_AUTH_FAILED" || err.code === "BRIDGE_AUTH_FAILED")
+        ) {
+          bridgeClient.resetSession();
+          await outbox.releaseForRetry({
+            clientClipId: claimed.clientClipId,
+            leaseId: claimed.leaseId,
+            errorMessage: err.message,
+            now: nowFn(),
+          });
+          authFailed = true;
+          break;
+        }
+
+        if (
+          err instanceof BridgeError &&
+          (PERMANENT_ERROR_CODES.has(err.code) || err.status === 400 || err.status === 413)
+        ) {
+          await outbox.markPermanentFailure({
+            clientClipId: claimed.clientClipId,
+            leaseId: claimed.leaseId,
+            errorMessage: err.message,
+          });
+          outcomesByClipId.set(claimed.clientClipId, {
+            outcome: "failed_permanent",
+            error: err.message,
+          });
+          continue;
+        }
+
+        await outbox.releaseForRetry({
+          clientClipId: claimed.clientClipId,
+          leaseId: claimed.leaseId,
+          errorMessage: err instanceof Error ? err.message : String(err),
+          now: nowFn(),
+        });
+        offline = true;
+        break;
+      }
     }
-  } catch (_error) {
-    void _error;
-  }
 
-  const extension = mimeType === "image/png" ? "png" : mimeType === "image/webp" ? "webp" : "jpg";
-  return `image.${extension}`;
-}
-
-function base64ToBlob(base64, mimeType) {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-  return new Blob([bytes], { type: mimeType || "application/octet-stream" });
-}
-
-async function hashBlob(blob) {
-  const arrayBuffer = await blob.arrayBuffer();
-  const digest = await crypto.subtle.digest("SHA-256", arrayBuffer);
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-async function fetchImageFile(srcUrl) {
-  const response = await fetch(srcUrl, { credentials: "omit" });
-  if (!response.ok) {
-    throw new Error(`Unable to download image (${response.status})`);
-  }
-
-  const blob = await response.blob();
-  const mimeType = blob.type || response.headers.get("content-type") || "application/octet-stream";
-  return {
-    blob,
-    mimeType,
-    filename: filenameFromUrl(srcUrl, mimeType),
-  };
-}
-
-function parseDataUrl(dataUrl) {
-  const matched = /^data:([^;,]+)?(;base64)?,(.*)$/i.exec(dataUrl);
-  if (!matched) {
-    throw new Error("Unsupported data URL");
-  }
-
-  const mimeType = matched[1] || "application/octet-stream";
-  const payload = matched[3] || "";
-  const binary = matched[2] ? atob(payload) : decodeURIComponent(payload);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-
-  return {
-    blob: new Blob([bytes], { type: mimeType }),
-    mimeType,
-    filename: filenameFromUrl("data://image", mimeType),
-  };
-}
-
-async function resolveImageFile(tabId, srcUrl, frameId) {
-  if (srcUrl.startsWith("data:")) {
-    return parseDataUrl(srcUrl);
-  }
-
-  if (srcUrl.startsWith("blob:")) {
-    const response = await requestContentImage(tabId, srcUrl, frameId);
+    const summary = await refreshBadge();
     return {
-      blob: base64ToBlob(response.base64, response.mimeType),
-      mimeType: response.mimeType,
-      filename: response.filename || filenameFromUrl(srcUrl, response.mimeType),
+      pairingPresent: true,
+      authFailed,
+      offline,
+      vaultMismatch,
+      outcomesByClipId,
+      summary,
     };
   }
 
-  return fetchImageFile(srcUrl);
-}
+  async function flushOutbox() {
+    if (flushInFlight) {
+      flushRequestedAgain = true;
+      return flushInFlight;
+    }
 
-async function analyzeImage(filePayload) {
-  const apiBaseUrl = await getApiBaseUrl();
-  const formData = new FormData();
-  formData.append("file", filePayload.blob, filePayload.filename);
+    flushInFlight = (async () => {
+      let lastResult = await runFlushPass();
+      while (flushRequestedAgain) {
+        flushRequestedAgain = false;
+        lastResult = await runFlushPass();
+      }
+      return lastResult;
+    })().finally(() => {
+      flushInFlight = null;
+    });
 
-  const response = await fetch(`${apiBaseUrl}${ANALYZE_ENDPOINT}`, {
-    method: "POST",
-    body: formData,
-  });
-
-  const responseBody = await response.json().catch(() => null);
-  if (!response.ok) {
-    const message = responseBody?.error?.message || `Analyze request failed (${response.status})`;
-    throw new Error(message);
+    return flushInFlight;
   }
 
-  if (!responseBody?.data) {
-    throw new Error("AI service returned an empty analysis payload");
-  }
+  async function handleClipAction({ tabId, frameId = 0, imageUrl, pageUrl, title }) {
+    await boot();
 
-  return responseBody.data;
-}
-
-async function saveAnalysisClip(filePayload, payload) {
-  const apiBaseUrl = await getApiBaseUrl();
-  const formData = new FormData();
-  formData.append("file", filePayload.blob, filePayload.filename);
-
-  if (payload.sourceUrl) {
-    formData.append("source_url", payload.sourceUrl);
-  }
-
-  if (payload.title) {
-    formData.append("title", payload.title);
-  }
-
-  if (payload.notes) {
-    formData.append("notes", payload.notes);
-  }
-
-  formData.append("summary", payload.result.summary || payload.result.summary_en || payload.result.summary_zh || "");
-  formData.append("summary_en", payload.result.summary_en || payload.result.summary || "");
-  formData.append("summary_zh", payload.result.summary_zh || payload.result.summary || "");
-  formData.append("prompt_en", payload.result.prompt_en || "");
-  formData.append("prompt_zh", payload.result.prompt_zh || "");
-  formData.append("tags_en", JSON.stringify(Array.isArray(payload.result.tags_en) ? payload.result.tags_en : []));
-  formData.append("tags_zh", JSON.stringify(Array.isArray(payload.result.tags_zh) ? payload.result.tags_zh : []));
-  formData.append("colors", JSON.stringify(Array.isArray(payload.result.colors) ? payload.result.colors : []));
-
-  const response = await fetch(`${apiBaseUrl}${CLIP_ENDPOINT}`, {
-    method: "POST",
-    body: formData,
-  });
-
-  const responseBody = await response.json().catch(() => null);
-  if (!response.ok) {
-    const message = responseBody?.error?.message || `Clip request failed (${response.status})`;
-    throw new Error(message);
-  }
-
-  if (!responseBody?.data) {
-    throw new Error("Bower returned an empty clip payload");
-  }
-
-  return responseBody.data;
-}
-
-async function sendAnalysisStart(tabId, payload) {
-  await postToContent(tabId, { type: "analysis:start", ...payload }, payload.frameId);
-}
-
-async function sendAnalysisStage(tabId, payload) {
-  await postToContent(tabId, { type: "analysis:stage", ...payload }, payload.frameId);
-}
-
-async function sendAnalysisResult(tabId, payload) {
-  await postToContent(tabId, { type: "analysis:result", ...payload }, payload.frameId);
-}
-
-async function sendAnalysisError(tabId, payload) {
-  try {
-    await postToContent(tabId, { type: "analysis:error", ...payload }, payload.frameId);
-  } catch (_error) {
-    void _error;
-  }
-}
-
-chrome.runtime.onInstalled.addListener(() => {
-  createContextMenu();
-});
-
-chrome.runtime.onStartup.addListener(() => {
-  createContextMenu();
-});
-
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || typeof message !== "object") {
-    return false;
-  }
-
-  if (message.type === "analysis:open-bower") {
-    getWebBaseUrl()
-      .then((webBaseUrl) => {
-        const targetUrl = buildWorkspaceUrl(
-          webBaseUrl,
-          typeof message.path === "string" ? message.path : "/inspirations",
-          typeof message.inspirationId === "string" ? message.inspirationId : ""
-        );
-        return openExtensionTab(targetUrl).then(() => targetUrl);
-      })
-      .then((url) => {
-        sendResponse({ ok: true, url });
-      })
-      .catch((error) => {
-        sendResponse({
+    let captured;
+    try {
+      captured = await captureEngine.captureImage({
+        tabId,
+        frameId,
+        imageUrl,
+        pageUrl,
+      });
+    } catch (err) {
+      if (err instanceof BridgeError && err.code === "CAPTURE_IN_FLIGHT") {
+        return {
           ok: false,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-
-    return true;
-  }
-
-  if (message.type !== "analysis:clip-save") {
-    return false;
-  }
-
-  const tabId = sender.tab?.id;
-  const frameId = typeof sender.frameId === "number" ? sender.frameId : 0;
-  const sourceUrl = typeof message.sourceUrl === "string" ? message.sourceUrl : "";
-  const result = message.result && typeof message.result === "object" ? message.result : null;
-
-  if (!tabId || !sourceUrl || !result) {
-    sendResponse({ ok: false, error: "Missing image or analysis result for clipping" });
-    return false;
-  }
-
-  resolveImageFile(tabId, sourceUrl, frameId)
-    .then((filePayload) =>
-      saveAnalysisClip(filePayload, {
-        sourceUrl,
-        title: typeof message.title === "string" ? message.title : "",
-        notes: typeof message.notes === "string" ? message.notes : "",
-        result,
-      })
-    )
-    .then((data) => {
-      sendResponse({ ok: true, data });
-    })
-    .catch((error) => {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      sendResponse({
+          state: "in_flight",
+          message: err.message,
+        };
+      }
+      return {
         ok: false,
-        error: errorMessage,
-      });
-    });
-
-  return true;
-});
-
-chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId === CONTEXT_MENU_OPEN_BOWER_ID) {
-    const webBaseUrl = await getWebBaseUrl();
-    const targetUrl = buildWorkspaceUrl(webBaseUrl, "/inspirations");
-    await openExtensionTab(targetUrl);
-    return;
-  }
-
-  if (info.menuItemId !== CONTEXT_MENU_ID || !info.srcUrl || !tab?.id) {
-    return;
-  }
-
-  const requestId = makeRequestId();
-  const language = await getPreferredLanguage();
-  const sourceKey = normalizeSourceKey(info.srcUrl);
-  const frameId = typeof info.frameId === "number" ? info.frameId : 0;
-
-  try {
-    await sendAnalysisStart(tab.id, {
-      requestId,
-      language,
-      sourceUrl: info.srcUrl,
-      frameId,
-    });
-
-    const cacheEntries = await readCacheEntries();
-    const cachedBySource = findCachedEntry(cacheEntries, { sourceKey, contentHash: "" });
-    if (cachedBySource) {
-      await sendAnalysisResult(tab.id, {
-        requestId,
-        language,
-        sourceUrl: info.srcUrl,
-        cached: true,
-        result: cachedBySource.result,
-        frameId,
-      });
-      return;
+        state: "capture_failed",
+        message: CAPTURE_FAILURE_MESSAGE,
+      };
     }
 
-    await sendAnalysisStage(tab.id, { requestId, language, stage: "downloading", frameId });
-    const filePayload = await resolveImageFile(tab.id, info.srcUrl, frameId);
+    const contentSha256 = await computeSha256Hex(captured.bytes);
+    const pairing = await getPairingConfig(chromeApi);
+    const pairedVault = await getPairedVault(chromeApi);
 
-    await sendAnalysisStage(tab.id, { requestId, language, stage: "cache", frameId });
-    const contentHash = await hashBlob(filePayload.blob);
-    const cachedByHash = findCachedEntry(cacheEntries, { sourceKey: "", contentHash });
-    if (cachedByHash) {
-      await persistCacheEntry({
-        sourceKey,
-        contentHash,
-        analyzedAt: cachedByHash.analyzedAt,
-        result: cachedByHash.result,
+    let enqueueResult;
+    try {
+      enqueueResult = await outbox.enqueueClip({
+        targetVaultInstanceKey: pairedVault?.vaultInstanceKey ?? null,
+        contentSha256,
+        bytes: captured.bytes,
+        mimeType: captured.mimeType,
+        ext: captured.ext,
+        fileName: captured.fileName,
+        title,
+        sourcePageUrl: captured.sourcePageUrl,
+        sourceImageUrl: captured.sourceImageUrl,
+        now: nowFn(),
       });
-      await sendAnalysisResult(tab.id, {
-        requestId,
-        language,
-        sourceUrl: info.srcUrl,
-        cached: true,
-        result: cachedByHash.result,
-        frameId,
-      });
-      return;
+    } catch (err) {
+      return {
+        ok: false,
+        state: "capture_failed",
+        message: err instanceof Error ? err.message : CAPTURE_FAILURE_MESSAGE,
+      };
     }
 
-    await sendAnalysisStage(tab.id, { requestId, language, stage: "analyzing", frameId });
-    const result = await analyzeImage(filePayload);
+    if (!pairing || !pairedVault?.vaultInstanceKey) {
+      const summary = await refreshBadge();
+      return {
+        ok: true,
+        state: "queued_unpaired",
+        pendingCount: summary.totalCount,
+        clientClipId: enqueueResult.entry.clientClipId,
+      };
+    }
 
-    await persistCacheEntry({
-      sourceKey,
-      contentHash,
-      analyzedAt: new Date().toISOString(),
-      result,
+    if (enqueueResult.entry.status === OUTBOX_STATUS.PAUSED_VAULT_MISMATCH) {
+      const summary = await refreshBadge();
+      return {
+        ok: true,
+        state: "paused_mismatch",
+        pendingCount: summary.totalCount,
+        clientClipId: enqueueResult.entry.clientClipId,
+      };
+    }
+
+    const flushResult = await flushOutbox();
+    const outcome = flushResult.outcomesByClipId.get(enqueueResult.entry.clientClipId);
+
+    if (outcome) {
+      if (outcome.outcome === "deduped_existing" || outcome.alreadyExists) {
+        return {
+          ok: true,
+          state: "deduped",
+          pendingCount: flushResult.summary.totalCount,
+          inspirationId: outcome.inspirationId,
+        };
+      }
+      if (outcome.outcome === "created") {
+        return {
+          ok: true,
+          state: "synced",
+          pendingCount: flushResult.summary.totalCount,
+          inspirationId: outcome.inspirationId,
+        };
+      }
+    }
+
+    if (flushResult.vaultMismatch || flushResult.summary.pausedCount > 0) {
+      return {
+        ok: true,
+        state: "paused_mismatch",
+        pendingCount: flushResult.summary.totalCount,
+      };
+    }
+
+    if (flushResult.authFailed) {
+      return {
+        ok: true,
+        state: "queued_unpaired",
+        pendingCount: flushResult.summary.totalCount,
+        authFailed: true,
+      };
+    }
+
+    return {
+      ok: true,
+      state: "queued_offline",
+      pendingCount: flushResult.summary.totalCount,
+    };
+  }
+
+  async function getPopupState() {
+    await boot();
+    const [pairing, pairedVault, port, summary, items] = await Promise.all([
+      getPairingConfig(chromeApi),
+      getPairedVault(chromeApi),
+      getBridgePort(chromeApi),
+      outbox.getSummary(),
+      outbox.listItems(),
+    ]);
+    return {
+      ok: true,
+      paired: Boolean(pairing),
+      pairingMeta: pairing
+        ? { port: pairing.port, serverId: pairing.serverId, pairedAt: pairing.pairedAt }
+        : null,
+      pairedVault,
+      port,
+      summary,
+      items: items.map(sanitizeOutboxItemForPopup),
+      lastMismatch,
+    };
+  }
+
+  async function handleMessage(message, sender) {
+    if (!message || typeof message !== "object" || typeof message.type !== "string") {
+      return { ok: false, error: "Invalid message" };
+    }
+
+    if (message.type === "bower:clip-image") {
+      const validated = validateContentSender(sender, message, chromeApi?.runtime?.id);
+      return handleClipAction({
+        tabId: validated.tabId,
+        frameId: validated.frameId,
+        imageUrl: validated.validatedUrl.url,
+        pageUrl: typeof message.pageUrl === "string" ? message.pageUrl : validated.senderUrl,
+        title: typeof message.title === "string" ? message.title : undefined,
+      });
+    }
+
+    if (!message.type.startsWith("bower:popup:")) {
+      return { ok: false, error: "Unsupported message type" };
+    }
+
+    if (!isTrustedExtensionPopupSender(sender, chromeApi?.runtime?.id)) {
+      throw new BridgeError("FORBIDDEN_SENDER", "Popup action rejected from untrusted sender");
+    }
+
+    await boot();
+
+    switch (message.type) {
+      case "bower:popup:get-state":
+        return getPopupState();
+      case "bower:popup:flush": {
+        const result = await flushOutbox();
+        return { ok: true, summary: result.summary, vaultMismatch: result.vaultMismatch };
+      }
+      case "bower:popup:pair-confirm": {
+        const pairedVault = await getPairedVault(chromeApi);
+        if (pairedVault?.vaultInstanceKey) {
+          await outbox.bindUnpairedItemsToVault(pairedVault.vaultInstanceKey);
+          await setUnpairedConfirmationRequired(false, chromeApi);
+        }
+        lastMismatch = null;
+        const result = await flushOutbox();
+        return { ok: true, summary: result.summary, vaultMismatch: result.vaultMismatch };
+      }
+      case "bower:popup:retry-item": {
+        await outbox.retryItemNow(message.clientClipId);
+        const result = await flushOutbox();
+        return { ok: true, summary: result.summary };
+      }
+      case "bower:popup:delete-item": {
+        await outbox.deleteItem(message.clientClipId);
+        const summary = await refreshBadge();
+        return { ok: true, summary };
+      }
+      case "bower:popup:resume-original-vault": {
+        await outbox.resumePausedItems();
+        lastMismatch = null;
+        const result = await flushOutbox();
+        return { ok: true, summary: result.summary, vaultMismatch: result.vaultMismatch };
+      }
+      case "bower:popup:retarget-current-vault": {
+        const pairing = await getPairingConfig(chromeApi);
+        if (!pairing) {
+          throw new BridgeError("BRIDGE_AUTH_FAILED", "Extension is not paired");
+        }
+        const session = await bridgeClient.openSession(pairing);
+        if (!session.vaultOpen || !session.vaultInstanceKey) {
+          throw new BridgeError("VAULT_NOT_OPEN", "No vault open in Bower desktop");
+        }
+        let requestedKey = null;
+        if (message.vaultInstanceKey !== undefined && message.vaultInstanceKey !== null) {
+          if (
+            typeof message.vaultInstanceKey !== "string" ||
+            !SHA256_HEX_REGEX.test(message.vaultInstanceKey)
+          ) {
+            throw new BridgeError("VALIDATION_ERROR", "Invalid vaultInstanceKey");
+          }
+          requestedKey = message.vaultInstanceKey;
+        }
+        if (requestedKey && requestedKey !== session.vaultInstanceKey) {
+          throw new BridgeError(
+            "VAULT_DESTINATION_CHANGED",
+            "Bower 当前打开的 Vault 已变化，请刷新后重新确认改投目标",
+          );
+        }
+        let sourceVaultInstanceKey;
+        if (message.sourceVaultInstanceKey !== undefined && message.sourceVaultInstanceKey !== null) {
+          if (
+            typeof message.sourceVaultInstanceKey !== "string" ||
+            !SHA256_HEX_REGEX.test(message.sourceVaultInstanceKey)
+          ) {
+            throw new BridgeError("VALIDATION_ERROR", "Invalid sourceVaultInstanceKey");
+          }
+          sourceVaultInstanceKey = message.sourceVaultInstanceKey;
+        } else {
+          const storedPairedVault = await getPairedVault(chromeApi);
+          sourceVaultInstanceKey = storedPairedVault?.vaultInstanceKey;
+        }
+        await savePairedVault(
+          {
+            vaultInstanceKey: session.vaultInstanceKey,
+            vaultLabel: session.vaultLabel,
+          },
+          chromeApi,
+        );
+        await outbox.retargetPausedItems(
+          session.vaultInstanceKey,
+          sourceVaultInstanceKey ? { sourceVaultInstanceKey } : undefined,
+        );
+        lastMismatch = null;
+        const result = await flushOutbox();
+        return { ok: true, summary: result.summary, vaultMismatch: result.vaultMismatch };
+      }
+      case "bower:popup:unpair": {
+        bridgeClient.resetSession();
+        lastMismatch = null;
+        await clearPairingConfig(chromeApi);
+        const summary = await refreshBadge();
+        return { ok: true, summary };
+      }
+      default:
+        return { ok: false, error: `Unknown popup action: ${message.type}` };
+    }
+  }
+
+  function registerListeners() {
+    chromeApi?.runtime?.onInstalled?.addListener?.(() => {
+      createContextMenu();
+      void boot();
     });
 
-    await sendAnalysisResult(tab.id, {
-      requestId,
-      language,
-      sourceUrl: info.srcUrl,
-      cached: false,
-      result,
-      frameId,
+    chromeApi?.runtime?.onStartup?.addListener?.(() => {
+      void boot().then(() => flushOutbox());
     });
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    await sendAnalysisError(tab.id, {
-      requestId,
-      language,
-      detail: errorMessage,
-      frameId,
+
+    chromeApi?.alarms?.onAlarm?.addListener?.((alarm) => {
+      if (alarm?.name === FLUSH_ALARM_NAME) {
+        void boot().then(() => flushOutbox());
+      }
+    });
+
+    chromeApi?.contextMenus?.onClicked?.addListener?.(async (info, tab) => {
+      if (info?.menuItemId !== CONTEXT_MENU_CLIP_ID || !tab?.id) {
+        return;
+      }
+      const frameId = Number.isInteger(info.frameId) && info.frameId >= 0 ? info.frameId : 0;
+      const resolved = await resolveTabContextImage(chromeApi, tab.id, frameId);
+      const imageUrl = resolved?.currentSrc || info.srcUrl || "";
+      const pageUrl = resolved?.pageUrl || info.pageUrl || tab.url || "";
+      const title = resolved?.alt || resolved?.pageTitle || tab.title || "";
+      const feedback = await handleClipAction({
+        tabId: tab.id,
+        frameId,
+        imageUrl,
+        pageUrl,
+        title,
+      });
+      await sendFeedbackToTab(chromeApi, tab.id, frameId, feedback);
+    });
+
+    chromeApi?.runtime?.onMessage?.addListener?.((message, sender, sendResponse) => {
+      handleMessage(message, sender)
+        .then((res) => sendResponse(res))
+        .catch((err) => {
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+            code: err instanceof BridgeError ? err.code : "INTERNAL_ERROR",
+          });
+        });
+      return true;
     });
   }
-});
+
+  return {
+    boot,
+    createContextMenu,
+    ensureFlushAlarm,
+    refreshBadge,
+    flushOutbox,
+    handleClipAction,
+    handleMessage,
+    registerListeners,
+    bridgeClient,
+    outbox,
+    captureEngine,
+  };
+}
+
+if (
+  globalThis.chrome?.runtime?.onInstalled &&
+  !globalThis.__BOWER_SW_DISABLE_AUTO_INIT__
+) {
+  const sw = createExtensionServiceWorker();
+  sw.registerListeners();
+  void sw.boot();
+  globalThis.__BOWER_EXTENSION_SW__ = sw;
+}

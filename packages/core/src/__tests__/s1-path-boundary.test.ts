@@ -161,9 +161,9 @@ describe("[S1] canonical path boundary & symlink/junction isolation", () => {
       slug: "real-taste",
       name: "Real Taste",
       tokens: {
-        spacingScale: "comfortable",
-        radiusScale: "subtle",
-        elevationScale: "layered",
+        spacingScale: "balanced",
+        radiusScale: "restrained",
+        elevationScale: "glass",
         neutralWarmth: "neutral",
       },
     });

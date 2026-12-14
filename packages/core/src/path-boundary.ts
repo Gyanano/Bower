@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { BowerError } from "@bower/shared";
 
@@ -180,8 +181,33 @@ export function assertCanonicalPathInside(
   return canonTarget;
 }
 
+function hasLexicalAncestorInsideCanonicalDir(
+  rawPath: string,
+  canonicalForbiddenDir: string,
+): boolean {
+  let cursor = path.resolve(rawPath);
+  while (true) {
+    if (isCanonicalPathInsideOrEqual(canonicalForbiddenDir, cursor)) {
+      return true;
+    }
+    try {
+      if (isCanonicalPathInsideOrEqual(canonicalForbiddenDir, resolveCanonicalPath(cursor))) {
+        return true;
+      }
+    } catch {
+      // Fall back to lexical check when an intermediate ancestor cannot be canonicalized.
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return false;
+    }
+    cursor = parent;
+  }
+}
+
 /**
- * Bidirectionally ensures `vaultDir` and `externalDir` do not overlap or nest inside each other.
+ * Bidirectionally ensures `vaultDir` and `externalDir` do not overlap or nest inside each other,
+ * including lexical symlink/junction aliases mounted inside protected directories.
  */
 export function assertDirectoriesDisjoint(
   vaultDir: string,
@@ -193,7 +219,9 @@ export function assertDirectoriesDisjoint(
 
   if (
     isCanonicalPathInsideOrEqual(canonVault, canonExternal) ||
-    isCanonicalPathInsideOrEqual(canonExternal, canonVault)
+    isCanonicalPathInsideOrEqual(canonExternal, canonVault) ||
+    hasLexicalAncestorInsideCanonicalDir(vaultDir, canonExternal) ||
+    hasLexicalAncestorInsideCanonicalDir(externalDir, canonVault)
   ) {
     throw new BowerError(
       "CACHE_INSIDE_VAULT",
@@ -423,4 +451,223 @@ export function resolveSafeSubdir(
   }
 
   return canonSubdir;
+}
+
+/**
+ * Asynchronously walks each segment from `baseDir` via `fsp.lstat`, rejecting any symlink or
+ * Windows junction along existing prefixes without performing synchronous filesystem I/O.
+ */
+export async function assertNoSymlinkAlongSegmentsAsync(
+  baseDir: string,
+  segments: readonly string[],
+): Promise<string> {
+  const safeSegments = parseSafeSegments(segments, false);
+  const resolvedBase = path.resolve(baseDir);
+
+  try {
+    const baseStats = await fsp.lstat(resolvedBase);
+    if (baseStats.isSymbolicLink()) {
+      throw new BowerError("PATH_TRAVERSAL", `Symlink or junction disallowed at: ${resolvedBase}`, {
+        baseDir: resolvedBase,
+      });
+    }
+    if (!baseStats.isDirectory()) {
+      throw new BowerError("PATH_TRAVERSAL", `Expected real directory at: ${resolvedBase}`, {
+        baseDir: resolvedBase,
+      });
+    }
+  } catch (err) {
+    if (BowerError.isBowerError(err)) {
+      throw err;
+    }
+    if (getErrnoCode(err) === "ENOENT") {
+      return path.join(resolvedBase, ...safeSegments);
+    }
+    throw new BowerError("PATH_TRAVERSAL", `Failed to inspect base path: ${resolvedBase}`, {
+      baseDir: resolvedBase,
+      cause: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  let current = resolvedBase;
+  for (let i = 0; i < safeSegments.length; i += 1) {
+    const seg = safeSegments[i];
+    if (!seg) {
+      throw new BowerError("PATH_TRAVERSAL", "Path segment cannot be empty");
+    }
+    current = path.join(current, seg);
+    const isLeaf = i === safeSegments.length - 1;
+    try {
+      const stats = await fsp.lstat(current);
+      if (stats.isSymbolicLink()) {
+        throw new BowerError("PATH_TRAVERSAL", `Symlink or junction disallowed at: ${current}`, {
+          baseDir: resolvedBase,
+          segment: seg,
+          path: current,
+        });
+      }
+      if (!isLeaf && !stats.isDirectory()) {
+        throw new BowerError("PATH_TRAVERSAL", `Expected directory segment at: ${current}`, {
+          baseDir: resolvedBase,
+          segment: seg,
+          path: current,
+        });
+      }
+    } catch (err) {
+      if (BowerError.isBowerError(err)) {
+        throw err;
+      }
+      if (getErrnoCode(err) === "ENOENT") {
+        const rest = safeSegments.slice(i + 1);
+        return rest.length > 0 ? path.join(current, ...rest) : current;
+      }
+      throw new BowerError("PATH_TRAVERSAL", `Failed to inspect path segment: ${current}`, {
+        baseDir: resolvedBase,
+        segment: seg,
+        cause: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return current;
+}
+
+export interface VerifiedExistingFileInfo {
+  realPath: string;
+  sizeBytes: number;
+  mtimeMs: number;
+}
+
+/**
+ * Asynchronously verifies that `targetPath` is a non-empty regular file strictly inside
+ * `canonicalRoot` with zero symlinks or Windows junctions along any segment.
+ */
+export async function verifyExistingFileInsideCanonicalRootAsync(
+  canonicalRoot: string,
+  targetPath: string,
+): Promise<VerifiedExistingFileInfo | null> {
+  if (!isCanonicalPathInsideOrEqual(canonicalRoot, targetPath)) {
+    throw new BowerError("PATH_TRAVERSAL", "Path escapes canonical root directory", {
+      rootDir: canonicalRoot,
+      targetPath,
+    });
+  }
+
+  const rel = path.relative(canonicalRoot, targetPath);
+  const relSegments = rel.split(path.sep).filter(Boolean);
+  if (relSegments.length === 0) {
+    throw new BowerError("PATH_TRAVERSAL", "Target path cannot equal root directory", {
+      rootDir: canonicalRoot,
+      targetPath,
+    });
+  }
+
+  try {
+    const [stats, realPath] = await Promise.all([fsp.lstat(targetPath), fsp.realpath(targetPath)]);
+    if (stats.isSymbolicLink()) {
+      throw new BowerError("PATH_TRAVERSAL", `Symlink or junction disallowed at: ${targetPath}`, {
+        rootDir: canonicalRoot,
+        targetPath,
+      });
+    }
+    if (
+      !isCanonicalPathInsideOrEqual(canonicalRoot, realPath) ||
+      normalizePathForComparison(realPath) !== normalizePathForComparison(targetPath)
+    ) {
+      throw new BowerError("PATH_TRAVERSAL", "File escaped canonical root via symlink/junction", {
+        rootDir: canonicalRoot,
+        targetPath,
+        realPath,
+      });
+    }
+    if (!stats.isFile() || stats.size <= 0) {
+      return null;
+    }
+    return {
+      realPath,
+      sizeBytes: stats.size,
+      mtimeMs: stats.mtimeMs,
+    };
+  } catch (err) {
+    if (BowerError.isBowerError(err)) {
+      throw err;
+    }
+    if (getErrnoCode(err) === "ENOENT") {
+      await assertNoSymlinkAlongSegmentsAsync(canonicalRoot, relSegments);
+      return null;
+    }
+    throw new BowerError("PATH_TRAVERSAL", `Failed to verify file path: ${targetPath}`, {
+      rootDir: canonicalRoot,
+      targetPath,
+      cause: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * Lightweight LRU-hit verification checking `lstat` on `(canonicalRoot, shardDir, targetPath)`
+ * without `fsp.realpath` overhead, rejecting any symlink or Windows junction with `PATH_TRAVERSAL`.
+ */
+export async function verifyCachedThumbNoSymlinkAsync(
+  canonicalRoot: string,
+  targetPath: string,
+  expectedSizeBytes: number,
+): Promise<boolean> {
+  if (!isCanonicalPathInsideOrEqual(canonicalRoot, targetPath)) {
+    throw new BowerError("PATH_TRAVERSAL", "Path escapes canonical root directory", {
+      rootDir: canonicalRoot,
+      targetPath,
+    });
+  }
+
+  const shardDir = path.dirname(targetPath);
+  const [rootRes, shardRes, fileRes] = await Promise.allSettled([
+    fsp.lstat(canonicalRoot),
+    fsp.lstat(shardDir),
+    fsp.lstat(targetPath),
+  ]);
+
+  const checkDir = (res: PromiseSettledResult<fs.Stats>, label: string): boolean => {
+    if (res.status === "rejected") {
+      if (getErrnoCode(res.reason) === "ENOENT") {
+        return false;
+      }
+      throw new BowerError("PATH_TRAVERSAL", `Failed to inspect ${label}`, {
+        rootDir: canonicalRoot,
+        targetPath,
+      });
+    }
+    if (res.value.isSymbolicLink() || !res.value.isDirectory()) {
+      throw new BowerError("PATH_TRAVERSAL", `Symlink or non-directory disallowed at ${label}`, {
+        rootDir: canonicalRoot,
+        targetPath,
+      });
+    }
+    return true;
+  };
+
+  if (!checkDir(rootRes, "thumbsRoot") || !checkDir(shardRes, "shardDir")) {
+    return false;
+  }
+
+  if (fileRes.status === "rejected") {
+    if (getErrnoCode(fileRes.reason) === "ENOENT") {
+      return false;
+    }
+    throw new BowerError("PATH_TRAVERSAL", `Failed to inspect file: ${targetPath}`, {
+      rootDir: canonicalRoot,
+      targetPath,
+    });
+  }
+
+  if (fileRes.value.isSymbolicLink()) {
+    throw new BowerError("PATH_TRAVERSAL", `Symlink or junction disallowed at: ${targetPath}`, {
+      rootDir: canonicalRoot,
+      targetPath,
+    });
+  }
+
+  return (
+    fileRes.value.isFile() && fileRes.value.size > 0 && fileRes.value.size === expectedSizeBytes
+  );
 }

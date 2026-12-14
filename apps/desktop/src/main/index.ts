@@ -1,19 +1,50 @@
 import path from "node:path";
-import { VaultManager } from "@bower/core";
-import { BOWER_MEDIA_SCHEME } from "@bower/shared";
-import { app, BrowserWindow, session } from "electron";
+import { shutdownThumbWorkerPool, VaultManager } from "@bower/core";
+import {
+  APP_THEME_BACKGROUND_COLORS,
+  type AppThemePreference,
+  type AppThemeState,
+  BOWER_MEDIA_SCHEME,
+  BOWER_SANDBOX_SCHEME,
+  IPC_CHANNELS,
+  resolveAppThemeState,
+  type VaultEvent,
+  type VaultSessionRef,
+} from "@bower/shared";
+import { app, BrowserWindow, nativeTheme, session } from "electron";
+import { AiJobManager } from "./ai-job-manager.js";
 import { bootstrapDesktopVault, DesktopStartupState } from "./bootstrap.js";
+import { createElectronBridgeCredentialsStore } from "./bridge-credentials.js";
+import { ExtensionBridgeServer } from "./extension-bridge.js";
 import { registerIpcHandlers } from "./ipc-handlers.js";
-import { registerMediaProtocolHandler, registerMediaSchemePrivileges } from "./media-protocol.js";
-import { DeepLinkRouter, extractDeepLinkFromArgv, registerDeepLinkProtocol } from "./protocol.js";
+import { defaultVideoPosterExtractor } from "./media-probe.js";
+import { registerMediaProtocolHandler } from "./media-protocol.js";
+import { MainPerfTracker } from "./perf-diagnostics.js";
+import { PreviewCompiler } from "./preview-compiler.js";
+import {
+  DeepLinkRouter,
+  extractDeepLinksFromArgv,
+  MainWindowLifecycleCoordinator,
+  registerDeepLinkProtocol,
+} from "./protocol.js";
 import { createElectronSecretStore } from "./safe-storage.js";
+import { installSandboxNetworkGuard, registerSandboxProtocolHandler } from "./sandbox-protocol.js";
+import { registerDesktopSchemePrivileges } from "./scheme-privileges.js";
 import {
   type AllowedRendererEntry,
   isAllowedNavigationUrl,
   resolveAllowedRendererEntry,
 } from "./security.js";
+import { AppSettingsStore } from "./settings-store.js";
+import { loadStarterDemoImages } from "./starter-demo-loader.js";
 
-registerMediaSchemePrivileges();
+registerDesktopSchemePrivileges();
+
+const perfTracker = new MainPerfTracker();
+const USER_DATA_DIR_OVERRIDE = process.env.BOWER_USER_DATA_DIR?.trim();
+if (USER_DATA_DIR_OVERRIDE) {
+  app.setPath("userData", path.resolve(USER_DATA_DIR_OVERRIDE));
+}
 
 const ALLOWED_ENTRY = resolveAllowedRendererEntry({
   isPackaged: app.isPackaged,
@@ -27,11 +58,20 @@ const SMOKE_EXIT_MS =
 const vaultManager = new VaultManager({
   cacheRootOverride: process.env.BOWER_CACHE_DIR?.trim() || undefined,
 });
+vaultManager.setVideoPosterExtractor(defaultVideoPosterExtractor);
 const deepLinkRouter = new DeepLinkRouter();
-let mainWindow: BrowserWindow | null = null;
+let aiJobManager: AiJobManager | null = null;
+let extensionBridge: ExtensionBridgeServer | null = null;
+let currentThemePreference: AppThemePreference = "dark";
+let currentThemeState: AppThemeState = {
+  theme: "dark",
+  resolvedTheme: "dark",
+  backgroundColor: APP_THEME_BACKGROUND_COLORS.dark,
+};
+let firstPaintReady = false;
+let onFirstPaintReady: (() => void) | null = null;
 
-const initialDeepLink = extractDeepLinkFromArgv(process.argv);
-if (initialDeepLink) {
+for (const initialDeepLink of extractDeepLinksFromArgv(process.argv)) {
   deepLinkRouter.enqueue(initialDeepLink);
 }
 
@@ -62,8 +102,10 @@ function buildContentSecurityPolicy(allowedEntry: AllowedRendererEntry): string 
     `script-src ${scriptSources.join(" ")}`,
     "style-src 'self' 'unsafe-inline'",
     `img-src 'self' ${BOWER_MEDIA_SCHEME}: data: blob:`,
+    `media-src 'self' ${BOWER_MEDIA_SCHEME}: blob:`,
     "font-src 'self' data:",
     `connect-src ${connectSources.join(" ")}`,
+    `frame-src 'self' ${BOWER_SANDBOX_SCHEME}:`,
     "object-src 'none'",
     "base-uri 'self'",
     "frame-ancestors 'none'",
@@ -72,13 +114,20 @@ function buildContentSecurityPolicy(allowedEntry: AllowedRendererEntry): string 
 
 function installSecurityPolicies(allowedEntry: AllowedRendererEntry): void {
   const csp = buildContentSecurityPolicy(allowedEntry);
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    const responseHeaders = {
-      ...details.responseHeaders,
-      "Content-Security-Policy": [csp],
-    };
-    callback({ responseHeaders });
-  });
+  session.defaultSession.webRequest.onHeadersReceived(
+    { urls: ["http://*/*", "https://*/*", "file://*/*"] },
+    (details, callback) => {
+      if (details.resourceType !== "mainFrame" && details.resourceType !== "subFrame") {
+        callback({});
+        return;
+      }
+      const responseHeaders = {
+        ...details.responseHeaders,
+        "Content-Security-Policy": [csp],
+      };
+      callback({ responseHeaders });
+    },
+  );
 }
 
 function createMainWindow(): BrowserWindow {
@@ -88,7 +137,8 @@ function createMainWindow(): BrowserWindow {
     height: 820,
     minWidth: 960,
     minHeight: 640,
-    show: SMOKE_EXIT_MS <= 0,
+    show: false,
+    backgroundColor: currentThemeState.backgroundColor,
     title: "Bower",
     webPreferences: {
       preload: preloadPath,
@@ -99,8 +149,36 @@ function createMainWindow(): BrowserWindow {
       spellcheck: false,
     },
   });
+  perfTracker.markWindowCreated();
 
-  deepLinkRouter.attachWindow(win);
+  let revealed = false;
+  let revealFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  const revealWindow = () => {
+    if (revealed) {
+      return;
+    }
+    revealed = true;
+    if (revealFallbackTimer) {
+      clearTimeout(revealFallbackTimer);
+      revealFallbackTimer = null;
+    }
+    perfTracker.markReadyToShow();
+    firstPaintReady = true;
+    if (!win.isDestroyed() && SMOKE_EXIT_MS <= 0) {
+      win.show();
+    }
+    onFirstPaintReady?.();
+  };
+
+  win.once("ready-to-show", revealWindow);
+  revealFallbackTimer = setTimeout(revealWindow, 1500);
+  revealFallbackTimer.unref?.();
+  win.once("closed", () => {
+    if (revealFallbackTimer) {
+      clearTimeout(revealFallbackTimer);
+      revealFallbackTimer = null;
+    }
+  });
 
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (event, targetUrl) => {
@@ -109,18 +187,74 @@ function createMainWindow(): BrowserWindow {
     }
   });
 
-  win.webContents.on("did-finish-load", () => {
-    deepLinkRouter.markRendererReady();
-    if (SMOKE_EXIT_MS > 0) {
-      setTimeout(() => {
-        app.quit();
-      }, SMOKE_EXIT_MS);
-    }
+  const smokeConsoleErrors: Array<{
+    level: string;
+    message: string;
+    line: number;
+    sourceId: string;
+  }> = [];
+  const smokeLoadFailures: Array<{
+    errorCode: number;
+    errorDescription: string;
+    validatedURL: string;
+  }> = [];
+  if (SMOKE_EXIT_MS > 0) {
+    win.webContents.on("console-message", (details) => {
+      if (
+        details.level === "error" ||
+        details.level === "warning" ||
+        /Content Security Policy|CSP/i.test(details.message)
+      ) {
+        smokeConsoleErrors.push({
+          level: details.level,
+          message: details.message,
+          line: details.lineNumber,
+          sourceId: details.sourceId,
+        });
+      }
+    });
+    win.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL) => {
+      smokeLoadFailures.push({ errorCode, errorDescription, validatedURL });
+    });
+  }
+
+  win.webContents.on("did-start-loading", () => {
+    deepLinkRouter.resetReadiness(win.webContents);
   });
 
-  win.on("closed", () => {
-    if (mainWindow === win) {
-      mainWindow = null;
+  win.webContents.on("did-finish-load", () => {
+    perfTracker.markDidFinishLoad();
+    deepLinkRouter.markDidFinishLoad(win.webContents);
+    if (SMOKE_EXIT_MS > 0) {
+      setTimeout(() => {
+        let vaultSummary: {
+          isOpen: boolean;
+          counts: { inspirations: number; boards: number; tastes: number; components: number };
+        } = {
+          isOpen: false,
+          counts: { inspirations: 0, boards: 0, tastes: 0, components: 0 },
+        };
+        try {
+          const status = vaultManager.getStatus();
+          vaultSummary = {
+            isOpen: status.isOpen,
+            counts: status.counts,
+          };
+        } catch (err) {
+          console.error("[Bower] Smoke vault status diagnostic failed:", err);
+        }
+        console.info(
+          "[Bower] smoke diagnostics:",
+          JSON.stringify({
+            theme: currentThemeState,
+            perf: perfTracker.getDiagnostics(vaultManager.getThumbCacheStats()),
+            vault: vaultSummary,
+            consoleErrors: smokeConsoleErrors,
+            loadFailures: smokeLoadFailures,
+          }),
+        );
+        app.quit();
+      }, SMOKE_EXIT_MS);
     }
   });
 
@@ -130,30 +264,29 @@ function createMainWindow(): BrowserWindow {
     void win.loadFile(ALLOWED_ENTRY.filePath);
   }
 
-  mainWindow = win;
   return win;
 }
 
+const windowLifecycle = new MainWindowLifecycleCoordinator<BrowserWindow>({
+  deepLinkRouter,
+  createWindow: createMainWindow,
+});
+
 const singleInstanceLock = app.requestSingleInstanceLock();
+
+app.on("open-url", (event, url) => {
+  event.preventDefault();
+  if (!singleInstanceLock) {
+    return;
+  }
+  windowLifecycle.handleOpenUrl(url);
+});
+
 if (!singleInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", (_event, argv) => {
-    const deepLink = extractDeepLinkFromArgv(argv);
-    if (deepLink) {
-      deepLinkRouter.enqueue(deepLink);
-    }
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) {
-        mainWindow.restore();
-      }
-      mainWindow.focus();
-    }
-  });
-
-  app.on("open-url", (event, url) => {
-    event.preventDefault();
-    deepLinkRouter.enqueue(url);
+    windowLifecycle.handleSecondInstance(argv);
   });
 
   app.on("window-all-closed", () => {
@@ -162,40 +295,246 @@ if (!singleInstanceLock) {
     }
   });
 
-  app.on("before-quit", () => {
-    vaultManager.close();
+  let shutdownStarted = false;
+  let shutdownCompleted = false;
+
+  async function performGracefulShutdown(): Promise<void> {
+    try {
+      if (extensionBridge) {
+        extensionBridge.forceCloseSync();
+        await extensionBridge.stop();
+      }
+    } catch (err) {
+      console.error("[Bower] Failed to stop extension bridge during shutdown:", err);
+    }
+    try {
+      aiJobManager?.dispose();
+    } catch (err) {
+      console.error("[Bower] Failed to dispose AI job manager during shutdown:", err);
+    }
+    try {
+      await vaultManager.close();
+    } catch (err) {
+      console.error("[Bower] Failed to close vault manager during shutdown:", err);
+    }
+    try {
+      await shutdownThumbWorkerPool({ permanent: true });
+    } catch (err) {
+      console.error("[Bower] Failed to shutdown thumbnail worker pool during shutdown:", err);
+    }
+  }
+
+  app.on("before-quit", (event) => {
+    if (shutdownCompleted) {
+      return;
+    }
+    event.preventDefault();
+    if (shutdownStarted) {
+      return;
+    }
+    shutdownStarted = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, 3000);
+      timer.unref?.();
+    });
+    void Promise.race([performGracefulShutdown(), timeout]).finally(() => {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      shutdownCompleted = true;
+      app.quit();
+    });
   });
 
   app.whenReady().then(async () => {
+    perfTracker.markWhenReady();
     registerDeepLinkProtocol(app);
     installSecurityPolicies(ALLOWED_ENTRY);
 
-    const vaultDir = resolveDefaultVaultDir();
-    const secretStore = createElectronSecretStore(app.getPath("userData"));
+    const userDataDir = app.getPath("userData");
+    const defaultVaultDir = resolveDefaultVaultDir();
+    const createStores = (guardVaultDir: string | undefined) => ({
+      settingsStore: new AppSettingsStore(userDataDir, guardVaultDir),
+      secretStore: createElectronSecretStore(userDataDir, guardVaultDir),
+      bridgeCredentialsStore: createElectronBridgeCredentialsStore(userDataDir, guardVaultDir),
+    });
+    let stores: ReturnType<typeof createStores>;
+    try {
+      stores = createStores(defaultVaultDir);
+    } catch {
+      stores = createStores(undefined);
+    }
+    const { settingsStore, secretStore, bridgeCredentialsStore } = stores;
     const startupState = new DesktopStartupState();
-    await bootstrapDesktopVault({
+    const forbiddenDirs = [
+      userDataDir,
+      secretStore.credentialsDir,
+      bridgeCredentialsStore.credentialsDir,
+    ];
+    vaultManager.setForbiddenDirs(forbiddenDirs);
+
+    currentThemePreference = await settingsStore.getTheme().catch(() => "dark" as const);
+    if (nativeTheme) {
+      nativeTheme.themeSource = currentThemePreference;
+    }
+    currentThemeState = resolveAppThemeState(
+      currentThemePreference,
+      Boolean(nativeTheme?.shouldUseDarkColors),
+    );
+
+    nativeTheme?.on?.("updated", () => {
+      currentThemeState = resolveAppThemeState(
+        currentThemePreference,
+        Boolean(nativeTheme.shouldUseDarkColors),
+      );
+      const activeWin = windowLifecycle.getMainWindow();
+      if (activeWin && !activeWin.isDestroyed()) {
+        activeWin.setBackgroundColor(currentThemeState.backgroundColor);
+      }
+    });
+
+    const updateAllGuards = (committedVaultDir: string): void => {
+      secretStore.setVaultDirGuard(committedVaultDir);
+      settingsStore.setVaultDirGuard(committedVaultDir);
+      bridgeCredentialsStore.setVaultDirGuard(committedVaultDir);
+    };
+
+    const loadDemoImages = () =>
+      loadStarterDemoImages({
+        isPackaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+        devBaseDir: __dirname,
+      });
+
+    const broadcastVaultEvent = (vaultEvent: VaultEvent): void => {
+      const activeWin = windowLifecycle.getMainWindow();
+      if (activeWin && !activeWin.isDestroyed()) {
+        activeWin.webContents.send(IPC_CHANNELS.events.vaultEvent, vaultEvent);
+      }
+    };
+    vaultManager.onVaultEvent(broadcastVaultEvent);
+
+    const previewCompiler = new PreviewCompiler({
+      vaultManager,
+      assetsDir: path.join(__dirname, "sandbox-assets"),
+    });
+
+    aiJobManager = new AiJobManager({
+      vaultManager,
+      settingsStore,
+      secretStore,
+      onVaultEvent: broadcastVaultEvent,
+      previewCompiler,
+    });
+
+    extensionBridge = new ExtensionBridgeServer({
+      vaultManager,
+      settingsStore,
+      credentialsStore: bridgeCredentialsStore,
+      appVersion: app.getVersion(),
+      onVaultEvent: broadcastVaultEvent,
+    });
+
+    let bootstrapSettled = false;
+    let deferredDemoStarted = false;
+    const maybeSeedDeferredStarterDemo = () => {
+      if (deferredDemoStarted || !firstPaintReady || !bootstrapSettled || shutdownStarted) {
+        return;
+      }
+      let status: ReturnType<VaultManager["getStatus"]>;
+      try {
+        status = vaultManager.getStatus();
+      } catch (err) {
+        console.error("[Bower] Deferred starter demo status check failed:", err);
+        return;
+      }
+      if (
+        !status.isOpen ||
+        !status.vaultInstanceKey ||
+        status.manifest?.starterDemoSeeded === true ||
+        vaultManager.hasNonDemoContent()
+      ) {
+        return;
+      }
+      const expectedSession: VaultSessionRef = {
+        vaultInstanceKey: status.vaultInstanceKey,
+        vaultEpoch: status.vaultEpoch,
+      };
+      deferredDemoStarted = true;
+      setImmediate(() => {
+        if (shutdownStarted) {
+          return;
+        }
+        void loadDemoImages()
+          .then((demoImages) =>
+            vaultManager.seedDeferredStarterDemoIfNeeded(expectedSession, { demoImages }),
+          )
+          .catch((err) => {
+            console.error("[Bower] Deferred starter demo seeding failed:", err);
+          });
+      });
+    };
+    onFirstPaintReady = maybeSeedDeferredStarterDemo;
+
+    const bootstrapPromise = bootstrapDesktopVault({
       vaultManager,
       secretStore,
       startupState,
-      defaultVaultDir: vaultDir,
+      defaultVaultDir,
       name: "Bower Vault",
+      forbiddenDirs,
+      seedStarterDemo: true,
+      deferStarterDemo: true,
+      onVaultCommitted: updateAllGuards,
+    }).finally(() => {
+      bootstrapSettled = true;
+      perfTracker.markVaultReady();
+      maybeSeedDeferredStarterDemo();
     });
 
-    registerMediaProtocolHandler(vaultManager);
+    const extensionBridgeStartPromise = extensionBridge.start().catch((err) => {
+      console.error("[Bower] Failed to start extension bridge server:", err);
+    });
+
+    registerMediaProtocolHandler(vaultManager, {
+      perfTracker,
+      waitForBootstrap: () => bootstrapPromise,
+    });
+
+    registerSandboxProtocolHandler({
+      resolvePreviewRoot: () => previewCompiler.getPreviewRoot(),
+      allowedEntry: ALLOWED_ENTRY,
+      waitForBootstrap: () => bootstrapPromise,
+    });
+    installSandboxNetworkGuard(session.defaultSession);
+
     registerIpcHandlers({
       vaultManager,
       secretStore,
       startupState,
-      getMainWindow: () => mainWindow,
+      getMainWindow: () => windowLifecycle.getMainWindow(),
       allowedEntry: ALLOWED_ENTRY,
+      deepLinkRouter,
+      settingsStore,
+      bridgeCredentialsStore,
+      aiJobManager,
+      extensionBridge,
+      loadDemoImages,
+      previewCompiler,
+      waitForBootstrap: () => bootstrapPromise,
+      waitForExtensionBridge: () => extensionBridgeStartPromise,
+      perfTracker,
+      onThemeUpdated: (nextState) => {
+        currentThemePreference = nextState.theme;
+        currentThemeState = nextState;
+      },
     });
 
-    createMainWindow();
+    windowLifecycle.markBootstrapComplete();
 
     app.on("activate", () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createMainWindow();
-      }
+      windowLifecycle.handleActivate();
     });
   });
 }

@@ -231,9 +231,9 @@ describe("@bower/core three-layer storage engine", () => {
       sourceInspirationIds: [duplicateImport.inspiration.id],
       tags: ["apple", "studio"],
       tokens: {
-        spacingScale: "comfortable",
-        radiusScale: "subtle",
-        elevationScale: "layered",
+        spacingScale: "balanced",
+        radiusScale: "restrained",
+        elevationScale: "glass",
         neutralWarmth: "neutral",
         minContrastRatio: 4.5,
         color: {
@@ -254,7 +254,7 @@ describe("@bower/core three-layer storage engine", () => {
       sourceInspirationIds: [duplicateImport.inspiration.id],
       tags: ["apple", "pro"],
       tokens: {
-        spacingScale: "spacious",
+        spacingScale: "airy",
         radiusScale: "rounded",
         elevationScale: "elevated",
         neutralWarmth: "warm",
@@ -286,7 +286,7 @@ describe("@bower/core three-layer storage engine", () => {
     expect((await vault.getComponent("studio-card"))?.code).toContain("StudioCard");
 
     // Clear demo board + GC demo-only blob
-    const demoResult = await vault.clearDemoBoard();
+    const demoResult = await vault.clearDemoBoard({ session: vault.getSessionRef() });
     expect(demoResult.removedBoardSlugs).toEqual(["demo-showcase"]);
     expect(demoResult.removedInspirationIds).toEqual([demoImport.inspiration.id]);
     expect(demoResult.removedBlobCount).toBe(1);
@@ -303,7 +303,7 @@ describe("@bower/core three-layer storage engine", () => {
     expect(rebuildResult.counts).toEqual({
       inspirations: 1,
       boards: 1,
-      tastes: 1,
+      tastes: 2,
       components: 1,
     });
     const regeneratedThumb = await vault.resolveOrGenerateThumbFile(shaA);

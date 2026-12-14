@@ -22,7 +22,8 @@ const openedVaults: VaultManager[] = [];
  * Creates an isolated temp workspace under `os.tmpdir()` with Vault, OS-cache and credentials roots.
  */
 export async function createTempWorkspace(): Promise<TestWorkspace> {
-  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-v3-s2b-"));
+  const rawRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-v3-s2b-"));
+  const root = await fsp.realpath(rawRoot);
   const workspace: TestWorkspace = {
     root,
     vaultDir: path.join(root, "vault"),

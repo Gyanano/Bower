@@ -1,3 +1,4 @@
+import type { MediaKind } from "@bower/shared";
 import {
   Check,
   ChevronLeft,
@@ -5,20 +6,63 @@ import {
   ExternalLink,
   PanelRightOpen,
   RotateCcw,
+  Sparkles,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { AnimatePresence, motion, useMotionValue, useReducedMotion } from "motion/react";
 import * as React from "react";
+import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
+import { resolveMediaKindForBlobUrl } from "@/lib/host-bridge-adapter";
 import { cn } from "@/lib/utils";
 import { CopyPromptButton, type CopyPromptVariant } from "./copy-prompt-button";
+
+export async function openQuickLookExternalUrl(
+  rawUrl: string,
+  options?: {
+    openExternal?: (url: string) => Promise<void>;
+    onError?: (message: string) => void;
+  },
+): Promise<boolean> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    options?.onError?.("无效的来源链接");
+    return false;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    options?.onError?.("仅支持打开 http:// 或 https:// 外部链接");
+    return false;
+  }
+
+  const openFn =
+    options?.openExternal ?? (hasHostBridge() ? getHostBridge().app.openExternal : null);
+  if (!openFn) {
+    options?.onError?.("桌面宿主未就绪，无法打开外部链接");
+    return false;
+  }
+
+  try {
+    await openFn(parsed.toString());
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    options?.onError?.(message || "打开外部链接失败");
+    return false;
+  }
+}
 
 export interface QuickLookItem {
   id: string;
   title?: string | null;
   original_filename?: string;
   imageUrl: string;
+  previewUrl?: string;
+  mediaKind?: MediaKind;
+  durationMs?: number;
   boardName?: string | null;
   summary?: string | null;
   promptEn?: string | null;
@@ -54,6 +98,8 @@ export interface QuickLookModalProps {
   onOpenInspector?: (item: QuickLookItem) => void;
   onColorCopied?: (hex: string) => void;
   onPromptCopied?: (text: string, variant: CopyPromptVariant) => void;
+  onOpenExternal?: (url: string) => Promise<void>;
+  onExternalError?: (message: string) => void;
   labels?: QuickLookLabels;
 }
 
@@ -72,13 +118,19 @@ export function QuickLookModal({
   onOpenInspector,
   onColorCopied,
   onPromptCopied,
+  onOpenExternal,
+  onExternalError,
   labels,
 }: QuickLookModalProps) {
   const prefersReducedMotion = useReducedMotion();
   const [zoom, setZoom] = React.useState(1);
-  const [pan, setPan] = React.useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [showOriginal, setShowOriginal] = React.useState(false);
   const [isDragging, setIsDragging] = React.useState(false);
   const [copiedHex, setCopiedHex] = React.useState<string | null>(null);
+
+  // Drive drag panning through Framer MotionValues so pointermove triggers 0 React re-renders.
+  const panX = useMotionValue(0);
+  const panY = useMotionValue(0);
 
   const hexTimerRef = React.useRef<number | null>(null);
   const stageRef = React.useRef<HTMLButtonElement | null>(null);
@@ -130,22 +182,27 @@ export function QuickLookModal({
       zoomRef.current = clamped;
       setZoom(clamped);
       if (clamped <= 1) {
-        setPan({ x: 0, y: 0 });
+        panX.set(0);
+        panY.set(0);
         setIsDragging(false);
         dragRef.current.active = false;
       } else {
-        setPan((prevPan) => clampPan(prevPan, clamped));
+        const next = clampPan({ x: panX.get(), y: panY.get() }, clamped);
+        panX.set(next.x);
+        panY.set(next.y);
       }
     },
-    [clampPan],
+    [clampPan, panX, panY],
   );
 
-  // Reset zoom/pan whenever the visible item or open state changes.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refs are reset imperatively on item/open change
+  // Reset zoom/pan/original flag when switching images or closing
+  // biome-ignore lint/correctness/useExhaustiveDependencies: MotionValue setters and refs reset imperatively on item/open change
   React.useEffect(() => {
     zoomRef.current = 1;
     setZoom(1);
-    setPan({ x: 0, y: 0 });
+    setShowOriginal(false);
+    panX.set(0);
+    panY.set(0);
     setIsDragging(false);
     dragRef.current.active = false;
     dragRef.current.moved = false;
@@ -169,6 +226,15 @@ export function QuickLookModal({
     onIndexChange((safeIndex + 1) % items.length);
   }, [items.length, onIndexChange, safeIndex]);
 
+  // P2-16: hold latest keyboard handlers in a ref so the keydown listener mounts once per open
+  const keyActionsRef = React.useRef({
+    onClose,
+    goPrevious,
+    goNext,
+    applyZoom,
+  });
+  keyActionsRef.current = { onClose, goPrevious, goNext, applyZoom };
+
   React.useEffect(() => {
     if (!open) return;
 
@@ -176,24 +242,25 @@ export function QuickLookModal({
     document.body.style.overflow = "hidden";
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      const actions = keyActionsRef.current;
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        actions.onClose();
       } else if (event.key === "ArrowLeft") {
         event.preventDefault();
-        goPrevious();
+        actions.goPrevious();
       } else if (event.key === "ArrowRight") {
         event.preventDefault();
-        goNext();
+        actions.goNext();
       } else if (event.key === "=" || event.key === "+") {
         event.preventDefault();
-        applyZoom((z) => z + 0.35);
+        actions.applyZoom((z) => z + 0.35);
       } else if (event.key === "-") {
         event.preventDefault();
-        applyZoom((z) => z - 0.35);
+        actions.applyZoom((z) => z - 0.35);
       } else if (event.key === "0") {
         event.preventDefault();
-        applyZoom(1);
+        actions.applyZoom(1);
       }
     };
 
@@ -202,7 +269,7 @@ export function QuickLookModal({
       document.body.style.overflow = previousOverflow;
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open, onClose, goPrevious, goNext, applyZoom]);
+  }, [open]);
 
   const handleStagePointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
     if (event.button !== 0) return;
@@ -216,8 +283,8 @@ export function QuickLookModal({
       pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
-      originX: pan.x,
-      originY: pan.y,
+      originX: panX.get(),
+      originY: panY.get(),
       moved: false,
     };
     setIsDragging(true);
@@ -230,15 +297,15 @@ export function QuickLookModal({
     if (!dragRef.current.moved && Math.hypot(dx, dy) > 4) {
       dragRef.current.moved = true;
     }
-    setPan(
-      clampPan(
-        {
-          x: dragRef.current.originX + dx,
-          y: dragRef.current.originY + dy,
-        },
-        zoomRef.current,
-      ),
+    const clamped = clampPan(
+      {
+        x: dragRef.current.originX + dx,
+        y: dragRef.current.originY + dy,
+      },
+      zoomRef.current,
     );
+    panX.set(clamped.x);
+    panY.set(clamped.y);
   };
 
   const handleStagePointerEnd = (event: React.PointerEvent<HTMLButtonElement>) => {
@@ -296,6 +363,28 @@ export function QuickLookModal({
   const resolvedTags = (activeItem?.tags ?? []).slice(0, 8);
   const resolvedColors = (activeItem?.colors ?? []).slice(0, 8);
 
+  const activeMediaKind: MediaKind = activeItem
+    ? (activeItem.mediaKind ??
+      resolveMediaKindForBlobUrl(activeItem.imageUrl) ??
+      resolveMediaKindForBlobUrl(activeItem.previewUrl) ??
+      "image")
+    : "image";
+  const isVideoActive = activeMediaKind === "video";
+  const isGifActive = activeMediaKind === "gif";
+  const hasSeparatePreview = Boolean(
+    activeItem?.previewUrl &&
+      activeItem.previewUrl !== activeItem.imageUrl &&
+      !isVideoActive &&
+      !isGifActive,
+  );
+  const displayImageSrc = activeItem
+    ? isGifActive
+      ? activeItem.imageUrl
+      : showOriginal || !activeItem.previewUrl
+        ? activeItem.imageUrl
+        : activeItem.previewUrl
+    : "";
+
   return (
     <AnimatePresence>
       {open && activeItem && (
@@ -314,7 +403,7 @@ export function QuickLookModal({
             }
             onClose();
           }}
-          className="fixed inset-0 z-50 flex flex-col justify-between bg-black/70 p-3 backdrop-blur-sm sm:p-5 dark:bg-black/82"
+          className="fixed inset-0 z-50 flex flex-col justify-between bg-black/82 p-3 sm:p-5"
         >
           {/* Top Quick Look HUD Bar */}
           <motion.div
@@ -323,77 +412,93 @@ export function QuickLookModal({
             exit={prefersReducedMotion ? undefined : { opacity: 0, y: -6 }}
             transition={prefersReducedMotion ? { duration: 0.01 } : MODAL_TRANSITION}
             onClick={(event) => event.stopPropagation()}
-            className="mx-auto flex w-full max-w-6xl items-center justify-between gap-3 rounded-2xl border border-white/14 bg-[#141417]/95 px-4 py-2.5 text-[#F5F5F7] shadow-xl"
+            className="mx-auto flex w-full max-w-6xl items-center justify-between gap-3 rounded-[12px] border border-white/14 bg-[#161619] px-4 py-2.5 text-[#F4F4F5] shadow-xl"
           >
             <div className="flex min-w-0 items-center gap-3">
               <button
                 type="button"
                 onClick={onClose}
                 aria-label={
-                  labels?.close ?? (language === "zh-CN" ? "关闭快速预览" : "Close Quick Look")
+                  labels?.close ?? (language === "zh-CN" ? "关闭大图预览" : "Close Quick Look")
                 }
-                className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white/80 transition-colors hover:bg-white/20 hover:text-white"
+                className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white/80 transition-colors duration-150 hover:bg-white/20 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
               >
                 <X className="size-4" />
               </button>
 
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <h2 className="truncate text-[14px] font-semibold tracking-[-0.01em] text-white">
-                    {resolvedTitle}
-                  </h2>
+                  <h2 className="truncate text-[14px] font-semibold text-white">{resolvedTitle}</h2>
                   {activeItem.boardName && (
-                    <span className="hidden shrink-0 rounded-full border border-white/15 bg-white/10 px-2 py-0.5 text-[11px] font-medium text-white/80 sm:inline-flex">
+                    <span className="hidden shrink-0 rounded-[5px] border border-white/15 bg-white/10 px-2 py-0.5 text-[11px] font-medium text-white/80 sm:inline-flex">
                       {activeItem.boardName}
                     </span>
                   )}
                 </div>
-                <p className="font-mono text-[11px] tabular-nums text-white/55">
+                <p className="font-mono text-[11px] tabular-nums text-white/60">
                   {safeIndex + 1} / {items.length}
                   <span className="ml-2 hidden font-sans text-white/45 md:inline">
                     ·{" "}
                     {labels?.dragHint ??
                       (language === "zh-CN"
-                        ? "拖拽平移 · 滚轮缩放 · 双击还原"
-                        : "Drag to pan · Scroll to zoom")}
+                        ? "滚轮缩放 · 放大后拖拽平移 · 双击还原"
+                        : "Scroll to zoom · Drag to pan")}
                   </span>
                 </p>
               </div>
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
-              <div className="inline-flex h-8 items-center rounded-full border border-white/12 bg-white/8 p-0.5 text-white/85">
+              {hasSeparatePreview && (
                 <button
                   type="button"
-                  disabled={zoom <= 1}
-                  onClick={() => applyZoom((z) => z - 0.35)}
-                  aria-label={labels?.zoomOut ?? (language === "zh-CN" ? "缩小" : "Zoom out")}
-                  className="flex size-7 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-white/14 disabled:pointer-events-none disabled:opacity-35"
+                  onClick={() => setShowOriginal((prev) => !prev)}
+                  className={cn(
+                    "inline-flex h-8 cursor-pointer items-center gap-1 rounded-[8px] border px-2.5 text-[11.5px] font-medium transition-colors duration-150",
+                    showOriginal
+                      ? "border-white/30 bg-white text-[#111112]"
+                      : "border-white/14 bg-white/10 text-white/85 hover:bg-white/18",
+                  )}
                 >
-                  <ZoomOut className="size-3.5" />
+                  <Sparkles className="size-3.5" />
+                  <span>{showOriginal ? "原图已加载" : "查看原图"}</span>
                 </button>
-                <span className="min-w-[3.1rem] text-center font-mono text-[11px] tabular-nums text-white/90">
-                  {Math.round(zoom * 100)}%
-                </span>
-                <button
-                  type="button"
-                  disabled={zoom >= 4}
-                  onClick={() => applyZoom((z) => z + 0.35)}
-                  aria-label={labels?.zoomIn ?? (language === "zh-CN" ? "放大" : "Zoom in")}
-                  className="flex size-7 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-white/14 disabled:pointer-events-none disabled:opacity-35"
-                >
-                  <ZoomIn className="size-3.5" />
-                </button>
-              </div>
+              )}
 
-              {zoom > 1 && (
+              {!isVideoActive && (
+                <div className="inline-flex h-8 items-center rounded-[8px] border border-white/12 bg-white/8 p-0.5 text-white/85">
+                  <button
+                    type="button"
+                    disabled={zoom <= 1}
+                    onClick={() => applyZoom((z) => z - 0.35)}
+                    aria-label={labels?.zoomOut ?? (language === "zh-CN" ? "缩小" : "Zoom out")}
+                    className="flex size-7 cursor-pointer items-center justify-center rounded-[6px] transition-colors duration-150 hover:bg-white/14 disabled:pointer-events-none disabled:opacity-35"
+                  >
+                    <ZoomOut className="size-3.5" />
+                  </button>
+                  <span className="min-w-[3.1rem] text-center font-mono text-[11px] tabular-nums text-white/90">
+                    {Math.round(zoom * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    disabled={zoom >= 4}
+                    onClick={() => applyZoom((z) => z + 0.35)}
+                    aria-label={labels?.zoomIn ?? (language === "zh-CN" ? "放大" : "Zoom in")}
+                    className="flex size-7 cursor-pointer items-center justify-center rounded-[6px] transition-colors duration-150 hover:bg-white/14 disabled:pointer-events-none disabled:opacity-35"
+                  >
+                    <ZoomIn className="size-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {zoom > 1 && !isVideoActive && (
                 <button
                   type="button"
                   onClick={() => applyZoom(1)}
                   aria-label={
                     labels?.resetZoom ?? (language === "zh-CN" ? "重置缩放" : "Reset zoom")
                   }
-                  className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full border border-white/12 bg-white/10 px-2.5 text-[11.5px] font-medium text-white/85 transition-colors hover:bg-white/18"
+                  className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-[8px] border border-white/12 bg-white/10 px-2.5 text-[11.5px] font-medium text-white/85 transition-colors duration-150 hover:bg-white/18"
                 >
                   <RotateCcw className="size-3.5" />
                   <span className="hidden sm:inline">
@@ -405,15 +510,22 @@ export function QuickLookModal({
               {activeItem.sourceUrl &&
                 (activeItem.sourceUrl.startsWith("http://") ||
                   activeItem.sourceUrl.startsWith("https://")) && (
-                  <a
-                    href={activeItem.sourceUrl}
-                    target="_blank"
-                    rel="noreferrer"
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeItem.sourceUrl) {
+                        void openQuickLookExternalUrl(activeItem.sourceUrl, {
+                          openExternal: onOpenExternal,
+                          onError: onExternalError,
+                        });
+                      }
+                    }}
                     aria-label="Open source URL"
-                    className="flex size-8 items-center justify-center rounded-full border border-white/12 bg-white/10 text-white/80 transition-colors hover:bg-white/18"
+                    title={activeItem.sourceUrl}
+                    className="flex size-8 cursor-pointer items-center justify-center rounded-[8px] border border-white/12 bg-white/10 text-white/80 transition-colors duration-150 hover:bg-white/18"
                   >
                     <ExternalLink className="size-3.5" />
-                  </a>
+                  </button>
                 )}
 
               {onOpenInspector && (
@@ -423,18 +535,18 @@ export function QuickLookModal({
                     onOpenInspector(activeItem);
                     onClose();
                   }}
-                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[#2997FF] px-3 text-[12px] font-medium text-white transition-all hover:brightness-110"
+                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[8px] bg-[#F4F4F5] px-3 text-[12px] font-medium text-[#111112] transition-colors duration-150 hover:bg-white active:scale-[0.985]"
                 >
                   <PanelRightOpen className="size-3.5" />
                   <span>
-                    {labels?.openInspector ?? (language === "zh-CN" ? "打开检查器" : "Inspector")}
+                    {labels?.openInspector ?? (language === "zh-CN" ? "编辑详情" : "Inspector")}
                   </span>
                 </button>
               )}
             </div>
           </motion.div>
 
-          {/* Center Stage */}
+          {/* Center Stage (fixed vertical slot; bottom HUD never shifts image height) */}
           <div className="relative my-3 flex min-h-0 flex-1 items-center justify-center">
             {items.length > 1 && (
               <button
@@ -444,74 +556,87 @@ export function QuickLookModal({
                   goPrevious();
                 }}
                 aria-label={labels?.previous ?? (language === "zh-CN" ? "上一张" : "Previous")}
-                className="absolute left-2 z-20 flex size-10 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-[#141417]/90 text-white/85 shadow-lg transition-colors duration-150 hover:bg-[#1F1F24] hover:text-white sm:left-4"
+                className="absolute left-2 z-20 flex size-10 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-[#161619] text-white/85 shadow-lg transition-colors duration-150 hover:bg-[#222226] hover:text-white sm:left-4"
               >
                 <ChevronLeft className="size-5" />
               </button>
             )}
 
-            <button
-              type="button"
-              ref={stageRef}
-              aria-label={
-                language === "zh-CN" ? "图片预览，点击缩放" : "Image stage, click to zoom"
-              }
-              onPointerDown={handleStagePointerDown}
-              onPointerMove={handleStagePointerMove}
-              onPointerUp={handleStagePointerEnd}
-              onPointerCancel={handleStagePointerEnd}
-              onWheel={handleStageWheel}
-              onClick={(event) => {
-                event.stopPropagation();
-                suppressBackdropCloseRef.current = false;
-                if (dragRef.current.moved) {
-                  dragRef.current.moved = false;
-                  return;
-                }
-                if (zoom === 1) {
-                  lastZoomFromOneAtRef.current = Date.now();
-                  applyZoom(1.75);
-                }
-              }}
-              onDoubleClick={(event) => {
-                event.stopPropagation();
-                dragRef.current.moved = false;
-                if (Date.now() - lastZoomFromOneAtRef.current < 320) {
-                  lastZoomFromOneAtRef.current = 0;
-                  applyZoom(2);
-                  return;
-                }
-                applyZoom(zoom > 1 ? 1 : 2);
-              }}
-              className={cn(
-                "relative flex h-full max-h-[62vh] w-full max-w-5xl items-center justify-center overflow-hidden rounded-[1.5rem] select-none",
-                zoom > 1 && "touch-none",
-                zoom === 1 ? "cursor-zoom-in" : isDragging ? "cursor-grabbing" : "cursor-grab",
-              )}
-            >
-              <AnimatePresence mode="popLayout" initial={false}>
-                <motion.img
+            {isVideoActive ? (
+              <div className="relative flex h-[62vh] w-full max-w-5xl items-center justify-center overflow-hidden rounded-[16px] select-none">
+                <video
                   key={activeItem.id}
                   src={activeItem.imageUrl}
-                  alt={resolvedTitle}
-                  initial={
-                    prefersReducedMotion ? { opacity: 0 } : { opacity: 0, x: 0, y: 0, scale: 0.99 }
-                  }
-                  animate={{
-                    opacity: 1,
-                    x: pan.x,
-                    y: pan.y,
-                    scale: zoom,
-                  }}
-                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.99 }}
-                  transition={
-                    isDragging || prefersReducedMotion ? { duration: 0 } : MODAL_TRANSITION
-                  }
-                  className="max-h-[60vh] max-w-full rounded-2xl object-contain shadow-2xl select-none"
-                  draggable={false}
+                  poster={activeItem.previewUrl}
+                  controls
+                  autoPlay
+                  muted
+                  loop
+                  playsInline
+                  preload="metadata"
+                  onClick={(event) => event.stopPropagation()}
+                  className="max-h-[60vh] max-w-full rounded-[10px] border border-white/12 object-contain shadow-2xl select-none"
                 />
-              </AnimatePresence>
-            </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                ref={stageRef}
+                aria-label={
+                  language === "zh-CN" ? "图片预览，点击缩放" : "Image stage, click to zoom"
+                }
+                onPointerDown={handleStagePointerDown}
+                onPointerMove={handleStagePointerMove}
+                onPointerUp={handleStagePointerEnd}
+                onPointerCancel={handleStagePointerEnd}
+                onWheel={handleStageWheel}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  suppressBackdropCloseRef.current = false;
+                  if (dragRef.current.moved) {
+                    dragRef.current.moved = false;
+                    return;
+                  }
+                  if (zoom === 1) {
+                    lastZoomFromOneAtRef.current = Date.now();
+                    applyZoom(1.75);
+                  }
+                }}
+                onDoubleClick={(event) => {
+                  event.stopPropagation();
+                  dragRef.current.moved = false;
+                  if (Date.now() - lastZoomFromOneAtRef.current < 320) {
+                    lastZoomFromOneAtRef.current = 0;
+                    applyZoom(2);
+                    return;
+                  }
+                  applyZoom(zoom > 1 ? 1 : 2);
+                }}
+                className={cn(
+                  "relative flex h-[62vh] w-full max-w-5xl items-center justify-center overflow-hidden rounded-[16px] select-none",
+                  zoom > 1 && "touch-none",
+                  zoom === 1 ? "cursor-zoom-in" : isDragging ? "cursor-grabbing" : "cursor-grab",
+                )}
+              >
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.img
+                    key={`${activeItem.id}:${isGifActive ? "gif" : showOriginal ? "orig" : "prev"}`}
+                    src={displayImageSrc}
+                    alt={resolvedTitle}
+                    decoding="async"
+                    initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.99 }}
+                    animate={{ opacity: 1, scale: zoom }}
+                    exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.99 }}
+                    transition={
+                      isDragging || prefersReducedMotion ? { duration: 0 } : MODAL_TRANSITION
+                    }
+                    style={{ x: panX, y: panY }}
+                    className="max-h-[60vh] max-w-full rounded-[10px] border border-white/12 object-contain shadow-2xl select-none"
+                    draggable={false}
+                  />
+                </AnimatePresence>
+              </button>
+            )}
 
             {items.length > 1 && (
               <button
@@ -521,24 +646,23 @@ export function QuickLookModal({
                   goNext();
                 }}
                 aria-label={labels?.next ?? (language === "zh-CN" ? "下一张" : "Next")}
-                className="absolute right-2 z-20 flex size-10 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-[#141417]/90 text-white/85 shadow-lg transition-colors duration-150 hover:bg-[#1F1F24] hover:text-white sm:right-4"
+                className="absolute right-2 z-20 flex size-10 cursor-pointer items-center justify-center rounded-full border border-white/15 bg-[#161619] text-white/85 shadow-lg transition-colors duration-150 hover:bg-[#222226] hover:text-white sm:right-4"
               >
                 <ChevronRight className="size-5" />
               </button>
             )}
           </div>
 
-          {/* Bottom Floating Palette + Prompt HUD */}
+          {/* Fixed min-height Bottom HUD Bar (A22: prevents stage height jump across items) */}
           <motion.div
             initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={prefersReducedMotion ? undefined : { opacity: 0, y: 8 }}
             transition={prefersReducedMotion ? { duration: 0.01 } : MODAL_TRANSITION}
             onClick={(event) => event.stopPropagation()}
-            className="mx-auto flex w-full max-w-6xl flex-col gap-3 rounded-2xl border border-white/14 bg-[#141417]/95 p-4 text-[#F5F5F7] shadow-xl"
+            className="mx-auto flex min-h-[84px] w-full max-w-6xl flex-col justify-center gap-2.5 rounded-[12px] border border-white/14 bg-[#161619] px-4 py-3 text-[#F4F4F5] shadow-xl"
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
-              {/* Live Hex Swatch Pills */}
               <div className="flex flex-wrap items-center gap-1.5">
                 {resolvedColors.length > 0
                   ? resolvedColors.map((hex) => {
@@ -548,29 +672,28 @@ export function QuickLookModal({
                           key={hex}
                           type="button"
                           onClick={() => void handleCopyHex(hex)}
-                          title={hex}
-                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-white/14 bg-white/8 px-2.5 py-1 font-mono text-[11px] text-white/85 transition-colors hover:bg-white/16"
+                          title={`点击复制 ${hex}`}
+                          className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[6px] border border-white/14 bg-white/8 px-2 font-mono text-[11px] text-white/85 transition-colors duration-150 hover:bg-white/16"
                         >
                           <span
                             className="size-3 rounded-full border border-white/25"
                             style={{ backgroundColor: hex }}
                           />
                           <span>{hex.toUpperCase()}</span>
-                          {isCopied && <Check className="size-3 text-[#30D158]" />}
+                          {isCopied && <Check className="size-3 text-[#32D583]" />}
                         </button>
                       );
                     })
                   : resolvedTags.map((tag) => (
                       <span
                         key={tag}
-                        className="rounded-full border border-white/12 bg-white/8 px-2.5 py-0.5 text-[11px] text-white/75"
+                        className="rounded-[6px] border border-white/12 bg-white/8 px-2 py-0.5 text-[11px] text-white/75"
                       >
                         #{tag}
                       </span>
                     ))}
               </div>
 
-              {/* Action Copy Pills */}
               <div className="flex flex-wrap items-center gap-2">
                 {hasBilingualPrompts ? (
                   <>
@@ -614,7 +737,7 @@ export function QuickLookModal({
                     size="sm"
                     label={
                       labels?.copyPrompt ??
-                      (language === "zh-CN" ? "复制为 AI Agent 简报" : "Copy for AI Agent")
+                      (language === "zh-CN" ? "复制灵感简报" : "Copy for AI Agent")
                     }
                     copiedLabel={language === "zh-CN" ? "已复制" : "Copied"}
                     data={{
@@ -632,8 +755,8 @@ export function QuickLookModal({
             </div>
 
             {(resolvedPrompt || activeItem.summary) && (
-              <div className="flex flex-col gap-2 border-t border-white/10 pt-2.5 sm:flex-row sm:items-start sm:justify-between">
-                <p className="line-clamp-2 flex-1 font-mono text-[12px] leading-relaxed text-white/78">
+              <div className="flex flex-col gap-2 border-t border-white/10 pt-2 sm:flex-row sm:items-start sm:justify-between">
+                <p className="line-clamp-2 flex-1 text-[12px] leading-relaxed text-white/75">
                   {resolvedPrompt || activeItem.summary}
                 </p>
                 {resolvedColors.length > 0 && resolvedTags.length > 0 && (
@@ -641,7 +764,7 @@ export function QuickLookModal({
                     {resolvedTags.slice(0, 4).map((tag) => (
                       <span
                         key={tag}
-                        className="rounded-full bg-white/8 px-2 py-0.5 text-[11px] text-white/65"
+                        className="rounded-[5px] bg-white/8 px-2 py-0.5 text-[11px] text-white/65"
                       >
                         #{tag}
                       </span>

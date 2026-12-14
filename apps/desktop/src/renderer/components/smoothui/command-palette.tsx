@@ -1,6 +1,5 @@
 import {
   ClipboardPaste,
-  Clock,
   FolderKanban,
   Layers,
   Moon,
@@ -99,7 +98,7 @@ const PALETTE_TRANSITION = {
 
 export function getBowerTheme(): "light" | "dark" {
   if (typeof document === "undefined") {
-    return "light";
+    return "dark";
   }
   return document.documentElement.classList.contains("dark") ? "dark" : "light";
 }
@@ -108,9 +107,12 @@ export function setBowerTheme(nextTheme: "light" | "dark"): "light" | "dark" {
   if (typeof document !== "undefined") {
     document.documentElement.classList.toggle("dark", nextTheme === "dark");
     document.documentElement.dataset.theme = nextTheme;
+    document.documentElement.style.colorScheme = nextTheme;
+    document.documentElement.style.backgroundColor = nextTheme === "dark" ? "#09090B" : "#F8F5EF";
   }
   if (typeof window !== "undefined") {
     try {
+      window.localStorage.setItem("bower:theme", nextTheme);
       window.localStorage.setItem("bower-theme", nextTheme);
       window.dispatchEvent(new CustomEvent("bower-theme-change", { detail: nextTheme }));
     } catch {
@@ -207,26 +209,30 @@ export function CommandPalette({
 
   const isZh = language === "zh-CN";
 
+  // P1-5: compute rows strictly on demand when palette is open
   const rows = React.useMemo<PaletteRow[]>(() => {
+    if (!open) {
+      return [];
+    }
     const list: PaletteRow[] = [];
     const actionsGroup = labels?.actionsGroup ?? (isZh ? "快捷操作" : "Quick Actions");
-    const navGroup = labels?.navigationGroup ?? (isZh ? "页面导航" : "Navigation");
-    const boardsGroup = labels?.boardsGroup ?? (isZh ? "按画板筛选" : "Filter by Board");
-    const colorsGroup = labels?.colorsGroup ?? (isZh ? "按主色筛选" : "Filter by Color");
-    const inspirationsGroup = labels?.inspirationsGroup ?? (isZh ? "灵感条目" : "Inspirations");
+    const navGroup = labels?.navigationGroup ?? (isZh ? "功能直达" : "Navigation");
+    const boardsGroup = labels?.boardsGroup ?? (isZh ? "切换画板" : "Boards");
+    const colorsGroup = labels?.colorsGroup ?? (isZh ? "按颜色筛选" : "Filter by Color");
+    const inspirationsGroup = labels?.inspirationsGroup ?? (isZh ? "灵感作品" : "Inspirations");
 
     if (onPasteUpload) {
       const pasteShortcut = isMac ? "⌘V" : "Ctrl+V";
       list.push({
         id: "action-paste-upload",
         group: actionsGroup,
-        title: labels?.pasteUpload ?? (isZh ? "粘贴或上传灵感截图" : "Paste or Upload Screenshot"),
+        title: labels?.pasteUpload ?? (isZh ? "收集或粘贴截图" : "Paste or Upload Screenshot"),
         subtitle: isZh
-          ? `支持 ${pasteShortcut} 剪贴板图片直传`
+          ? `支持 ${pasteShortcut} 或直接拖入图片`
           : `Supports ${pasteShortcut} clipboard image upload`,
-        keywords: "paste upload import screenshot clipboard 粘贴 上传 截图",
+        keywords: "paste upload import screenshot clipboard 粘贴 上传 截图 收图",
         shortcut: pasteShortcut,
-        icon: <ClipboardPaste className="size-4 text-primary" />,
+        icon: <ClipboardPaste className="size-4 text-[var(--bower-host-accent)]" />,
         onSelect: () => closeAndRun(onPasteUpload),
       });
     }
@@ -238,18 +244,18 @@ export function CommandPalette({
         labels?.toggleTheme ??
         (resolvedTheme === "dark"
           ? isZh
-            ? "切换至 Apple Studio 浅色外观"
-            : "Switch to Apple Studio Light"
+            ? "切换至画廊白昼（浅色）"
+            : "Switch to Gallery Light"
           : isZh
-            ? "切换至 Pro Display 深色外观"
-            : "Switch to Pro Display Dark"),
-      subtitle: isZh ? "即时切换明暗工作区" : "Instant light & dark studio appearance",
+            ? "切换至光学暗房（深色）"
+            : "Switch to Optical Darkroom"),
+      subtitle: isZh ? "即时切换浅色 / 暗色外观" : "Instant light & dark appearance",
       keywords: "theme dark light appearance mode 主题 深色 浅色 外观",
       icon:
         resolvedTheme === "dark" ? (
-          <Sun className="size-4 text-[#FF9F0A]" />
+          <Sun className="size-4 text-amber-400" />
         ) : (
-          <Moon className="size-4 text-[#5856D6]" />
+          <Moon className="size-4 text-[var(--bower-host-accent)]" />
         ),
       onSelect: () =>
         closeAndRun(() => {
@@ -266,12 +272,10 @@ export function CommandPalette({
       list.push({
         id: "action-rebuild-index",
         group: actionsGroup,
-        title: labels?.rebuildIndex ?? (isZh ? "重建 Vault 索引" : "Rebuild Vault Index"),
-        subtitle: isZh
-          ? "重新扫描 SSOT 并刷新本地 FTS5 索引"
-          : "Rescan the SSOT vault and refresh the local FTS5 index",
-        keywords: "rebuild index sqlite fts5 rescan 重建 索引",
-        icon: <RefreshCw className="size-4 text-muted-foreground" />,
+        title: labels?.rebuildIndex ?? (isZh ? "重新整理搜索内容" : "Refresh Search Content"),
+        subtitle: isZh ? "刷新全部作品与画板检索记录" : "Refresh local search records",
+        keywords: "rebuild index rescan 重建 索引",
+        icon: <RefreshCw className="size-4 text-[var(--bower-host-ink-3)]" />,
         onSelect: () => closeAndRun(onRebuildIndex),
       });
     }
@@ -281,51 +285,42 @@ export function CommandPalette({
         id: "action-extension-installer",
         group: actionsGroup,
         title:
-          labels?.openExtensions ??
-          (isZh ? "安装 Chrome / Edge 浏览器插件" : "Install Chrome / Edge Extension"),
-        subtitle: isZh
-          ? "一键下载与开启开发者模式加载"
-          : "One-click download & unpacked extension setup",
-        keywords: "extension chrome edge browser plugin 插件 扩展",
-        icon: <Puzzle className="size-4 text-[#5856D6] dark:text-[#9F9DFF]" />,
+          labels?.openExtensions ?? (isZh ? "连接浏览器剪藏扩展" : "Connect Browser Extension"),
+        subtitle: isZh ? "获取配对码以连接 Chrome / Edge 扩展" : "Pair Chrome / Edge extension",
+        keywords: "extension chrome edge browser plugin 插件 扩展 配对",
+        icon: <Puzzle className="size-4 text-[var(--bower-host-accent)]" />,
         onSelect: () => closeAndRun(onOpenExtensionInstaller),
       });
     }
 
-    const defaultNavItems: Array<{
-      id: string;
-      title: string;
-      href: string;
-      keywords: string;
-      icon: React.ReactNode;
-    }> = [
+    const defaultNavItems: CommandPaletteNavItem[] = [
       {
         id: "nav-archive",
-        title: labels?.navArchive ?? (isZh ? "全部灵感归档" : "Inspirations Archive"),
+        title: labels?.navArchive ?? (isZh ? "全部灵感" : "All Inspirations"),
         href: "/inspirations",
         keywords: "inspirations archive gallery home 归档 灵感 首页",
-        icon: <Layers className="size-4 text-primary" />,
+        icon: <Layers className="size-4 text-[var(--bower-host-accent)]" />,
       },
       {
-        id: "nav-collections",
-        title: labels?.navCollections ?? (isZh ? "画板合集" : "Collections"),
-        href: "/inspirations?view=collections",
-        keywords: "collections boards folders 合集 画板",
-        icon: <FolderKanban className="size-4 text-primary" />,
+        id: "nav-taste",
+        title: isZh ? "微调我的风格" : "Tune My Taste",
+        href: "/taste",
+        keywords: "taste style design 风格 名片 微调",
+        icon: <Palette className="size-4 text-[var(--bower-host-accent)]" />,
       },
       {
-        id: "nav-timeline",
-        title: labels?.navTimeline ?? (isZh ? "时间线编年" : "Timeline"),
-        href: "/inspirations?view=timeline",
-        keywords: "timeline history dates 时间线 历史",
-        icon: <Clock className="size-4 text-primary" />,
+        id: "nav-components",
+        title: isZh ? "组件风格示例库" : "Component Specimens",
+        href: "/components",
+        keywords: "components examples 组件 示例",
+        icon: <Sparkles className="size-4 text-[var(--bower-host-accent)]" />,
       },
       {
         id: "nav-settings",
-        title: labels?.navSettings ?? (isZh ? "系统与模型设置" : "Settings & AI Providers"),
+        title: labels?.navSettings ?? (isZh ? "偏好与连接设置" : "Preferences & Settings"),
         href: "/settings",
-        keywords: "settings ai api key language preferences 设置 模型 语言",
-        icon: <Settings className="size-4 text-muted-foreground" />,
+        keywords: "settings ai api key preferences 设置 偏好 密钥",
+        icon: <Settings className="size-4 text-[var(--bower-host-ink-3)]" />,
       },
     ];
 
@@ -336,9 +331,9 @@ export function CommandPalette({
         id: nav.id,
         group: navGroup,
         title: nav.title,
-        subtitle: nav.href,
+        subtitle: isZh ? "打开视图" : "Open view",
         keywords: `${nav.title} ${nav.href} ${nav.keywords ?? ""}`,
-        icon: nav.icon ?? <Layers className="size-4 text-primary" />,
+        icon: nav.icon ?? <Layers className="size-4 text-[var(--bower-host-accent)]" />,
         onSelect: () => closeAndRun(() => onNavigate(nav.href)),
       });
     }
@@ -348,9 +343,9 @@ export function CommandPalette({
         id: `board-${board.id}`,
         group: boardsGroup,
         title: board.name,
-        subtitle: isZh ? "筛选此画板灵感" : "Filter inspirations in board",
+        subtitle: isZh ? "查看此画板" : "Open board",
         keywords: `board ${board.name} 画板`,
-        icon: <FolderKanban className="size-4 text-muted-foreground" />,
+        icon: <FolderKanban className="size-4 text-[var(--bower-host-ink-3)]" />,
         onSelect: () =>
           closeAndRun(() => {
             if (onFilterBoard) {
@@ -367,10 +362,10 @@ export function CommandPalette({
         id: `color-${hex}`,
         group: colorsGroup,
         title: hex.toUpperCase(),
-        subtitle: isZh ? "按近似色筛选灵感" : "Filter inspirations by swatch",
+        subtitle: isZh ? "按相近色筛选" : "Filter by color",
         keywords: `color swatch hex ${hex} 颜色 色板`,
         swatchHex: hex,
-        icon: <Palette className="size-4 text-muted-foreground" />,
+        icon: <Palette className="size-4 text-[var(--bower-host-ink-3)]" />,
         onSelect: () =>
           closeAndRun(() => {
             if (onFilterColor) {
@@ -388,17 +383,17 @@ export function CommandPalette({
       list.push({
         id: `insp-${item.id}`,
         group: inspirationsGroup,
-        title: item.title,
+        title: item.title || (isZh ? "未命名灵感" : "Untitled"),
         subtitle:
           item.boardName ??
           (item.tags
             ?.slice(0, 3)
             .map((t) => `#${t}`)
             .join(" ") ||
-            undefined),
+            (isZh ? "点击查看详情" : "Open details")),
         keywords: `${item.title} ${item.boardName ?? ""} ${tagText} ${colorText}`,
         imageUrl: item.imageUrl,
-        icon: <Sparkles className="size-4 text-primary" />,
+        icon: <Sparkles className="size-4 text-[var(--bower-host-accent)]" />,
         onSelect: () =>
           closeAndRun(() => {
             if (onSelectInspiration) {
@@ -428,10 +423,12 @@ export function CommandPalette({
     onRebuildIndex,
     onSelectInspiration,
     onToggleTheme,
+    open,
     resolvedTheme,
   ]);
 
   const filteredRows = React.useMemo(() => {
+    if (!open) return [];
     const trimmed = query.trim().toLowerCase();
     if (!trimmed) {
       return rows.slice(0, 24);
@@ -443,7 +440,7 @@ export function CommandPalette({
         return tokens.every((token) => haystack.includes(token));
       })
       .slice(0, 30);
-  }, [query, rows]);
+  }, [open, query, rows]);
 
   React.useEffect(() => {
     if (!open) return;
@@ -475,6 +472,7 @@ export function CommandPalette({
   };
 
   const groupedRows = React.useMemo(() => {
+    if (!open) return [];
     const map = new Map<string, Array<{ row: PaletteRow; index: number }>>();
     filteredRows.forEach((row, index) => {
       const existing = map.get(row.group) ?? [];
@@ -482,7 +480,7 @@ export function CommandPalette({
       map.set(row.group, existing);
     });
     return Array.from(map.entries());
-  }, [filteredRows]);
+  }, [filteredRows, open]);
 
   return (
     <AnimatePresence>
@@ -490,13 +488,13 @@ export function CommandPalette({
         <motion.div
           role="dialog"
           aria-modal="true"
-          aria-label={isZh ? "聚光灯命令面板" : "Spotlight Command Palette"}
+          aria-label={isZh ? "快捷命令面板" : "Command Palette"}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: prefersReducedMotion ? 0.01 : 0.14 }}
           onClick={() => onOpenChange(false)}
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/45 px-4 pt-[12vh] backdrop-blur-[2px] dark:bg-black/65"
+          className="fixed inset-0 z-[75] flex items-start justify-center bg-black/38 px-4 pt-[12vh] dark:bg-black/68"
         >
           <motion.div
             initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.99 }}
@@ -504,11 +502,11 @@ export function CommandPalette({
             exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.99 }}
             transition={prefersReducedMotion ? { duration: 0.01 } : PALETTE_TRANSITION}
             onClick={(event) => event.stopPropagation()}
-            className="w-full max-w-xl overflow-hidden rounded-2xl border border-border-strong bg-card text-card-foreground shadow-2xl"
+            className="w-full max-w-xl overflow-hidden rounded-[12px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] text-[var(--bower-host-ink)] shadow-[var(--bower-host-elevated-shadow)]"
           >
             {/* Search Input Header */}
-            <div className="flex items-center gap-3 border-b border-border px-4 py-3.5">
-              <Search className="size-4.5 shrink-0 text-muted-foreground" />
+            <div className="flex items-center gap-3 border-b border-[var(--bower-host-border)] px-4 py-3.5">
+              <Search className="size-4 shrink-0 text-[var(--bower-host-ink-3)]" />
               <input
                 ref={inputRef}
                 type="text"
@@ -521,10 +519,10 @@ export function CommandPalette({
                 placeholder={
                   labels?.placeholder ??
                   (isZh
-                    ? "搜索灵感、画板、色号，或输入操作指令…"
+                    ? "搜索灵感、画板、色号，或切换功能…"
                     : "Search inspirations, boards, colors, or commands…")
                 }
-                className="w-full bg-transparent text-[14.5px] font-medium text-foreground outline-none placeholder:text-muted-foreground"
+                className="w-full bg-transparent text-[14px] font-medium text-[var(--bower-host-ink)] outline-none placeholder:text-[var(--bower-host-ink-3)]"
               />
               {query ? (
                 <button
@@ -533,22 +531,22 @@ export function CommandPalette({
                     setQuery("");
                     setActiveIndex(0);
                   }}
-                  aria-label="Clear search"
-                  className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-muted text-muted-foreground hover:text-foreground"
+                  aria-label="清空搜索"
+                  className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--bower-host-recess)] text-[var(--bower-host-ink-2)] hover:text-[var(--bower-host-ink)]"
                 >
                   <X className="size-3.5" />
                 </button>
               ) : (
-                <kbd className="shrink-0 rounded-md border border-border bg-muted/80 px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
+                <kbd className="shrink-0 rounded-[5px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--bower-host-ink-3)]">
                   ESC
                 </kbd>
               )}
             </div>
 
-            {/* Results */}
+            {/* Results (Uniform size-8 thumbnails/icons & consistent two-line rows: A19) */}
             <div ref={listRef} className="max-h-[54vh] overflow-y-auto p-2">
               {groupedRows.length === 0 ? (
-                <div className="py-12 text-center text-[13.5px] text-muted-foreground">
+                <div className="py-12 text-center text-[13px] text-[var(--bower-host-ink-3)]">
                   {labels?.empty ??
                     (isZh ? "没有找到匹配的灵感或指令" : "No matching inspirations or commands")}
                 </div>
@@ -556,9 +554,7 @@ export function CommandPalette({
                 <div className="space-y-3">
                   {groupedRows.map(([groupName, entries]) => (
                     <div key={groupName}>
-                      <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-[0.02em] text-muted-foreground">
-                        {groupName}
-                      </div>
+                      <div className="label-voice px-2.5 pb-1">{groupName}</div>
                       <div className="space-y-0.5">
                         {entries.map(({ row, index }) => {
                           const isActive = index === activeIndex;
@@ -570,10 +566,10 @@ export function CommandPalette({
                               onMouseEnter={() => setActiveIndex(index)}
                               onClick={row.onSelect}
                               className={cn(
-                                "flex w-full cursor-pointer items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left transition-colors",
+                                "flex h-[52px] w-full cursor-pointer items-center justify-between gap-3 rounded-[9px] px-2.5 text-left transition-colors duration-100 outline-none",
                                 isActive
-                                  ? "bg-primary/12 text-foreground"
-                                  : "text-foreground/90 hover:bg-accent/70",
+                                  ? "bg-[var(--bower-host-selected-bg)] text-[var(--bower-host-selected-ink)]"
+                                  : "text-[var(--bower-host-ink)] hover:bg-[var(--bower-host-well)]",
                               )}
                             >
                               <div className="flex min-w-0 items-center gap-3">
@@ -581,33 +577,33 @@ export function CommandPalette({
                                   <img
                                     src={row.imageUrl}
                                     alt=""
-                                    className="size-8 shrink-0 rounded-lg border border-border object-cover"
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="size-8 shrink-0 rounded-[6px] border border-[var(--bower-host-anti-bleed)] bg-[var(--bower-host-well)] object-contain"
                                   />
                                 ) : row.swatchHex ? (
                                   <span
-                                    className="size-7 shrink-0 rounded-lg border border-border shadow-xs"
+                                    className="size-8 shrink-0 rounded-[6px] border border-[var(--bower-host-anti-bleed)]"
                                     style={{ backgroundColor: row.swatchHex }}
                                   />
                                 ) : (
-                                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-card">
+                                  <span className="flex size-8 shrink-0 items-center justify-center rounded-[6px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)]">
                                     {row.icon}
                                   </span>
                                 )}
 
                                 <div className="min-w-0">
-                                  <div className="truncate text-[13.5px] font-medium">
+                                  <div className="truncate text-[13px] font-medium leading-tight">
                                     {row.title}
                                   </div>
-                                  {row.subtitle && (
-                                    <div className="truncate text-[11.5px] text-muted-foreground">
-                                      {row.subtitle}
-                                    </div>
-                                  )}
+                                  <div className="mt-0.5 truncate text-[11.5px] leading-tight text-[var(--bower-host-ink-3)]">
+                                    {row.subtitle ?? "\u00A0"}
+                                  </div>
                                 </div>
                               </div>
 
                               {row.shortcut && (
-                                <kbd className="shrink-0 rounded-md border border-border bg-card px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
+                                <kbd className="shrink-0 rounded-[5px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--bower-host-ink-2)]">
                                   {row.shortcut}
                                 </kbd>
                               )}
@@ -622,24 +618,22 @@ export function CommandPalette({
             </div>
 
             {/* Footer Hints */}
-            <div className="flex items-center justify-between border-t border-border bg-surface/70 px-4 py-2 text-[11px] text-muted-foreground">
+            <div className="flex items-center justify-between border-t border-[var(--bower-host-border)] bg-[var(--bower-host-well)] px-4 py-2 text-[11.5px] text-[var(--bower-host-ink-2)]">
               <div className="flex items-center gap-3">
                 <span className="inline-flex items-center gap-1">
-                  <kbd className="rounded border border-border bg-card px-1 font-mono text-[10px]">
+                  <kbd className="rounded-[4px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-1 font-mono text-[11px]">
                     ↑↓
                   </kbd>
                   <span>{isZh ? "选择" : "Navigate"}</span>
                 </span>
                 <span className="inline-flex items-center gap-1">
-                  <kbd className="rounded border border-border bg-card px-1 font-mono text-[10px]">
+                  <kbd className="rounded-[4px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-1 font-mono text-[11px]">
                     ↵
                   </kbd>
-                  <span>{isZh ? "执行" : "Open"}</span>
+                  <span>{isZh ? "打开" : "Open"}</span>
                 </span>
               </div>
-              <span className="font-mono text-[10.5px]">
-                {isMac ? "⌘K" : "Ctrl + K"} · Space Quick Look
-              </span>
+              <span className="font-mono text-[11px]">{isMac ? "⌘K" : "Ctrl + K"}</span>
             </div>
           </motion.div>
         </motion.div>

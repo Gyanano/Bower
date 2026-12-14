@@ -39,9 +39,9 @@ import {
 
 function makeTokens(overrides: Partial<DesignTokensDtcgInput> = {}): DesignTokensDtcgInput {
   return {
-    spacingScale: "comfortable",
-    radiusScale: "subtle",
-    elevationScale: "layered",
+    spacingScale: "balanced",
+    radiusScale: "restrained",
+    elevationScale: "glass",
     neutralWarmth: "neutral",
     ...overrides,
   };
@@ -181,7 +181,7 @@ describe("Vault SSOT plaintext CRUD chain", () => {
       summary: "Crisp light surface system",
       sourceInspirationIds: [inspirationId],
       tags: ["apple", "studio"],
-      tokens: makeTokens({ spacingScale: "comfortable" }),
+      tokens: makeTokens({ spacingScale: "balanced" }),
       customNotes: "## Custom Design Notes\n\nKeep borders subtle at 8% alpha.\n",
     });
     const tasteDir = path.join(vaultDir, "tastes", "apple-studio");
@@ -191,15 +191,13 @@ describe("Vault SSOT plaintext CRUD chain", () => {
 
     expect(tasteV1.manifest.version).toBe(1);
     expect(listRelativeFiles(tasteDir)).toEqual(["DESIGN.md", "manifest.json", "tokens.json"]);
-    expect(DesignTokensDtcgSchema.parse(await readJson(tokensPath)).spacingScale).toBe(
-      "comfortable",
-    );
+    expect(DesignTokensDtcgSchema.parse(await readJson(tokensPath)).spacingScale).toBe("balanced");
     expect(TasteManifestSchema.parse(await readJson(tasteManifestPath)).version).toBe(1);
 
     const designMdV1 = await fsp.readFile(designMdPath, "utf8");
     expect(designMdV1).toContain(DESIGN_MD_DERIVED_START);
     expect(designMdV1).toContain(DESIGN_MD_DERIVED_END);
-    expect(designMdV1).toContain("- **Spacing Scale**: `comfortable`");
+    expect(designMdV1).toContain("- **Spacing Scale**: `balanced`");
     expect(designMdV1).toContain("Keep borders subtle at 8% alpha.");
     expect(designMdV1.indexOf(DESIGN_MD_DERIVED_END)).toBeLessThan(
       designMdV1.indexOf("Keep borders subtle"),
@@ -211,13 +209,13 @@ describe("Vault SSOT plaintext CRUD chain", () => {
       summary: "Refined contrast",
       sourceInspirationIds: [inspirationId],
       tags: ["apple", "pro"],
-      tokens: makeTokens({ spacingScale: "spacious", neutralWarmth: "warm", minContrastRatio: 7 }),
+      tokens: makeTokens({ spacingScale: "airy", neutralWarmth: "warm", minContrastRatio: 7 }),
     });
     expect(tasteV2.manifest.version).toBe(2);
-    expect(DesignTokensDtcgSchema.parse(await readJson(tokensPath)).spacingScale).toBe("spacious");
+    expect(DesignTokensDtcgSchema.parse(await readJson(tokensPath)).spacingScale).toBe("airy");
 
     const designMdV2 = await fsp.readFile(designMdPath, "utf8");
-    expect(designMdV2).toContain("- **Spacing Scale**: `spacious`");
+    expect(designMdV2).toContain("- **Spacing Scale**: `airy`");
     expect(designMdV2).toContain("- **Min Contrast Ratio**: `7:1`");
     expect(designMdV2).toContain("Keep borders subtle at 8% alpha.");
     expect(designMdV2.startsWith(DESIGN_MD_DERIVED_START)).toBe(true);
@@ -229,9 +227,14 @@ describe("Vault SSOT plaintext CRUD chain", () => {
     const snapshot = DesignTokensDtcgSchema.parse(
       await readJson(path.join(tasteDir, "history", historyFiles[0] as string)),
     );
-    expect(snapshot.spacingScale).toBe("comfortable");
+    expect(snapshot.spacingScale).toBe("balanced");
 
-    expect(vault.listTastes().map((item) => item.slug)).toEqual(["apple-studio"]);
+    expect(
+      vault
+        .listTastes()
+        .map((item) => item.slug)
+        .sort(),
+    ).toEqual(["apple-studio", "my-taste"]);
     expect((await vault.getTaste("apple-studio"))?.designMd).toContain("Apple Studio Pro");
     expect(await vault.getTaste("missing-taste")).toBeNull();
 
@@ -298,7 +301,7 @@ describe("Vault SSOT plaintext CRUD chain", () => {
     expect(vault.getStatus().counts).toEqual({
       inspirations: 0,
       boards: 0,
-      tastes: 0,
+      tastes: 1,
       components: 0,
     });
   });
@@ -347,7 +350,7 @@ describe("clearDemoBoard", () => {
 
     expect(listBlobRelativePaths(workspace.vaultDir)).toHaveLength(4);
 
-    const result = await vault.clearDemoBoard();
+    const result = await vault.clearDemoBoard({ session: vault.getSessionRef() });
 
     expect(result.removedBoardSlugs).toEqual(["demo-showcase"]);
     expect(result.removedInspirationIds.sort()).toEqual(
@@ -535,7 +538,7 @@ describe("incremental reconcileFromVault", () => {
     expect(index.getCounts()).toEqual({
       inspirations: 1,
       boards: 1,
-      tastes: 0,
+      tastes: 1,
       components: 0,
     });
     expect(index.listInspirations().map((item) => item.title)).toEqual(["Indexed Before Edit"]);
@@ -565,7 +568,7 @@ describe("lossless full rebuild after wiping the OS cache", () => {
         name: `Taste ${index}`,
         summary: `Taste summary ${index}`,
         tags: [`taste-tag-${index}`],
-        tokens: makeTokens({ radiusScale: index % 2 === 0 ? "subtle" : "rounded" }),
+        tokens: makeTokens({ radiusScale: index % 2 === 0 ? "restrained" : "rounded" }),
       });
     }
     for (let index = 0; index < 4; index += 1) {
@@ -592,7 +595,7 @@ describe("lossless full rebuild after wiping the OS cache", () => {
     expect(vault.getStatus().counts).toEqual(expectedCounts);
 
     const cacheDir = requireCacheDir(vault);
-    expect(collectFilesRecursive(path.join(cacheDir, "thumbs"))).toHaveLength(8);
+    expect(collectFilesRecursive(path.join(cacheDir, "thumbs"))).toHaveLength(24);
 
     vault.close();
     await fsp.rm(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
@@ -802,7 +805,7 @@ describe("unbounded SSOT sweeps (>500 inspirations)", () => {
       expect(meta.boardSlugs).toEqual(["keep-board"]);
     }
 
-    const clearResult = await reopened.clearDemoBoard();
+    const clearResult = await reopened.clearDemoBoard({ session: reopened.getSessionRef() });
     expect(clearResult.removedBoardSlugs).toEqual(["demo-bulk"]);
     expect(clearResult.removedInspirationIds).toHaveLength(demoIds.length);
     expect(clearResult.removedInspirationIds.sort()).toEqual([...demoIds].sort());

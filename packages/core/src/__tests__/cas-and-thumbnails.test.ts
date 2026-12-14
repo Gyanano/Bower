@@ -184,6 +184,21 @@ describe("threshold thumbnails in the OS cache", () => {
     });
     expect(again.generated).toBe(false);
 
+    // [A-N4] Corrupt 0-byte leftover thumbnail in OS cache triggers automatic regeneration
+    await fsp.writeFile(result.thumbPath, new Uint8Array(0));
+    expect(fs.statSync(result.thumbPath).size).toBe(0);
+    const recovered = await inspectAndGenerateThumb({
+      source: new Uint8Array(png),
+      sha256: sha,
+      vaultDir: workspace.vaultDir,
+      cacheDir: workspace.cacheRoot,
+    });
+    expect(recovered.generated).toBe(true);
+    const recoveredBytes = await fsp.readFile(recovered.thumbPath);
+    expect(recoveredBytes.byteLength).toBeGreaterThan(0);
+    expect(recoveredBytes.subarray(0, 4).toString("ascii")).toBe("RIFF");
+    expect(recoveredBytes.subarray(8, 12).toString("ascii")).toBe("WEBP");
+
     expect(listRelativeFiles(workspace.vaultDir).filter((file) => file.endsWith(".webp"))).toEqual(
       [],
     );

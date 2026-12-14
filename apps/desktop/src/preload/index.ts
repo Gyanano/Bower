@@ -4,11 +4,13 @@ import {
   BowerError,
   type BowerHostBridge,
   buildMediaBlobUrl,
-  buildMediaThumbUrl,
+  buildThumbUrl,
   IPC_CHANNELS,
   type IpcResult,
+  type ThumbSize,
+  type VaultEvent,
 } from "@bower/shared";
-import { contextBridge, type IpcRendererEvent, ipcRenderer } from "electron";
+import { contextBridge, type IpcRendererEvent, ipcRenderer, webUtils } from "electron";
 
 async function invokeIpc<T>(channel: string, ...args: unknown[]): Promise<T> {
   const result = (await ipcRenderer.invoke(channel, ...args)) as IpcResult<T>;
@@ -31,6 +33,21 @@ const bowerBridge: BowerHostBridge = {
         ipcRenderer.removeListener(IPC_CHANNELS.app.deepLink, handler);
       };
     },
+    signalDeepLinkReady: () => invokeIpc(IPC_CHANNELS.app.signalDeepLinkReady),
+    getTheme: () => invokeIpc(IPC_CHANNELS.app.getTheme),
+    setTheme: (theme) => invokeIpc(IPC_CHANNELS.app.setTheme, { theme }),
+    getPerfDiagnostics: () => invokeIpc(IPC_CHANNELS.app.getPerfDiagnostics),
+  },
+  events: {
+    onVaultEvent: (listener) => {
+      const handler = (_event: IpcRendererEvent, event: VaultEvent) => {
+        listener(event);
+      };
+      ipcRenderer.on(IPC_CHANNELS.events.vaultEvent, handler);
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.events.vaultEvent, handler);
+      };
+    },
   },
   vault: {
     getStatus: () => invokeIpc(IPC_CHANNELS.vault.getStatus),
@@ -38,15 +55,21 @@ const bowerBridge: BowerHostBridge = {
     openVault: (input) => invokeIpc(IPC_CHANNELS.vault.openVault, input),
     selectVaultDirectory: () => invokeIpc(IPC_CHANNELS.vault.selectVaultDirectory),
     rebuildIndex: () => invokeIpc(IPC_CHANNELS.vault.rebuildIndex),
-    clearDemoBoard: () => invokeIpc(IPC_CHANNELS.vault.clearDemoBoard),
+    clearDemoBoard: (input) => invokeIpc(IPC_CHANNELS.vault.clearDemoBoard, input),
+    restoreDemoBoard: (input) => invokeIpc(IPC_CHANNELS.vault.restoreDemoBoard, input),
   },
   inspirations: {
     list: (query) => invokeIpc(IPC_CHANNELS.inspirations.list, query),
+    listPage: (input) => invokeIpc(IPC_CHANNELS.inspirations.listPage, input),
     get: (id) => invokeIpc(IPC_CHANNELS.inspirations.get, { id }),
     importImage: (input) => invokeIpc(IPC_CHANNELS.inspirations.importImage, input),
+    importMedia: (input) => invokeIpc(IPC_CHANNELS.inspirations.importMedia, input),
     update: (input) => invokeIpc(IPC_CHANNELS.inspirations.update, input),
     delete: (input) => invokeIpc(IPC_CHANNELS.inspirations.delete, input),
     search: (input) => invokeIpc(IPC_CHANNELS.inspirations.search, input),
+    filterByColor: (input) => invokeIpc(IPC_CHANNELS.inspirations.filterByColor, input),
+    batchUpdateDimensions: (input) =>
+      invokeIpc(IPC_CHANNELS.inspirations.batchUpdateDimensions, input),
   },
   boards: {
     list: () => invokeIpc(IPC_CHANNELS.boards.list),
@@ -58,25 +81,62 @@ const bowerBridge: BowerHostBridge = {
     get: (slug) => invokeIpc(IPC_CHANNELS.tastes.get, { slug }),
     upsert: (input) => invokeIpc(IPC_CHANNELS.tastes.upsert, input),
     delete: (slug) => invokeIpc(IPC_CHANNELS.tastes.delete, { slug }),
+    applyAiProposal: (input) => invokeIpc(IPC_CHANNELS.tastes.applyAiProposal, input),
   },
   components: {
     list: () => invokeIpc(IPC_CHANNELS.components.list),
     get: (slug) => invokeIpc(IPC_CHANNELS.components.get, { slug }),
     upsert: (input) => invokeIpc(IPC_CHANNELS.components.upsert, input),
     delete: (slug) => invokeIpc(IPC_CHANNELS.components.delete, { slug }),
+    compilePreview: (input) => invokeIpc(IPC_CHANNELS.components.compilePreview, input),
+    applyAiProposal: (input) => invokeIpc(IPC_CHANNELS.components.applyAiProposal, input),
+    exportBundle: (input) => invokeIpc(IPC_CHANNELS.components.exportBundle, input),
   },
   secrets: {
     getAiKeyStatus: (provider: AiProviderId) =>
       invokeIpc(IPC_CHANNELS.secrets.getAiKeyStatus, { provider }),
-    setAiApiKey: (provider: AiProviderId, apiKey: string) =>
-      invokeIpc(IPC_CHANNELS.secrets.setAiApiKey, { provider, apiKey }),
+    setAiApiKey: (provider: AiProviderId, apiKey: string, expectedOrigin: string) =>
+      invokeIpc(IPC_CHANNELS.secrets.setAiApiKey, { provider, apiKey, expectedOrigin }),
     deleteAiApiKey: (provider: AiProviderId) =>
       invokeIpc(IPC_CHANNELS.secrets.deleteAiApiKey, { provider }),
   },
+  ai: {
+    getSettings: () => invokeIpc(IPC_CHANNELS.ai.getSettings),
+    updateSettings: (input) => invokeIpc(IPC_CHANNELS.ai.updateSettings, input),
+    startImageAnalysis: (input) => invokeIpc(IPC_CHANNELS.ai.startImageAnalysis, input),
+    startTasteDistillation: (input) => invokeIpc(IPC_CHANNELS.ai.startTasteDistillation, input),
+    startComponentReplication: (input) =>
+      invokeIpc(IPC_CHANNELS.ai.startComponentReplication, input),
+    startComponentRefine: (input) => invokeIpc(IPC_CHANNELS.ai.startComponentRefine, input),
+    cancelJob: (jobId) => invokeIpc(IPC_CHANNELS.ai.cancelJob, { jobId }),
+    listJobs: (input) => invokeIpc(IPC_CHANNELS.ai.listJobs, input),
+  },
+  extensionBridge: {
+    getStatus: () => invokeIpc(IPC_CHANNELS.extensionBridge.getStatus),
+    getPairingCode: () => invokeIpc(IPC_CHANNELS.extensionBridge.getPairingCode),
+    setPort: (port) => invokeIpc(IPC_CHANNELS.extensionBridge.setPort, { port }),
+    rotatePairingToken: () => invokeIpc(IPC_CHANNELS.extensionBridge.rotatePairingToken),
+  },
   media: {
-    getBlobUrl: (sha256: string) => buildMediaBlobUrl(sha256),
-    getThumbUrl: (sha256: string) => buildMediaThumbUrl(sha256),
+    getBlobUrl: (sha256: string, sessionKey?: string) => buildMediaBlobUrl(sha256, sessionKey),
+    getThumbUrl: (sha256: string, size?: ThumbSize, sessionKey?: string) =>
+      buildThumbUrl(sha256, size, sessionKey),
   },
 };
 
-contextBridge.exposeInMainWorld("bowerBridge", bowerBridge);
+const bowerBridgeWithFilePaths = {
+  ...bowerBridge,
+  getPathForFile: (file: File): string => {
+    try {
+      if (!webUtils || typeof webUtils.getPathForFile !== "function") {
+        return "";
+      }
+      const resolved = webUtils.getPathForFile(file);
+      return typeof resolved === "string" ? resolved : "";
+    } catch {
+      return "";
+    }
+  },
+} as BowerHostBridge & { getPathForFile: (file: File) => string };
+
+contextBridge.exposeInMainWorld("bowerBridge", bowerBridgeWithFilePaths);

@@ -195,9 +195,9 @@ describe("AiProviderId v1 allow-list", () => {
 describe("DesignTokensDtcg discrete scales and contrast guardrail", () => {
   it("parses a full DTCG token set", () => {
     const tokens = DesignTokensDtcgSchema.parse(makeDesignTokens());
-    expect(tokens.spacingScale).toBe("comfortable");
-    expect(tokens.radiusScale).toBe("subtle");
-    expect(tokens.elevationScale).toBe("layered");
+    expect(tokens.spacingScale).toBe("balanced");
+    expect(tokens.radiusScale).toBe("restrained");
+    expect(tokens.elevationScale).toBe("glass");
     expect(tokens.neutralWarmth).toBe("neutral");
     expect(tokens.minContrastRatio).toBe(4.5);
     expect(Object.keys(tokens.color)).toEqual(["primary", "surface"]);

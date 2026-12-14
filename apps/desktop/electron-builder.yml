@@ -6,16 +6,28 @@ artifactName: Bower-${os}-${arch}-v${version}.${ext}
 directories:
   output: ../../release
 
+afterPack: ./scripts/after-pack.cjs
+
 asar: true
 asarUnpack:
   - "**/node_modules/sharp/**"
   - "**/node_modules/@img/**"
+  - "**/node_modules/detect-libc/**"
+  - "**/node_modules/semver/**"
+  - "**/node_modules/esbuild/**"
+  - "**/node_modules/@esbuild/**"
 compression: normal
 
 files:
   - dist/**/*
   - package.json
   - "!**/*.map"
+
+extraResources:
+  - from: resources/starter-demo
+    to: starter-demo
+  - from: resources/sandbox-runtime
+    to: sandbox-runtime
 
 protocols:
   - name: Bower Deep Link
