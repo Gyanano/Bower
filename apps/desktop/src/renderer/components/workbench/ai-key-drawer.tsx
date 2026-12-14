@@ -6,12 +6,12 @@ import {
   normalizeHttpOrigin,
   type UpdateAiSettingsInput,
 } from "@bower/shared";
-import { AlertTriangle, KeyRound, ShieldCheck, Sparkles, X } from "lucide-react";
+import { AlertTriangle, KeyRound, ShieldCheck, Sparkles } from "lucide-react";
 import * as React from "react";
 import { ModelPresetInput, SecretKeyInput } from "@/components/kokonutui/secret-key-input";
-import { SegmentedControl } from "@/components/smoothui/segmented-control";
-import { SmoothSwitch } from "@/components/smoothui/smooth-switch";
+import { Button, Drawer, SegmentedControl, Switch } from "@/components/ui";
 import { type BoundAiKeyDraft, resolveBoundAiKeyDraft } from "@/lib/taste-helpers";
+import { cn } from "@/lib/utils";
 
 export interface AiKeyDrawerProps {
   open: boolean;
@@ -103,7 +103,7 @@ export function AiKeyDrawer({
       currentConfirmedOrigin = normalizeHttpOrigin(baseUrl.trim() || "https://api.openai.com/v1");
     } catch {
       currentConfirmedOrigin = null;
-      endpointValidationError = "Endpoint Base URL 格式无效，请输入合法的 HTTP(S) URL。";
+      endpointValidationError = "服务地址格式无效，请输入合法的 HTTP(S) 网址。";
     }
   }
 
@@ -145,200 +145,194 @@ export function AiKeyDrawer({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[2px]">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="按需配置 AI Provider Key"
-        className="flex h-full w-full max-w-md flex-col border-l border-border bg-card shadow-2xl"
+    <Drawer
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+      title="配置 AI 分析密钥"
+      description="仅在点击视觉分析或风格归纳时按需使用"
+      ariaLabel="按需配置 AI 服务密钥"
+      side="right"
+      size="sm"
+      headerBadge={<KeyRound className="size-4 text-[var(--bower-host-accent)]" />}
+    >
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        className="flex min-h-full flex-col justify-between gap-5"
       >
-        <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex size-8 items-center justify-center rounded-xl bg-primary/12 text-primary">
-              <KeyRound className="size-4" />
+        <div className="space-y-4">
+          {reasonHint && (
+            <div className="rounded-[8px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-accent-soft)] px-3 py-2 text-[12px] text-[var(--bower-host-ink)]">
+              {reasonHint}
             </div>
-            <div>
-              <h2 className="text-[14.5px] font-semibold">配置 AI 能力密钥</h2>
-              <p className="text-[11.5px] text-muted-foreground">
-                按需启用，仅用于单图视觉解析与多图风格蒸馏
-              </p>
-            </div>
+          )}
+
+          <div className="flex items-center gap-2 rounded-[8px] bg-[var(--bower-host-success-soft)] px-3 py-2 text-[12px] font-medium text-[var(--bower-host-success)]">
+            <ShieldCheck className="size-4 shrink-0" />
+            <span>密钥仅存系统钥匙串，不写入文档、不上传第三方</span>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭 Key 配置抽屉"
-            className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-          >
-            <X className="size-4" />
-          </button>
-        </div>
+          <div className="space-y-1.5">
+            <span className="text-[12px] font-medium text-[var(--bower-host-ink-2)]">
+              选择服务商
+            </span>
+            <SegmentedControl
+              options={[
+                { value: "gemini" as const, label: "Gemini" },
+                { value: "openai-compatible" as const, label: "OpenAI 兼容" },
+              ]}
+              value={provider}
+              onValueChange={(nextProvider) => {
+                setProvider(nextProvider);
+                setSubmitError(null);
+                updateKeyDraft(null);
+              }}
+              fullWidth
+              size="sm"
+              ariaLabel="AI Provider"
+            />
+          </div>
 
-        <form
-          onSubmit={(e) => void handleSubmit(e)}
-          className="flex flex-1 flex-col justify-between overflow-y-auto p-5"
-        >
-          <div className="space-y-4">
-            {reasonHint && (
-              <div className="rounded-xl border border-primary/25 bg-primary/8 px-3.5 py-2.5 text-[12px] text-foreground">
-                {reasonHint}
-              </div>
-            )}
-
-            <div className="rounded-xl border border-success/35 bg-success/8 px-3.5 py-2.5 text-[12px] text-foreground">
-              <div className="flex items-center gap-2 font-semibold">
-                <ShieldCheck className="size-4 shrink-0 text-success" />
-                <span>API Key 仅存本机系统钥匙串，不写入 Vault、不上传第三方</span>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <span className="text-[12px] font-medium text-muted-foreground">
-                选择活跃 Provider
+          {provider === "gemini" ? (
+            <div className="space-y-2">
+              <span className="text-[12px] font-medium text-[var(--bower-host-ink-2)]">
+                Gemini 模型
               </span>
-              <SegmentedControl
-                options={[
-                  { value: "gemini" as const, label: "Gemini" },
-                  { value: "openai-compatible" as const, label: "OpenAI-Compatible" },
-                ]}
-                value={provider}
-                onValueChange={(nextProvider) => {
-                  setProvider(nextProvider);
-                  setSubmitError(null);
-                  updateKeyDraft(null);
-                }}
-                fullWidth
-                size="sm"
-                ariaLabel="AI Provider"
+              <ModelPresetInput
+                value={geminiModel}
+                onChange={setGeminiModel}
+                presets={GEMINI_PRESETS}
+                placeholder="gemini-2.5-flash"
+                ariaLabel="Gemini 模型名称"
               />
             </div>
+          ) : (
+            <div className="space-y-3">
+              <label className="block space-y-1 text-[12px] font-medium text-[var(--bower-host-ink-2)]">
+                <span>接口地址</span>
+                <input
+                  type="url"
+                  aria-invalid={endpointValidationError !== null || undefined}
+                  value={baseUrl}
+                  onChange={(e) => {
+                    setBaseUrl(e.target.value);
+                    updateKeyDraft(null);
+                  }}
+                  placeholder="https://api.openai.com/v1"
+                  className={cn(
+                    "h-9 w-full rounded-[8px] border bg-[var(--bower-host-surface)] px-3 font-mono text-[12.5px] text-[var(--bower-host-ink)] outline-none transition-[border-color,box-shadow] duration-150",
+                    endpointValidationError
+                      ? "border-[var(--bower-host-danger)] focus:ring-[3px] focus:ring-[var(--bower-host-danger)]/25"
+                      : "border-[var(--bower-host-border-strong)] focus:border-[var(--bower-host-accent)] focus:ring-[3px] focus:ring-[var(--bower-host-ring)]",
+                  )}
+                />
+              </label>
 
-            {provider === "gemini" ? (
-              <div className="space-y-2">
-                <span className="text-[12px] font-medium text-muted-foreground">Gemini 模型</span>
+              <div className="space-y-1.5">
+                <span className="text-[12px] font-medium text-[var(--bower-host-ink-2)]">
+                  模型名称
+                </span>
                 <ModelPresetInput
-                  value={geminiModel}
-                  onChange={setGeminiModel}
-                  presets={GEMINI_PRESETS}
-                  placeholder="gemini-2.5-flash"
-                  ariaLabel="Gemini 模型名称"
+                  value={openaiModel}
+                  onChange={setOpenaiModel}
+                  presets={OPENAI_PRESETS}
+                  placeholder="gpt-4.1-mini"
+                  ariaLabel="OpenAI-Compatible 模型 ID"
                 />
               </div>
-            ) : (
-              <div className="space-y-3">
-                <label className="block space-y-1 text-[12px] font-medium text-muted-foreground">
-                  <span>Endpoint Base URL</span>
-                  <input
-                    type="url"
-                    value={baseUrl}
-                    onChange={(e) => {
-                      setBaseUrl(e.target.value);
-                      updateKeyDraft(null);
-                    }}
-                    placeholder="https://api.openai.com/v1"
-                    className="smooth-well h-9 w-full rounded-lg px-3 font-mono text-[12.5px] text-foreground outline-none"
-                  />
-                </label>
 
-                <div className="space-y-1.5">
-                  <span className="text-[12px] font-medium text-muted-foreground">模型 ID</span>
-                  <ModelPresetInput
-                    value={openaiModel}
-                    onChange={setOpenaiModel}
-                    presets={OPENAI_PRESETS}
-                    placeholder="gpt-4.1-mini"
-                    ariaLabel="OpenAI-Compatible 模型 ID"
-                  />
-                </div>
-
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3 py-2.5">
-                  <div>
-                    <div className="text-[12px] font-medium">允许本地回环端点</div>
-                    <div className="text-[11px] text-muted-foreground">
-                      例如 Ollama / LM Studio（127.0.0.1 / localhost）
-                    </div>
+              <div className="flex items-center justify-between gap-3 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-3 py-2.5">
+                <div>
+                  <div className="text-[12.5px] font-medium text-[var(--bower-host-ink)]">
+                    允许本机本地服务地址
                   </div>
-                  <SmoothSwitch
-                    checked={allowLoopback}
-                    onCheckedChange={(checked) => {
-                      setAllowLoopback(checked);
-                      updateKeyDraft(null);
-                    }}
-                    ariaLabel="允许本地回环端点"
-                  />
+                  <div className="text-[11.5px] text-[var(--bower-host-ink-2)]">
+                    用于连接本机运行的 Ollama 等本地模型
+                  </div>
                 </div>
-              </div>
-            )}
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[12px] font-medium text-muted-foreground">API Key</span>
-                {currentStatus?.configured && (
-                  <span className="font-mono text-[11px] text-success">
-                    已配置 · {currentStatus.keyHint ?? "Stored"}
-                  </span>
-                )}
-              </div>
-              <SecretKeyInput
-                value={activeKeyDraft?.value ?? ""}
-                disabled={!vaultOpen || saving || currentConfirmedOrigin === null}
-                onChange={(nextVal) => {
-                  if (!currentConfirmedOrigin) {
+                <Switch
+                  size="sm"
+                  checked={allowLoopback}
+                  onCheckedChange={(checked) => {
+                    setAllowLoopback(checked);
                     updateKeyDraft(null);
-                    return;
-                  }
-                  updateKeyDraft(
-                    nextVal
-                      ? {
-                          value: nextVal,
-                          provider,
-                          confirmedOrigin: currentConfirmedOrigin,
-                        }
-                      : null,
-                  );
-                }}
-                placeholder={
-                  currentStatus?.configured
-                    ? "已存储系统钥匙串；如需更换请粘贴新 Key"
-                    : `输入 ${provider === "gemini" ? "Gemini" : "OpenAI-Compatible"} API Key`
-                }
-                hasStoredKey={Boolean(currentStatus?.configured)}
-                onClear={currentStatus?.configured ? () => void onDeleteKey(provider) : undefined}
-                ariaLabel="AI API Key"
-              />
-            </div>
-
-            {visibleError && (
-              <div
-                role="alert"
-                className="flex items-start gap-2 rounded-xl border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-800 dark:text-amber-300"
-              >
-                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                <span>{visibleError}</span>
+                  }}
+                  ariaLabel="允许本机本地服务地址"
+                />
               </div>
-            )}
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[12px] font-medium text-[var(--bower-host-ink-2)]">
+                API 密钥
+              </span>
+              {currentStatus?.configured && (
+                <span className="font-mono text-[11px] text-[var(--bower-host-success)]">
+                  已配置 · {currentStatus.keyHint ?? "已保存"}
+                </span>
+              )}
+            </div>
+            <SecretKeyInput
+              value={activeKeyDraft?.value ?? ""}
+              disabled={!vaultOpen || saving || currentConfirmedOrigin === null}
+              invalid={Boolean(submitError)}
+              onChange={(nextVal) => {
+                if (!currentConfirmedOrigin) {
+                  updateKeyDraft(null);
+                  return;
+                }
+                updateKeyDraft(
+                  nextVal
+                    ? {
+                        value: nextVal,
+                        provider,
+                        confirmedOrigin: currentConfirmedOrigin,
+                      }
+                    : null,
+                );
+              }}
+              placeholder={
+                currentStatus?.configured
+                  ? "已存入系统钥匙串；如需更换请粘贴新密钥"
+                  : `输入 ${provider === "gemini" ? "Gemini" : "OpenAI 兼容"} API 密钥`
+              }
+              hasStoredKey={Boolean(currentStatus?.configured)}
+              onClear={currentStatus?.configured ? () => void onDeleteKey(provider) : undefined}
+              ariaLabel="AI API Key"
+            />
           </div>
 
-          <div className="mt-6 flex items-center justify-end gap-2 border-t border-border pt-4">
-            <button
-              type="button"
-              onClick={onClose}
-              className="cursor-pointer rounded-xl border border-border bg-surface px-3.5 py-2 text-[12.5px] font-medium hover:bg-muted"
+          {visibleError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-[8px] border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-800 dark:text-amber-300"
             >
-              取消
-            </button>
-            <button
-              type="submit"
-              disabled={!canSubmit}
-              className="smooth-button-primary inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-4 py-2 text-[12.5px] font-medium disabled:pointer-events-none disabled:opacity-45"
-            >
-              <Sparkles className="size-3.5" />
-              <span>{saving ? "正在保存…" : "保存并继续"}</span>
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>{visibleError}</span>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-end gap-2 border-t border-[var(--bower-host-border)] pt-4">
+          <Button variant="soft" size="sm" onClick={onClose}>
+            取消
+          </Button>
+          <Button
+            type="submit"
+            variant="primary"
+            size="sm"
+            loading={saving}
+            disabled={!canSubmit}
+            className="min-w-[112px]"
+          >
+            <Sparkles className="size-3.5" />
+            <span>{saving ? "保存中…" : "保存并继续"}</span>
+          </Button>
+        </div>
+      </form>
+    </Drawer>
   );
 }

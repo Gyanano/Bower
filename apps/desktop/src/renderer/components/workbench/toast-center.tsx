@@ -1,6 +1,7 @@
 import type { DimensionTag } from "@bower/shared";
 import { AlertCircle, ArrowRight, CheckCircle2, Info, RotateCcw, Sparkles, X } from "lucide-react";
 import * as React from "react";
+import { Button, Pill } from "@/components/ui";
 import { DIMENSION_ITEMS } from "@/lib/capture-routing";
 import { cn } from "@/lib/utils";
 
@@ -50,6 +51,10 @@ const UNDO_DEMO_TOAST_MS = 5000;
 const STATUS_TOAST_MS = 5500;
 const STATUS_ACTION_TOAST_MS = 9000;
 
+/**
+ * Zero-polling ToastCenter (P1-2): uses CSS @keyframes scaleX() + animation-play-state: paused
+ * on hover, backed by single pause/resume setTimeout timers.
+ */
 export function ToastCenter({
   dimensionToast,
   onToggleDimension,
@@ -63,64 +68,141 @@ export function ToastCenter({
   onDismissStatusToast,
 }: ToastCenterProps) {
   const [dimHovered, setDimHovered] = React.useState(false);
-  const [dimRemainingMs, setDimRemainingMs] = React.useState(DIMENSION_TOAST_MS);
-
   const [undoHovered, setUndoHovered] = React.useState(false);
-  const [undoRemainingMs, setUndoRemainingMs] = React.useState(UNDO_DEMO_TOAST_MS);
+  const [undoSecondsLeft, setUndoSecondsLeft] = React.useState(5);
 
-  // Reset countdown whenever a new capture toast arrives or any dimension pill is clicked.
+  const dimTimerRef = React.useRef<number | null>(null);
+  const dimRemainingRef = React.useRef(DIMENSION_TOAST_MS);
+  const dimStartedAtRef = React.useRef(0);
+
+  const undoTimerRef = React.useRef<number | null>(null);
+  const undoSecondTickRef = React.useRef<number | null>(null);
+  const undoRemainingRef = React.useRef(UNDO_DEMO_TOAST_MS);
+  const undoStartedAtRef = React.useRef(0);
+
   const dimId = dimensionToast?.id ?? "";
   const dimNonce = dimensionToast?.resetNonce ?? 0;
+
   React.useEffect(() => {
+    if (dimTimerRef.current !== null) {
+      window.clearTimeout(dimTimerRef.current);
+      dimTimerRef.current = null;
+    }
     if (!dimId || dimNonce < 0) {
       return;
     }
-    setDimRemainingMs(DIMENSION_TOAST_MS);
-  }, [dimId, dimNonce]);
-
-  React.useEffect(() => {
-    if (!dimensionToast || dimHovered) {
+    dimRemainingRef.current = DIMENSION_TOAST_MS;
+    if (dimHovered) {
       return;
     }
-    const tickMs = 50;
-    const timer = window.setInterval(() => {
-      setDimRemainingMs((prev) => {
-        if (prev <= tickMs) {
-          window.clearInterval(timer);
-          onDismissDimensionToast();
-          return 0;
-        }
-        return prev - tickMs;
-      });
-    }, tickMs);
-    return () => window.clearInterval(timer);
-  }, [dimensionToast, dimHovered, onDismissDimensionToast]);
+    dimStartedAtRef.current = Date.now();
+    dimTimerRef.current = window.setTimeout(() => {
+      dimTimerRef.current = null;
+      onDismissDimensionToast();
+    }, DIMENSION_TOAST_MS);
+
+    return () => {
+      if (dimTimerRef.current !== null) {
+        window.clearTimeout(dimTimerRef.current);
+        dimTimerRef.current = null;
+      }
+    };
+  }, [dimHovered, dimId, dimNonce, onDismissDimensionToast]);
+
+  const handleDimMouseEnter = () => {
+    if (!dimensionToast || dimHovered) return;
+    setDimHovered(true);
+    if (dimTimerRef.current !== null) {
+      window.clearTimeout(dimTimerRef.current);
+      dimTimerRef.current = null;
+    }
+    const elapsed = Date.now() - dimStartedAtRef.current;
+    dimRemainingRef.current = Math.max(300, dimRemainingRef.current - elapsed);
+  };
+
+  const handleDimMouseLeave = () => {
+    if (!dimensionToast || !dimHovered) return;
+    setDimHovered(false);
+    dimStartedAtRef.current = Date.now();
+    if (dimTimerRef.current !== null) {
+      window.clearTimeout(dimTimerRef.current);
+    }
+    dimTimerRef.current = window.setTimeout(() => {
+      dimTimerRef.current = null;
+      onDismissDimensionToast();
+    }, dimRemainingRef.current);
+  };
 
   const undoId = undoDemoToast?.id ?? "";
   React.useEffect(() => {
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    if (undoSecondTickRef.current !== null) {
+      window.clearTimeout(undoSecondTickRef.current);
+      undoSecondTickRef.current = null;
+    }
     if (!undoId) {
       return;
     }
-    setUndoRemainingMs(UNDO_DEMO_TOAST_MS);
-  }, [undoId]);
-
-  React.useEffect(() => {
-    if (!undoDemoToast || undoHovered) {
+    undoRemainingRef.current = UNDO_DEMO_TOAST_MS;
+    setUndoSecondsLeft(Math.ceil(UNDO_DEMO_TOAST_MS / 1000));
+    if (undoHovered) {
       return;
     }
-    const tickMs = 100;
-    const timer = window.setInterval(() => {
-      setUndoRemainingMs((prev) => {
-        if (prev <= tickMs) {
-          window.clearInterval(timer);
-          onDismissUndoDemoToast();
-          return 0;
-        }
-        return prev - tickMs;
-      });
-    }, tickMs);
-    return () => window.clearInterval(timer);
-  }, [undoDemoToast, undoHovered, onDismissUndoDemoToast]);
+    undoStartedAtRef.current = Date.now();
+    undoTimerRef.current = window.setTimeout(() => {
+      undoTimerRef.current = null;
+      onDismissUndoDemoToast();
+    }, UNDO_DEMO_TOAST_MS);
+
+    const scheduleSecondTick = () => {
+      const rem = Math.max(0, undoRemainingRef.current - (Date.now() - undoStartedAtRef.current));
+      setUndoSecondsLeft(Math.max(1, Math.ceil(rem / 1000)));
+      if (rem > 1000) {
+        undoSecondTickRef.current = window.setTimeout(scheduleSecondTick, 1000);
+      }
+    };
+    undoSecondTickRef.current = window.setTimeout(scheduleSecondTick, 1000);
+
+    return () => {
+      if (undoTimerRef.current !== null) {
+        window.clearTimeout(undoTimerRef.current);
+        undoTimerRef.current = null;
+      }
+      if (undoSecondTickRef.current !== null) {
+        window.clearTimeout(undoSecondTickRef.current);
+        undoSecondTickRef.current = null;
+      }
+    };
+  }, [onDismissUndoDemoToast, undoHovered, undoId]);
+
+  const handleUndoMouseEnter = () => {
+    if (!undoDemoToast || undoHovered) return;
+    setUndoHovered(true);
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    if (undoSecondTickRef.current !== null) {
+      window.clearTimeout(undoSecondTickRef.current);
+      undoSecondTickRef.current = null;
+    }
+    const elapsed = Date.now() - undoStartedAtRef.current;
+    undoRemainingRef.current = Math.max(400, undoRemainingRef.current - elapsed);
+    setUndoSecondsLeft(Math.max(1, Math.ceil(undoRemainingRef.current / 1000)));
+  };
+
+  const handleUndoMouseLeave = () => {
+    if (!undoDemoToast || !undoHovered) return;
+    setUndoHovered(false);
+    undoStartedAtRef.current = Date.now();
+    undoTimerRef.current = window.setTimeout(() => {
+      undoTimerRef.current = null;
+      onDismissUndoDemoToast();
+    }, undoRemainingRef.current);
+  };
 
   React.useEffect(() => {
     if (statusToasts.length === 0) {
@@ -141,11 +223,11 @@ export function ToastCenter({
 
   return (
     <>
-      {/* Top-Right Status / AI Completion / Error Toasts */}
+      {/* Top-Right Status / Feedback Toasts (opaque solid surface) */}
       {statusToasts.length > 0 && (
         <div
           aria-live="polite"
-          className="pointer-events-none fixed top-18 right-5 z-50 flex w-full max-w-sm flex-col gap-2"
+          className="pointer-events-none fixed top-16 right-5 z-[65] flex w-full max-w-sm flex-col gap-2"
         >
           {statusToasts.map((toast) => {
             const Icon =
@@ -155,48 +237,49 @@ export function ToastCenter({
                 key={toast.id}
                 role={toast.tone === "error" ? "alert" : "status"}
                 className={cn(
-                  "pointer-events-auto flex items-start gap-2.5 rounded-2xl border px-3.5 py-3 shadow-xl backdrop-blur-md",
+                  "pointer-events-auto flex items-start gap-2.5 rounded-[11px] border bg-[var(--bower-host-surface)] px-3.5 py-3 text-[var(--bower-host-ink)] shadow-[var(--bower-host-elevated-shadow)]",
                   toast.tone === "error"
-                    ? "border-destructive/35 bg-card/95 text-foreground"
-                    : "border-border-strong bg-card/95 text-foreground",
+                    ? "border-[var(--bower-host-danger)]/45"
+                    : "border-[var(--bower-host-border-strong)]",
                 )}
               >
                 <Icon
                   className={cn(
                     "mt-0.5 size-4 shrink-0",
                     toast.tone === "error"
-                      ? "text-destructive"
+                      ? "text-[var(--bower-host-danger)]"
                       : toast.tone === "success"
-                        ? "text-success"
-                        : "text-primary",
+                        ? "text-[var(--bower-host-success)]"
+                        : "text-[var(--bower-host-accent)]",
                   )}
                 />
                 <div className="min-w-0 flex-1">
                   <div className="text-[12.5px] font-medium leading-snug">{toast.title}</div>
                   {toast.subtitle && (
-                    <p className="mt-0.5 text-[11.5px] leading-snug text-muted-foreground">
+                    <p className="mt-0.5 text-[11.5px] leading-snug text-[var(--bower-host-ink-2)]">
                       {toast.subtitle}
                     </p>
                   )}
                   {toast.actionLabel && toast.onAction && (
-                    <button
-                      type="button"
+                    <Button
+                      variant="soft"
+                      size="xs"
+                      className="mt-2"
                       onClick={() => {
                         toast.onAction?.();
                         onDismissStatusToast(toast.id);
                       }}
-                      className="mt-2 inline-flex cursor-pointer items-center gap-1 rounded-lg bg-primary/12 px-2.5 py-1 text-[11.5px] font-medium text-primary transition-colors hover:bg-primary/20"
                     >
                       <span>{toast.actionLabel}</span>
                       <ArrowRight className="size-3" />
-                    </button>
+                    </Button>
                   )}
                 </div>
                 <button
                   type="button"
                   onClick={() => onDismissStatusToast(toast.id)}
                   aria-label="关闭通知"
-                  className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+                  className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bower-host-ink-3)] hover:bg-[var(--bower-host-well)] hover:text-[var(--bower-host-ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--bower-host-ring)]"
                 >
                   <X className="size-3.5" />
                 </button>
@@ -206,36 +289,34 @@ export function ToastCenter({
         </div>
       )}
 
-      {/* Bottom Floating Center Dock: Undo Demo Clear Toast & 2.5s Dimension Pill Toast */}
+      {/* Bottom Floating Center Dock: Undo Demo Toast & 2.5s Dimension Capture Toast */}
       {(undoDemoToast || dimensionToast) && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-5 z-40 flex flex-col items-center gap-2.5 px-4">
+        <div className="pointer-events-none fixed inset-x-0 bottom-5 z-[60] flex flex-col items-center gap-2.5 px-4">
           {undoDemoToast && (
             <div
               role="status"
-              onMouseEnter={() => setUndoHovered(true)}
-              onMouseLeave={() => setUndoHovered(false)}
-              className="apple-glass-dark pointer-events-auto flex items-center gap-3 rounded-2xl px-4 py-2.5"
+              onMouseEnter={handleUndoMouseEnter}
+              onMouseLeave={handleUndoMouseLeave}
+              className="pointer-events-auto flex items-center gap-3 rounded-[11px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-4 py-2.5 text-[var(--bower-host-ink)] shadow-[var(--bower-host-elevated-shadow)]"
             >
-              <span className="text-[12.5px] font-medium text-[#F5F5F7]">
-                {undoDemoToast.message}
+              <span className="text-[12.5px] font-medium">{undoDemoToast.message}</span>
+              <span className="font-mono text-[11.5px] tabular-nums text-[var(--bower-host-ink-3)]">
+                {undoSecondsLeft}s
               </span>
-              <span className="font-mono text-[11px] tabular-nums text-white/55">
-                {Math.ceil(undoRemainingMs / 1000)}s
-              </span>
-              <button
-                type="button"
-                disabled={undoDemoToast.busy}
+              <Button
+                variant="primary"
+                size="xs"
+                loading={undoDemoToast.busy}
                 onClick={onUndoClearDemo}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-white/14 px-3 py-1 text-[11.5px] font-medium text-white transition-colors hover:bg-white/24 disabled:opacity-50"
               >
                 <RotateCcw className="size-3" />
                 <span>撤销</span>
-              </button>
+              </Button>
               <button
                 type="button"
                 onClick={onDismissUndoDemoToast}
                 aria-label="关闭撤销提示"
-                className="flex size-6 cursor-pointer items-center justify-center rounded-full text-white/60 hover:bg-white/10 hover:text-white"
+                className="flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bower-host-ink-3)] hover:bg-[var(--bower-host-well)] hover:text-[var(--bower-host-ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--bower-host-ring)]"
               >
                 <X className="size-3.5" />
               </button>
@@ -245,51 +326,39 @@ export function ToastCenter({
           {dimensionToast && (
             <div
               role="status"
-              onMouseEnter={() => setDimHovered(true)}
-              onMouseLeave={() => setDimHovered(false)}
-              className="apple-glass-dark pointer-events-auto relative w-full max-w-xl overflow-hidden rounded-2xl px-4 py-3"
+              onMouseEnter={handleDimMouseEnter}
+              onMouseLeave={handleDimMouseLeave}
+              className="pointer-events-auto relative w-full max-w-xl overflow-hidden rounded-[11px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-4 pt-3 pb-3.5 text-[var(--bower-host-ink)] shadow-[var(--bower-host-elevated-shadow)]"
             >
-              {/* Subtle countdown progress hairline */}
-              <div
-                className="absolute inset-x-0 bottom-0 h-0.5 bg-[#2997FF]/80 transition-[width] duration-75"
-                style={{
-                  width: `${Math.max(0, Math.min(100, (dimRemainingMs / DIMENSION_TOAST_MS) * 100))}%`,
-                }}
-              />
-
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div className="flex min-w-0 items-center gap-2">
-                  <Sparkles className="size-4 shrink-0 text-[#64D2FF]" />
-                  <span className="truncate text-[12.5px] font-medium text-[#F5F5F7]">
+                  <Sparkles className="size-4 shrink-0 text-[var(--bower-host-accent)]" />
+                  <span className="truncate text-[12.5px] font-medium">
                     {dimensionToast.message}
                   </span>
                 </div>
 
                 <div className="flex items-center gap-2">
                   {dimensionToast.actionKind === "move-to-inbox" && onMoveToInbox && (
-                    <button
-                      type="button"
+                    <Button
+                      variant="soft"
+                      size="xs"
                       disabled={dimensionToast.busy}
                       onClick={() => onMoveToInbox(dimensionToast.inspirationIds)}
-                      className="cursor-pointer rounded-full border border-white/18 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-white/20 disabled:opacity-50"
                     >
-                      移至 Inbox
-                    </button>
+                      移至收件箱
+                    </Button>
                   )}
                   {dimensionToast.actionKind === "go-inbox-taste" && onGoToInboxTaste && (
-                    <button
-                      type="button"
-                      onClick={onGoToInboxTaste}
-                      className="cursor-pointer rounded-full bg-[#2997FF] px-2.5 py-1 text-[11px] font-medium text-white transition-all hover:brightness-110"
-                    >
-                      去 Inbox 点亮我的 Taste
-                    </button>
+                    <Button variant="primary" size="xs" onClick={onGoToInboxTaste}>
+                      去收件箱看看风格
+                    </Button>
                   )}
                   <button
                     type="button"
                     onClick={onDismissDimensionToast}
                     aria-label="关闭捕获提示"
-                    className="flex size-6 cursor-pointer items-center justify-center rounded-full text-white/60 hover:bg-white/10 hover:text-white"
+                    className="flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bower-host-ink-3)] hover:bg-[var(--bower-host-well)] hover:text-[var(--bower-host-ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--bower-host-ring)]"
                   >
                     <X className="size-3.5" />
                   </button>
@@ -298,35 +367,38 @@ export function ToastCenter({
 
               <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="mr-1 text-[11px] text-white/55">关注维度:</span>
+                  <span className="mr-1 text-[11.5px] text-[var(--bower-host-ink-3)]">
+                    顺手标个重点（可忽略）:
+                  </span>
                   {DIMENSION_ITEMS.map((item) => {
                     const selected = dimensionToast.selectedDimensions.includes(item.id);
                     return (
-                      <button
+                      <Pill
                         key={item.id}
-                        type="button"
-                        aria-pressed={selected}
+                        selected={selected}
                         disabled={dimensionToast.busy}
-                        onClick={() => {
-                          setDimRemainingMs(DIMENSION_TOAST_MS);
-                          onToggleDimension(item.id);
-                        }}
-                        className={cn(
-                          "cursor-pointer rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors",
-                          selected
-                            ? "border-[#2997FF] bg-[#2997FF] text-white"
-                            : "border-white/15 bg-white/8 text-white/80 hover:bg-white/16",
-                        )}
+                        onClick={() => onToggleDimension(item.id)}
                       >
                         {item.label}
-                      </button>
+                      </Pill>
                     );
                   })}
                 </div>
 
-                <span className="font-mono text-[10.5px] tabular-nums text-white/50">
-                  {dimHovered ? "已暂停" : `${(dimRemainingMs / 1000).toFixed(1)}s`}
+                <span className="text-[11px] tabular-nums text-[var(--bower-host-ink-3)]">
+                  {dimHovered ? "已暂停" : "悬停暂停"}
                 </span>
+              </div>
+
+              {/* Pure CSS scaleX countdown track (0 polling timers, 0 width layout animation) */}
+              <div className="absolute inset-x-0 bottom-0 h-[3px] bg-[var(--bower-host-recess)]">
+                <div
+                  key={`${dimId}:${dimNonce}`}
+                  className={cn(
+                    "bower-toast-bar h-full w-full bg-[var(--bower-host-accent)]",
+                    dimHovered && "is-paused",
+                  )}
+                />
               </div>
             </div>
           )}

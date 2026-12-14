@@ -1,0 +1,129 @@
+import { Eye, Palette } from "lucide-react";
+import * as React from "react";
+import type { InspirationViewItem } from "@/lib/host-bridge-adapter";
+import { cn } from "@/lib/utils";
+
+export interface InspirationCardProps {
+  item: InspirationViewItem;
+  thumbUrl: string;
+  fallbackThumbUrl: string;
+  isSelected: boolean;
+  onOpenInspector: (item: InspirationViewItem) => void;
+  onOpenQuickLook: (item: InspirationViewItem) => void;
+  onQuickSetAccent: (item: InspirationViewItem) => void;
+}
+
+/**
+ * Pure Layout 2 framed gallery card: 4:3 object-contain well with 1px anti-bleed inner frame
+ * and a fixed 34px single-line title + 9px accent swatch footer. Zero per-render color conversion, solid opaque chrome.
+ */
+export const InspirationCard = React.memo(function InspirationCard({
+  item,
+  thumbUrl,
+  fallbackThumbUrl,
+  isSelected,
+  onOpenInspector,
+  onOpenQuickLook,
+  onQuickSetAccent,
+}: InspirationCardProps) {
+  const [failedPrimaryUrl, setFailedPrimaryUrl] = React.useState(false);
+  const [prevThumbUrl, setPrevThumbUrl] = React.useState(thumbUrl);
+
+  if (prevThumbUrl !== thumbUrl) {
+    setPrevThumbUrl(thumbUrl);
+    setFailedPrimaryUrl(false);
+  }
+
+  const resolvedSrc = failedPrimaryUrl ? fallbackThumbUrl : thumbUrl || fallbackThumbUrl;
+  const displayTitle = item.title?.trim() || "未命名灵感";
+  const isEmptyTitle = !item.title?.trim();
+  const primaryHex = item.paletteHex[0] ?? "#8E8E93";
+
+  return (
+    <article
+      className={cn(
+        "group relative flex min-w-0 flex-col rounded-[var(--bower-host-card-radius)] border bg-[var(--bower-host-surface)] p-2 shadow-[var(--bower-host-card-shadow)]",
+        "transition-[border-color,transform] duration-150 hover:-translate-y-[1px] hover:border-[var(--bower-host-border-strong)]",
+        isSelected
+          ? "border-[var(--bower-host-accent)] ring-1 ring-[var(--bower-host-accent)]"
+          : "border-[var(--bower-host-border)]",
+      )}
+    >
+      {/* 4:3 object-contain mat well */}
+      <div className="relative flex aspect-[4/3] w-full shrink-0 items-center justify-center overflow-hidden rounded-[var(--bower-host-well-radius)] border border-[var(--bower-host-anti-bleed)] bg-[var(--bower-host-well)] p-2.5">
+        <button
+          type="button"
+          onClick={() => onOpenInspector(item)}
+          aria-label={`查看 ${displayTitle}`}
+          className="flex h-full w-full cursor-pointer items-center justify-center outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
+        >
+          {resolvedSrc ? (
+            <img
+              src={resolvedSrc}
+              alt={displayTitle}
+              loading="lazy"
+              decoding="async"
+              onError={() => {
+                if (!failedPrimaryUrl && fallbackThumbUrl && fallbackThumbUrl !== thumbUrl) {
+                  setFailedPrimaryUrl(true);
+                }
+              }}
+              className="max-h-full max-w-full w-auto h-auto rounded-[4px] border border-[var(--bower-host-anti-bleed)] object-contain select-none"
+            />
+          ) : (
+            <span className="text-[12px] text-[var(--bower-host-ink-3)]">暂无预览</span>
+          )}
+        </button>
+
+        {/* Hover-only solid mini actions (sibling buttons, opaque solid chrome) */}
+        <div className="pointer-events-none absolute top-2 right-2 flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+          {item.paletteHex.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onQuickSetAccent(item)}
+              title="将此作品主色设为风格主色"
+              aria-label={`设为色源 ${displayTitle}`}
+              className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-[6px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-2 text-[11.5px] font-medium text-[var(--bower-host-ink)] shadow-sm transition-colors duration-120 hover:border-transparent hover:bg-[var(--bower-host-accent)] hover:text-[var(--bower-host-accent-fg)] focus-visible:outline-none focus-visible:ring-[2px] focus-visible:ring-[var(--bower-host-ring)]"
+            >
+              <Palette className="size-3" />
+              <span>设为色源</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onOpenQuickLook(item)}
+            title="查看大图"
+            aria-label={`查看大图 ${displayTitle}`}
+            className="inline-flex size-[26px] cursor-pointer items-center justify-center rounded-[6px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] text-[var(--bower-host-ink)] shadow-sm transition-colors duration-120 hover:border-transparent hover:bg-[var(--bower-host-accent)] hover:text-[var(--bower-host-accent-fg)] focus-visible:outline-none focus-visible:ring-[2px] focus-visible:ring-[var(--bower-host-ring)]"
+          >
+            <Eye className="size-3" />
+          </button>
+        </div>
+      </div>
+
+      {/* Fixed 34px single-line metadata slot */}
+      <button
+        type="button"
+        onClick={() => onOpenInspector(item)}
+        className="flex h-[34px] w-full min-w-0 cursor-pointer items-center justify-between gap-2.5 px-1 pt-2 text-left outline-none"
+      >
+        <span
+          title={displayTitle}
+          className={cn(
+            "min-w-0 flex-1 truncate text-[13px] font-medium",
+            isEmptyTitle
+              ? "text-[var(--bower-host-ink-3)]"
+              : "text-[var(--bower-host-ink)] group-hover:text-[var(--bower-host-accent)]",
+          )}
+        >
+          {displayTitle}
+        </span>
+        <span
+          title={`提取主色 ${primaryHex.toUpperCase()}`}
+          className="size-[9px] shrink-0 rounded-full border border-[var(--bower-host-anti-bleed)]"
+          style={{ backgroundColor: primaryHex }}
+        />
+      </button>
+    </article>
+  );
+});
