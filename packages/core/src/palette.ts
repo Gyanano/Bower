@@ -162,25 +162,18 @@ function mergeCloseClusters(initial: PaletteCluster[], mergeThreshold: number): 
   return clusters;
 }
 
-/**
- * Extracts a deterministic OKLCH palette (up to 6 swatches) from raw RGBA pixels using
- * deterministic OKLab farthest-point K-Means++ initialization (zero Math.random).
- */
-export function extractPaletteFromRgba(
-  rgba: Uint8Array,
-  width: number,
-  height: number,
-  options?: {
-    maxColors?: number;
-    mergeThreshold?: number;
-    maxIterations?: number;
-  },
-): string[] {
-  const maxColors = Math.max(1, options?.maxColors ?? PALETTE_MAX_COLORS);
-  const mergeThreshold = options?.mergeThreshold ?? PALETTE_MERGE_THRESHOLD;
-  const maxIterations = Math.max(1, options?.maxIterations ?? PALETTE_MAX_ITERATIONS);
-
-  const samples = collectLabSamples(rgba, width, height);
+function clusterLabSamples(
+  samples: readonly LabSample[],
+  maxColors: number,
+  mergeThreshold: number,
+  maxIterations: number,
+  chromaBoost = 1.6,
+): Array<{
+  lab: OklabColor;
+  oklch: ReturnType<typeof clampOklchToSrgbGamut>;
+  formatted: string;
+  salienceScore: number;
+}> {
   if (samples.length === 0) {
     return [];
   }
@@ -254,13 +247,13 @@ export function extractPaletteFromRgba(
   }
 
   const merged = mergeCloseClusters(finalClusters, mergeThreshold);
-  const scored = merged
+  return merged
     .map((cluster) => {
-      const oklch = clampOklchToSrgbGamut(
-        oklabToOklch({ L: cluster.L, a: cluster.a, b: cluster.b }),
-      );
-      const salienceScore = cluster.count * (1 + oklch.C * 1.6);
+      const lab: OklabColor = { L: cluster.L, a: cluster.a, b: cluster.b };
+      const oklch = clampOklchToSrgbGamut(oklabToOklch(lab));
+      const salienceScore = cluster.count * (1 + oklch.C * chromaBoost);
       return {
+        lab,
         oklch,
         formatted: formatOklch(oklch),
         salienceScore,
@@ -275,10 +268,15 @@ export function extractPaletteFromRgba(
       }
       return a.oklch.H - b.oklch.H;
     });
+}
 
+function collectUniqueFormattedSwatches(
+  items: ReadonlyArray<{ formatted: string }>,
+  maxColors: number,
+): string[] {
   const unique: string[] = [];
   const seen = new Set<string>();
-  for (const item of scored) {
+  for (const item of items) {
     if (!seen.has(item.formatted)) {
       seen.add(item.formatted);
       unique.push(item.formatted);
@@ -288,6 +286,155 @@ export function extractPaletteFromRgba(
     }
   }
   return unique;
+}
+
+/**
+ * Extracts a deterministic OKLCH palette (up to 6 swatches) from raw RGBA pixels using
+ * deterministic OKLab farthest-point K-Means++ initialization (zero Math.random).
+ */
+export function extractPaletteFromRgba(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  options?: {
+    maxColors?: number;
+    mergeThreshold?: number;
+    maxIterations?: number;
+  },
+): string[] {
+  const maxColors = Math.max(1, options?.maxColors ?? PALETTE_MAX_COLORS);
+  const mergeThreshold = options?.mergeThreshold ?? PALETTE_MERGE_THRESHOLD;
+  const maxIterations = Math.max(1, options?.maxIterations ?? PALETTE_MAX_ITERATIONS);
+
+  const samples = collectLabSamples(rgba, width, height);
+  if (samples.length === 0) {
+    return [];
+  }
+
+  const scored = clusterLabSamples(samples, maxColors, mergeThreshold, maxIterations);
+  return collectUniqueFormattedSwatches(scored, maxColors);
+}
+
+/**
+ * Multi-frame video palette extractor: filters near-black vignette background frames/pixels when
+ * brighter or chromatic highlights exist so dark-canvas micro-interactions surface vivid accents.
+ */
+export function extractPaletteFromMultiFrameRgba(
+  frames: ReadonlyArray<{ rgba: Uint8Array; width: number; height: number }>,
+  options?: {
+    maxColors?: number;
+    mergeThreshold?: number;
+    maxIterations?: number;
+  },
+): string[] {
+  if (frames.length === 0) {
+    return [];
+  }
+  const maxColors = Math.max(1, options?.maxColors ?? PALETTE_MAX_COLORS);
+  const mergeThreshold = options?.mergeThreshold ?? PALETTE_MERGE_THRESHOLD;
+  const maxIterations = Math.max(1, options?.maxIterations ?? PALETTE_MAX_ITERATIONS);
+  const perFrameLimit = Math.max(1024, Math.floor(8192 / frames.length));
+
+  const allSamples: LabSample[] = [];
+  for (const frame of frames) {
+    allSamples.push(...collectLabSamples(frame.rgba, frame.width, frame.height, perFrameLimit));
+  }
+  if (allSamples.length === 0) {
+    return [];
+  }
+
+  const vignetteSamples: LabSample[] = [];
+  const nonVignetteSamples: LabSample[] = [];
+  for (const sample of allSamples) {
+    if (sample.L < 0.14 && sample.chroma < 0.02) {
+      vignetteSamples.push(sample);
+    } else {
+      nonVignetteSamples.push(sample);
+    }
+  }
+
+  const activeSamples =
+    nonVignetteSamples.length >= Math.max(16, Math.floor(allSamples.length * 0.04))
+      ? nonVignetteSamples
+      : allSamples;
+  const chromaticSamples = activeSamples.filter((sample) => sample.chroma >= 0.04);
+
+  if (
+    chromaticSamples.length < 24 ||
+    chromaticSamples.length < Math.floor(activeSamples.length * 0.008)
+  ) {
+    const scored = clusterLabSamples(activeSamples, maxColors, mergeThreshold, maxIterations);
+    return collectUniqueFormattedSwatches(scored, maxColors);
+  }
+
+  const chromaticSlots = Math.max(2, maxColors - 2);
+  const chromaticClusters = clusterLabSamples(
+    chromaticSamples,
+    chromaticSlots,
+    mergeThreshold,
+    maxIterations,
+    3,
+  );
+  const neutralPool = activeSamples.filter((sample) => sample.chroma < 0.04);
+  const groundSource = vignetteSamples.length > 0 ? vignetteSamples : neutralPool;
+  const groundClusters = clusterLabSamples(groundSource, 2, mergeThreshold, maxIterations, 1);
+
+  const selected: Array<{ lab: OklabColor; formatted: string }> = [];
+  const pushIfDistinct = (candidate: { lab: OklabColor; formatted: string }) => {
+    if (selected.length >= maxColors) {
+      return;
+    }
+    if (selected.some((existing) => existing.formatted === candidate.formatted)) {
+      return;
+    }
+    if (selected.some((existing) => oklabDistance(existing.lab, candidate.lab) < mergeThreshold)) {
+      return;
+    }
+    selected.push(candidate);
+  };
+
+  for (const item of chromaticClusters) {
+    pushIfDistinct(item);
+  }
+  for (const item of groundClusters) {
+    pushIfDistinct(item);
+  }
+  if (selected.length < maxColors) {
+    for (const item of clusterLabSamples(activeSamples, maxColors, mergeThreshold, maxIterations)) {
+      pushIfDistinct(item);
+    }
+  }
+
+  return selected.map((item) => item.formatted);
+}
+
+/**
+ * Decodes multiple video keyframe buffers at `<= 160x160` RGBA (preserving fine chromatic dots)
+ * and extracts a deterministic multi-frame OKLCH palette.
+ */
+export async function extractPaletteFromVideoFrames(
+  frameBuffers: readonly Uint8Array[],
+  options?: { maxColors?: number },
+): Promise<string[]> {
+  if (frameBuffers.length === 0) {
+    return [];
+  }
+  const decoded = await Promise.all(
+    frameBuffers.map(async (bytes) => {
+      const { data, info } = await sharp(Buffer.from(bytes), SHARP_SAFE_OPTIONS)
+        .rotate()
+        .resize({ width: 160, height: 160, fit: "inside", withoutEnlargement: true })
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      return {
+        rgba: new Uint8Array(data),
+        width: info.width,
+        height: info.height,
+      };
+    }),
+  );
+  return extractPaletteFromMultiFrameRgba(decoded, options);
 }
 
 /**

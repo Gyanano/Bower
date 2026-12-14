@@ -70,7 +70,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { VaultManager } from "@bower/core";
 import { deriveTasteTokens, renderTasteCssVariables } from "@bower/shared";
-import { PreviewCompiler } from "./src/main/preview-compiler";
+import { PreviewCompiler, resolvePreviewCacheEntryDir } from "./src/main/preview-compiler";
 import { exportComponentBundle } from "./src/main/component-export";
 
 async function main() {
@@ -87,7 +87,7 @@ async function main() {
   }
   const root = process.env.BOWER_VERIFY_ROOT;
   if (!root) throw new Error("BOWER_VERIFY_ROOT is required");
-  const cacheRoot = path.join(root, "fresh-empty-l2-cache");
+  const cacheRoot = path.join(root, "c");
   await fsp.mkdir(cacheRoot, { recursive: true });
   const vault = new VaultManager({ cacheRootOverride: cacheRoot });
   try {
@@ -101,7 +101,7 @@ async function main() {
       "export default function Component() {",
       "  const [count, setCount] = useState(0);",
       "  return (",
-      '    <motion.div data-packaged-verify="true">',
+      '    <motion.div data-packaged-verify="true" className="flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-white">',
       "      <Check size={16} />",
       '      <button type="button" onClick={() => setCount((value) => value + 1)}>',
       "        packaged cold compile {count}",
@@ -147,9 +147,14 @@ async function main() {
     });
     const previewRoot = compiler.getPreviewRoot();
     if (!previewRoot) throw new Error("Preview root missing after compile");
-    const previewDir = path.join(previewRoot, preview.cacheKey);
+    const previewDir = resolvePreviewCacheEntryDir(previewRoot, preview.cacheKey);
+    const previewBaseCssPath = path.join(previewDir, "preview-base.css");
+    if (previewBaseCssPath.length >= 200) {
+      throw new Error(\`Preview cache path exceeds 200 chars: \${previewBaseCssPath.length}\`);
+    }
     const previewBundle = await fsp.readFile(path.join(previewDir, "bundle.js"), "utf8");
     const previewHtml = await fsp.readFile(path.join(previewDir, "index.html"), "utf8");
+    const previewBaseCss = await fsp.readFile(previewBaseCssPath, "utf8");
     if (previewBundle.length <= 0) throw new Error("Preview bundle.js is empty");
     new vm.Script(previewBundle);
     if (!previewBundle.includes("packaged cold compile")) {
@@ -157,6 +162,12 @@ async function main() {
     }
     if (!previewHtml.includes("data-preview-config=")) {
       throw new Error("Preview index.html is missing preview config");
+    }
+    if (!previewBaseCss.includes(".rounded-xl") || !previewBaseCss.includes(".bg-blue-600")) {
+      throw new Error("Preview preview-base.css is missing offline compiled Tailwind utilities");
+    }
+    if (/https?:\\/\\//i.test(previewBaseCss)) {
+      throw new Error("Preview preview-base.css contains forbidden remote URL");
     }
     const previewStat = await fsp.stat(path.join(previewDir, "bundle.js"));
 
@@ -177,10 +188,20 @@ async function main() {
       path.join(exported.exportDir, "index.html"),
       "utf8",
     );
+    const exportBaseCss = await fsp.readFile(
+      path.join(exported.exportDir, "preview-base.css"),
+      "utf8",
+    );
     if (exportBundle.length <= 0) throw new Error("Export bundle.js is empty");
     new vm.Script(exportBundle);
     if (!exportBundle.includes("packaged cold compile")) {
       throw new Error("Export bundle.js is missing component code");
+    }
+    if (!exportBaseCss.includes(".rounded-xl") || !exportBaseCss.includes(".bg-blue-600")) {
+      throw new Error("Export preview-base.css is missing offline compiled Tailwind utilities");
+    }
+    if (/https?:\\/\\//i.test(exportBaseCss)) {
+      throw new Error("Export preview-base.css contains forbidden remote URL");
     }
     if (!exportHtml.includes("Content-Security-Policy")) {
       throw new Error("Export index.html is missing offline CSP meta");
@@ -251,7 +272,7 @@ await build({
   absWorkingDir: desktopDir,
 });
 
-const verifyRoot = fs.mkdtempSync(path.join(desktopDir, "dist", "verify-tmp-"));
+const verifyRoot = fs.mkdtempSync(path.join(desktopDir, "dist", "vt-"));
 let run;
 try {
   run = spawnSync(bowerExe, [harnessOut], {

@@ -181,7 +181,7 @@ describe("VideoPosterProbe", () => {
     expect(String(harness.loadFile.mock.calls[0]?.[0])).toContain("video-probe.html");
     const script = String(harness.executeJavaScript.mock.calls[0]?.[0]);
     expect(script).toContain(buildMediaBlobUrl(VALID_SHA, SESSION_KEY));
-    expect(script).toContain("frameCount = 1");
+    expect(script).toContain("frameCount = 4");
     expect(harness.destroy).toHaveBeenCalledTimes(1);
     expect(harness.isDestroyed()).toBe(true);
 

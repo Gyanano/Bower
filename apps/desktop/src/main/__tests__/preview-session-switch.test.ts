@@ -13,7 +13,11 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DesktopStartupState } from "../bootstrap.js";
 import { registerIpcHandlers } from "../ipc-handlers.js";
-import { PreviewCompiler } from "../preview-compiler.js";
+import {
+  formatPreviewSessionPartition,
+  PREVIEW_CACHE_DIR_NAME,
+  PreviewCompiler,
+} from "../preview-compiler.js";
 import { type AllowedRendererEntry, resolveAllowedRendererEntry } from "../security.js";
 
 const mockState = vi.hoisted(() => ({
@@ -95,9 +99,8 @@ async function collectPreviewPartitionFiles(
   }
   const partitionDir = path.join(
     status.cacheDir,
-    "component-previews",
-    status.vaultInstanceKey,
-    String(status.vaultEpoch),
+    PREVIEW_CACHE_DIR_NAME,
+    formatPreviewSessionPartition(status.vaultInstanceKey, status.vaultEpoch),
   );
   const files: string[] = [];
   let totalBytes = 0;

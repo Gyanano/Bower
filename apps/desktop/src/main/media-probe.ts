@@ -31,6 +31,8 @@ const VIDEO_PROBE_HTML = `<!doctype html>
 </html>
 `;
 
+export const VIDEO_POSTER_SAMPLE_FRACTIONS = [0.1, 0.28, 0.46, 0.64] as const;
+
 export interface RawVideoProbeOutput {
   width: number;
   height: number;
@@ -46,6 +48,58 @@ export interface VideoSourceInputResult {
   durationMs: number;
   posterJpeg: Uint8Array;
   hasAudio: boolean;
+  sampleFramesJpeg?: Uint8Array[];
+}
+
+async function selectRepresentativePosterFrame(frames: readonly Uint8Array[]): Promise<Uint8Array> {
+  if (frames.length <= 1) {
+    return frames[0] ?? new Uint8Array();
+  }
+  const firstFrame = frames[0];
+  if (!firstFrame) {
+    return new Uint8Array();
+  }
+  let bestFrame: Uint8Array = firstFrame;
+  let bestScore = Number.NEGATIVE_INFINITY;
+  for (const frame of frames) {
+    try {
+      const { data, info } = await sharp(frame)
+        .resize(48, 48, { fit: "inside", withoutEnlargement: true })
+        .removeAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      const pixelCount = info.width * info.height;
+      if (pixelCount <= 0) continue;
+      let nonBlackCount = 0;
+      let chromaSum = 0;
+      let lumaSum = 0;
+      for (let i = 0; i + 2 < data.length; i += 3) {
+        const r = data[i] ?? 0;
+        const g = data[i + 1] ?? 0;
+        const b = data[i + 2] ?? 0;
+        const max = Math.max(r, g, b);
+        const min = Math.min(r, g, b);
+        const luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        const chroma = (max - min) / 255;
+        lumaSum += luma;
+        chromaSum += chroma;
+        if (luma > 0.14 || chroma > 0.05) {
+          nonBlackCount += 1;
+        }
+      }
+      const coverage = nonBlackCount / pixelCount;
+      const meanChroma = chromaSum / pixelCount;
+      const meanLuma = lumaSum / pixelCount;
+      const score = coverage * 2 + meanChroma * 4 + Math.min(meanLuma, 0.75);
+      if (score > bestScore) {
+        bestScore = score;
+        bestFrame = frame;
+      }
+    } catch {
+      return bestFrame;
+    }
+  }
+  return bestFrame;
 }
 
 export interface VideoKeyframe {
@@ -115,11 +169,17 @@ async function resolveProbeHtml(override?: string): Promise<{ path: string; exis
   return { path: candidates[0] ?? "video-probe.html", exists: false };
 }
 
-function buildProbeScript(mediaUrl: string, frameCount: number, timeoutMs: number): string {
+function buildProbeScript(
+  mediaUrl: string,
+  frameCount: number,
+  timeoutMs: number,
+  sampleFractions?: readonly number[],
+): string {
   return `(async () => {
   const mediaUrl = ${JSON.stringify(mediaUrl)};
   const frameCount = ${JSON.stringify(frameCount)};
   const timeoutMs = ${JSON.stringify(timeoutMs)};
+  const sampleFractions = ${JSON.stringify(sampleFractions ?? null)};
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const waitEvent = (el, name, ms) => new Promise((resolve, reject) => {
     let settled = false;
@@ -173,7 +233,9 @@ function buildProbeScript(mediaUrl: string, frameCount: number, timeoutMs: numbe
       return Math.max(0, Math.min(upper, value));
     };
     let times = [];
-    if (frameCount <= 1) {
+    if (Array.isArray(sampleFractions) && sampleFractions.length > 0 && duration > 0) {
+      times = sampleFractions.map((fraction) => clampTime(duration * fraction));
+    } else if (frameCount <= 1) {
       times = [duration > 0 ? Math.min(0.1, duration / 4) : 0];
     } else {
       for (let i = 0; i < frameCount; i += 1) {
@@ -204,7 +266,7 @@ function buildProbeScript(mediaUrl: string, frameCount: number, timeoutMs: numbe
       if (typeof video.requestVideoFrameCallback === "function") {
         await Promise.race([
           new Promise((resolve) => video.requestVideoFrameCallback(() => resolve(undefined))),
-          wait(1000),
+          wait(50),
         ]);
       }
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -296,7 +358,11 @@ export class VideoPosterProbe {
     return run;
   }
 
-  private async runPageProbe(mediaUrl: string, frameCount: number): Promise<RawVideoProbeOutput> {
+  private async runPageProbe(
+    mediaUrl: string,
+    frameCount: number,
+    sampleFractions?: readonly number[],
+  ): Promise<RawVideoProbeOutput> {
     const { path: probeHtmlPath, exists: pageExists } = await resolveProbeHtml(
       this.probeHtmlOverride,
     );
@@ -346,7 +412,12 @@ export class VideoPosterProbe {
         } else {
           await activeWindow.loadURL(dataUrl);
         }
-        const script = buildProbeScript(mediaUrl, frameCount, Math.max(500, this.timeoutMs - 500));
+        const script = buildProbeScript(
+          mediaUrl,
+          frameCount,
+          Math.max(500, this.timeoutMs - 500),
+          sampleFractions,
+        );
         const outcome = (await activeWindow.webContents.executeJavaScript(
           script,
           true,
@@ -432,17 +503,24 @@ export class VideoPosterProbe {
       this.lastSessionKey = input.sessionKey;
     }
     const mediaUrl = buildMediaProbeUrl(sha256, input.sessionKey, input.probeToken);
-    const raw = await this.runExclusive(() => this.runPageProbe(mediaUrl, 1));
-    const posterJpeg = raw.frames[0];
-    if (!posterJpeg) {
+    const raw = await this.runExclusive(() =>
+      this.runPageProbe(
+        mediaUrl,
+        VIDEO_POSTER_SAMPLE_FRACTIONS.length,
+        VIDEO_POSTER_SAMPLE_FRACTIONS,
+      ),
+    );
+    if (raw.frames.length === 0) {
       throw new BowerError("MEDIA_PROBE_FAILED", "Video probe returned no poster frame");
     }
+    const posterJpeg = await selectRepresentativePosterFrame(raw.frames);
     return {
       width: raw.width,
       height: raw.height,
       durationMs: raw.durationMs,
       posterJpeg,
       hasAudio: raw.hasAudio,
+      sampleFramesJpeg: raw.frames,
     };
   }
 

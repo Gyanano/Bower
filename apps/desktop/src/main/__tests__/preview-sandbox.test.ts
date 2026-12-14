@@ -15,6 +15,8 @@ import {
   computePreviewCacheKey,
   PREVIEW_BASE_VERSION,
   PreviewCompiler,
+  resolvePreviewCacheEntryDir,
+  toShortPreviewHash,
 } from "../preview-compiler.js";
 import {
   buildSandboxPreviewCsp,
@@ -167,7 +169,7 @@ describe("preview compiler and sandbox protocol", () => {
       throw new Error("preview root missing");
     }
     expect(rootDir.startsWith(path.join(root, "cache"))).toBe(true);
-    const previewDir = path.join(rootDir, parsed.cacheKey);
+    const previewDir = resolvePreviewCacheEntryDir(rootDir, parsed.cacheKey);
     expect(fs.existsSync(path.join(previewDir, "index.html"))).toBe(true);
     expect(fs.existsSync(path.join(previewDir, "bundle.js"))).toBe(true);
     expect(fs.existsSync(path.join(previewDir, "tokens.css"))).toBe(true);
@@ -231,7 +233,7 @@ describe("preview compiler and sandbox protocol", () => {
     if (!rootDir) {
       throw new Error("preview root missing");
     }
-    const previewDir = path.join(rootDir, cacheKey);
+    const previewDir = resolvePreviewCacheEntryDir(rootDir, cacheKey);
     await fsp.rm(previewDir, { recursive: true, force: true });
     expect(fs.existsSync(previewDir)).toBe(false);
 
@@ -375,9 +377,9 @@ describe("preview compiler and sandbox protocol", () => {
       }
       const remaining = await fsp.readdir(lruPreviewRoot);
       expect(remaining).toHaveLength(2);
-      expect(remaining).toContain(keys[1]);
-      expect(remaining).toContain(keys[2]);
-      expect(remaining).not.toContain(keys[0]);
+      expect(remaining).toContain(toShortPreviewHash(keys[1] ?? ""));
+      expect(remaining).toContain(toShortPreviewHash(keys[2] ?? ""));
+      expect(remaining).not.toContain(toShortPreviewHash(keys[0] ?? ""));
     } finally {
       lruVault.close();
     }
@@ -606,8 +608,14 @@ describe("preview compiler and sandbox protocol", () => {
     expect(compiledA.cacheKey).not.toBe(compiledB.cacheKey);
     const rootDir = compiler.getPreviewRoot();
     if (!rootDir) throw new Error("preview root missing");
-    const htmlA = await fsp.readFile(path.join(rootDir, compiledA.cacheKey, "index.html"), "utf8");
-    const htmlB = await fsp.readFile(path.join(rootDir, compiledB.cacheKey, "index.html"), "utf8");
+    const htmlA = await fsp.readFile(
+      path.join(resolvePreviewCacheEntryDir(rootDir, compiledA.cacheKey), "index.html"),
+      "utf8",
+    );
+    const htmlB = await fsp.readFile(
+      path.join(resolvePreviewCacheEntryDir(rootDir, compiledB.cacheKey), "index.html"),
+      "utf8",
+    );
     expect(htmlA).toContain("并发 A");
     expect(htmlA).not.toContain("并发 B");
     expect(htmlB).toContain("并发 B");
@@ -693,7 +701,7 @@ describe("preview compiler and sandbox protocol", () => {
       });
       const rootDir = sessionCompiler.getPreviewRoot();
       if (!rootDir) throw new Error("preview root missing");
-      const cacheDir = path.join(rootDir, compiled.cacheKey);
+      const cacheDir = resolvePreviewCacheEntryDir(rootDir, compiled.cacheKey);
       const externalDir = path.join(isolatedRoot, "external-cache");
       await fsp.mkdir(externalDir, { recursive: true });
       const sentinelPath = path.join(externalDir, "bundle.js");

@@ -267,6 +267,7 @@ export function createStarterSeedFixtures(): StarterSeedFixtures {
     {
       meta: {
         slug: "demo-action-bar",
+        instanceUid: "33333333-3333-4333-8333-333333333301",
         name: "Demo Action Bar",
         category: "navigation",
         framework: "react-tailwind",
@@ -473,6 +474,7 @@ export function createMockBowerHostBridge(options?: {
         return status;
       },
       selectVaultDirectory: async () => ({ canceled: false, vaultDir: "/mock/bower-vault" }),
+      openVaultDirectory: async () => undefined,
       rebuildIndex: async () => {
         const status = buildStatus();
         emitVaultEvent({

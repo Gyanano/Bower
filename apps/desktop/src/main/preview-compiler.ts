@@ -26,14 +26,64 @@ import {
   type VaultSessionRef,
 } from "@bower/shared";
 import type { Message, Plugin } from "esbuild";
+import { compileSandboxTailwindCss } from "./tailwind-sandbox.js";
 
-export const PREVIEW_BASE_VERSION = "preview-v1";
+export const PREVIEW_BASE_VERSION = "preview-v3";
 export const DEFAULT_MAX_PREVIEW_CACHE_ENTRIES = 256;
 export const PREVIEW_COMPILE_TIMEOUT_MS = 5_000;
-const PREVIEW_CACHE_DIR_NAME = "component-previews";
-const SHA256_KEY_PATTERN = /^[0-9a-f]{64}$/;
+export const PREVIEW_CACHE_DIR_NAME = "cp";
+export const PREVIEW_SHORT_HASH_LEN = 16;
+const SHORT_PREVIEW_DIR_PATTERN = /^[0-9a-f]{16}$/;
 const CONFIG_PLACEHOLDER = "__BOWER_PREVIEW_CONFIG__";
+const CANVAS_BG_PLACEHOLDER = "__BOWER_CANVAS_BG__";
+const CANVAS_THEME_PLACEHOLDER = "__BOWER_CANVAS_THEME__";
+const HTML_CLASS_PLACEHOLDER = "__BOWER_HTML_CLASS__";
+const COLOR_SCHEME_PLACEHOLDER = "__BOWER_COLOR_SCHEME__";
 const APP_ASAR_SEGMENT_PATTERN = /(^|[\\/])app\.asar([\\/])/i;
+
+export function toShortPreviewHash(sha256: string): string {
+  return sha256.slice(0, PREVIEW_SHORT_HASH_LEN);
+}
+
+export function formatPreviewSessionPartition(
+  vaultInstanceKey: string,
+  vaultEpoch: number,
+): string {
+  return `${toShortPreviewHash(vaultInstanceKey)}-${vaultEpoch}`;
+}
+
+export function resolvePreviewCacheEntryDir(previewRoot: string, cacheKey: string): string {
+  return path.resolve(previewRoot, toShortPreviewHash(cacheKey));
+}
+
+function resolveCanvasShellPresentation(
+  background: ComponentPreviewParams["background"],
+  hostTheme: "light" | "dark" | undefined,
+  tasteTokensCss: string,
+): {
+  canvasBg: ComponentPreviewParams["background"];
+  canvasTheme: "light" | "dark";
+  htmlClass: string;
+  colorScheme: "light" | "dark";
+} {
+  const effectiveHostTheme: "light" | "dark" = hostTheme === "light" ? "light" : "dark";
+  let canvasTheme: "light" | "dark" = effectiveHostTheme;
+  if (background === "dark") {
+    canvasTheme = "dark";
+  } else if (background === "light") {
+    canvasTheme = "light";
+  } else if (background === "taste") {
+    const match = /--bower-color-bg-canvas:\s*oklch\(\s*([0-9.]+)/i.exec(tasteTokensCss);
+    const lightness = match?.[1] ? Number.parseFloat(match[1]) : Number.NaN;
+    canvasTheme = Number.isFinite(lightness) && lightness < 0.52 ? "dark" : "light";
+  }
+  return {
+    canvasBg: background,
+    canvasTheme,
+    htmlClass: canvasTheme === "dark" ? "dark" : "",
+    colorScheme: canvasTheme,
+  };
+}
 
 const SANDBOX_RUNTIME_FILES: Record<string, string> = {
   react: "react.js",
@@ -119,6 +169,7 @@ export interface CompilePreviewRequest {
   runtimeDeps?: readonly ComponentRuntimeDep[];
   previewParams?: ComponentPreviewParams;
   tasteTokensCss?: string;
+  hostTheme?: "light" | "dark";
   forceRecompile?: boolean;
 }
 
@@ -129,6 +180,7 @@ export interface PreviewCacheKeyInput {
   previewBaseVersion: string;
   previewParams?: unknown;
   defaultProps?: unknown;
+  hostTheme?: "light" | "dark";
   vaultInstanceKey?: string;
   vaultEpoch?: number;
 }
@@ -139,11 +191,12 @@ export function computePreviewCacheKey(input: PreviewCacheKeyInput): string {
     typeof input.vaultInstanceKey === "string" && typeof input.vaultEpoch === "number"
       ? `${input.vaultInstanceKey}:${input.vaultEpoch}`
       : "";
+  const themePart = input.hostTheme ?? "";
   const previewConfig = canonicalJson(input.previewParams ?? input.defaultProps ?? {});
   return crypto
     .createHash("sha256")
     .update(
-      `${input.source}\0${deps}\0${input.tasteTokensCss}\0${input.previewBaseVersion}\0${sessionPart}\0${previewConfig}`,
+      `${input.source}\0${deps}\0${input.tasteTokensCss}\0${input.previewBaseVersion}\0${sessionPart}\0${themePart}\0${previewConfig}`,
       "utf8",
     )
     .digest("hex");
@@ -388,8 +441,7 @@ export class PreviewCompiler {
     const root = path.join(
       cacheDir,
       PREVIEW_CACHE_DIR_NAME,
-      status.vaultInstanceKey,
-      String(status.vaultEpoch),
+      formatPreviewSessionPartition(status.vaultInstanceKey, status.vaultEpoch),
     );
     if (status.vaultDir) {
       assertCacheOutsideVault(status.vaultDir, root);
@@ -434,8 +486,7 @@ export class PreviewCompiler {
     const root = path.join(
       cacheDir,
       PREVIEW_CACHE_DIR_NAME,
-      expected.vaultInstanceKey,
-      String(expected.vaultEpoch),
+      formatPreviewSessionPartition(expected.vaultInstanceKey, expected.vaultEpoch),
     );
     if (status.vaultDir) {
       assertCacheOutsideVault(status.vaultDir, root);
@@ -450,8 +501,7 @@ export class PreviewCompiler {
   ): Promise<void> {
     const segments = [
       PREVIEW_CACHE_DIR_NAME,
-      expected.vaultInstanceKey,
-      String(expected.vaultEpoch),
+      formatPreviewSessionPartition(expected.vaultInstanceKey, expected.vaultEpoch),
     ];
     const literalRoot = await assertNoSymlinkAlongSegmentsAsync(cacheDir, segments);
     this.assertSessionStillActive(expected);
@@ -565,7 +615,7 @@ export class PreviewCompiler {
       const entries = await fsp.readdir(root, { withFileTypes: true });
       const withTimes: Array<{ key: string; mtimeMs: number }> = [];
       for (const entry of entries) {
-        if (!entry.isDirectory() || !SHA256_KEY_PATTERN.test(entry.name)) {
+        if (!entry.isDirectory() || !SHORT_PREVIEW_DIR_PATTERN.test(entry.name)) {
           continue;
         }
         try {
@@ -829,9 +879,11 @@ export class PreviewCompiler {
       tasteTokensCss: normalizedTasteCss,
       previewBaseVersion: PREVIEW_BASE_VERSION,
       previewParams,
+      ...(request.hostTheme ? { hostTheme: request.hostTheme } : {}),
       vaultInstanceKey: startedSession.vaultInstanceKey,
       vaultEpoch: startedSession.vaultEpoch,
     });
+    const entryDirName = toShortPreviewHash(cacheKey);
 
     const rootInfo = this.resolvePreviewRootForSession(startedSession);
     await this.ensurePreviewRootDirectory(startedSession, rootInfo.cacheDir, rootInfo.root);
@@ -839,7 +891,7 @@ export class PreviewCompiler {
     const root = rootInfo.root;
     await this.ensureLruInitialized(root);
     this.assertSessionStillActive(startedSession);
-    const cacheDir = path.resolve(root, cacheKey);
+    const cacheDir = resolvePreviewCacheEntryDir(root, cacheKey);
     assertCanonicalPathInside(root, cacheDir);
 
     const cacheKeyDir = cacheDir;
@@ -863,7 +915,17 @@ export class PreviewCompiler {
         respectReducedMotion: previewParams.respectReducedMotion,
       }),
     );
-    const indexHtml = previewShell.replaceAll(CONFIG_PLACEHOLDER, config);
+    const shellPresentation = resolveCanvasShellPresentation(
+      previewParams.background,
+      request.hostTheme,
+      normalizedTasteCss,
+    );
+    const indexHtml = previewShell
+      .replaceAll(CONFIG_PLACEHOLDER, config)
+      .replaceAll(CANVAS_BG_PLACEHOLDER, shellPresentation.canvasBg)
+      .replaceAll(CANVAS_THEME_PLACEHOLDER, shellPresentation.canvasTheme)
+      .replaceAll(HTML_CLASS_PLACEHOLDER, shellPresentation.htmlClass)
+      .replaceAll(COLOR_SCHEME_PLACEHOLDER, shellPresentation.colorScheme);
 
     if (!request.forceRecompile) {
       const cached = await this.readCacheHit(
@@ -875,10 +937,10 @@ export class PreviewCompiler {
       );
       if (cached !== null) {
         this.assertSessionStillActive(startedSession);
-        await this.prepareCacheDir(root, cacheKey, startedSession);
+        await this.prepareCacheDir(root, entryDirName, startedSession);
         await this.writeCacheFile(root, cacheDir, "index.html", indexHtml, startedSession);
         this.assertSessionStillActive(startedSession);
-        await this.touchLru(root, cacheKey);
+        await this.touchLru(root, entryDirName);
         return {
           cacheKey,
           previewUrl: buildSandboxPreviewUrl(cacheKey),
@@ -890,20 +952,27 @@ export class PreviewCompiler {
       }
     }
 
-    const { bundle, warnings } = await this.compileBundle({
-      source: request.source,
-      runtimeDeps: request.runtimeDeps,
-    });
-    const previewBaseCss = await this.readSandboxAsset("preview-base.css");
+    const [{ bundle, warnings }, baseCssTemplate, tailwindCss] = await Promise.all([
+      this.compileBundle({
+        source: request.source,
+        runtimeDeps: request.runtimeDeps,
+      }),
+      this.readSandboxAsset("preview-base.css"),
+      compileSandboxTailwindCss({
+        source: request.source,
+        assetsDir: this.assetsDir,
+      }),
+    ]);
+    const previewBaseCss = tailwindCss ? `${tailwindCss}\n${baseCssTemplate}` : baseCssTemplate;
 
     this.assertSessionStillActive(startedSession);
-    await this.prepareCacheDir(root, cacheKey, startedSession);
+    await this.prepareCacheDir(root, entryDirName, startedSession);
     await this.writeCacheFile(root, cacheDir, "bundle.js", bundle, startedSession);
     await this.writeCacheFile(root, cacheDir, "tokens.css", normalizedTasteCss, startedSession);
     await this.writeCacheFile(root, cacheDir, "preview-base.css", previewBaseCss, startedSession);
     await this.writeCacheFile(root, cacheDir, "index.html", indexHtml, startedSession);
     this.assertSessionStillActive(startedSession);
-    await this.touchLru(root, cacheKey);
+    await this.touchLru(root, entryDirName);
 
     return {
       cacheKey,

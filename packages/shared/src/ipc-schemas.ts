@@ -588,6 +588,7 @@ export const CompileComponentPreviewInputSchema = z
     runtimeDeps: z.array(ComponentRuntimeDepSchema).max(8).optional(),
     previewParams: ComponentPreviewParamsSchema.optional(),
     tasteSlug: SafeSlugSchema.optional(),
+    hostTheme: ResolvedAppThemeSchema.optional(),
     forceRecompile: z.boolean().default(false),
   })
   .refine((value) => Boolean(value.slug || value.code), {

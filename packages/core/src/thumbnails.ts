@@ -19,7 +19,11 @@ import {
   resolveSafeThumbsRoot,
 } from "./cache-paths.js";
 import { computeSha256 } from "./cas-store.js";
-import { extractPaletteFromRgba, SHARP_SAFE_OPTIONS } from "./palette.js";
+import {
+  extractPaletteFromRgba,
+  extractPaletteFromVideoFrames,
+  SHARP_SAFE_OPTIONS,
+} from "./palette.js";
 import {
   assertCanonicalPathInside,
   assertNoSymlinkAlongSegmentsAsync,
@@ -53,6 +57,7 @@ export interface VideoPosterProbeResult {
   height: number;
   durationMs: number;
   posterJpeg: Uint8Array;
+  sampleFramesJpeg?: Uint8Array[];
   hasAudio?: boolean;
 }
 
@@ -63,6 +68,7 @@ export interface ValidatedVideoProbeResult {
   height: number;
   durationMs: number;
   posterJpeg: Uint8Array;
+  sampleFramesJpeg?: Uint8Array[];
   hasAudio: boolean;
 }
 
@@ -126,11 +132,17 @@ export function validateVideoProbeResult(
   if (!(posterJpeg instanceof Uint8Array) || posterJpeg.byteLength === 0) {
     throw new BowerError("MEDIA_PROBE_FAILED", "Video probe returned an empty poster frame");
   }
+  const sampleFramesJpeg = Array.isArray(result.sampleFramesJpeg)
+    ? result.sampleFramesJpeg.filter(
+        (frame): frame is Uint8Array => frame instanceof Uint8Array && frame.byteLength > 0,
+      )
+    : undefined;
   return {
     width,
     height,
     durationMs: Math.round(durationMs),
     posterJpeg,
+    ...(sampleFramesJpeg && sampleFramesJpeg.length > 0 ? { sampleFramesJpeg } : {}),
     hasAudio: result.hasAudio === true,
   };
 }
@@ -359,6 +371,7 @@ export async function inspectAndGenerateThumb(options: {
   let frameCount: number | undefined;
   let posterSha256: string | undefined;
   let hasAudio: boolean | undefined;
+  let videoSampleFrames: Uint8Array[] | null = null;
 
   if (options.sourceKind === "video") {
     if (!options.videoPosterExtractor || !options.videoSource) {
@@ -380,6 +393,10 @@ export async function inspectAndGenerateThumb(options: {
     durationMs = validated.durationMs;
     posterSha256 = computeSha256(validated.posterJpeg);
     hasAudio = validated.hasAudio;
+    videoSampleFrames =
+      validated.sampleFramesJpeg && validated.sampleFramesJpeg.length > 0
+        ? validated.sampleFramesJpeg
+        : [validated.posterJpeg];
   } else {
     if (options.source === undefined) {
       throw new BowerError("VALIDATION_ERROR", "Image thumbnail generation requires a source");
@@ -418,16 +435,18 @@ export async function inspectAndGenerateThumb(options: {
   }
 
   const palettePromise = shouldExtractPalette
-    ? rootPipeline
-        .clone()
-        .rotate()
-        .resize({ width: 64, height: 64, fit: "inside", withoutEnlargement: true })
-        .ensureAlpha()
-        .raw()
-        .toBuffer({ resolveWithObject: true })
-        .then(({ data, info }) =>
-          extractPaletteFromRgba(new Uint8Array(data), info.width, info.height),
-        )
+    ? videoSampleFrames
+      ? extractPaletteFromVideoFrames(videoSampleFrames)
+      : rootPipeline
+          .clone()
+          .rotate()
+          .resize({ width: 64, height: 64, fit: "inside", withoutEnlargement: true })
+          .ensureAlpha()
+          .raw()
+          .toBuffer({ resolveWithObject: true })
+          .then(({ data, info }) =>
+            extractPaletteFromRgba(new Uint8Array(data), info.width, info.height),
+          )
     : Promise.resolve<string[]>([]);
 
   const thumbResultsPromise = Promise.all(

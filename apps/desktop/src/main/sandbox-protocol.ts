@@ -12,6 +12,7 @@ import {
   type SandboxPreviewAsset,
 } from "@bower/shared";
 import { protocol } from "electron";
+import { toShortPreviewHash } from "./preview-compiler.js";
 import type { AllowedRendererEntry } from "./security.js";
 
 const SHA256_KEY_PATTERN = /^[0-9a-f]{64}$/;
@@ -243,7 +244,7 @@ export function registerSandboxProtocolHandler(options: SandboxProtocolOptions):
           headers: buildResponseHeaders(csp, "text/plain; charset=utf-8"),
         });
       }
-      const target = path.resolve(canonicalRoot, parsed.cacheKey, parsed.asset);
+      const target = path.resolve(canonicalRoot, toShortPreviewHash(parsed.cacheKey), parsed.asset);
       assertCanonicalPathInside(canonicalRoot, target);
       const verified = await verifyExistingFileInsideCanonicalRootAsync(canonicalRoot, target);
       if (!verified || verified.sizeBytes > MAX_PREVIEW_ASSET_BYTES) {

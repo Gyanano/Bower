@@ -415,6 +415,20 @@ export function registerIpcHandlers(deps: {
     };
   });
 
+  registerTrackedIpc(IPC_CHANNELS.vault.openVaultDirectory, async () => {
+    await ensureBootstrapped();
+    const status = vaultManager.getStatus();
+    if (!status.isOpen || !status.vaultDir) {
+      throw new BowerError("VAULT_NOT_OPEN", "A Vault must be open to open its directory");
+    }
+    if (typeof shell.openPath === "function") {
+      const errorMessage = await shell.openPath(status.vaultDir);
+      if (errorMessage) {
+        throw new BowerError("INTERNAL_ERROR", errorMessage, { vaultDir: status.vaultDir });
+      }
+    }
+  });
+
   registerTrackedIpc(IPC_CHANNELS.vault.rebuildIndex, async () => {
     await ensureBootstrapped();
     return vaultManager.rebuildIndex();
@@ -634,6 +648,7 @@ export function registerIpcHandlers(deps: {
       runtimeDeps,
       previewParams,
       tasteTokensCss: renderTasteCssVariables(tokens),
+      hostTheme: input.hostTheme,
       forceRecompile: input.forceRecompile,
     });
   });
