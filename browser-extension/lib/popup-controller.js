@@ -1,7 +1,7 @@
 import { BridgeClient } from "./bridge-client.js";
 import { BridgeError, DEFAULT_BRIDGE_PORT, parseBridgePairingCode } from "./protocol.js";
 import {
-  ensureTrustedStorageAccess,
+  assertTrustedStorageAccess,
   getBridgePort,
   getPairedVault,
   getPairingConfig,
@@ -9,6 +9,7 @@ import {
   savePairedVault,
   savePairingConfig,
   setBridgePort,
+  setUnpairedConfirmationRequired,
 } from "./storage.js";
 
 function sendPopupMessage(chromeApi, message) {
@@ -103,6 +104,7 @@ export function createPopupController(deps = {}) {
     activeVaultLabel: null,
     activeVaultInstanceKey: null,
     vaultOpen: false,
+    vaultIdentityReady: false,
     syncedCount: 0,
     pendingPairConfirmation: null,
     sseAbortController: null,
@@ -162,6 +164,42 @@ export function createPopupController(deps = {}) {
     syncedBadge.textContent = `本次已同步 ${state.syncedCount}`;
   }
 
+  function resolveDisplayedPausedGroup() {
+    const pausedItems = state.items.filter(
+      (item) => item.status === "paused_vault_mismatch",
+    );
+    if (pausedItems.length === 0) {
+      return null;
+    }
+    const counts = new Map();
+    for (const item of pausedItems) {
+      if (typeof item.targetVaultInstanceKey === "string" && item.targetVaultInstanceKey) {
+        counts.set(
+          item.targetVaultInstanceKey,
+          (counts.get(item.targetVaultInstanceKey) ?? 0) + 1,
+        );
+      }
+    }
+    if (counts.size === 0) {
+      return { sourceVaultInstanceKey: null, count: pausedItems.length, label: "原目标库" };
+    }
+    const pairedKey = state.pairedVault?.vaultInstanceKey ?? null;
+    const sourceKey =
+      pairedKey && counts.has(pairedKey) ? pairedKey : counts.keys().next().value ?? null;
+    if (!sourceKey) {
+      return { sourceVaultInstanceKey: null, count: pausedItems.length, label: "原目标库" };
+    }
+    const label =
+      sourceKey === pairedKey
+        ? state.pairedVault?.vaultLabel || "原库"
+        : `Vault ${sourceKey.slice(0, 8)}`;
+    return {
+      sourceVaultInstanceKey: sourceKey,
+      count: counts.get(sourceKey) ?? 0,
+      label,
+    };
+  }
+
   function renderSections() {
     const pairingSection = el("pairing-section");
     const confirmCard = el("pair-confirm-card");
@@ -173,31 +211,48 @@ export function createPopupController(deps = {}) {
 
     pairingSection.hidden = Boolean(state.pairing);
     unpairBtn.hidden = !state.pairing;
+    retargetBtn.disabled = !(
+      state.vaultOpen &&
+      state.activeVaultInstanceKey &&
+      state.vaultIdentityReady
+    );
 
     if (state.pendingPairConfirmation) {
       confirmCard.hidden = false;
-      const count = state.summary.totalCount;
+      const count =
+        state.summary.unpairedCount > 0
+          ? state.summary.unpairedCount
+          : state.summary.totalCount;
       const label = state.pendingPairConfirmation.vault.vaultLabel || "当前 Bower 库";
       confirmLabel.textContent = `确认将已暂存的 ${count} 张图片绑定并同步到「${label}」`;
     } else {
       confirmCard.hidden = true;
     }
 
+    const displayedPausedGroup = resolveDisplayedPausedGroup();
     const hasMismatch =
-      state.summary.pausedCount > 0 ||
-      (state.pairing &&
-        state.vaultOpen &&
-        state.activeVaultInstanceKey &&
-        state.pairedVault?.vaultInstanceKey &&
-        state.activeVaultInstanceKey !== state.pairedVault.vaultInstanceKey &&
-        state.summary.totalCount > 0);
+      state.vaultIdentityReady &&
+      (displayedPausedGroup !== null ||
+        (state.pairing &&
+          state.vaultOpen &&
+          state.activeVaultInstanceKey &&
+          state.pairedVault?.vaultInstanceKey &&
+          state.activeVaultInstanceKey !== state.pairedVault.vaultInstanceKey &&
+          state.summary.totalCount > 0));
 
     if (hasMismatch) {
       mismatchCard.hidden = false;
-      const oldLabel = state.pairedVault?.vaultLabel || "原库";
       const curLabel = state.activeVaultLabel || "当前库";
-      mismatchMsg.textContent = `桌面已切换到「${curLabel}」，队列中有 ${state.summary.pausedCount || state.summary.totalCount} 张图片原目标为「${oldLabel}」。`;
-      retargetBtn.disabled = !(state.vaultOpen && state.activeVaultInstanceKey);
+      if (displayedPausedGroup) {
+        const otherCount = Math.max(
+          0,
+          state.summary.pausedCount - displayedPausedGroup.count,
+        );
+        mismatchMsg.textContent = `桌面已切换到「${curLabel}」，队列中有 ${displayedPausedGroup.count} 张图片原目标为「${displayedPausedGroup.label}」${otherCount > 0 ? `，另有 ${otherCount} 张属于其他目标库` : ""}。`;
+      } else {
+        const oldLabel = state.pairedVault?.vaultLabel || "原库";
+        mismatchMsg.textContent = `桌面已切换到「${curLabel}」，队列中有 ${state.summary.pausedCount || state.summary.totalCount} 张图片原目标为「${oldLabel}」。`;
+      }
     } else {
       mismatchCard.hidden = true;
     }
@@ -291,43 +346,77 @@ export function createPopupController(deps = {}) {
     }
   }
 
-  async function startAuthenticatedSse(pairing) {
+  async function startAuthenticatedSse(pairing, options = {}) {
     stopSseStream();
     const controller = new AbortController();
     state.sseAbortController = controller;
 
+    state.vaultIdentityReady = false;
     state.connectionState = "checking";
     renderAll();
 
     try {
-      const sessionInfo = await bridgeClient.openSession(pairing);
+      const sessionInfo =
+        options.refreshIdentity || typeof bridgeClient.ensureSessionInfo !== "function"
+          ? await bridgeClient.openSession(pairing)
+          : await bridgeClient.ensureSessionInfo(pairing);
       if (controller.signal.aborted) {
         return;
       }
       state.connectionState = "online";
-      state.vaultOpen = sessionInfo.vaultOpen;
-      state.activeVaultInstanceKey = sessionInfo.vaultInstanceKey;
-      state.activeVaultLabel = sessionInfo.vaultLabel;
-      if (!state.pairedVault && sessionInfo.vaultOpen && sessionInfo.vaultInstanceKey) {
-        state.pairedVault = await savePairedVault(
-          {
-            vaultInstanceKey: sessionInfo.vaultInstanceKey,
-            vaultLabel: sessionInfo.vaultLabel,
-          },
-          chromeApi,
-        );
+      state.vaultOpen = Boolean(sessionInfo.vaultOpen);
+      state.activeVaultInstanceKey = sessionInfo.vaultInstanceKey ?? null;
+      state.activeVaultLabel = sessionInfo.vaultLabel ?? null;
+      await refreshSwState();
+      if (controller.signal.aborted) {
+        return;
       }
+      if (!state.pairedVault && sessionInfo.vaultOpen && sessionInfo.vaultInstanceKey) {
+        const unpairedCount =
+          state.summary.unpairedCount > 0
+            ? state.summary.unpairedCount
+            : state.items.filter((item) => !item.targetVaultInstanceKey).length;
+        if (unpairedCount > 0) {
+          state.pendingPairConfirmation = {
+            pairing,
+            vault: {
+              vaultOpen: true,
+              vaultInstanceKey: sessionInfo.vaultInstanceKey,
+              vaultLabel: sessionInfo.vaultLabel,
+            },
+          };
+        } else {
+          state.pairedVault = await savePairedVault(
+            {
+              vaultInstanceKey: sessionInfo.vaultInstanceKey,
+              vaultLabel: sessionInfo.vaultLabel,
+            },
+            chromeApi,
+          );
+        }
+      }
+      state.vaultIdentityReady = true;
       renderAll();
 
-      void sendPopupMessage(chromeApi, { type: "bower:popup:flush" }).then(() =>
-        refreshSwState().then(renderAll),
-      );
+      if (!state.pendingPairConfirmation) {
+        void sendPopupMessage(chromeApi, { type: "bower:popup:flush" }).then(() =>
+          refreshSwState().then(renderAll),
+        );
+      }
 
       void bridgeClient
         .subscribeEvents(pairing, {
           signal: controller.signal,
           onEvent: (event) => {
+            if (controller.signal.aborted) {
+              return;
+            }
+            const availabilityChanged = event.vaultOpen !== state.vaultOpen;
             state.vaultOpen = event.vaultOpen;
+            if (event.type === "vault:availability" || availabilityChanged) {
+              void startAuthenticatedSse(pairing, { refreshIdentity: true });
+              return;
+            }
             if (typeof event.syncedCountDelta === "number" && event.syncedCountDelta > 0) {
               state.syncedCount += event.syncedCountDelta;
               void refreshSwState().then(renderAll);
@@ -339,6 +428,7 @@ export function createPopupController(deps = {}) {
             if (controller.signal.aborted) {
               return;
             }
+            state.vaultIdentityReady = false;
             if (
               err instanceof BridgeError &&
               (err.code === "BRIDGE_AUTH_FAILED" || err.code === "SERVER_AUTH_FAILED")
@@ -355,6 +445,7 @@ export function createPopupController(deps = {}) {
       if (controller.signal.aborted) {
         return;
       }
+      state.vaultIdentityReady = false;
       if (
         err instanceof BridgeError &&
         (err.code === "SERVER_AUTH_FAILED" || err.code === "BRIDGE_AUTH_FAILED")
@@ -378,6 +469,10 @@ export function createPopupController(deps = {}) {
         chromeApi,
       );
     }
+    await setUnpairedConfirmationRequired(
+      !(vault.vaultOpen && vault.vaultInstanceKey) && state.summary.totalCount > 0,
+      chromeApi,
+    );
     state.pairing = pairing;
     state.pendingPairConfirmation = null;
     state.port = pairing.port;
@@ -446,7 +541,14 @@ export function createPopupController(deps = {}) {
   }
 
   async function init() {
-    await ensureTrustedStorageAccess(chromeApi);
+    try {
+      await assertTrustedStorageAccess(chromeApi);
+    } catch {
+      state.connectionState = "auth_failed";
+      state.pendingPairConfirmation = null;
+      renderAll();
+      return;
+    }
     state.pairing = await getPairingConfig(chromeApi);
     state.pairedVault = await getPairedVault(chromeApi);
     state.port = await getBridgePort(chromeApi);
@@ -486,11 +588,23 @@ export function createPopupController(deps = {}) {
     });
 
     el("retarget-vault-btn").addEventListener("click", async () => {
-      await sendPopupMessage(chromeApi, {
+      const displayedPausedGroup = resolveDisplayedPausedGroup();
+      const response = await sendPopupMessage(chromeApi, {
         type: "bower:popup:retarget-current-vault",
         vaultInstanceKey: state.activeVaultInstanceKey,
         vaultLabel: state.activeVaultLabel,
+        ...(displayedPausedGroup?.sourceVaultInstanceKey
+          ? { sourceVaultInstanceKey: displayedPausedGroup.sourceVaultInstanceKey }
+          : {}),
       });
+      if (response && response.ok === false) {
+        if (state.pairing) {
+          await startAuthenticatedSse(state.pairing, { refreshIdentity: true });
+        }
+        await refreshSwState();
+        renderAll();
+        return;
+      }
       await refreshSwState();
       renderAll();
     });
@@ -525,6 +639,8 @@ export function createPopupController(deps = {}) {
       await sendPopupMessage(chromeApi, { type: "bower:popup:unpair" });
       state.pairing = null;
       state.pairedVault = null;
+      state.pendingPairConfirmation = null;
+      state.vaultIdentityReady = false;
       state.connectionState = "unpaired";
       await refreshSwState();
       renderAll();

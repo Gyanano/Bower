@@ -276,10 +276,20 @@ export class ExtensionBridgeServer {
     });
   }
 
+  private requireBoundPort(): number {
+    if (!this.running || this.boundPort <= 0) {
+      throw new BowerError(
+        "INTERNAL_ERROR",
+        `Extension bridge server is not listening${this.lastError ? `: ${this.lastError}` : ""}`,
+      );
+    }
+    return this.boundPort;
+  }
+
   async getPairingCode(): Promise<ExtensionBridgePairingCode> {
+    const port = this.requireBoundPort();
     const creds = this.credentials ?? (await this.credentialsStore.loadOrCreate());
     this.credentials = creds;
-    const port = this.boundPort > 0 ? this.boundPort : await this.settingsStore.getBridgePort();
     return {
       pairingCode: formatBridgePairingCode({
         port,
@@ -310,10 +320,23 @@ export class ExtensionBridgeServer {
 
   async rotatePairingToken(): Promise<ExtensionBridgePairingCode> {
     return this.controlMutex.runExclusive(async () => {
+      const port = this.requireBoundPort();
+      const previousCreds = this.credentials ?? (await this.credentialsStore.loadOrCreate());
       this.destroyAllSessionsAndSse();
       const nextCreds = await this.credentialsStore.rotate();
       this.credentials = nextCreds;
-      await this.settingsStore.setPairedExtensionOrigin(null);
+      try {
+        await this.settingsStore.setPairedExtensionOrigin(null);
+      } catch (err) {
+        try {
+          const restored = await this.credentialsStore.restore(previousCreds);
+          this.credentials = restored;
+        } catch {
+          // Keep the renewed credentials in memory if rollback persistence fails.
+        }
+        this.destroyAllSessionsAndSse();
+        throw err;
+      }
       this.destroyAllSessionsAndSse();
 
       const status = this.vaultManager.getStatus();
@@ -328,7 +351,6 @@ export class ExtensionBridgeServer {
         });
       }
 
-      const port = this.boundPort > 0 ? this.boundPort : await this.settingsStore.getBridgePort();
       return {
         pairingCode: formatBridgePairingCode({
           port,
@@ -377,6 +399,21 @@ export class ExtensionBridgeServer {
       client.req.socket?.destroy();
     } catch {
       // Ignore socket errors while tearing down SSE connection.
+    }
+  }
+
+  private releaseSseOnlySession(session: BridgeSession): void {
+    if (session.lastSeenClientSeq !== 0) {
+      return;
+    }
+    for (const client of this.sseClients) {
+      if (client.session === session) {
+        return;
+      }
+    }
+    if (this.sessions.get(session.sessionId) === session) {
+      session.revoked = true;
+      this.sessions.delete(session.sessionId);
     }
   }
 
@@ -1843,6 +1880,7 @@ export class ExtensionBridgeServer {
 
     const cleanup = () => {
       this.disconnectSseClient(clientRecord);
+      this.releaseSseOnlySession(session);
     };
     req.on("close", cleanup);
     req.on("error", cleanup);

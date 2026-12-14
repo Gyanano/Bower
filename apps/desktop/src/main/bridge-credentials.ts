@@ -215,6 +215,16 @@ export class BridgeCredentialsStore {
       });
     });
   }
+
+  async restore(credentials: BridgeCredentials): Promise<BridgeCredentials> {
+    return getBridgeCredentialLock(this.filePath).runExclusive(async () =>
+      this.writeCredentialsUnlocked({
+        serverId: credentials.serverId,
+        bridgeSecret: credentials.bridgeSecret,
+        rotatedAt: credentials.rotatedAt,
+      }),
+    );
+  }
 }
 
 export function createElectronBridgeCredentialsStore(

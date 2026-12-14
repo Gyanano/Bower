@@ -26,7 +26,11 @@ import {
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { ComponentStudio, DEFAULT_PREVIEW_PARAMS } from "@/components/studio/ComponentStudio";
+import {
+  ComponentStudio,
+  DEFAULT_PREVIEW_PARAMS,
+  isComponentEditorOwner,
+} from "@/components/studio/ComponentStudio";
 import { StudioAiPanel, StudioAiRunBadge } from "@/components/studio/StudioAiPanel";
 import {
   buildApplyComponentProposalInput,
@@ -788,6 +792,7 @@ describe("Studio AI renderer integration", () => {
     const fake = createFakeStudioBridge();
     let currentComponent: ComponentDetail | null = fake.components.get("studio-card") ?? null;
     const toasts: Array<{ tone: string; title: string }> = [];
+    const acceptedContexts: Array<{ initiatingComponentSlug: string | null }> = [];
     const controller = new StudioAiController({
       bridge: fake.bridge,
       getComponent: () => currentComponent,
@@ -795,7 +800,8 @@ describe("Studio AI renderer integration", () => {
       onShowStatusToast: (tone, title) => {
         toasts.push({ tone, title });
       },
-      onProposalAccepted: (detail) => {
+      onProposalAccepted: (detail, context) => {
+        acceptedContexts.push(context);
         currentComponent = detail;
       },
     });
@@ -862,6 +868,14 @@ describe("Studio AI renderer integration", () => {
 
     const accepted = await controller.acceptProposal();
     expect(accepted?.meta.version).toBe(2);
+    expect(acceptedContexts.at(-1)).toEqual({ initiatingComponentSlug: "studio-card" });
+    expect(
+      isComponentEditorOwner("studio-card", acceptedContexts.at(-1)?.initiatingComponentSlug),
+    ).toBe(true);
+    expect(
+      isComponentEditorOwner("other-card", acceptedContexts.at(-1)?.initiatingComponentSlug),
+    ).toBe(false);
+    expect(isComponentEditorOwner("", null)).toBe(true);
     expect(accepted?.meta.instanceUid).toBe(COMPONENT_UID);
     expect(accepted?.meta.tags).toEqual(["弹性", "高光"]);
     expect(accepted?.meta.aiReplication?.jobId).toBe(startedJob?.jobId);

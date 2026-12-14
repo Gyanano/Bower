@@ -143,6 +143,55 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+type MotionMediaKind = "video" | "gif";
+
+interface MotionCursorState {
+  sessionKey: string;
+  initialized: boolean;
+  video: { offset: number; hasMore: boolean };
+  gif: { offset: number; hasMore: boolean };
+}
+
+const MOTION_MEDIA_KINDS: readonly MotionMediaKind[] = ["video", "gif"];
+
+function createEmptyMotionCursor(): MotionCursorState {
+  return {
+    sessionKey: "",
+    initialized: false,
+    video: { offset: 0, hasMore: false },
+    gif: { offset: 0, hasMore: false },
+  };
+}
+
+function motionSessionKey(session: VaultSessionRef | null): string {
+  return session ? `${session.vaultInstanceKey}:${session.vaultEpoch}` : "";
+}
+
+function isMotionInspiration(
+  item: Pick<InspirationViewItem, "mediaKind" | "mimeType" | "ext">,
+): boolean {
+  const kind = inferInspirationMediaKind(item);
+  return kind === "gif" || kind === "video";
+}
+
+function mergeMotionInspirations(
+  existing: readonly InspirationViewItem[],
+  incoming: readonly InspirationViewItem[],
+): InspirationViewItem[] {
+  const byId = new Map<string, InspirationViewItem>();
+  for (const item of existing) {
+    byId.set(item.id, item);
+  }
+  for (const item of incoming) {
+    if (!byId.has(item.id)) {
+      byId.set(item.id, item);
+    }
+  }
+  return [...byId.values()].sort(
+    (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id),
+  );
+}
+
 export function App() {
   const bridgeAvailable = hasHostBridge();
   const [scope, setScope] = useState<CaptureScope>({ kind: "all" });
@@ -172,6 +221,10 @@ export function App() {
   const [allInspirations, setAllInspirations] = useState<InspirationViewItem[]>([]);
   const [hasMoreInspirations, setHasMoreInspirations] = useState(false);
   const [loadingMoreInspirations, setLoadingMoreInspirations] = useState(false);
+  const [motionItems, setMotionItems] = useState<InspirationViewItem[]>([]);
+  const [motionHasMore, setMotionHasMore] = useState(false);
+  const [loadingMoreMotion, setLoadingMoreMotion] = useState(false);
+  const [motionTotal, setMotionTotal] = useState(0);
   const [tastes, setTastes] = useState<TasteManifest[]>([]);
   const [activeTasteSlug, setActiveTasteSlug] = useState<string>("");
   const [activeTasteRecord, setActiveTasteRecord] = useState<BoundTasteDetail | null>(null);
@@ -250,6 +303,23 @@ export function App() {
   const displayedInspirationsRef = useRef<readonly InspirationViewItem[]>([]);
   const personalCorpusRef = useRef<readonly InspirationViewItem[]>([]);
   const hasMoreInspirationsRef = useRef(false);
+  const galleryRevisionRef = useRef(0);
+  const recalibrationPromiseRef = useRef<Promise<void> | null>(null);
+  const recalibrateLoadedPrefixRef = useRef<() => Promise<void>>(async () => undefined);
+  const refreshWorkspaceDataRef = useRef<
+    (options?: {
+      initialColdLoad?: boolean;
+      retriedAfterDeferredSeed?: boolean;
+      staleRetryCount?: number;
+    }) => Promise<void>
+  >(async () => undefined);
+  const motionItemsRef = useRef<readonly InspirationViewItem[]>([]);
+  const motionHasMoreRef = useRef(false);
+  const motionCursorRef = useRef<MotionCursorState>(createEmptyMotionCursor());
+  const motionLoadPromiseRef = useRef<Promise<void> | null>(null);
+  const inspectorIdRef = useRef<string | null>(null);
+  const inspectorRequestKeyRef = useRef<string | null>(null);
+  const supplementalItemsByIdRef = useRef<ReadonlyMap<string, InspirationViewItem>>(new Map());
 
   inspirationsRef.current = allInspirations;
   boardsRef.current = boards;
@@ -259,6 +329,10 @@ export function App() {
   vaultCountsRef.current = vaultStatus?.counts;
   scopeCountsRef.current = vaultStatus?.scopeCounts;
   hasMoreInspirationsRef.current = hasMoreInspirations;
+  motionItemsRef.current = motionItems;
+  motionHasMoreRef.current = motionHasMore;
+  inspectorIdRef.current = inspectorId;
+  supplementalItemsByIdRef.current = supplementalItemsById;
 
   const currentSession: VaultSessionRef | null = useMemo(() => {
     if (!vaultStatus?.isOpen || !vaultStatus.vaultInstanceKey) {
@@ -431,15 +505,25 @@ export function App() {
 
   const resetWorkspaceForTransition = useCallback((options?: { resetScopeAndToasts?: boolean }) => {
     refreshTrackerRef.current.beginTransition();
+    galleryRevisionRef.current += 1;
     activeTasteSlugRef.current = "";
     nextPageOffsetRef.current = null;
     needsLoadedPageRecalibrationRef.current = false;
+    motionCursorRef.current = createEmptyMotionCursor();
+    motionItemsRef.current = [];
+    motionHasMoreRef.current = false;
+    motionLoadPromiseRef.current = null;
+    inspectorRequestKeyRef.current = null;
     boardsRef.current = [];
     inspirationsRef.current = [];
     setWorkspaceReady(false);
     setBoards([]);
     setAllInspirations([]);
     setHasMoreInspirations(false);
+    setMotionItems([]);
+    setMotionHasMore(false);
+    setMotionTotal(0);
+    setLoadingMoreMotion(false);
     setTastes([]);
     setComponents([]);
     setActiveTasteSlug("");
@@ -472,10 +556,15 @@ export function App() {
 
   // Full workspace bootstrap / vault switch / manual reconcile ONLY (never called on routine single edits)
   const refreshWorkspaceData = useCallback(
-    async (options?: { initialColdLoad?: boolean; retriedAfterDeferredSeed?: boolean }) => {
+    async (options?: {
+      initialColdLoad?: boolean;
+      retriedAfterDeferredSeed?: boolean;
+      staleRetryCount?: number;
+    }) => {
       if (!hasHostBridge()) return;
       const bridge = getHostBridge();
       const batchId = refreshTrackerRef.current.beginBatch();
+      const snapshotRevision = galleryRevisionRef.current;
       if (options?.initialColdLoad || inspirationsRef.current.length === 0) {
         setLoadingGallery(true);
       }
@@ -551,6 +640,20 @@ export function App() {
           return;
         }
 
+        if (
+          galleryRevisionRef.current !== snapshotRevision &&
+          (options?.staleRetryCount ?? 0) < 5
+        ) {
+          queueMicrotask(() => {
+            void refreshWorkspaceDataRef.current({
+              ...(options?.initialColdLoad ? { initialColdLoad: true } : {}),
+              ...(options?.retriedAfterDeferredSeed ? { retriedAfterDeferredSeed: true } : {}),
+              staleRetryCount: (options?.staleRetryCount ?? 0) + 1,
+            });
+          });
+          return;
+        }
+
         const prevVaultInstanceKey = sessionRef.current?.vaultInstanceKey ?? null;
         sessionRef.current = batchSession;
         activeTasteSlugRef.current = nextTasteSlug;
@@ -573,8 +676,10 @@ export function App() {
         } else {
           setScope((prev) => sanitizeScopeForBoards(prev, boardList));
         }
+        galleryRevisionRef.current += 1;
         inspirationsRef.current = inspPage.items;
         nextPageOffsetRef.current = inspPage.nextOffset ?? inspPage.items.length;
+        hasMoreInspirationsRef.current = inspPage.hasMore;
         needsLoadedPageRecalibrationRef.current = false;
         setAllInspirations(inspPage.items);
         setHasMoreInspirations(inspPage.hasMore);
@@ -628,16 +733,78 @@ export function App() {
     },
     [pushStatusToast, refreshKeyStatuses],
   );
+  refreshWorkspaceDataRef.current = refreshWorkspaceData;
+
+  const recalibrateLoadedPrefix = useCallback(async () => {
+    if (!hasHostBridge() || !sessionRef.current || !needsLoadedPageRecalibrationRef.current) {
+      return;
+    }
+    if (recalibrationPromiseRef.current) {
+      await recalibrationPromiseRef.current.catch(() => undefined);
+      if (!needsLoadedPageRecalibrationRef.current) {
+        return;
+      }
+    }
+    const bridge = getHostBridge();
+    const requestSession = sessionRef.current;
+    const run = (async () => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (!isSameVaultSession(sessionRef.current, requestSession)) {
+          return;
+        }
+        const limit = Math.min(500, Math.max(INITIAL_PAGE_LIMIT, inspirationsRef.current.length));
+        const attemptRevision = galleryRevisionRef.current;
+        const page = await recalibrateLoadedInspirationsPage(
+          bridge,
+          inspirationsRef.current,
+          limit,
+        );
+        if (!isSameVaultSession(sessionRef.current, requestSession)) {
+          return;
+        }
+        if (galleryRevisionRef.current !== attemptRevision) {
+          continue;
+        }
+        needsLoadedPageRecalibrationRef.current = false;
+        galleryRevisionRef.current += 1;
+        inspirationsRef.current = page.items;
+        nextPageOffsetRef.current = page.nextOffset ?? (page.hasMore ? page.items.length : null);
+        hasMoreInspirationsRef.current = page.hasMore;
+        setAllInspirations(page.items);
+        setHasMoreInspirations(page.hasMore);
+        return;
+      }
+      needsLoadedPageRecalibrationRef.current = true;
+    })();
+    const tracked = run.finally(() => undefined);
+    recalibrationPromiseRef.current = tracked;
+    const clearTracked = () => {
+      if (recalibrationPromiseRef.current === tracked) {
+        recalibrationPromiseRef.current = null;
+      }
+    };
+    void tracked.then(clearTracked, clearTracked);
+    await tracked;
+  }, []);
+  recalibrateLoadedPrefixRef.current = recalibrateLoadedPrefix;
 
   const loadMoreInspirations = useCallback(async () => {
-    if (!hasHostBridge() || !hasMoreInspirations || loadingMoreInspirations) {
+    if (!hasHostBridge() || !hasMoreInspirationsRef.current || loadingMoreInspirations) {
       return;
     }
     const bridge = getHostBridge();
     const requestSession = sessionRef.current;
-    const requestOffset = nextPageOffsetRef.current ?? inspirationsRef.current.length;
     setLoadingMoreInspirations(true);
     try {
+      await recalibrateLoadedPrefixRef.current();
+      if (
+        !isSameVaultSession(sessionRef.current, requestSession) ||
+        !hasMoreInspirationsRef.current
+      ) {
+        return;
+      }
+      const requestOffset = nextPageOffsetRef.current ?? inspirationsRef.current.length;
+      const requestRevision = galleryRevisionRef.current;
       const prevById = new Map(inspirationsRef.current.map((item) => [item.id, item]));
       const page = await listInspirationsPage(
         bridge,
@@ -649,25 +816,178 @@ export function App() {
         },
         prevById,
       );
-      if (!isSameVaultSession(sessionRef.current, requestSession)) {
+      if (
+        !isSameVaultSession(sessionRef.current, requestSession) ||
+        galleryRevisionRef.current !== requestRevision
+      ) {
         return;
       }
+      galleryRevisionRef.current += 1;
       nextPageOffsetRef.current =
         page.nextOffset ?? (page.hasMore ? requestOffset + page.items.length : null);
-      setAllInspirations((prev) => {
-        const seen = new Set(prev.map((item) => item.id));
-        const appended = page.items.filter((item) => !seen.has(item.id));
-        const next = appended.length > 0 ? [...prev, ...appended] : prev;
-        inspirationsRef.current = next;
-        return next;
-      });
+      hasMoreInspirationsRef.current = page.hasMore;
+      const seen = new Set(inspirationsRef.current.map((item) => item.id));
+      const appended = page.items.filter((item) => !seen.has(item.id));
+      const next: InspirationViewItem[] =
+        appended.length > 0
+          ? [...inspirationsRef.current, ...appended]
+          : [...inspirationsRef.current];
+      inspirationsRef.current = next;
+      setAllInspirations(next);
       setHasMoreInspirations(page.hasMore);
     } catch {
       // Ignore transient pagination error.
     } finally {
       setLoadingMoreInspirations(false);
     }
-  }, [hasMoreInspirations, loadingMoreInspirations]);
+  }, [loadingMoreInspirations]);
+
+  const ensureMotionFirstPage = useCallback(async () => {
+    if (!hasHostBridge() || !sessionRef.current) {
+      return;
+    }
+    const requestSession = sessionRef.current;
+    const requestSessionKey = motionSessionKey(requestSession);
+    if (
+      motionCursorRef.current.initialized &&
+      motionCursorRef.current.sessionKey === requestSessionKey
+    ) {
+      return;
+    }
+    if (motionLoadPromiseRef.current) {
+      await motionLoadPromiseRef.current.catch(() => undefined);
+      if (
+        motionCursorRef.current.initialized &&
+        motionCursorRef.current.sessionKey === requestSessionKey
+      ) {
+        return;
+      }
+    }
+    const run = (async () => {
+      try {
+        const bridge = getHostBridge();
+        const prevById = new Map(inspirationsRef.current.map((item) => [item.id, item]));
+        const pages = await Promise.all(
+          MOTION_MEDIA_KINDS.map((kind) =>
+            listInspirationsPage(
+              bridge,
+              {
+                includeDemo: true,
+                limit: INITIAL_PAGE_LIMIT,
+                offset: 0,
+                compact: true,
+                mediaKind: kind,
+              },
+              prevById,
+            ),
+          ),
+        );
+        if (!isSameVaultSession(sessionRef.current, requestSession)) {
+          return;
+        }
+        const merged = mergeMotionInspirations(
+          [],
+          pages.flatMap((page) => page.items),
+        );
+        motionItemsRef.current = merged;
+        setMotionItems(merged);
+        const hasMore = pages.some((page) => page.hasMore);
+        motionHasMoreRef.current = hasMore;
+        setMotionHasMore(hasMore);
+        setMotionTotal(pages.reduce((total, page) => total + (page.total ?? page.items.length), 0));
+        motionCursorRef.current = {
+          sessionKey: requestSessionKey,
+          initialized: true,
+          video: {
+            offset: pages[0]?.nextOffset ?? pages[0]?.items.length ?? 0,
+            hasMore: pages[0]?.hasMore ?? false,
+          },
+          gif: {
+            offset: pages[1]?.nextOffset ?? pages[1]?.items.length ?? 0,
+            hasMore: pages[1]?.hasMore ?? false,
+          },
+        };
+      } catch {
+        // Ignore transient motion pagination error.
+      }
+    })();
+    const tracked = run.finally(() => undefined);
+    motionLoadPromiseRef.current = tracked;
+    const clearTracked = () => {
+      if (motionLoadPromiseRef.current === tracked) {
+        motionLoadPromiseRef.current = null;
+      }
+    };
+    void tracked.then(clearTracked, clearTracked);
+    await tracked;
+  }, []);
+
+  const loadMoreMotionInspirations = useCallback(async () => {
+    if (!hasHostBridge() || !sessionRef.current || loadingMoreMotion) {
+      return;
+    }
+    const requestSession = sessionRef.current;
+    setLoadingMoreMotion(true);
+    try {
+      await ensureMotionFirstPage();
+      if (!isSameVaultSession(sessionRef.current, requestSession)) {
+        return;
+      }
+      const cursor = motionCursorRef.current;
+      if (!cursor.initialized || cursor.sessionKey !== motionSessionKey(requestSession)) {
+        return;
+      }
+      const activeKinds = MOTION_MEDIA_KINDS.filter((kind) => cursor[kind].hasMore);
+      if (activeKinds.length === 0) {
+        motionHasMoreRef.current = false;
+        setMotionHasMore(false);
+        return;
+      }
+      const bridge = getHostBridge();
+      const prevById = new Map(
+        [...inspirationsRef.current, ...motionItemsRef.current].map((item) => [item.id, item]),
+      );
+      const results = await Promise.all(
+        activeKinds.map(async (kind) => ({
+          kind,
+          page: await listInspirationsPage(
+            bridge,
+            {
+              includeDemo: true,
+              limit: INITIAL_PAGE_LIMIT,
+              offset: cursor[kind].offset,
+              compact: true,
+              mediaKind: kind,
+            },
+            prevById,
+          ),
+        })),
+      );
+      if (!isSameVaultSession(sessionRef.current, requestSession)) {
+        return;
+      }
+      const merged = mergeMotionInspirations(
+        motionItemsRef.current,
+        results.flatMap((result) => result.page.items),
+      );
+      motionItemsRef.current = merged;
+      setMotionItems(merged);
+      for (const result of results) {
+        cursor[result.kind] = {
+          offset: result.page.nextOffset ?? cursor[result.kind].offset + result.page.items.length,
+          hasMore: result.page.hasMore,
+        };
+      }
+      const hasMore = cursor.video.hasMore || cursor.gif.hasMore;
+      motionCursorRef.current = { ...cursor };
+      motionHasMoreRef.current = hasMore;
+      setMotionHasMore(hasMore);
+    } catch {
+      // Ignore transient motion pagination error.
+    } finally {
+      setLoadingMoreMotion(false);
+    }
+  }, [ensureMotionFirstPage, loadingMoreMotion]);
 
   const loadVaultSnapshot = useCallback(async () => {
     if (!hasHostBridge()) return;
@@ -701,6 +1021,61 @@ export function App() {
   useEffect(() => {
     void loadVaultSnapshot();
   }, [loadVaultSnapshot]);
+
+  useEffect(() => {
+    if (studioView !== "motion" || !hasHostBridge() || !currentSession) {
+      return;
+    }
+    void ensureMotionFirstPage();
+  }, [currentSession, ensureMotionFirstPage, studioView]);
+
+  useEffect(() => {
+    if (!inspectorId || !hasHostBridge() || !vaultStatus?.isOpen || !currentSession) {
+      return;
+    }
+    if (
+      inspirationsRef.current.some((item) => item.id === inspectorId) ||
+      supplementalItemsByIdRef.current.has(inspectorId)
+    ) {
+      return;
+    }
+    const requestKey = `${motionSessionKey(currentSession)}:${inspectorId}`;
+    if (inspectorRequestKeyRef.current === requestKey) {
+      return;
+    }
+    inspectorRequestKeyRef.current = requestKey;
+    const requestSession = currentSession;
+    let cancelled = false;
+    void getHostBridge()
+      .inspirations.get(inspectorId)
+      .then((item) => {
+        if (
+          cancelled ||
+          inspectorIdRef.current !== inspectorId ||
+          !isSameVaultSession(sessionRef.current, requestSession) ||
+          !item
+        ) {
+          return;
+        }
+        setSupplementalItemsById((prev) => {
+          const existing = prev.get(item.id);
+          const hydrated = hydrateInspiration(item, existing);
+          if (existing && hydrated === existing) {
+            return prev;
+          }
+          const next = new Map(prev);
+          next.set(item.id, hydrated);
+          return next;
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      if (inspectorRequestKeyRef.current === requestKey) {
+        inspectorRequestKeyRef.current = null;
+      }
+    };
+  }, [currentSession, inspectorId, vaultStatus?.isOpen]);
 
   // Keep activeTasteDetail loaded when slug / version / instanceUid changes (skip duplicate fetches)
   const activeTasteVersion = activeTasteManifest?.version ?? 0;
@@ -821,27 +1196,10 @@ export function App() {
       setFilteredIdsBySearch(null);
       setColorMatches(new Map());
       let cancelled = false;
-      const requestSession = sessionRef.current;
       const shouldRecalibrateLoadedPage = needsLoadedPageRecalibrationRef.current;
 
       if (shouldRecalibrateLoadedPage) {
-        const recalibrateLimit = Math.min(
-          500,
-          Math.max(INITIAL_PAGE_LIMIT, inspirationsRef.current.length),
-        );
-        void recalibrateLoadedInspirationsPage(bridge, inspirationsRef.current, recalibrateLimit)
-          .then((page) => {
-            if (cancelled || !isSameVaultSession(sessionRef.current, requestSession)) {
-              return;
-            }
-            needsLoadedPageRecalibrationRef.current = false;
-            inspirationsRef.current = page.items;
-            nextPageOffsetRef.current =
-              page.nextOffset ?? (page.hasMore ? page.items.length : null);
-            setAllInspirations(page.items);
-            setHasMoreInspirations(page.hasMore);
-          })
-          .catch(() => undefined);
+        void recalibrateLoadedPrefixRef.current().catch(() => undefined);
       }
 
       if (!needsCrossPageScope) {
@@ -1063,6 +1421,10 @@ export function App() {
       }
 
       if (classified.category === "extension-clip") {
+        if (classified.event.kind === "clip:deduped") {
+          pushStatusToast("info", "剪藏内容已存在，已自动去重", "保留现有灵感记录");
+          return;
+        }
         // Fetch just the newly clipped inspiration if not yet in list, without reloading 500 items
         const clipId = classified.event.inspirationId;
         if (clipId) {
@@ -1071,6 +1433,7 @@ export function App() {
             .then((item) => {
               if (!item) return;
               const wasLoaded = inspirationsRef.current.some((p) => p.id === item.id);
+              galleryRevisionRef.current += 1;
               setAllInspirations((prev) => {
                 const existingIdx = prev.findIndex((p) => p.id === item.id);
                 const hydrated = hydrateInspiration(
@@ -1090,16 +1453,26 @@ export function App() {
               });
               if (!wasLoaded) {
                 nextPageOffsetRef.current = advancePaginationOffset(nextPageOffsetRef.current, 1);
+                const motionCursor = motionCursorRef.current;
+                if (
+                  motionCursor.initialized &&
+                  motionCursor.sessionKey === motionSessionKey(sessionRef.current)
+                ) {
+                  const kind = inferInspirationMediaKind(item);
+                  if (kind === "video" || kind === "gif") {
+                    motionCursor[kind] = {
+                      ...motionCursor[kind],
+                      offset: motionCursor[kind].offset + 1,
+                    };
+                    motionCursorRef.current = { ...motionCursor };
+                  }
+                }
               }
               triggerRibbonPulse();
             })
             .catch(() => undefined);
         }
-        if (classified.event.kind === "clip:deduped") {
-          pushStatusToast("info", "剪藏内容已存在，已自动去重", "保留现有灵感记录");
-        } else {
-          pushStatusToast("success", "已通过浏览器扩展同步新剪藏", "已存入收件箱");
-        }
+        pushStatusToast("success", "已通过浏览器扩展同步新剪藏", "已存入收件箱");
         return;
       }
 
@@ -1119,6 +1492,7 @@ export function App() {
           if (job.status === "succeeded") {
             if (!inspirationsRef.current.some((p) => p.id === job.targetIdOrSlug)) {
               needsLoadedPageRecalibrationRef.current = true;
+              void recalibrateLoadedPrefixRef.current().catch(() => undefined);
             }
             void bridge.inspirations
               .get(job.targetIdOrSlug)
@@ -1196,6 +1570,17 @@ export function App() {
         return;
       }
 
+      if (
+        patch.nextInspirations ||
+        patch.offsetDelta ||
+        patch.updatedInspiration ||
+        patch.deletedInspirationId ||
+        patch.nextBoards ||
+        patch.nextTastes ||
+        patch.nextComponents
+      ) {
+        galleryRevisionRef.current += 1;
+      }
       if (patch.nextInspirations) {
         inspirationsRef.current = patch.nextInspirations;
         setAllInspirations(patch.nextInspirations);
@@ -1210,7 +1595,18 @@ export function App() {
         const updatedItem = patch.updatedInspiration;
         if (!patch.nextInspirations) {
           needsLoadedPageRecalibrationRef.current = true;
+          void recalibrateLoadedPrefixRef.current().catch(() => undefined);
         }
+        setMotionItems((prev) => {
+          if (!prev.some((item) => item.id === updatedItem.id)) {
+            return prev;
+          }
+          const next = prev.map((item) =>
+            item.id === updatedItem.id ? hydrateInspiration(updatedItem, item) : item,
+          );
+          motionItemsRef.current = next;
+          return next;
+        });
         setSupplementalItemsById((prev) => {
           if (!prev.has(updatedItem.id)) return prev;
           const next = new Map(prev);
@@ -1220,6 +1616,14 @@ export function App() {
       }
       if (patch.deletedInspirationId) {
         const deletedId = patch.deletedInspirationId;
+        setMotionItems((prev) => {
+          if (!prev.some((item) => item.id === deletedId)) {
+            return prev;
+          }
+          const next = prev.filter((item) => item.id !== deletedId);
+          motionItemsRef.current = next;
+          return next;
+        });
         setSupplementalItemsById((prev) => {
           if (!prev.has(deletedId)) return prev;
           const next = new Map(prev);
@@ -1304,9 +1708,18 @@ export function App() {
     searchQuery.trim() || activeColorFilter || dimensionFilter || scope.kind !== "all",
   );
 
+  const gallerySourceInspirations = useMemo(() => {
+    if (studioView !== "motion" || motionItems.length === 0) {
+      return allInspirations;
+    }
+    const loadedIds = new Set(allInspirations.map((item) => item.id));
+    const extra = motionItems.filter((item) => !loadedIds.has(item.id));
+    return extra.length === 0 ? allInspirations : [...allInspirations, ...extra];
+  }, [allInspirations, motionItems, studioView]);
+
   const displayedInspirations = useMemo(() => {
     const mergedSource = mergeInspirationsForDisplay(
-      allInspirations,
+      gallerySourceInspirations,
       supplementalItemsById,
       useSupplementalForDisplay,
     );
@@ -1338,31 +1751,25 @@ export function App() {
     return list;
   }, [
     activeColorFilter,
-    allInspirations,
     colorMatches,
     dimensionFilter,
     filteredIdsBySearch,
+    gallerySourceInspirations,
     scope,
     supplementalItemsById,
     useSupplementalForDisplay,
   ]);
-  const motionCount = useMemo(
-    () =>
-      allInspirations.filter((item) => {
-        const kind = inferInspirationMediaKind(item);
-        return kind === "gif" || kind === "video";
-      }).length,
-    [allInspirations],
+  const loadedMotionCount = useMemo(
+    () => gallerySourceInspirations.filter((item) => isMotionInspiration(item)).length,
+    [gallerySourceInspirations],
   );
+  const motionCount = Math.max(motionTotal, loadedMotionCount);
 
   const visibleInspirations = useMemo(() => {
     if (studioView !== "motion") {
       return displayedInspirations;
     }
-    return displayedInspirations.filter((item) => {
-      const kind = inferInspirationMediaKind(item);
-      return kind === "gif" || kind === "video";
-    });
+    return displayedInspirations.filter((item) => isMotionInspiration(item));
   }, [displayedInspirations, studioView]);
   displayedInspirationsRef.current = visibleInspirations;
 
@@ -1373,8 +1780,17 @@ export function App() {
         ? inboxCount
         : (boardCounts.get(scope.slug) ?? displayedInspirations.length);
 
+  const motionFiltersActive = Boolean(
+    searchQuery.trim() || activeColorFilter || dimensionFilter || scope.kind !== "all",
+  );
   const galleryTotalCount =
-    studioView === "motion" ? visibleInspirations.length : activeScopeTotalCount;
+    studioView === "motion"
+      ? motionFiltersActive
+        ? visibleInspirations.length
+        : motionTotal > 0
+          ? motionTotal
+          : visibleInspirations.length
+      : activeScopeTotalCount;
 
   const activeAiJob = useMemo(() => {
     const running = Object.values(aiJobsById)
@@ -1473,12 +1889,30 @@ export function App() {
       // Immediately patch local state & pulse Living Taste Ribbon (zero full-vault reload)
       const currentLoaded = inspirationsRef.current;
       const existingIds = new Set(currentLoaded.map((item) => item.id));
-      const newlyAddedCount = importedItems.filter((item) => !existingIds.has(item.id)).length;
+      const newlyAddedItems = importedItems.filter((item) => !existingIds.has(item.id));
+      const newlyAddedCount = newlyAddedItems.length;
       if (newlyAddedCount > 0) {
+        galleryRevisionRef.current += 1;
         nextPageOffsetRef.current = advancePaginationOffset(
           nextPageOffsetRef.current,
           newlyAddedCount,
         );
+        const motionCursor = motionCursorRef.current;
+        if (
+          motionCursor.initialized &&
+          motionCursor.sessionKey === motionSessionKey(sessionRef.current)
+        ) {
+          for (const item of newlyAddedItems) {
+            const kind = inferInspirationMediaKind(item);
+            if (kind === "video" || kind === "gif") {
+              motionCursor[kind] = {
+                ...motionCursor[kind],
+                offset: motionCursor[kind].offset + 1,
+              };
+            }
+          }
+          motionCursorRef.current = { ...motionCursor };
+        }
       }
       const importedIds = new Set(importedItems.map((i) => i.id));
       const nextLoaded = [
@@ -1773,12 +2207,24 @@ export function App() {
   const handleUpdateInspiration = useCallback(async (input: UpdateInspirationInput) => {
     if (!hasHostBridge()) return undefined;
     const updated = await getHostBridge().inspirations.update(input);
+    galleryRevisionRef.current += 1;
     if (!inspirationsRef.current.some((item) => item.id === updated.id)) {
       needsLoadedPageRecalibrationRef.current = true;
+      void recalibrateLoadedPrefixRef.current().catch(() => undefined);
     }
     setAllInspirations((prev) =>
       prev.map((item) => (item.id === updated.id ? hydrateInspiration(updated, item) : item)),
     );
+    setMotionItems((prev) => {
+      if (!prev.some((item) => item.id === updated.id)) {
+        return prev;
+      }
+      const next = prev.map((item) =>
+        item.id === updated.id ? hydrateInspiration(updated, item) : item,
+      );
+      motionItemsRef.current = next;
+      return next;
+    });
     setSupplementalItemsById((prev) => {
       const existing = prev.get(updated.id);
       if (!existing) return prev;
@@ -1794,6 +2240,26 @@ export function App() {
       if (!hasHostBridge()) return;
       try {
         await getHostBridge().inspirations.delete({ id });
+        galleryRevisionRef.current += 1;
+        const deletedMotionItem =
+          inspirationsRef.current.find((item) => item.id === id) ??
+          motionItemsRef.current.find((item) => item.id === id);
+        if (deletedMotionItem) {
+          const motionCursor = motionCursorRef.current;
+          if (
+            motionCursor.initialized &&
+            motionCursor.sessionKey === motionSessionKey(sessionRef.current)
+          ) {
+            const kind = inferInspirationMediaKind(deletedMotionItem);
+            if (kind === "video" || kind === "gif") {
+              motionCursor[kind] = {
+                ...motionCursor[kind],
+                offset: Math.max(0, motionCursor[kind].offset - 1),
+              };
+              motionCursorRef.current = { ...motionCursor };
+            }
+          }
+        }
         const removedState = removeLoadedInspiration(
           inspirationsRef.current,
           nextPageOffsetRef.current,
@@ -1804,6 +2270,14 @@ export function App() {
           nextPageOffsetRef.current = removedState.nextOffset;
           setAllInspirations(removedState.nextInspirations);
         }
+        setMotionItems((prev) => {
+          if (!prev.some((item) => item.id === id)) {
+            return prev;
+          }
+          const next = prev.filter((item) => item.id !== id);
+          motionItemsRef.current = next;
+          return next;
+        });
         setSupplementalItemsById((prev) => {
           if (!prev.has(id)) return prev;
           const next = new Map(prev);
@@ -2577,6 +3051,11 @@ export function App() {
                     components={components}
                     selectedComponent={selectedComponentDetail}
                     onSelectComponentSlug={setSelectedComponentSlug}
+                    onComponentUpdated={(detail) => {
+                      setSelectedComponentDetail((prev) =>
+                        prev && prev.meta.slug === detail.meta.slug ? detail : prev,
+                      );
+                    }}
                     onShowStatusToast={(tone, title, subtitle) =>
                       pushStatusToast(tone, title, subtitle)
                     }
@@ -2622,12 +3101,17 @@ export function App() {
                   totalCount={galleryTotalCount}
                   loading={loadingGallery || loadingFilterResults}
                   hasMore={
-                    studioView === "motion"
-                      ? false
-                      : !(searchQuery.trim() || activeColorFilter) && hasMoreInspirations
+                    !(searchQuery.trim() || activeColorFilter) &&
+                    (studioView === "motion" ? motionHasMore : hasMoreInspirations)
                   }
-                  loadingMore={loadingMoreInspirations}
-                  onLoadMore={() => void loadMoreInspirations()}
+                  loadingMore={
+                    studioView === "motion" ? loadingMoreMotion : loadingMoreInspirations
+                  }
+                  onLoadMore={() =>
+                    void (studioView === "motion"
+                      ? loadMoreMotionInspirations()
+                      : loadMoreInspirations())
+                  }
                   searchQuery={searchQuery}
                   dimensionFilter={dimensionFilter}
                   activeColorFilter={activeColorFilter}

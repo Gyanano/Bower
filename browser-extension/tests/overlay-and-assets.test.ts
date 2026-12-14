@@ -6,8 +6,12 @@ import { describe, expect, it } from "vitest";
 import { createExtensionServiceWorker } from "../background.js";
 import { OutboxStore } from "../lib/outbox.js";
 import { createPopupController } from "../lib/popup-controller.js";
-import { bytesToBase64 } from "../lib/protocol.js";
-import { STORAGE_KEYS } from "../lib/storage.js";
+import { BridgeError, bytesToBase64 } from "../lib/protocol.js";
+import {
+  getPairedVault,
+  getUnpairedConfirmationRequired,
+  STORAGE_KEYS,
+} from "../lib/storage.js";
 import { createMockChrome } from "./helpers/mock-chrome.js";
 import { MockDocument, MockEvent } from "./helpers/mock-dom.js";
 import { MockIndexedDBFactory } from "./helpers/mock-idb.js";
@@ -273,6 +277,278 @@ describe("Shadow DOM overlay isolation, 4+1 states, popup SSE/1-step pairing, an
     expect(doc.getElementById("status-badge")!.textContent).toBe("已连接");
     expect(doc.getElementById("synced-count-badge")!.textContent).toBe("本次已同步 2");
     expect((await sw.outbox.listItems()).length).toBe(0);
+  });
+
+  it("keeps pre-pair clips unbound until the user confirms the newly opened Vault, then binds and syncs", async () => {
+    const validPng = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+      0x52,
+    ]);
+    const dataUrl = `data:image/png;base64,${bytesToBase64(validPng)}`;
+    const mockIdb = new MockIndexedDBFactory();
+    const { chromeApi, state } = createMockChrome();
+    let liveVaultOpen = false;
+    let uploaded = 0;
+    const vaultC = "c".repeat(64);
+    const fakeBridgeClient = {
+      resetSession: () => undefined,
+      pairWithCode: async () => ({
+        pairing: {
+          port: 39482,
+          serverId: "srv_1",
+          bridgeSecret: "BridgeSecret_1234567890",
+          pairedAt: "2026-12-14T00:00:00.000Z",
+        },
+        vault: { vaultOpen: false, vaultInstanceKey: null, vaultLabel: null },
+        sessionId: "sess_pair",
+      }),
+      openSession: async () => ({
+        ok: true,
+        vaultOpen: liveVaultOpen,
+        vaultInstanceKey: liveVaultOpen ? vaultC : null,
+        vaultLabel: liveVaultOpen ? "Design Vault C" : null,
+        pairedAt: "2026-12-14T00:00:00.000Z",
+      }),
+      subscribeEvents: async () => undefined,
+      uploadClip: async (
+        _pairing: unknown,
+        req: { targetVaultInstanceKey: string; meta: { clientClipId: string; contentSha256: string } },
+      ) => {
+        uploaded += 1;
+        return {
+          ok: true,
+          targetVaultInstanceKey: req.targetVaultInstanceKey,
+          clientClipId: req.meta.clientClipId,
+          contentSha256: req.meta.contentSha256,
+          outcome: "created",
+          idempotentHit: false,
+          alreadyExists: false,
+          inspirationId: `insp_${req.meta.clientClipId}`,
+        };
+      },
+    };
+    const sw = createExtensionServiceWorker({
+      chromeApi,
+      outbox: new OutboxStore({ indexedDB: mockIdb }),
+      bridgeClient: fakeBridgeClient,
+    });
+    sw.registerListeners();
+    await sw.boot();
+    const clipRes = await sw.handleClipAction({
+      tabId: 1,
+      frameId: 0,
+      imageUrl: dataUrl,
+      pageUrl: "https://example.com/",
+      title: "Pre-pair Clip",
+    });
+    expect(clipRes.state).toBe("queued_unpaired");
+
+    const doc = buildPopupDocument();
+    const popup = createPopupController({
+      document: doc,
+      chromeApi,
+      bridgeClient: fakeBridgeClient,
+    });
+    await popup.init();
+    const input = doc.getElementById("pairing-code-input")!;
+    input.value = "bower-pair:v1:39482:srv_1:BridgeSecret_1234567890";
+    input.dispatchEvent(new MockEvent("input", { target: input }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(state.localStore.has(STORAGE_KEYS.PAIRING)).toBe(true);
+    expect(state.localStore.has(STORAGE_KEYS.PAIRED_VAULT)).toBe(false);
+    expect(await getUnpairedConfirmationRequired(chromeApi)).toBe(true);
+    expect(uploaded).toBe(0);
+    const queuedItems = await sw.outbox.listItems();
+    expect(queuedItems).toHaveLength(1);
+    expect(queuedItems[0]?.targetVaultInstanceKey).toBeNull();
+
+    liveVaultOpen = true;
+    const doc2 = buildPopupDocument();
+    const popup2 = createPopupController({
+      document: doc2,
+      chromeApi,
+      bridgeClient: fakeBridgeClient,
+    });
+    await popup2.init();
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(doc2.getElementById("pair-confirm-card")!.hidden).toBe(false);
+    expect(doc2.getElementById("pair-confirm-vault-label")!.textContent).toContain("Design Vault C");
+    expect(uploaded).toBe(0);
+    expect((await sw.outbox.listItems()).length).toBe(1);
+    expect(state.localStore.has(STORAGE_KEYS.PAIRED_VAULT)).toBe(false);
+
+    doc2.getElementById("pair-confirm-btn")!.click();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(uploaded).toBe(1);
+    expect((await sw.outbox.listItems()).length).toBe(0);
+    expect(await getUnpairedConfirmationRequired(chromeApi)).toBe(false);
+    expect((await getPairedVault(chromeApi))?.vaultInstanceKey).toBe(vaultC);
+  });
+
+  it("refreshes the active Vault identity on SSE availability changes before enabling retarget", async () => {
+    const validPng = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+      0x52,
+    ]);
+    const vaultA = "a".repeat(64);
+    const vaultB = "b".repeat(64);
+    const mockIdb = new MockIndexedDBFactory();
+    const { chromeApi } = createMockChrome({
+      initialLocal: {
+        [STORAGE_KEYS.PAIRING]: {
+          port: 39482,
+          serverId: "srv_1",
+          bridgeSecret: "BridgeSecret_1234567890",
+        },
+        [STORAGE_KEYS.PAIRED_VAULT]: {
+          vaultInstanceKey: vaultA,
+          vaultLabel: "Vault A",
+        },
+      },
+    });
+    let activeVault = { key: vaultA, label: "Vault A" };
+    let identityGate: Promise<void> | null = null;
+    let capturedOnEvent:
+      | ((event: { type: string; vaultOpen: boolean; ts: string }) => void)
+      | null = null;
+    const fakeBridgeClient = {
+      resetSession: () => undefined,
+      openSession: async () => {
+        if (identityGate) {
+          await identityGate;
+        }
+        return {
+          ok: true,
+          vaultOpen: true,
+          vaultInstanceKey: activeVault.key,
+          vaultLabel: activeVault.label,
+          pairedAt: "2026-12-14T00:00:00.000Z",
+        };
+      },
+      subscribeEvents: async (
+        _pairing: unknown,
+        handlers: {
+          signal?: AbortSignal;
+          onEvent?: (event: { type: string; vaultOpen: boolean; ts: string }) => void;
+        },
+      ) => {
+        capturedOnEvent = handlers.onEvent ?? null;
+        await new Promise<void>((resolve) => {
+          if (handlers.signal?.aborted) {
+            resolve();
+            return;
+          }
+          handlers.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      uploadClip: async (
+        _pairing: unknown,
+        req: { targetVaultInstanceKey: string; meta: { clientClipId: string; contentSha256: string } },
+      ) => {
+        if (req.targetVaultInstanceKey !== activeVault.key) {
+          throw new BridgeError("VAULT_TARGET_MISMATCH", "Desktop vault switched", {
+            status: 409,
+            details: {
+              activeVaultInstanceKey: activeVault.key,
+              activeVaultLabel: activeVault.label,
+            },
+          });
+        }
+        return {
+          ok: true,
+          targetVaultInstanceKey: req.targetVaultInstanceKey,
+          clientClipId: req.meta.clientClipId,
+          contentSha256: req.meta.contentSha256,
+          outcome: "created",
+          idempotentHit: false,
+          alreadyExists: false,
+          inspirationId: `insp_${req.meta.clientClipId}`,
+        };
+      },
+    };
+    const sw = createExtensionServiceWorker({
+      chromeApi,
+      outbox: new OutboxStore({ indexedDB: mockIdb }),
+      bridgeClient: fakeBridgeClient,
+    });
+    sw.registerListeners();
+    await sw.boot();
+    const doc = buildPopupDocument();
+    const popup = createPopupController({
+      document: doc,
+      chromeApi,
+      bridgeClient: fakeBridgeClient,
+    });
+    await popup.init();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(popup.getState().activeVaultInstanceKey).toBe(vaultA);
+    expect(doc.getElementById("mismatch-card")!.hidden).toBe(true);
+    expect(capturedOnEvent).not.toBeNull();
+
+    await sw.outbox.enqueueClip({
+      clientClipId: "clip_switch_1",
+      targetVaultInstanceKey: vaultA,
+      contentSha256: crypto.createHash("sha256").update(validPng).digest("hex"),
+      bytes: validPng,
+      mimeType: "image/png",
+      ext: "png",
+      now: 100,
+    });
+    activeVault = { key: vaultB, label: "Vault B" };
+    let releaseIdentity!: () => void;
+    identityGate = new Promise<void>((resolve) => {
+      releaseIdentity = resolve;
+    });
+    capturedOnEvent?.({
+      type: "vault:availability",
+      vaultOpen: true,
+      ts: "2026-12-14T00:00:05.000Z",
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(popup.getState().activeVaultInstanceKey).toBe(vaultA);
+    expect(popup.getState().vaultIdentityReady).toBe(false);
+    expect(doc.getElementById("mismatch-card")!.hidden).toBe(true);
+    expect(doc.getElementById("retarget-vault-btn")!.disabled).toBe(true);
+
+    releaseIdentity();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(popup.getState().activeVaultInstanceKey).toBe(vaultB);
+    expect(popup.getState().vaultIdentityReady).toBe(true);
+    expect(doc.getElementById("mismatch-card")!.hidden).toBe(false);
+    expect(doc.getElementById("retarget-vault-btn")!.disabled).toBe(false);
+
+    doc.getElementById("retarget-vault-btn")!.click();
+    await new Promise((r) => setTimeout(r, 50));
+    expect((await getPairedVault(chromeApi))?.vaultInstanceKey).toBe(vaultB);
+  });
+
+  it("aborts popup initialization when trusted storage access cannot be restricted", async () => {
+    const { chromeApi } = createMockChrome();
+    chromeApi.storage.local.setAccessLevel = async () => {
+      throw new Error("storage restriction unavailable");
+    };
+    const doc = buildPopupDocument();
+    const popup = createPopupController({
+      document: doc,
+      chromeApi,
+      bridgeClient: {
+        resetSession: () => undefined,
+        openSession: async () => ({
+          ok: true,
+          vaultOpen: false,
+          vaultInstanceKey: null,
+          vaultLabel: null,
+          pairedAt: "2026-12-14T00:00:00.000Z",
+        }),
+        subscribeEvents: async () => undefined,
+      },
+    });
+    await popup.init();
+    expect(popup.getState().connectionState).toBe("auth_failed");
+    expect(popup.getState().pairing).toBeNull();
+    expect(doc.getElementById("status-badge")!.textContent).toBe("认证失效");
   });
 
   it("verifies slim icons (<30 KB total, BowerLogo.png deleted), manifest v0.3.0, zero telemetry, and zero innerHTML/EventSource/sync", () => {

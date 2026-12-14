@@ -934,4 +934,41 @@ describe("[Blocker 1] cold-start conflict vault recovery without weakening secre
       await vaultManager.close();
     }
   });
+
+  it("reports an overlapping defaultVaultDir through DesktopStartupState instead of throwing before recovery", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-startup-overlap-"));
+    tempRoots.push(root);
+    const userDataDir = root;
+    const credentialsDir = path.join(userDataDir, "credentials");
+    const cacheRoot = path.join(root, "cache");
+    const forbiddenDirs = [userDataDir, credentialsDir];
+    const vaultManager = new VaultManager({ cacheRootOverride: cacheRoot });
+    const secretStore = new EncryptedFileSecretStore({
+      credentialsDir,
+      cipher: createMockCipher(),
+    });
+    const startupState = new DesktopStartupState();
+    try {
+      const boot = await bootstrapDesktopVault({
+        vaultManager,
+        secretStore,
+        startupState,
+        defaultVaultDir: userDataDir,
+        forbiddenDirs,
+        seedStarterDemo: false,
+      });
+      expect(boot.status).toBe("error");
+      if (boot.status === "error") {
+        expect(boot.vaultDir).toBe(resolveCanonicalPath(userDataDir));
+        expect(boot.code).toBe("CACHE_INSIDE_VAULT");
+      }
+      expect(vaultManager.getStatus().isOpen).toBe(false);
+      expect(startupState.getState(vaultManager)).toMatchObject({
+        status: "error",
+        code: "CACHE_INSIDE_VAULT",
+      });
+    } finally {
+      vaultManager.close();
+    }
+  });
 });

@@ -59,6 +59,7 @@ import {
   type ListInspirationsQuery,
   MAX_COMPONENT_SOURCE_CHARS,
   MAX_VIDEO_BYTES,
+  normalizeLegacyDesignTokens,
   type RebuildIndexResult,
   type RestoreDemoBoardInput,
   RestoreDemoBoardInputSchema,
@@ -185,6 +186,16 @@ export interface VaultManagerTestHooks {
   beforeDemoInspirationDelete?: (info: {
     inspirationId: string;
     index: number;
+  }) => Promise<void> | void;
+  beforeStarterDemoWrite?: (info: {
+    vaultDir: string;
+    target: "board" | "inspiration" | "taste" | "component";
+    id: string;
+  }) => Promise<void> | void;
+  beforeAutoTasteWrite?: (info: {
+    vaultDir: string;
+    slug: string;
+    file: "tokens.json" | "DESIGN.md" | "manifest.json";
   }) => Promise<void> | void;
   onContextLockWait?: (info: { vaultDir: string }) => void;
   onPreviousLockWait?: (info: { previousVaultDir: string; nextVaultDir: string }) => void;
@@ -1753,6 +1764,11 @@ export class VaultManager {
     const imageMap = await generateDefaultStarterDemoImages(demoImages);
 
     const board = getStarterDemoBoardSeed(now);
+    await this.options.testHooks?.beforeStarterDemoWrite?.({
+      vaultDir: ctx.vaultDir,
+      target: "board",
+      id: board.slug,
+    });
     const boardPath = assertSafeDirectChildEntry(ctx.vaultDir, "boards", `${board.slug}.json`);
     await writeJsonAtomic(boardPath, board, { rootDir: ctx.vaultDir });
     await ctx.indexManager.syncBoardFile(board, boardPath);
@@ -1801,6 +1817,11 @@ export class VaultManager {
         ["inspirations", "meta"],
         `${meta.id}.json`,
       );
+      await this.options.testHooks?.beforeStarterDemoWrite?.({
+        vaultDir: ctx.vaultDir,
+        target: "inspiration",
+        id: meta.id,
+      });
       await writeJsonAtomic(metaPath, meta, { rootDir: ctx.vaultDir });
       await ctx.indexManager.syncInspirationFile(meta, metaPath);
       ctx.ownedBlobShas.add(meta.blobSha256);
@@ -1814,6 +1835,11 @@ export class VaultManager {
       renderTasteDesignMd,
       crypto.randomUUID(),
     );
+    await this.options.testHooks?.beforeStarterDemoWrite?.({
+      vaultDir: ctx.vaultDir,
+      target: "taste",
+      id: tasteSeed.manifest.slug,
+    });
     const tasteDir = assertSafeDirectChildEntry(ctx.vaultDir, "tastes", tasteSeed.manifest.slug);
     const manifestPath = assertNoSymlinkAlongSegments(tasteDir, ["manifest.json"]);
     const tokensPath = assertNoSymlinkAlongSegments(tasteDir, ["tokens.json"]);
@@ -1826,6 +1852,11 @@ export class VaultManager {
     const restoredComponentSlugs: string[] = [];
     for (const compSeed of getStarterDemoComponentSeeds()) {
       const compMeta = buildDemoComponentMeta(compSeed, now);
+      await this.options.testHooks?.beforeStarterDemoWrite?.({
+        vaultDir: ctx.vaultDir,
+        target: "component",
+        id: compMeta.slug,
+      });
       const compDir = assertSafeDirectChildEntry(ctx.vaultDir, "components", compMeta.slug);
       const compMetaPath = assertNoSymlinkAlongSegments(compDir, ["meta.json"]);
       const compCodePath = assertNoSymlinkAlongSegments(compDir, ["Component.tsx"]);
@@ -1931,16 +1962,55 @@ export class VaultManager {
     const tokensPath = assertNoSymlinkAlongSegments(tasteDir, ["tokens.json"]);
     const designMdPath = assertNoSymlinkAlongSegments(tasteDir, ["DESIGN.md"]);
 
-    await writeJsonAtomic(manifestPath, manifest, { rootDir: ctx.vaultDir });
-    await writeJsonAtomic(tokensPath, derived.tokens, { rootDir: ctx.vaultDir });
-    await writeFileAtomic(designMdPath, designMd, { rootDir: ctx.vaultDir });
-    await ctx.indexManager.syncTasteFile(manifest, manifestPath);
+    try {
+      await this.options.testHooks?.beforeAutoTasteWrite?.({
+        vaultDir: ctx.vaultDir,
+        slug: manifest.slug,
+        file: "tokens.json",
+      });
+      await writeJsonAtomic(tokensPath, derived.tokens, { rootDir: ctx.vaultDir });
+      await this.options.testHooks?.beforeAutoTasteWrite?.({
+        vaultDir: ctx.vaultDir,
+        slug: manifest.slug,
+        file: "DESIGN.md",
+      });
+      await writeFileAtomic(designMdPath, designMd, { rootDir: ctx.vaultDir });
+      await this.options.testHooks?.beforeAutoTasteWrite?.({
+        vaultDir: ctx.vaultDir,
+        slug: manifest.slug,
+        file: "manifest.json",
+      });
+      await writeJsonAtomic(manifestPath, manifest, { rootDir: ctx.vaultDir });
+      await ctx.indexManager.syncTasteFile(manifest, manifestPath);
+    } catch (err) {
+      await removeFileIfExists(manifestPath).catch(() => undefined);
+      await removeFileIfExists(tokensPath).catch(() => undefined);
+      await removeFileIfExists(designMdPath).catch(() => undefined);
+      try {
+        ctx.indexManager.removeTaste(manifest.slug);
+      } catch {
+        // Best-effort removal of an unpublished taste row.
+      }
+      throw err;
+    }
 
     return {
       manifest,
       tokens: derived.tokens,
       designMd,
     };
+  }
+
+  private async maybeAutoCreatePersonalTasteBestEffort(
+    ctx: VaultContext,
+    meta: InspirationMeta,
+  ): Promise<{ taste?: TasteDetail; failed: boolean }> {
+    try {
+      const taste = await this.maybeAutoCreatePersonalTasteOnContext(ctx, meta);
+      return taste ? { taste, failed: false } : { failed: false };
+    } catch {
+      return { failed: true };
+    }
   }
 
   /**
@@ -2387,18 +2457,21 @@ export class VaultManager {
           !openOptions?.deferStarterDemo &&
           !switchedCtx.needsReconcile &&
           switchedCtx.manifest.starterDemoSeeded !== true &&
-          status.counts.inspirations === 0 &&
-          status.counts.boards === 0 &&
-          status.counts.tastes === 0 &&
-          status.counts.components === 0
+          !switchedCtx.indexManager.hasNonDemoContent()
         ) {
-          const seeded = await this.seedStarterDemoIfNeeded({ demoImages: openOptions.demoImages });
-          if (seeded) {
-            try {
-              return this.buildStatus(switchedCtx);
-            } catch {
-              return status;
+          try {
+            const seeded = await this.seedStarterDemoIfNeeded({
+              demoImages: openOptions.demoImages,
+            });
+            if (seeded) {
+              try {
+                return this.buildStatus(switchedCtx);
+              } catch {
+                return status;
+              }
             }
+          } catch {
+            // Starter demo seeding is auxiliary to an already committed Vault switch.
           }
         }
         return status;
@@ -2735,18 +2808,21 @@ export class VaultManager {
         !openOptions?.deferStarterDemo &&
         !candidateCtx.needsReconcile &&
         candidateCtx.manifest.starterDemoSeeded !== true &&
-        prebuiltStatus.counts.inspirations === 0 &&
-        prebuiltStatus.counts.boards === 0 &&
-        prebuiltStatus.counts.tastes === 0 &&
-        prebuiltStatus.counts.components === 0
+        !candidateCtx.indexManager.hasNonDemoContent()
       ) {
-        const seeded = await this.seedStarterDemoIfNeeded({ demoImages: openOptions.demoImages });
-        if (seeded) {
-          try {
-            return this.buildStatus(candidateCtx);
-          } catch {
-            return prebuiltStatus;
+        try {
+          const seeded = await this.seedStarterDemoIfNeeded({
+            demoImages: openOptions.demoImages,
+          });
+          if (seeded) {
+            try {
+              return this.buildStatus(candidateCtx);
+            } catch {
+              return prebuiltStatus;
+            }
           }
+        } catch {
+          // Starter demo seeding is auxiliary to an already committed Vault open.
         }
       }
 
@@ -2773,13 +2849,7 @@ export class VaultManager {
       if (ctx.manifest.starterDemoSeeded === true) {
         return false;
       }
-      const counts = ctx.indexManager.getCounts();
-      if (
-        counts.inspirations > 0 ||
-        counts.boards > 0 ||
-        counts.tastes > 0 ||
-        counts.components > 0
-      ) {
+      if (ctx.indexManager.hasNonDemoContent()) {
         return false;
       }
       const occupied = await this.collectOccupiedDemoSeedTargets(ctx);
@@ -2788,13 +2858,18 @@ export class VaultManager {
       }
 
       this.setContextDirtyState(ctx, true);
-      await this.persistVaultManifestOnContext(ctx, {
-        ...ctx.manifest,
-        starterDemoSeeded: true,
-        updatedAt: new Date().toISOString(),
-      });
-      await this.writeStarterDemoAssetsOnContext(ctx, options?.demoImages);
-      this.setContextDirtyState(ctx, false);
+      try {
+        await this.writeStarterDemoAssetsOnContext(ctx, options?.demoImages);
+        await this.persistVaultManifestOnContext(ctx, {
+          ...ctx.manifest,
+          starterDemoSeeded: true,
+          updatedAt: new Date().toISOString(),
+        });
+        this.setContextDirtyState(ctx, false);
+      } catch (err) {
+        this.setContextDirtyState(ctx, false);
+        throw err;
+      }
       this.emitVaultEvent(ctx, {
         type: "entity-mutation",
         ...this.createEventBase(ctx),
@@ -2943,6 +3018,14 @@ export class VaultManager {
   getIndexJournalMode(): string | null {
     const ctx = this.activeContext;
     return ctx && !ctx.closed ? ctx.indexManager.getJournalMode() : null;
+  }
+
+  hasNonDemoContent(): boolean {
+    const ctx = this.activeContext;
+    if (!ctx || ctx.closed) {
+      return false;
+    }
+    return ctx.indexManager.hasNonDemoContent();
   }
 
   async rebuildIndex(): Promise<RebuildIndexResult> {
@@ -3319,8 +3402,9 @@ export class VaultManager {
         ctx.ownedBlobShas.add(meta.blobSha256);
         this.warmThumbLruFromGeneration(ctx, stored.sha256, thumbResult);
 
-        const createdPersonalTaste = await this.maybeAutoCreatePersonalTasteOnContext(ctx, meta);
-        this.setContextDirtyState(ctx, false);
+        const tasteSetup = await this.maybeAutoCreatePersonalTasteBestEffort(ctx, meta);
+        this.setContextDirtyState(ctx, tasteSetup.failed);
+        const createdPersonalTaste = tasteSetup.taste;
 
         const latestCounts = ctx.indexManager.getCounts();
         const latestScopeCounts = ctx.indexManager.getScopeCounts();
@@ -3587,8 +3671,9 @@ export class VaultManager {
         ctx.ownedBlobShas.add(meta.blobSha256);
         this.warmThumbLruFromGeneration(ctx, stored.sha256, thumbResult);
 
-        const createdPersonalTaste = await this.maybeAutoCreatePersonalTasteOnContext(ctx, meta);
-        this.setContextDirtyState(ctx, false);
+        const tasteSetup = await this.maybeAutoCreatePersonalTasteBestEffort(ctx, meta);
+        this.setContextDirtyState(ctx, tasteSetup.failed);
+        const createdPersonalTaste = tasteSetup.taste;
 
         const latestCounts = ctx.indexManager.getCounts();
         const latestScopeCounts = ctx.indexManager.getScopeCounts();
@@ -3889,8 +3974,9 @@ export class VaultManager {
         await ctx.indexManager.syncInspirationFile(meta, metaPath);
         ctx.ownedBlobShas.add(meta.blobSha256);
 
-        const createdPersonalTaste = await this.maybeAutoCreatePersonalTasteOnContext(ctx, meta);
-        this.setContextDirtyState(ctx, false);
+        const tasteSetup = await this.maybeAutoCreatePersonalTasteBestEffort(ctx, meta);
+        this.setContextDirtyState(ctx, tasteSetup.failed);
+        const createdPersonalTaste = tasteSetup.taste;
         this.warmThumbLruFromGeneration(ctx, stored.sha256, thumbResult);
 
         const latestCounts = ctx.indexManager.getCounts();
@@ -4405,7 +4491,9 @@ export class VaultManager {
     const tokensPath = assertNoSymlinkAlongSegments(tasteDir, ["tokens.json"]);
     const designMdPath = assertNoSymlinkAlongSegments(tasteDir, ["DESIGN.md"]);
     const manifest = TasteManifestSchema.parse(await readJsonFile(manifestPath));
-    const tokens = DesignTokensDtcgSchema.parse(await readJsonFile(tokensPath));
+    const tokens = DesignTokensDtcgSchema.parse(
+      normalizeLegacyDesignTokens(await readJsonFile(tokensPath)),
+    );
     const designMd = fs.existsSync(designMdPath)
       ? await fsp.readFile(designMdPath, "utf8")
       : renderTasteDesignMd(manifest, tokens);
@@ -4440,31 +4528,27 @@ export class VaultManager {
           },
         );
       }
-      if (
-        existing &&
-        input.expectedInstanceUid &&
-        existing.manifest.instanceUid !== input.expectedInstanceUid
-      ) {
-        throw new BowerError(
-          "ENTITY_INSTANCE_MISMATCH",
-          `Taste "${input.slug}" instanceUid mismatch`,
-          {
-            slug: input.slug,
-            expectedInstanceUid: input.expectedInstanceUid,
-            actualInstanceUid: existing.manifest.instanceUid ?? null,
-          },
-        );
+      if (input.expectedInstanceUid !== undefined) {
+        if (!existing || existing.manifest.instanceUid !== input.expectedInstanceUid) {
+          throw new BowerError(
+            "ENTITY_INSTANCE_MISMATCH",
+            `Taste "${input.slug}" instanceUid mismatch`,
+            {
+              slug: input.slug,
+              expectedInstanceUid: input.expectedInstanceUid,
+              actualInstanceUid: existing?.manifest.instanceUid ?? null,
+            },
+          );
+        }
       }
-      if (
-        existing &&
-        input.expectedVersion !== undefined &&
-        existing.manifest.version !== input.expectedVersion
-      ) {
-        throw new BowerError("VERSION_CONFLICT", `Taste "${input.slug}" version conflict`, {
-          slug: input.slug,
-          expectedVersion: input.expectedVersion,
-          actualVersion: existing.manifest.version,
-        });
+      if (input.expectedVersion !== undefined) {
+        if (!existing || existing.manifest.version !== input.expectedVersion) {
+          throw new BowerError("VERSION_CONFLICT", `Taste "${input.slug}" version conflict`, {
+            slug: input.slug,
+            expectedVersion: input.expectedVersion,
+            actualVersion: existing?.manifest.version ?? null,
+          });
+        }
       }
 
       this.setContextDirtyState(ctx, true);
@@ -5202,12 +5286,12 @@ export class VaultManager {
       }
 
       this.setContextDirtyState(ctx, true);
+      const restored = await this.writeStarterDemoAssetsOnContext(ctx, options?.demoImages);
       await this.persistVaultManifestOnContext(ctx, {
         ...ctx.manifest,
         starterDemoSeeded: true,
         updatedAt: new Date().toISOString(),
       });
-      const restored = await this.writeStarterDemoAssetsOnContext(ctx, options?.demoImages);
       ctx.demoOpGen += 1;
       this.setContextDirtyState(ctx, false);
 

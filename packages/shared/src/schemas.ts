@@ -168,6 +168,47 @@ export const DtcgTokenLeafSchema = z.strictObject({
 });
 export type DtcgTokenLeaf = z.infer<typeof DtcgTokenLeafSchema>;
 
+const LEGACY_SPACING_SCALE_MAP: Record<string, string> = {
+  comfortable: "balanced",
+  spacious: "airy",
+};
+
+const LEGACY_RADIUS_SCALE_MAP: Record<string, string> = {
+  subtle: "restrained",
+  rounded: "soft",
+  pill: "rounded",
+};
+
+const LEGACY_ELEVATION_SCALE_MAP: Record<string, string> = {
+  subtle: "glass",
+  layered: "elevated",
+};
+
+export function normalizeLegacyDesignTokens(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return raw;
+  }
+  const input = raw as Record<string, unknown>;
+  const normalize = (value: unknown, map: Record<string, string>): unknown =>
+    typeof value === "string" && map[value] ? map[value] : value;
+  const spacingScale = normalize(input.spacingScale, LEGACY_SPACING_SCALE_MAP);
+  const radiusScale = normalize(input.radiusScale, LEGACY_RADIUS_SCALE_MAP);
+  const elevationScale = normalize(input.elevationScale, LEGACY_ELEVATION_SCALE_MAP);
+  if (
+    spacingScale === input.spacingScale &&
+    radiusScale === input.radiusScale &&
+    elevationScale === input.elevationScale
+  ) {
+    return raw;
+  }
+  return {
+    ...input,
+    spacingScale,
+    radiusScale,
+    elevationScale,
+  };
+}
+
 /**
  * Taste DTCG tokens (`tastes/<slug>/tokens.json`) with discrete layout scales and OKLCH contrast guardrail.
  */

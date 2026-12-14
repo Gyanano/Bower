@@ -229,6 +229,7 @@ export class OutboxStore {
         const existingSameHash = items.find(
           (item) =>
             item.contentSha256 === record.contentSha256 &&
+            item.targetVaultInstanceKey === record.targetVaultInstanceKey &&
             item.status !== OUTBOX_STATUS.FAILED_PERMANENT,
         );
         if (existingSameHash) {
@@ -479,9 +480,17 @@ export class OutboxStore {
     });
   }
 
-  async retargetPausedItems(newVaultInstanceKey) {
+  async retargetPausedItems(newVaultInstanceKey, options = {}) {
     if (!SHA256_HEX_REGEX.test(newVaultInstanceKey)) {
       throw new BridgeError("VALIDATION_ERROR", "Invalid newVaultInstanceKey");
+    }
+    const sourceVaultInstanceKey = options.sourceVaultInstanceKey;
+    if (
+      sourceVaultInstanceKey !== undefined &&
+      (typeof sourceVaultInstanceKey !== "string" ||
+        !SHA256_HEX_REGEX.test(sourceVaultInstanceKey))
+    ) {
+      throw new BridgeError("VALIDATION_ERROR", "Invalid sourceVaultInstanceKey");
     }
     return this.runTransaction("readwrite", (store, setResult, fail) => {
       const getAllReq = store.getAll();
@@ -489,7 +498,10 @@ export class OutboxStore {
       getAllReq.onsuccess = () => {
         const items = Array.isArray(getAllReq.result) ? getAllReq.result : [];
         const targets = items.filter(
-          (item) => item.status === OUTBOX_STATUS.PAUSED_VAULT_MISMATCH,
+          (item) =>
+            item.status === OUTBOX_STATUS.PAUSED_VAULT_MISMATCH &&
+            (sourceVaultInstanceKey === undefined ||
+              item.targetVaultInstanceKey === sourceVaultInstanceKey),
         );
         if (targets.length === 0) {
           setResult(0);

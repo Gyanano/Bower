@@ -3,12 +3,14 @@ import { CAPTURE_FAILURE_MESSAGE, CaptureEngine, validateContentSender } from ".
 import { OUTBOX_STATUS, OutboxStore } from "./lib/outbox.js";
 import { BridgeError, computeSha256Hex, SHA256_HEX_REGEX } from "./lib/protocol.js";
 import {
+  assertTrustedStorageAccess,
   clearPairingConfig,
-  ensureTrustedStorageAccess,
   getBridgePort,
   getPairedVault,
   getPairingConfig,
+  getUnpairedConfirmationRequired,
   savePairedVault,
+  setUnpairedConfirmationRequired,
 } from "./lib/storage.js";
 
 export const CONTEXT_MENU_CLIP_ID = "bower-clip-image";
@@ -242,20 +244,26 @@ export function createExtensionServiceWorker(deps = {}) {
 
   async function boot() {
     if (!bootPromise) {
-      bootPromise = (async () => {
-        await ensureTrustedStorageAccess(chromeApi);
+      const promise = (async () => {
+        await assertTrustedStorageAccess(chromeApi);
         await captureEngine.init();
         await ensureFlushAlarm();
         await refreshBadge();
       })();
+      bootPromise = promise;
+      promise.catch(() => {
+        if (bootPromise === promise) {
+          bootPromise = null;
+        }
+      });
     }
     return bootPromise;
   }
 
   async function runFlushPass() {
-    await ensureTrustedStorageAccess(chromeApi);
+    await assertTrustedStorageAccess(chromeApi);
     const pairing = await getPairingConfig(chromeApi);
-    const pairedVault = await getPairedVault(chromeApi);
+    let pairedVault = await getPairedVault(chromeApi);
     const outcomesByClipId = new Map();
 
     if (!pairing) {
@@ -270,13 +278,43 @@ export function createExtensionServiceWorker(deps = {}) {
       };
     }
 
-    if (pairedVault?.vaultInstanceKey) {
-      await outbox.bindUnpairedItemsToVault(pairedVault.vaultInstanceKey);
-    }
-
     let authFailed = false;
     let offline = false;
     let vaultMismatch = null;
+
+    if (pairedVault?.vaultInstanceKey) {
+      await outbox.bindUnpairedItemsToVault(pairedVault.vaultInstanceKey);
+    } else {
+      const unpairedSummary = await outbox.getSummary();
+      if (unpairedSummary.unpairedCount > 0) {
+        const confirmationRequired = await getUnpairedConfirmationRequired(chromeApi);
+        if (!confirmationRequired) {
+          try {
+            const session = await bridgeClient.openSession(pairing);
+            if (session?.vaultOpen && session.vaultInstanceKey) {
+              pairedVault = await savePairedVault(
+                {
+                  vaultInstanceKey: session.vaultInstanceKey,
+                  vaultLabel: session.vaultLabel,
+                },
+                chromeApi,
+              );
+              await outbox.bindUnpairedItemsToVault(session.vaultInstanceKey);
+            }
+          } catch (err) {
+            if (
+              err instanceof BridgeError &&
+              (err.code === "SERVER_AUTH_FAILED" || err.code === "BRIDGE_AUTH_FAILED")
+            ) {
+              bridgeClient.resetSession();
+              authFailed = true;
+            } else {
+              offline = true;
+            }
+          }
+        }
+      }
+    }
 
     while (true) {
       const claimed = await outbox.claimNextDue({ now: nowFn() });
@@ -583,6 +621,7 @@ export function createExtensionServiceWorker(deps = {}) {
         const pairedVault = await getPairedVault(chromeApi);
         if (pairedVault?.vaultInstanceKey) {
           await outbox.bindUnpairedItemsToVault(pairedVault.vaultInstanceKey);
+          await setUnpairedConfirmationRequired(false, chromeApi);
         }
         lastMismatch = null;
         const result = await flushOutbox();
@@ -605,22 +644,54 @@ export function createExtensionServiceWorker(deps = {}) {
         return { ok: true, summary: result.summary, vaultMismatch: result.vaultMismatch };
       }
       case "bower:popup:retarget-current-vault": {
-        let nextKey = message.vaultInstanceKey;
-        let nextLabel = message.vaultLabel ?? null;
-        if (!nextKey || !SHA256_HEX_REGEX.test(nextKey)) {
-          const pairing = await getPairingConfig(chromeApi);
-          if (!pairing) {
-            throw new BridgeError("BRIDGE_AUTH_FAILED", "Extension is not paired");
-          }
-          const session = await bridgeClient.openSession(pairing);
-          if (!session.vaultOpen || !session.vaultInstanceKey) {
-            throw new BridgeError("VAULT_NOT_OPEN", "No vault open in Bower desktop");
-          }
-          nextKey = session.vaultInstanceKey;
-          nextLabel = session.vaultLabel;
+        const pairing = await getPairingConfig(chromeApi);
+        if (!pairing) {
+          throw new BridgeError("BRIDGE_AUTH_FAILED", "Extension is not paired");
         }
-        await savePairedVault({ vaultInstanceKey: nextKey, vaultLabel: nextLabel }, chromeApi);
-        await outbox.retargetPausedItems(nextKey);
+        const session = await bridgeClient.openSession(pairing);
+        if (!session.vaultOpen || !session.vaultInstanceKey) {
+          throw new BridgeError("VAULT_NOT_OPEN", "No vault open in Bower desktop");
+        }
+        let requestedKey = null;
+        if (message.vaultInstanceKey !== undefined && message.vaultInstanceKey !== null) {
+          if (
+            typeof message.vaultInstanceKey !== "string" ||
+            !SHA256_HEX_REGEX.test(message.vaultInstanceKey)
+          ) {
+            throw new BridgeError("VALIDATION_ERROR", "Invalid vaultInstanceKey");
+          }
+          requestedKey = message.vaultInstanceKey;
+        }
+        if (requestedKey && requestedKey !== session.vaultInstanceKey) {
+          throw new BridgeError(
+            "VAULT_DESTINATION_CHANGED",
+            "Bower 当前打开的 Vault 已变化，请刷新后重新确认改投目标",
+          );
+        }
+        let sourceVaultInstanceKey;
+        if (message.sourceVaultInstanceKey !== undefined && message.sourceVaultInstanceKey !== null) {
+          if (
+            typeof message.sourceVaultInstanceKey !== "string" ||
+            !SHA256_HEX_REGEX.test(message.sourceVaultInstanceKey)
+          ) {
+            throw new BridgeError("VALIDATION_ERROR", "Invalid sourceVaultInstanceKey");
+          }
+          sourceVaultInstanceKey = message.sourceVaultInstanceKey;
+        } else {
+          const storedPairedVault = await getPairedVault(chromeApi);
+          sourceVaultInstanceKey = storedPairedVault?.vaultInstanceKey;
+        }
+        await savePairedVault(
+          {
+            vaultInstanceKey: session.vaultInstanceKey,
+            vaultLabel: session.vaultLabel,
+          },
+          chromeApi,
+        );
+        await outbox.retargetPausedItems(
+          session.vaultInstanceKey,
+          sourceVaultInstanceKey ? { sourceVaultInstanceKey } : undefined,
+        );
         lastMismatch = null;
         const result = await flushOutbox();
         return { ok: true, summary: result.summary, vaultMismatch: result.vaultMismatch };

@@ -493,11 +493,13 @@ export class BridgeClient {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.activeSession = null;
+    this.activeVaultInfo = null;
     this.openingPromise = null;
   }
 
   resetSession() {
     this.activeSession = null;
+    this.activeVaultInfo = null;
   }
 
   getActiveSessionInfo() {
@@ -537,17 +539,83 @@ export class BridgeClient {
     if (options.disableTimeout !== true) {
       timeoutId = globalThis.setTimeout(() => controller.abort(), this.timeoutMs);
     }
+    let cleanedUp = false;
+    const cleanup = () => {
+      if (cleanedUp) {
+        return;
+      }
+      cleanedUp = true;
+      if (timeoutId !== null) {
+        globalThis.clearTimeout(timeoutId);
+      }
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    };
+    let keepAliveAfterReturn = false;
 
-    let response;
     try {
-      response = await this.fetchImpl(url, {
+      const response = await this.fetchImpl(url, {
         ...init,
         headers,
         redirect: "error",
         cache: "no-store",
         signal: controller.signal,
       });
+
+      if (response.redirected || (response.status >= 300 && response.status < 400)) {
+        throw new BridgeError(
+          "SERVER_AUTH_FAILED",
+          `Bridge returned forbidden redirect (${response.status})`,
+          { status: response.status },
+        );
+      }
+
+      if (options.disableTimeout === true && response.body) {
+        keepAliveAfterReturn = true;
+        const reader = response.body.getReader();
+        const stream = new ReadableStream({
+          async pull(streamController) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) {
+                cleanup();
+                streamController.close();
+                return;
+              }
+              streamController.enqueue(value);
+            } catch (err) {
+              cleanup();
+              streamController.error(err);
+            }
+          },
+          async cancel(reason) {
+            cleanup();
+            try {
+              await reader.cancel(reason);
+            } catch {
+              // Ignore stream cancellation errors.
+            }
+          },
+        });
+        return new Response(stream, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
+        });
+      }
+
+      const bodyBuffer = response.body ? await response.arrayBuffer() : null;
+      if (externalSignal?.aborted) {
+        throw new BridgeError("ABORTED", "Bridge request aborted");
+      }
+      return new Response(bodyBuffer, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
     } catch (err) {
+      if (err instanceof BridgeError) {
+        throw err;
+      }
       if (externalSignal?.aborted) {
         throw new BridgeError("ABORTED", "Bridge request aborted");
       }
@@ -559,20 +627,10 @@ export class BridgeClient {
       }
       throw new BridgeError("BRIDGE_UNREACHABLE", `Unable to reach Bower bridge: ${msg}`);
     } finally {
-      if (timeoutId !== null) {
-        globalThis.clearTimeout(timeoutId);
+      if (!keepAliveAfterReturn) {
+        cleanup();
       }
-      externalSignal?.removeEventListener("abort", onExternalAbort);
     }
-
-    if (response.redirected || (response.status >= 300 && response.status < 400)) {
-      throw new BridgeError(
-        "SERVER_AUTH_FAILED",
-        `Bridge returned forbidden redirect (${response.status})`,
-        { status: response.status },
-      );
-    }
-    return response;
   }
 
   async checkHealth(port) {
@@ -710,6 +768,7 @@ export class BridgeClient {
     session.authenticated = true;
     session.clientProofHex = "";
     this.activeSession = session;
+    this.activeVaultInfo = vaultInfo;
 
     return {
       ...vaultInfo,
@@ -761,6 +820,14 @@ export class BridgeClient {
       throw new BridgeError("BRIDGE_AUTH_FAILED", "Unable to establish authenticated bridge session");
     }
     return this.activeSession;
+  }
+
+  async ensureSessionInfo(pairingConfig) {
+    await this.ensureAuthenticatedSession(pairingConfig);
+    if (this.activeVaultInfo) {
+      return { ...this.activeVaultInfo, sessionId: this.activeSession?.sessionId };
+    }
+    return this.openSession(pairingConfig);
   }
 
   async uploadClip(pairingConfig, { targetVaultInstanceKey, meta, rawBytes }) {

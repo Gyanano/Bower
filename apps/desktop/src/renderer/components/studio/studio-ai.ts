@@ -70,7 +70,10 @@ export interface StudioAiControllerOptions {
     subtitle?: string,
   ) => void;
   onOpenAiKeyDrawer?: (reasonHint?: string) => void;
-  onProposalAccepted?: (detail: ComponentDetail) => void;
+  onProposalAccepted?: (
+    detail: ComponentDetail,
+    context: { initiatingComponentSlug: string | null },
+  ) => void;
 }
 
 export function readErrorCode(error: unknown): string {
@@ -863,6 +866,7 @@ export class StudioAiController {
     if (this.disposed) {
       return null;
     }
+    const initiatingComponentSlug = this.options.getComponent?.()?.meta.slug ?? null;
     const bridge = this.options.bridge;
     if (!bridge?.components || typeof bridge.components.applyAiProposal !== "function") {
       this.notifyError("当前环境无法采纳提案", new Error("组件服务暂不可用"));
@@ -919,7 +923,7 @@ export class StudioAiController {
         "已存入我的组件库",
         `${detail.meta.name} · v${detail.meta.version}`,
       );
-      this.options.onProposalAccepted?.(detail);
+      this.options.onProposalAccepted?.(detail, { initiatingComponentSlug });
       return detail;
     } catch (error) {
       this.patch({ applyingProposal: false });

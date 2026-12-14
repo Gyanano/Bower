@@ -162,6 +162,32 @@ export function TasteWorkbench({
   const [dontDraft, setDontDraft] = React.useState("");
   const saveSeqRef = React.useRef(0);
   const debounceTimerRef = React.useRef<number | null>(null);
+  const pendingDebounceRef = React.useRef<{
+    patch: {
+      spacingScale?: SpacingScale;
+      radiusScale?: RadiusScale;
+      elevationScale?: ElevationScale;
+      neutralWarmth?: NeutralWarmth;
+      swatchOverrides?: TasteSwatchOverrides;
+      customNotes?: string;
+    };
+    saveSeq: number;
+    resolve: (ok: boolean) => void;
+  } | null>(null);
+  const executePersistRef = React.useRef<
+    (
+      patch: {
+        spacingScale?: SpacingScale;
+        radiusScale?: RadiusScale;
+        elevationScale?: ElevationScale;
+        neutralWarmth?: NeutralWarmth;
+        swatchOverrides?: TasteSwatchOverrides;
+        customNotes?: string;
+      },
+      saveSeq: number,
+    ) => Promise<boolean>
+  >(async () => false);
+  const flushPendingDebounceRef = React.useRef<() => void>(() => undefined);
 
   const [optimisticPatch, setOptimisticPatch] = React.useState<{
     sessionKey: string;
@@ -179,9 +205,7 @@ export function TasteWorkbench({
 
   React.useEffect(() => {
     return () => {
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-      }
+      flushPendingDebounceRef.current();
     };
   }, []);
 
@@ -409,6 +433,25 @@ export function TasteWorkbench({
       workspaceReady,
     ],
   );
+  executePersistRef.current = executePersist;
+  flushPendingDebounceRef.current = () => {
+    const pending = pendingDebounceRef.current;
+    if (!pending) {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      return;
+    }
+    pendingDebounceRef.current = null;
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    void executePersistRef
+      .current(pending.patch, pending.saveSeq)
+      .then(pending.resolve, () => pending.resolve(false));
+  };
 
   const persistUpdate = (
     patch: {
@@ -443,6 +486,11 @@ export function TasteWorkbench({
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
+    const superseded = pendingDebounceRef.current;
+    if (superseded) {
+      pendingDebounceRef.current = null;
+      superseded.resolve(false);
+    }
 
     // Immediate flush for first-time creation, personal rules, or when debounce disabled.
     if (immediate || activeTaste === null || saveDebounceMs <= 0 || typeof window === "undefined") {
@@ -450,8 +498,15 @@ export function TasteWorkbench({
     }
 
     return new Promise((resolve) => {
+      pendingDebounceRef.current = { patch, saveSeq, resolve };
       debounceTimerRef.current = window.setTimeout(() => {
+        const pending = pendingDebounceRef.current;
         debounceTimerRef.current = null;
+        pendingDebounceRef.current = null;
+        if (!pending || pending.saveSeq !== saveSeq) {
+          resolve(false);
+          return;
+        }
         void executePersist(patch, saveSeq).then(resolve);
       }, saveDebounceMs);
     });

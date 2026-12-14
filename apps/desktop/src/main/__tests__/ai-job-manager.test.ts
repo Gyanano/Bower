@@ -763,6 +763,83 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     expect(authFailCalls).toBe(1);
   });
 
+  it("keeps the per-attempt timeout and cancellation active while consuming a stalled response body", async () => {
+    const png = await createSamplePng();
+    const stalledBodyResponse = (signal: AbortSignal | null | undefined): Response => {
+      const stream = new ReadableStream({
+        start(controller) {
+          const abort = () => controller.error(new DOMException("Aborted", "AbortError"));
+          if (signal?.aborted) {
+            abort();
+            return;
+          }
+          signal?.addEventListener("abort", abort, { once: true });
+        },
+      });
+      return new Response(stream, { status: 200 });
+    };
+
+    let stalledAttempts = 0;
+    const hTimeout = await createAiHarness({
+      perRequestTimeoutMs: 50,
+      maxJobDurationMs: 2_000,
+      retryBaseDelayMs: 5,
+      fetchImpl: async (_url, init) => {
+        stalledAttempts += 1;
+        return stalledBodyResponse(init?.signal);
+      },
+    });
+    await hTimeout.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-stalled-body-key",
+      expectedOrigin: GEMINI_API_ORIGIN,
+    });
+    const timeoutInsp = await hTimeout.vaultManager.importImage({
+      bytesBase64: png.toString("base64"),
+      title: "Stalled Body Timeout",
+    });
+    const timeoutJob = await hTimeout.aiJobManager.startImageAnalysis({
+      session: hTimeout.vaultManager.getSessionRef(),
+      inspirationId: timeoutInsp.inspiration.id,
+    });
+    await waitForCondition(
+      () =>
+        hTimeout.aiJobManager.listJobs().find((job) => job.jobId === timeoutJob.jobId)?.status ===
+        "failed",
+      5_000,
+    );
+    expect(stalledAttempts).toBe(4);
+
+    const seenSignals: AbortSignal[] = [];
+    const hCancel = await createAiHarness({
+      perRequestTimeoutMs: 5_000,
+      maxJobDurationMs: 10_000,
+      fetchImpl: async (_url, init) => {
+        if (init?.signal) {
+          seenSignals.push(init.signal);
+        }
+        return stalledBodyResponse(init?.signal);
+      },
+    });
+    await hCancel.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-stalled-body-cancel-key",
+      expectedOrigin: GEMINI_API_ORIGIN,
+    });
+    const cancelInsp = await hCancel.vaultManager.importImage({
+      bytesBase64: png.toString("base64"),
+      title: "Stalled Body Cancel",
+    });
+    const cancelJob = await hCancel.aiJobManager.startImageAnalysis({
+      session: hCancel.vaultManager.getSessionRef(),
+      inspirationId: cancelInsp.inspiration.id,
+    });
+    await waitForCondition(() => seenSignals.length === 1, 4_000);
+    const cancelled = hCancel.aiJobManager.cancelJob(cancelJob.jobId);
+    expect(cancelled.status).toBe("cancelled");
+    expect(seenSignals[0]?.aborted).toBe(true);
+  });
+
   it("[A-N5][B-1] direct vaultManager.close() aborts in-flight AI jobs and clearDemoBoard IPC enforces session", async () => {
     const closeSignals: AbortSignal[] = [];
     const closeGate = createDeferred<Response>();

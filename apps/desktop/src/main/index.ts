@@ -18,7 +18,7 @@ import { createElectronBridgeCredentialsStore } from "./bridge-credentials.js";
 import { ExtensionBridgeServer } from "./extension-bridge.js";
 import { registerIpcHandlers } from "./ipc-handlers.js";
 import { defaultVideoPosterExtractor } from "./media-probe.js";
-import { registerMediaProtocolHandler, registerMediaSchemePrivileges } from "./media-protocol.js";
+import { registerMediaProtocolHandler } from "./media-protocol.js";
 import { MainPerfTracker } from "./perf-diagnostics.js";
 import { PreviewCompiler } from "./preview-compiler.js";
 import {
@@ -28,11 +28,8 @@ import {
   registerDeepLinkProtocol,
 } from "./protocol.js";
 import { createElectronSecretStore } from "./safe-storage.js";
-import {
-  installSandboxNetworkGuard,
-  registerSandboxProtocolHandler,
-  registerSandboxSchemePrivileges,
-} from "./sandbox-protocol.js";
+import { installSandboxNetworkGuard, registerSandboxProtocolHandler } from "./sandbox-protocol.js";
+import { registerDesktopSchemePrivileges } from "./scheme-privileges.js";
 import {
   type AllowedRendererEntry,
   isAllowedNavigationUrl,
@@ -41,8 +38,7 @@ import {
 import { AppSettingsStore } from "./settings-store.js";
 import { loadStarterDemoImages } from "./starter-demo-loader.js";
 
-registerMediaSchemePrivileges();
-registerSandboxSchemePrivileges();
+registerDesktopSchemePrivileges();
 
 const perfTracker = new MainPerfTracker();
 const USER_DATA_DIR_OVERRIDE = process.env.BOWER_USER_DATA_DIR?.trim();
@@ -358,12 +354,18 @@ if (!singleInstanceLock) {
 
     const userDataDir = app.getPath("userData");
     const defaultVaultDir = resolveDefaultVaultDir();
-    const settingsStore = new AppSettingsStore(userDataDir, defaultVaultDir);
-    const secretStore = createElectronSecretStore(userDataDir, defaultVaultDir);
-    const bridgeCredentialsStore = createElectronBridgeCredentialsStore(
-      userDataDir,
-      defaultVaultDir,
-    );
+    const createStores = (guardVaultDir: string | undefined) => ({
+      settingsStore: new AppSettingsStore(userDataDir, guardVaultDir),
+      secretStore: createElectronSecretStore(userDataDir, guardVaultDir),
+      bridgeCredentialsStore: createElectronBridgeCredentialsStore(userDataDir, guardVaultDir),
+    });
+    let stores: ReturnType<typeof createStores>;
+    try {
+      stores = createStores(defaultVaultDir);
+    } catch {
+      stores = createStores(undefined);
+    }
+    const { settingsStore, secretStore, bridgeCredentialsStore } = stores;
     const startupState = new DesktopStartupState();
     const forbiddenDirs = [
       userDataDir,
@@ -451,10 +453,7 @@ if (!singleInstanceLock) {
         !status.isOpen ||
         !status.vaultInstanceKey ||
         status.manifest?.starterDemoSeeded === true ||
-        status.counts.inspirations > 0 ||
-        status.counts.boards > 0 ||
-        status.counts.tastes > 0 ||
-        status.counts.components > 0
+        vaultManager.hasNonDemoContent()
       ) {
         return;
       }

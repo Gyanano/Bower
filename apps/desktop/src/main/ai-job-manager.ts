@@ -1067,7 +1067,6 @@ export class AiJobManager {
             redirect: "error",
             signal: effectiveSignal,
           });
-          clearTimeout(timeoutTimer);
 
           if (jobSignal.aborted || callerSignal?.aborted) {
             await response.body?.cancel?.().catch(() => undefined);
@@ -1089,7 +1088,15 @@ export class AiJobManager {
             }
           }
 
-          return response;
+          const bodyBuffer = response.body ? await response.arrayBuffer() : null;
+          if (jobSignal.aborted || callerSignal?.aborted) {
+            throw new BowerError("AI_JOB_CANCELLED", "AI request was cancelled");
+          }
+          return new Response(bodyBuffer, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: response.headers,
+          });
         } catch (err) {
           clearTimeout(timeoutTimer);
           if (jobSignal.aborted || callerSignal?.aborted) {

@@ -691,4 +691,52 @@ describe("WebCrypto mutual-auth & bidirectional AEAD bridge client", () => {
     expect(loadedVault?.vaultInstanceKey).toBe("b".repeat(64));
     expect(state.syncStore.size).toBe(0);
   });
+
+  it("keeps loopback deadlines and caller cancellation active until the response body settles", async () => {
+    const bodyTimeoutClient = new BridgeClient({
+      timeoutMs: 40,
+      fetchImpl: async (_url, init) => {
+        const stream = new ReadableStream({
+          start(controller) {
+            const abort = () => controller.error(new DOMException("Aborted", "AbortError"));
+            if (init?.signal?.aborted) {
+              abort();
+              return;
+            }
+            init?.signal?.addEventListener("abort", abort, { once: true });
+          },
+        });
+        return new Response(stream, { status: 200 });
+      },
+    });
+    await expect(bodyTimeoutClient.safeLoopbackFetch(39482, "/v1/health", {})).rejects.toBeInstanceOf(
+      BridgeError,
+    );
+
+    let requestSignal: AbortSignal | undefined;
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("data: {}\n\n"));
+      },
+    });
+    const streamClient = new BridgeClient({
+      fetchImpl: async (_url, init) => {
+        requestSignal = init?.signal ?? undefined;
+        return new Response(stream, { status: 200 });
+      },
+    });
+    const caller = new AbortController();
+    const response = await streamClient.safeLoopbackFetch(
+      39482,
+      "/v1/events",
+      { signal: caller.signal },
+      { disableTimeout: true },
+    );
+    const reader = response.body!.getReader();
+    const firstChunk = await reader.read();
+    expect(firstChunk.done).toBe(false);
+    caller.abort();
+    expect(requestSignal?.aborted).toBe(true);
+    await reader.cancel().catch(() => undefined);
+  });
 });

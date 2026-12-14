@@ -371,4 +371,133 @@ describe("3-level safe image capture waterfall, DNR rule isolation, sender guard
     releaseSlow();
     await firstClick;
   });
+
+  it("retries DNR cleanup after a transient startup failure", async () => {
+    let failCleanup = true;
+    const { chromeApi, state } = createMockChrome({
+      initialSessionRules: [{ id: 9001 }],
+      onUpdateSessionRules: (change) => {
+        if (failCleanup && change.removeRuleIds?.includes(9001)) {
+          failCleanup = false;
+          throw new Error("DNR cleanup unavailable");
+        }
+      },
+    });
+    const engine = new CaptureEngine({ chromeApi });
+    await expect(engine.init()).rejects.toThrow("DNR cleanup unavailable");
+    await expect(engine.init()).resolves.toBe(1);
+    expect(state.sessionRules).toEqual([]);
+  });
+
+  it("bounds MAIN-world script waits and rejects oversized transfers before decoding", async () => {
+    const hangingEngine = new CaptureEngine({
+      chromeApi: createMockChrome({
+        executeScriptImpl: async (injection) => {
+          const fnName = (injection.func as { name?: string })?.name;
+          if (fnName === "pageInitReadSource") {
+            return new Promise(() => undefined);
+          }
+          return [{ result: true }];
+        },
+      }).chromeApi,
+      fetchTimeoutMs: 20,
+    });
+    await hangingEngine.init();
+    await expect(
+      hangingEngine.readViaMainWorld({
+        tabId: 1,
+        frameId: 0,
+        mode: "http",
+        imageUrl: "https://cdn.example.com/hang.png",
+      }),
+    ).rejects.toMatchObject({ code: "CAPTURE_FAILED" });
+
+    const oversized = bytesToBase64(concatBytes(VALID_PNG, new Uint8Array(200)));
+    const oversizedEngine = new CaptureEngine({
+      chromeApi: createMockChrome({
+        executeScriptImpl: async (injection) => {
+          const fnName = (injection.func as { name?: string })?.name;
+          if (fnName === "pageInitReadSource") {
+            return [{ result: { ok: true, base64: oversized } }];
+          }
+          return [{ result: true }];
+        },
+      }).chromeApi,
+      maxClipBytes: 64,
+    });
+    await oversizedEngine.init();
+    await expect(
+      oversizedEngine.readViaMainWorld({
+        tabId: 1,
+        frameId: 0,
+        mode: "blob",
+        imageUrl: "blob:https://example.com/oversized",
+      }),
+    ).rejects.toMatchObject({ code: "FILE_TOO_LARGE" });
+
+    const originalFetch = globalThis.fetch;
+    try {
+      const executingChrome = createMockChrome({
+        executeScriptImpl: async (injection) => {
+          const fn = injection.func as (...args: unknown[]) => Promise<unknown>;
+          const args = injection.args as unknown[];
+          return [{ result: await fn(...args) }];
+        },
+      }).chromeApi;
+      globalThis.fetch = (async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array(80));
+              controller.enqueue(new Uint8Array(80));
+              controller.close();
+            },
+          }),
+          { status: 200 },
+        )) as typeof fetch;
+      const boundedEngine = new CaptureEngine({
+        chromeApi: executingChrome,
+        maxClipBytes: 64,
+        fetchTimeoutMs: 500,
+      });
+      await boundedEngine.init();
+      await expect(
+        boundedEngine.readViaMainWorld({
+          tabId: 1,
+          frameId: 0,
+          mode: "http",
+          imageUrl: "https://cdn.example.com/stream-over-limit.png",
+        }),
+      ).rejects.toMatchObject({ code: "FILE_TOO_LARGE" });
+
+      globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+        const stream = new ReadableStream({
+          start(controller) {
+            const abort = () => controller.error(new DOMException("Aborted", "AbortError"));
+            if (init?.signal?.aborted) {
+              abort();
+              return;
+            }
+            init?.signal?.addEventListener("abort", abort, { once: true });
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }) as typeof fetch;
+      const timeoutEngine = new CaptureEngine({
+        chromeApi: executingChrome,
+        fetchTimeoutMs: 30,
+      });
+      await timeoutEngine.init();
+      await expect(
+        timeoutEngine.readViaMainWorld({
+          tabId: 1,
+          frameId: 0,
+          mode: "http",
+          imageUrl: "https://cdn.example.com/stalled-body.png",
+        }),
+      ).rejects.toMatchObject({ code: "TIMEOUT" });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

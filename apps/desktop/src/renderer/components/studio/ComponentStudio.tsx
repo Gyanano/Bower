@@ -164,6 +164,13 @@ export function formatStudioError(error: unknown): string {
   return fallbackMessage || "操作失败";
 }
 
+export function isComponentEditorOwner(
+  currentSlug: string | null | undefined,
+  targetSlug: string | null | undefined,
+): boolean {
+  return (currentSlug ?? "") === (targetSlug ?? "");
+}
+
 export interface ComponentStudioProps {
   component: ComponentDetail | null;
   bridge?: Partial<BowerHostBridge> | null;
@@ -223,6 +230,9 @@ export function ComponentStudio({
   latestDetailRef.current = latestDetail;
   const activeTasteSlugRef = React.useRef(activeTasteSlug);
   activeTasteSlugRef.current = activeTasteSlug;
+  const componentSlug = component?.meta.slug ?? "";
+  const componentSlugRef = React.useRef(componentSlug);
+  componentSlugRef.current = componentSlug;
 
   const { controller: aiController, state: aiState } = useStudioAi({
     bridge: bridge as StudioAiBridgeLike,
@@ -230,7 +240,11 @@ export function ComponentStudio({
     getTasteSlug: () => activeTasteSlugRef.current || latestDetailRef.current?.meta.tasteSlug || "",
     onShowStatusToast,
     onOpenAiKeyDrawer,
-    onProposalAccepted: (detail) => {
+    onProposalAccepted: (detail, context) => {
+      if (!isComponentEditorOwner(componentSlugRef.current, context.initiatingComponentSlug)) {
+        onComponentUpdated?.(detail);
+        return;
+      }
       setSavedDetail(detail);
       setDraftCode(detail.code);
       setDraftName(detail.meta.name);
@@ -247,7 +261,6 @@ export function ComponentStudio({
       }
     },
   });
-  const componentSlug = component?.meta.slug ?? "";
   React.useEffect(() => {
     aiController.dismissProposal();
     if (componentSlug) {
@@ -397,7 +410,9 @@ export function ComponentStudio({
         createOnly: false,
       });
       const detail = await bridge.components.upsert(input);
-      setSavedDetail(detail);
+      if (isComponentEditorOwner(componentSlugRef.current, displayedDetail.meta.slug)) {
+        setSavedDetail(detail);
+      }
       onComponentUpdated?.(detail);
       onShowStatusToast("success", "组件已保存", `${detail.meta.name} · v${detail.meta.version}`);
     } catch (error) {

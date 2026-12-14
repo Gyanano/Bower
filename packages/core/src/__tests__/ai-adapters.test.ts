@@ -193,13 +193,17 @@ describe("[B2] Gemini adapter", () => {
       }),
     ).rejects.toMatchObject({ code: "AI_RESPONSE_INVALID" });
 
-    // Repair retry succeeds on 2nd call
+    // Repair retry succeeds on 2nd call and keeps the source image in the repair request
     let calls = 0;
+    const seenBodies: Array<{
+      contents?: Array<{ parts?: Array<Record<string, unknown>> }>;
+    }> = [];
     const distilled = await distillTasteWithGemini({
       apiKey: "AIza-key",
       images: [png],
-      fetchImpl: async () => {
+      fetchImpl: async (_input, init) => {
         calls += 1;
+        seenBodies.push(JSON.parse(String(init?.body ?? "{}")));
         const text =
           calls === 1
             ? '{"summary": "Missing required scales"}'
@@ -224,6 +228,10 @@ describe("[B2] Gemini adapter", () => {
     });
     expect(calls).toBe(2);
     expect(distilled.suggestedName).toBe("Warm Studio");
+    const firstParts = seenBodies[0]?.contents?.[0]?.parts ?? [];
+    const repairParts = seenBodies[1]?.contents?.[0]?.parts ?? [];
+    expect(firstParts.some((part) => "inlineData" in part)).toBe(true);
+    expect(repairParts.some((part) => "inlineData" in part)).toBe(true);
   });
 });
 

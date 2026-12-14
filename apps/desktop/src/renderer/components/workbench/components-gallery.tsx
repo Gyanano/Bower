@@ -23,6 +23,7 @@ export interface ComponentsGalleryProps {
   components: readonly ComponentMeta[];
   selectedComponent: ComponentDetail | null;
   onSelectComponentSlug: (slug: string) => void;
+  onComponentUpdated?: (detail: ComponentDetail) => void;
   onShowStatusToast: (tone: "success" | "error" | "info", title: string, subtitle?: string) => void;
   onOpenAiKeyDrawer?: (reasonHint?: string) => void;
   hostTheme?: "light" | "dark";
@@ -38,6 +39,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
   components,
   selectedComponent,
   onSelectComponentSlug,
+  onComponentUpdated,
   onShowStatusToast,
   onOpenAiKeyDrawer,
   hostTheme = "dark",
@@ -206,7 +208,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
                 activeTasteSlug={activeTasteSlug}
                 onSelectTasteSlug={onSelectTasteSlug}
                 onShowStatusToast={onShowStatusToast}
-                onComponentUpdated={() => onSelectComponentSlug(selectedComponent?.meta.slug ?? "")}
+                onComponentUpdated={onComponentUpdated}
                 onSelectComponentSlug={onSelectComponentSlug}
                 onOpenAiKeyDrawer={onOpenAiKeyDrawer}
                 hostTheme={hostTheme}

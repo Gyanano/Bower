@@ -92,22 +92,26 @@ export interface MediaProtocolOptions {
   waitForBootstrap?: () => Promise<unknown>;
 }
 
+export function getMediaSchemePrivilegeDescriptor(): Parameters<
+  typeof protocol.registerSchemesAsPrivileged
+>[0][number] {
+  return {
+    scheme: BOWER_MEDIA_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      corsEnabled: true,
+    },
+  };
+}
+
 /**
  * Registers privileged flags for `bower-media://` before `app.whenReady()`.
  */
 export function registerMediaSchemePrivileges(): void {
-  protocol.registerSchemesAsPrivileged([
-    {
-      scheme: BOWER_MEDIA_SCHEME,
-      privileges: {
-        standard: true,
-        secure: true,
-        supportFetchAPI: true,
-        stream: true,
-        corsEnabled: true,
-      },
-    },
-  ]);
+  protocol.registerSchemesAsPrivileged([getMediaSchemePrivilegeDescriptor()]);
 }
 
 function errorToHttpStatus(err: unknown): number {

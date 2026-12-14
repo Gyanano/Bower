@@ -51,19 +51,23 @@ interface SandboxWebRequestSession {
   };
 }
 
-export function registerSandboxSchemePrivileges(): void {
-  protocol.registerSchemesAsPrivileged([
-    {
-      scheme: BOWER_SANDBOX_SCHEME,
-      privileges: {
-        standard: true,
-        secure: true,
-        supportFetchAPI: true,
-        stream: true,
-        corsEnabled: true,
-      },
+export function getSandboxSchemePrivilegeDescriptor(): Parameters<
+  typeof protocol.registerSchemesAsPrivileged
+>[0][number] {
+  return {
+    scheme: BOWER_SANDBOX_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      corsEnabled: true,
     },
-  ]);
+  };
+}
+
+export function registerSandboxSchemePrivileges(): void {
+  protocol.registerSchemesAsPrivileged([getSandboxSchemePrivilegeDescriptor()]);
 }
 
 export function resolveSandboxFrameAncestors(allowedEntry?: AllowedRendererEntry): string {

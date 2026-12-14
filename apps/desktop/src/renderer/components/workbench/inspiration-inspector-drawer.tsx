@@ -55,6 +55,27 @@ export function buildDirtyNotesPatch(
   return { id: authoritativeItem.id, notes: notesDraft };
 }
 
+export function buildAcknowledgedFieldPatch(
+  field: "title" | "notes",
+  acknowledgedItem: InspirationMeta | null,
+  desiredRaw: string,
+): UpdateInspirationInput | null {
+  if (!acknowledgedItem) {
+    return null;
+  }
+  if (field === "title") {
+    const cleanTitle = desiredRaw.trim();
+    if (!cleanTitle || cleanTitle === acknowledgedItem.title) {
+      return null;
+    }
+    return { id: acknowledgedItem.id, title: cleanTitle };
+  }
+  if (desiredRaw === acknowledgedItem.notes) {
+    return null;
+  }
+  return { id: acknowledgedItem.id, notes: desiredRaw };
+}
+
 export interface CapturedFieldSaveToken {
   itemId: string;
   sessionKey: string;
@@ -196,6 +217,13 @@ export function InspirationInspectorDrawer({
   const titleEditVersionRef = React.useRef(0);
   const notesEditVersionRef = React.useRef(0);
   const inFlightSavesRef = React.useRef(0);
+  const titleDraftRef = React.useRef(titleDraft);
+  titleDraftRef.current = titleDraft;
+  const notesDraftRef = React.useRef(notesDraft);
+  notesDraftRef.current = notesDraft;
+  const titleCommitQueueRef = React.useRef<Promise<unknown>>(Promise.resolve());
+  const notesCommitQueueRef = React.useRef<Promise<unknown>>(Promise.resolve());
+  const metadataQueuesRef = React.useRef<Map<string, Promise<unknown>>>(new Map());
 
   const sessionRef = React.useRef(session);
   sessionRef.current = session;
@@ -213,6 +241,151 @@ export function InspirationInspectorDrawer({
       loadedDetail.sessionKey === sessionKey,
   );
   const authoritativeItem = isDetailReady && loadedDetail ? loadedDetail.data : null;
+  const latestMetaRef = React.useRef<InspirationMeta | null>(authoritativeItem);
+  latestMetaRef.current = authoritativeItem;
+
+  const isSameInspectorTarget = (targetItemId: string, targetSessionKey: string): boolean =>
+    activeItemIdRef.current === targetItemId && activeSessionKeyRef.current === targetSessionKey;
+
+  const applyCommittedFieldItem = (nextItem: InspirationMeta, targetSessionKey: string): void => {
+    latestMetaRef.current = nextItem;
+    lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
+    setLoadedDetail((prev) =>
+      prev && prev.itemId === nextItem.id && prev.sessionKey === targetSessionKey
+        ? { ...prev, data: nextItem }
+        : prev,
+    );
+  };
+
+  const enqueueFieldCommit = (
+    field: "title" | "notes",
+    desiredRaw: string,
+    versionAtCall: number,
+  ): Promise<unknown> => {
+    const targetItemId = activeItemIdRef.current;
+    const targetSessionKey = activeSessionKeyRef.current;
+    if (!targetItemId || !isDetailReady) {
+      return Promise.resolve();
+    }
+    const queueRef = field === "title" ? titleCommitQueueRef : notesCommitQueueRef;
+    const run = queueRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        if (!isSameInspectorTarget(targetItemId, targetSessionKey)) {
+          return;
+        }
+        const currentItem = latestMetaRef.current;
+        if (!currentItem || currentItem.id !== targetItemId) {
+          return;
+        }
+        const cleanDesired = field === "title" ? desiredRaw.trim() : desiredRaw;
+        if (field === "title" && !cleanDesired) {
+          if (titleEditVersionRef.current === versionAtCall) {
+            titleDirtyRef.current = false;
+            setTitleDraft(currentItem.title);
+            titleDraftRef.current = currentItem.title;
+          }
+          return;
+        }
+        const patch = buildAcknowledgedFieldPatch(field, currentItem, desiredRaw);
+        if (!patch) {
+          if (
+            (field === "title" ? titleEditVersionRef.current : notesEditVersionRef.current) ===
+            versionAtCall
+          ) {
+            if (field === "title") {
+              titleDirtyRef.current = false;
+            } else {
+              notesDirtyRef.current = false;
+            }
+          }
+          return;
+        }
+        const fallbackItem: InspirationMeta =
+          field === "title"
+            ? { ...currentItem, title: cleanDesired }
+            : { ...currentItem, notes: cleanDesired };
+        const captured: CapturedFieldSaveToken = {
+          itemId: targetItemId,
+          sessionKey: targetSessionKey,
+          editVersion: versionAtCall,
+        };
+        inFlightSavesRef.current += 1;
+        setSaving(true);
+        try {
+          await runVersionedFieldCommit({
+            captured,
+            patch,
+            fallbackItem,
+            save: onUpdate,
+            getCurrentState: () => ({
+              itemId: activeItemIdRef.current,
+              sessionKey: activeSessionKeyRef.current,
+              editVersion: (field === "title" ? titleEditVersionRef : notesEditVersionRef).current,
+            }),
+            onCommittedForSameTarget: (nextItem) => {
+              applyCommittedFieldItem(nextItem, targetSessionKey);
+            },
+            onClearDirty: () => {
+              if (field === "title") {
+                titleDirtyRef.current = false;
+              } else {
+                notesDirtyRef.current = false;
+              }
+            },
+          });
+        } finally {
+          inFlightSavesRef.current = Math.max(0, inFlightSavesRef.current - 1);
+          setSaving(inFlightSavesRef.current > 0);
+        }
+      });
+    queueRef.current = run.catch(() => undefined);
+    return run;
+  };
+
+  const enqueueMetadataMutation = (
+    field: string,
+    compute: (
+      currentItem: InspirationMeta,
+    ) => { patch: UpdateInspirationInput; fallback: Partial<InspirationMeta> } | null,
+  ): Promise<unknown> => {
+    const targetItemId = activeItemIdRef.current;
+    const targetSessionKey = activeSessionKeyRef.current;
+    if (!targetItemId || !isDetailReady) {
+      return Promise.resolve();
+    }
+    const queueKey = `${targetSessionKey}:${targetItemId}:${field}`;
+    const previous = metadataQueuesRef.current.get(queueKey) ?? Promise.resolve();
+    const run = previous
+      .catch(() => undefined)
+      .then(async () => {
+        if (!isSameInspectorTarget(targetItemId, targetSessionKey)) {
+          return;
+        }
+        const currentItem = latestMetaRef.current;
+        if (!currentItem || currentItem.id !== targetItemId) {
+          return;
+        }
+        const computed = compute(currentItem);
+        if (!computed) {
+          return;
+        }
+        const updated = await onUpdate(computed.patch);
+        const nextItem =
+          updated && updated.id === targetItemId
+            ? updated
+            : { ...currentItem, ...computed.fallback };
+        applyCommittedFieldItem(nextItem, targetSessionKey);
+      });
+    const tail = run.catch(() => undefined);
+    metadataQueuesRef.current.set(queueKey, tail);
+    void tail.finally(() => {
+      if (metadataQueuesRef.current.get(queueKey) === tail) {
+        metadataQueuesRef.current.delete(queueKey);
+      }
+    });
+    return run;
+  };
 
   React.useEffect(() => {
     const loader = detailLoaderRef.current;
@@ -224,6 +397,7 @@ export function InspirationInspectorDrawer({
       titleEditVersionRef.current = 0;
       notesEditVersionRef.current = 0;
       loader?.invalidate(null, sessionRef.current);
+      latestMetaRef.current = null;
       setLoadedDetail(null);
       setLoadingDetail(false);
       setDetailLoadError(null);
@@ -246,6 +420,7 @@ export function InspirationInspectorDrawer({
       setTagDraft("");
       setFallback480(false);
       setConfirmDeleteOpen(false);
+      latestMetaRef.current = null;
       setLoadedDetail(null);
       setDetailLoadError(null);
     } else if (lastLoadedUpdatedAtRef.current === itemUpdatedAt) {
@@ -276,6 +451,7 @@ export function InspirationInspectorDrawer({
           return;
         }
         lastLoadedUpdatedAtRef.current = res.item.updatedAt;
+        latestMetaRef.current = res.item;
         setDetailLoadError(null);
         setLoadedDetail({ itemId: res.item.id, sessionKey: res.sessionKey, data: res.item });
         if (!titleDirtyRef.current) {
@@ -318,193 +494,76 @@ export function InspirationInspectorDrawer({
   const preview960 = resolveBridgeThumbUrl(bridgeMediaShim, displayMeta.blobSha256, 960);
   const preview480 = resolveBridgeThumbUrl(bridgeMediaShim, displayMeta.blobSha256, 480);
 
-  const commitTitleField = async () => {
-    if (!authoritativeItem || !isDetailReady) {
-      return;
+  const commitTitleField = () => {
+    if (!authoritativeItem || !isDetailReady || !titleDirtyRef.current) {
+      return Promise.resolve();
     }
-    const cleanTitle = titleDraft.trim();
-    if (!cleanTitle) {
-      titleDirtyRef.current = false;
-      setTitleDraft(authoritativeItem.title);
-      return;
-    }
-    const patch = buildDirtyTitlePatch(authoritativeItem, titleDraft, titleDirtyRef.current);
-    if (!patch) {
-      titleDirtyRef.current = false;
-      return;
-    }
-    const captured: CapturedFieldSaveToken = {
-      itemId: authoritativeItem.id,
-      sessionKey,
-      editVersion: titleEditVersionRef.current,
-    };
-    inFlightSavesRef.current += 1;
-    setSaving(true);
-    try {
-      await runVersionedFieldCommit({
-        captured,
-        patch,
-        fallbackItem: { ...authoritativeItem, title: cleanTitle },
-        save: onUpdate,
-        getCurrentState: () => ({
-          itemId: activeItemIdRef.current,
-          sessionKey: activeSessionKeyRef.current,
-          editVersion: titleEditVersionRef.current,
-        }),
-        onCommittedForSameTarget: (nextItem) => {
-          lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
-          setLoadedDetail((prev) =>
-            prev && prev.itemId === nextItem.id && prev.sessionKey === captured.sessionKey
-              ? { ...prev, data: nextItem }
-              : prev,
-          );
-        },
-        onClearDirty: () => {
-          titleDirtyRef.current = false;
-        },
-      });
-    } finally {
-      inFlightSavesRef.current = Math.max(0, inFlightSavesRef.current - 1);
-      setSaving(inFlightSavesRef.current > 0);
-    }
+    return enqueueFieldCommit("title", titleDraftRef.current, titleEditVersionRef.current);
   };
 
-  const commitNotesField = async () => {
-    if (!authoritativeItem || !isDetailReady) {
-      return;
+  const commitNotesField = () => {
+    if (!authoritativeItem || !isDetailReady || !notesDirtyRef.current) {
+      return Promise.resolve();
     }
-    const patch = buildDirtyNotesPatch(authoritativeItem, notesDraft, notesDirtyRef.current);
-    if (!patch) {
-      notesDirtyRef.current = false;
-      return;
-    }
-    const captured: CapturedFieldSaveToken = {
-      itemId: authoritativeItem.id,
-      sessionKey,
-      editVersion: notesEditVersionRef.current,
-    };
-    inFlightSavesRef.current += 1;
-    setSaving(true);
-    try {
-      await runVersionedFieldCommit({
-        captured,
-        patch,
-        fallbackItem: { ...authoritativeItem, notes: notesDraft },
-        save: onUpdate,
-        getCurrentState: () => ({
-          itemId: activeItemIdRef.current,
-          sessionKey: activeSessionKeyRef.current,
-          editVersion: notesEditVersionRef.current,
-        }),
-        onCommittedForSameTarget: (nextItem) => {
-          lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
-          setLoadedDetail((prev) =>
-            prev && prev.itemId === nextItem.id && prev.sessionKey === captured.sessionKey
-              ? { ...prev, data: nextItem }
-              : prev,
-          );
-        },
-        onClearDirty: () => {
-          notesDirtyRef.current = false;
-        },
-      });
-    } finally {
-      inFlightSavesRef.current = Math.max(0, inFlightSavesRef.current - 1);
-      setSaving(inFlightSavesRef.current > 0);
-    }
+    return enqueueFieldCommit("notes", notesDraftRef.current, notesEditVersionRef.current);
   };
 
-  const toggleDimension = async (dim: DimensionTag) => {
-    if (!authoritativeItem || !isDetailReady) return;
-    const baseDims = authoritativeItem.dimensions ?? [];
-    const exists = baseDims.includes(dim);
-    const next = exists ? baseDims.filter((d) => d !== dim) : [...baseDims, dim];
-    const updated = await onUpdate({ id: authoritativeItem.id, dimensions: next });
-    const nextItem =
-      updated && updated.id === authoritativeItem.id
-        ? updated
-        : { ...authoritativeItem, dimensions: next };
-    lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
-    setLoadedDetail((prev) =>
-      prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
-        ? { ...prev, data: nextItem }
-        : prev,
-    );
-  };
+  const toggleDimension = (dim: DimensionTag) =>
+    enqueueMetadataMutation("dimensions", (currentItem) => {
+      const baseDims = currentItem.dimensions ?? [];
+      const exists = baseDims.includes(dim);
+      const next = exists ? baseDims.filter((d) => d !== dim) : [...baseDims, dim];
+      return {
+        patch: { id: currentItem.id, dimensions: next },
+        fallback: { dimensions: next },
+      };
+    });
 
-  const toggleBoard = async (slug: string) => {
-    if (!authoritativeItem || !isDetailReady || authoritativeItem.isDemo) return;
-    const exists = authoritativeItem.boardSlugs.includes(slug);
-    const next = exists
-      ? authoritativeItem.boardSlugs.filter((s) => s !== slug)
-      : [...authoritativeItem.boardSlugs, slug];
-    const updated = await onUpdate({ id: authoritativeItem.id, boardSlugs: next });
-    const nextItem =
-      updated && updated.id === authoritativeItem.id
-        ? updated
-        : { ...authoritativeItem, boardSlugs: next };
-    lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
-    setLoadedDetail((prev) =>
-      prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
-        ? { ...prev, data: nextItem }
-        : prev,
-    );
-  };
+  const toggleBoard = (slug: string) =>
+    enqueueMetadataMutation("boardSlugs", (currentItem) => {
+      if (currentItem.isDemo) {
+        return null;
+      }
+      const exists = currentItem.boardSlugs.includes(slug);
+      const next = exists
+        ? currentItem.boardSlugs.filter((s) => s !== slug)
+        : [...currentItem.boardSlugs, slug];
+      return {
+        patch: { id: currentItem.id, boardSlugs: next },
+        fallback: { boardSlugs: next },
+      };
+    });
 
   const handleAddTag = async () => {
-    if (!authoritativeItem || !isDetailReady) return;
     const clean = tagDraft.trim().replace(/^#+/, "");
     if (!clean) return;
-    if (!authoritativeItem.tags.includes(clean)) {
-      const nextTags = [...authoritativeItem.tags, clean];
-      const updated = await onUpdate({ id: authoritativeItem.id, tags: nextTags });
-      const nextItem =
-        updated && updated.id === authoritativeItem.id
-          ? updated
-          : { ...authoritativeItem, tags: nextTags };
-      lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
-      setLoadedDetail((prev) =>
-        prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
-          ? { ...prev, data: nextItem }
-          : prev,
-      );
-    }
+    await enqueueMetadataMutation("tags", (currentItem) => {
+      if (currentItem.tags.includes(clean)) {
+        return null;
+      }
+      const nextTags = [...currentItem.tags, clean];
+      return {
+        patch: { id: currentItem.id, tags: nextTags },
+        fallback: { tags: nextTags },
+      };
+    });
     setTagDraft("");
   };
 
-  const handleRemoveTag = async (tag: string) => {
-    if (!authoritativeItem || !isDetailReady) return;
-    const nextTags = authoritativeItem.tags.filter((t) => t !== tag);
-    const updated = await onUpdate({
-      id: authoritativeItem.id,
-      tags: nextTags,
+  const handleRemoveTag = (tag: string) =>
+    enqueueMetadataMutation("tags", (currentItem) => {
+      const nextTags = currentItem.tags.filter((t) => t !== tag);
+      return {
+        patch: { id: currentItem.id, tags: nextTags },
+        fallback: { tags: nextTags },
+      };
     });
-    const nextItem =
-      updated && updated.id === authoritativeItem.id
-        ? updated
-        : { ...authoritativeItem, tags: nextTags };
-    lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
-    setLoadedDetail((prev) =>
-      prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
-        ? { ...prev, data: nextItem }
-        : prev,
-    );
-  };
 
-  const handleToggleExcluded = async (checked: boolean) => {
-    if (!authoritativeItem || !isDetailReady) return;
-    const updated = await onUpdate({ id: authoritativeItem.id, excludedFromTaste: checked });
-    const nextItem =
-      updated && updated.id === authoritativeItem.id
-        ? updated
-        : { ...authoritativeItem, excludedFromTaste: checked };
-    lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
-    setLoadedDetail((prev) =>
-      prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
-        ? { ...prev, data: nextItem }
-        : prev,
-    );
-  };
+  const handleToggleExcluded = (checked: boolean) =>
+    enqueueMetadataMutation("excludedFromTaste", (currentItem) => ({
+      patch: { id: currentItem.id, excludedFromTaste: checked },
+      fallback: { excludedFromTaste: checked },
+    }));
 
   const aiRingStatus =
     activeJob?.status === "queued" || activeJob?.status === "running"
@@ -632,6 +691,7 @@ export function InspirationInspectorDrawer({
                   if (!isDetailReady) return;
                   titleEditVersionRef.current += 1;
                   titleDirtyRef.current = true;
+                  titleDraftRef.current = e.target.value;
                   setTitleDraft(e.target.value);
                 }}
                 onBlur={() => void commitTitleField()}
@@ -661,6 +721,7 @@ export function InspirationInspectorDrawer({
                   if (!isDetailReady) return;
                   notesEditVersionRef.current += 1;
                   notesDirtyRef.current = true;
+                  notesDraftRef.current = e.target.value;
                   setNotesDraft(e.target.value);
                 }}
                 onBlur={() => void commitNotesField()}

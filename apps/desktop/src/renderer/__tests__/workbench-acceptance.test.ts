@@ -53,6 +53,7 @@ import { AiKeyDrawer } from "@/components/workbench/ai-key-drawer";
 import { GallerySearchInput } from "@/components/workbench/gallery-search-input";
 import { InspirationCard } from "@/components/workbench/inspiration-card";
 import {
+  buildAcknowledgedFieldPatch,
   buildDirtyNotesPatch,
   buildDirtyTitlePatch,
   createInspectorDetailLoader,
@@ -3403,5 +3404,75 @@ describe("Stage 2c Renderer Acceptance", () => {
       await vault.close();
       await fsp.rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("24. [PR18-CR] preserves reverting field edits, serializes metadata toggles, flushes pending Taste edits, and guards pagination/refresh/motion races", () => {
+    const baseMeta = InspirationMetaSchema.parse({
+      id: "insp_revert_1",
+      blobSha256: "a".repeat(64),
+      mimeType: "image/png",
+      ext: "png",
+      sizeBytes: 128,
+      title: "A",
+      notes: "Initial Notes",
+      captureSource: "manual",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const acknowledgedAfterPendingSave: InspirationMeta = {
+      ...baseMeta,
+      title: "B",
+      notes: "Notes B",
+    };
+    expect(buildAcknowledgedFieldPatch("title", acknowledgedAfterPendingSave, "A")).toEqual({
+      id: baseMeta.id,
+      title: "A",
+    });
+    expect(buildAcknowledgedFieldPatch("title", acknowledgedAfterPendingSave, "B")).toBeNull();
+    expect(
+      buildAcknowledgedFieldPatch("notes", acknowledgedAfterPendingSave, "Initial Notes"),
+    ).toEqual({ id: baseMeta.id, notes: "Initial Notes" });
+    expect(
+      buildAcknowledgedFieldPatch("notes", acknowledgedAfterPendingSave, "Notes B"),
+    ).toBeNull();
+
+    const drawerSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/workbench/inspiration-inspector-drawer.tsx"),
+      "utf8",
+    );
+    expect(drawerSrc).toContain("metadataQueuesRef");
+    expect(drawerSrc).toContain("enqueueMetadataMutation");
+    expect(drawerSrc).toContain("titleCommitQueueRef");
+    expect(drawerSrc).toContain("notesCommitQueueRef");
+    expect(drawerSrc).toContain('enqueueMetadataMutation("dimensions"');
+    expect(drawerSrc).toContain('enqueueMetadataMutation("boardSlugs"');
+    expect(drawerSrc).toContain('enqueueMetadataMutation("tags"');
+
+    const tasteWorkbenchSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/workbench/taste-workbench.tsx"),
+      "utf8",
+    );
+    expect(tasteWorkbenchSrc).toContain("pendingDebounceRef");
+    expect(tasteWorkbenchSrc).toContain("flushPendingDebounceRef.current();");
+    expect(tasteWorkbenchSrc).toContain("superseded.resolve(false)");
+
+    const appSrc = fs.readFileSync(path.join(RENDERER_ROOT, "App.tsx"), "utf8");
+    expect(appSrc).toContain("galleryRevisionRef");
+    expect(appSrc).toContain("staleRetryCount");
+    expect(appSrc).toContain("recalibrateLoadedPrefixRef.current()");
+    expect(appSrc).toContain("galleryRevisionRef.current !== requestRevision");
+    expect(appSrc).toContain("loadMoreMotionInspirations");
+    expect(appSrc).toContain("mediaKind: kind");
+    expect(appSrc).toContain("motionCursorRef");
+    expect(appSrc).toContain("inspirations.get(inspectorId)");
+    expect(appSrc).toContain('classified.event.kind === "clip:deduped"');
+    const extensionClipBlock = appSrc.slice(
+      appSrc.indexOf('classified.category === "extension-clip"'),
+      appSrc.indexOf('classified.category === "extension-status"'),
+    );
+    expect(extensionClipBlock).toContain('classified.event.kind === "clip:deduped"');
+    expect(extensionClipBlock.indexOf('classified.event.kind === "clip:deduped"')).toBeLessThan(
+      extensionClipBlock.indexOf("advancePaginationOffset"),
+    );
   });
 });

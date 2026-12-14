@@ -62,6 +62,31 @@ function invokeExecuteScript(chromeApi, injection) {
   });
 }
 
+function withTimeout(promise, timeoutMs, message) {
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = globalThis.setTimeout(() => {
+      reject(new BridgeError("CAPTURE_FAILED", message));
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
+    }
+  });
+}
+
+function estimateBase64DecodedBytes(base64) {
+  const cleanLength = base64.replace(/\s+/g, "").length;
+  return Math.ceil((cleanLength * 3) / 4);
+}
+
+function assertBase64BinaryWithinLimit(base64, maxBytes, message) {
+  if (estimateBase64DecodedBytes(base64) > maxBytes + 4) {
+    throw new BridgeError("FILE_TOO_LARGE", message);
+  }
+}
+
 function invokeDnr(chromeApi, method, arg) {
   const dnr = chromeApi?.declarativeNetRequest;
   const fn = dnr?.[method];
@@ -108,7 +133,7 @@ function invokeDnr(chromeApi, method, arg) {
   });
 }
 
-function pageInitReadSource(mode, targetUrl, maxBytes, chunkBytes) {
+function pageInitReadSource(mode, targetUrl, maxBytes, chunkBytes, timeoutMs) {
   const bytesToBase64 = (bytes) => {
     const step = 0x8000;
     const parts = [];
@@ -124,75 +149,124 @@ function pageInitReadSource(mode, targetUrl, maxBytes, chunkBytes) {
   };
 
   const run = async () => {
-    const init =
-      mode === "blob"
-        ? { method: "GET" }
-        : { method: "GET", credentials: "include", redirect: "error", cache: "no-store" };
-    let resp;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     try {
-      resp = await fetch(targetUrl, init);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        code: /redirect/i.test(msg) ? "REDIRECT_BLOCKED" : "FETCH_FAILED",
-        error: msg,
-      };
-    }
+      const init =
+        mode === "blob"
+          ? { method: "GET", signal: controller.signal }
+          : {
+              method: "GET",
+              credentials: "include",
+              redirect: "error",
+              cache: "no-store",
+              signal: controller.signal,
+            };
+      const resp = await fetch(targetUrl, init);
 
-    if (resp.redirected || (resp.status >= 300 && resp.status < 400)) {
-      return { ok: false, code: "REDIRECT_BLOCKED", error: `Redirect blocked (${resp.status})` };
-    }
-    if (!resp.ok) {
-      return { ok: false, code: "HTTP_ERROR", error: `HTTP ${resp.status}` };
-    }
-
-    const contentLengthHeader = resp.headers?.get?.("content-length");
-    if (contentLengthHeader) {
-      const declared = Number.parseInt(contentLengthHeader, 10);
-      if (Number.isFinite(declared) && declared > maxBytes) {
-        return { ok: false, code: "FILE_TOO_LARGE", error: "Image exceeds 25 MiB limit" };
+      if (resp.redirected || (resp.status >= 300 && resp.status < 400)) {
+        return { ok: false, code: "REDIRECT_BLOCKED", error: `Redirect blocked (${resp.status})` };
       }
-    }
+      if (!resp.ok) {
+        return { ok: false, code: "HTTP_ERROR", error: `HTTP ${resp.status}` };
+      }
 
-    const buf = await resp.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) {
-      return {
-        ok: false,
-        code: bytes.byteLength > maxBytes ? "FILE_TOO_LARGE" : "EMPTY_PAYLOAD",
-        error: "Image size out of range",
-      };
-    }
+      const contentLengthHeader = resp.headers?.get?.("content-length");
+      if (contentLengthHeader) {
+        const declared = Number.parseInt(contentLengthHeader, 10);
+        if (Number.isFinite(declared) && declared > maxBytes) {
+          return { ok: false, code: "FILE_TOO_LARGE", error: "Image exceeds 25 MiB limit" };
+        }
+      }
 
-    if (bytes.byteLength <= chunkBytes) {
+      let bytes;
+      if (resp.body && typeof resp.body.getReader === "function") {
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let total = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              break;
+            }
+            const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+            total += chunk.byteLength;
+            if (total > maxBytes) {
+              await reader.cancel().catch(() => undefined);
+              return { ok: false, code: "FILE_TOO_LARGE", error: "Image exceeds 25 MiB limit" };
+            }
+            chunks.push(chunk);
+          }
+        } finally {
+          reader.releaseLock?.();
+        }
+        bytes = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+      } else {
+        const buf = await resp.arrayBuffer();
+        bytes = new Uint8Array(buf);
+      }
+
+      if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) {
+        return {
+          ok: false,
+          code: bytes.byteLength > maxBytes ? "FILE_TOO_LARGE" : "EMPTY_PAYLOAD",
+          error: "Image size out of range",
+        };
+      }
+
+      if (bytes.byteLength <= chunkBytes) {
+        return {
+          ok: true,
+          chunkCount: 1,
+          totalBytes: bytes.byteLength,
+          base64: bytesToBase64(bytes),
+        };
+      }
+
+      const xferMap = (globalThis.__bowerBlobXfer ||= new Map());
+      const now = Date.now();
+      for (const [id, entry] of xferMap.entries()) {
+        if (entry.expiresAt <= now) {
+          xferMap.delete(id);
+        }
+      }
+      const transferId = `${now}_${Math.random().toString(16).slice(2)}`;
+      xferMap.set(transferId, { bytes, expiresAt: now + 30_000 });
+      const chunkCount = Math.ceil(bytes.byteLength / chunkBytes);
+      const firstSlice = bytes.subarray(0, chunkBytes);
       return {
         ok: true,
-        chunkCount: 1,
+        transferId,
+        chunkCount,
+        chunkBytes,
         totalBytes: bytes.byteLength,
-        base64: bytesToBase64(bytes),
+        firstChunkBase64: bytesToBase64(firstSlice),
       };
-    }
-
-    const xferMap = (globalThis.__bowerBlobXfer ||= new Map());
-    const now = Date.now();
-    for (const [id, entry] of xferMap.entries()) {
-      if (entry.expiresAt <= now) {
-        xferMap.delete(id);
+    } catch (err) {
+      if (timedOut) {
+        return { ok: false, code: "TIMEOUT", error: "Image fetch timed out" };
       }
+      const msg = err instanceof Error ? err.message : String(err);
+      const causeMsg = err?.cause instanceof Error ? err.cause.message : String(err?.cause ?? "");
+      const combinedMsg = `${msg} ${causeMsg}`.trim();
+      return {
+        ok: false,
+        code: /redirect/i.test(combinedMsg) ? "REDIRECT_BLOCKED" : "FETCH_FAILED",
+        error: msg,
+      };
+    } finally {
+      clearTimeout(timer);
     }
-    const transferId = `${now}_${Math.random().toString(16).slice(2)}`;
-    xferMap.set(transferId, { bytes, expiresAt: now + 30_000 });
-    const chunkCount = Math.ceil(bytes.byteLength / chunkBytes);
-    const firstSlice = bytes.subarray(0, chunkBytes);
-    return {
-      ok: true,
-      transferId,
-      chunkCount,
-      chunkBytes,
-      totalBytes: bytes.byteLength,
-      firstChunkBase64: bytesToBase64(firstSlice),
-    };
   };
 
   return run();
@@ -402,16 +476,19 @@ export class CaptureEngine {
 
   init() {
     if (!this.dnrReadyPromise) {
-      this.dnrReadyPromise = this.cleanupStaleSessionRules();
+      const promise = this.cleanupStaleSessionRules();
+      this.dnrReadyPromise = promise;
+      promise.catch(() => {
+        if (this.dnrReadyPromise === promise) {
+          this.dnrReadyPromise = null;
+        }
+      });
     }
     return this.dnrReadyPromise;
   }
 
   async ensureDnrReady() {
-    if (!this.dnrReadyPromise) {
-      this.dnrReadyPromise = this.cleanupStaleSessionRules();
-    }
-    await this.dnrReadyPromise;
+    await this.init();
   }
 
   async cleanupStaleSessionRules() {
@@ -442,12 +519,17 @@ export class CaptureEngine {
   }
 
   async readViaMainWorld({ tabId, frameId, mode, imageUrl }) {
-    const initResults = await invokeExecuteScript(this.chromeApi, {
-      target: { tabId, frameIds: [frameId] },
-      world: "MAIN",
-      func: pageInitReadSource,
-      args: [mode, imageUrl, this.maxClipBytes, this.chunkBytes],
-    });
+    const scriptTimeoutMs = this.fetchTimeoutMs + 500;
+    const initResults = await withTimeout(
+      invokeExecuteScript(this.chromeApi, {
+        target: { tabId, frameIds: [frameId] },
+        world: "MAIN",
+        func: pageInitReadSource,
+        args: [mode, imageUrl, this.maxClipBytes, this.chunkBytes, this.fetchTimeoutMs],
+      }),
+      scriptTimeoutMs,
+      "Main-world image read timed out",
+    );
     const first = Array.isArray(initResults) ? initResults[0]?.result : null;
     if (!first || typeof first !== "object") {
       throw new BridgeError("CAPTURE_FAILED", "No result from main world image reader");
@@ -460,6 +542,11 @@ export class CaptureEngine {
     }
 
     if (typeof first.base64 === "string") {
+      assertBase64BinaryWithinLimit(
+        first.base64,
+        this.maxClipBytes,
+        "Image exceeds 25 MiB limit",
+      );
       const bytes = base64ToBytes(first.base64);
       if (bytes.byteLength > this.maxClipBytes) {
         throw new BridgeError("FILE_TOO_LARGE", "Image exceeds 25 MiB limit");
@@ -475,19 +562,39 @@ export class CaptureEngine {
     }
 
     try {
+      if (typeof first.firstChunkBase64 !== "string") {
+        throw new BridgeError("CAPTURE_FAILED", "Malformed chunked image transfer metadata");
+      }
+      assertBase64BinaryWithinLimit(
+        first.firstChunkBase64,
+        this.maxClipBytes,
+        "Image exceeds 25 MiB limit",
+      );
       const chunks = [base64ToBytes(first.firstChunkBase64)];
       let total = chunks[0].byteLength;
+      if (total > this.maxClipBytes) {
+        throw new BridgeError("FILE_TOO_LARGE", "Image exceeds 25 MiB limit");
+      }
       for (let idx = 1; idx < chunkCount; idx += 1) {
-        const res = await invokeExecuteScript(this.chromeApi, {
-          target: { tabId, frameIds: [frameId] },
-          world: "MAIN",
-          func: pageReadChunk,
-          args: [transferId, idx, chunkBytes],
-        });
+        const res = await withTimeout(
+          invokeExecuteScript(this.chromeApi, {
+            target: { tabId, frameIds: [frameId] },
+            world: "MAIN",
+            func: pageReadChunk,
+            args: [transferId, idx, chunkBytes],
+          }),
+          scriptTimeoutMs,
+          "Main-world chunk read timed out",
+        );
         const chunkPayload = Array.isArray(res) ? res[0]?.result : null;
         if (!chunkPayload?.ok || typeof chunkPayload.base64 !== "string") {
           throw new BridgeError("CAPTURE_FAILED", chunkPayload?.error || "Chunk read failed");
         }
+        assertBase64BinaryWithinLimit(
+          chunkPayload.base64,
+          Math.max(0, this.maxClipBytes - total),
+          "Reassembled image exceeds 25 MiB limit",
+        );
         const slice = base64ToBytes(chunkPayload.base64);
         total += slice.byteLength;
         if (total > this.maxClipBytes) {
@@ -497,12 +604,16 @@ export class CaptureEngine {
       }
       return concatBytes(...chunks);
     } finally {
-      await invokeExecuteScript(this.chromeApi, {
-        target: { tabId, frameIds: [frameId] },
-        world: "MAIN",
-        func: pageCleanupTransfer,
-        args: [transferId],
-      }).catch(() => undefined);
+      await withTimeout(
+        invokeExecuteScript(this.chromeApi, {
+          target: { tabId, frameIds: [frameId] },
+          world: "MAIN",
+          func: pageCleanupTransfer,
+          args: [transferId],
+        }),
+        Math.min(2000, scriptTimeoutMs),
+        "Main-world transfer cleanup timed out",
+      ).catch(() => undefined);
     }
   }
 

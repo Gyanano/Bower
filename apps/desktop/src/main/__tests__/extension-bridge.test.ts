@@ -29,7 +29,7 @@ import {
   type VaultEvent,
 } from "@bower/shared";
 import sharp from "sharp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BridgeCredentialsStore } from "../bridge-credentials.js";
 import { ExtensionBridgeServer } from "../extension-bridge.js";
 import { AppSettingsStore } from "../settings-store.js";
@@ -230,6 +230,7 @@ async function rawHttpRequest(options: {
 const cleanupList: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const fn of cleanupList.splice(0).reverse()) {
     await fn();
   }
@@ -239,6 +240,7 @@ async function createBridgeHarness(options?: {
   portOverride?: number;
   maxConcurrentBodyReads?: number;
   maxInFlightBodyBytes?: number;
+  maxSessions?: number;
   beforeClipReceiptWrite?: () => void;
   vaultTestHooks?: VaultManagerOptions["testHooks"];
 }) {
@@ -282,6 +284,7 @@ async function createBridgeHarness(options?: {
     heartbeatIntervalMs: 60_000,
     maxConcurrentBodyReads: options?.maxConcurrentBodyReads,
     maxInFlightBodyBytes: options?.maxInFlightBodyBytes,
+    ...(options?.maxSessions !== undefined ? { maxSessions: options.maxSessions } : {}),
   });
 
   cleanupList.push(async () => {
@@ -1010,6 +1013,8 @@ describe("[B1] Extension bridge mutual auth, AEAD, anti-replay, 25 MiB frames, S
     expect(h.status.running).toBe(false);
     expect(h.status.port).toBe(occupiedPort);
     expect(h.status.lastError).toBeTruthy();
+    await expect(h.bridge.getPairingCode()).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+    await expect(h.bridge.rotatePairingToken()).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
 
     // Find a free port and rebind via setPort
     const probe = net.createServer();
@@ -1356,5 +1361,70 @@ describe("[B1] Extension bridge mutual auth, AEAD, anti-replay, 25 MiB frames, S
       name: "Post Revoke Healthy",
     });
     expect(cleanWrite.slug).toBe("post-revoke-healthy");
+  });
+
+  it("reclaims popup SSE-only sessions on disconnect so repeated launches never exhaust the session cap", async () => {
+    const h = await createBridgeHarness({ maxSessions: 2 });
+    const pairing = await h.bridge.getPairingCode();
+    const openAndClosePopupSession = async (verifyPath: "/v1/pair/verify" | "/v1/session/open") => {
+      const session = await performAuthenticatedHandshake({
+        baseUrl: h.baseUrl,
+        pairingCode: pairing.pairingCode,
+        verifyPath,
+      });
+      const ac = new AbortController();
+      const res = await fetch(`${h.baseUrl}/v1/events`, {
+        headers: {
+          "X-Bower-Client": "bower-extension",
+          Origin: VALID_EXTENSION_ORIGIN,
+          "X-Bower-Session-Id": session.sessionId,
+          Accept: "text/event-stream",
+        },
+        signal: ac.signal,
+      });
+      expect(res.status).toBe(200);
+      const reader = res.body?.getReader();
+      if (reader) {
+        await reader.read();
+        ac.abort();
+        await reader.cancel().catch(() => undefined);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    };
+
+    await openAndClosePopupSession("/v1/pair/verify");
+    await openAndClosePopupSession("/v1/session/open");
+    await openAndClosePopupSession("/v1/session/open");
+    await openAndClosePopupSession("/v1/session/open");
+  });
+
+  it("rolls back rotated credentials when clearing the paired Origin pin fails", async () => {
+    const h = await createBridgeHarness();
+    const before = await h.bridge.getPairingCode();
+    await performAuthenticatedHandshake({
+      baseUrl: h.baseUrl,
+      pairingCode: before.pairingCode,
+    });
+    expect((await h.settingsStore.getPairingInfo()).pairedExtensionOrigin).toBe(
+      VALID_EXTENSION_ORIGIN,
+    );
+
+    vi.spyOn(h.settingsStore, "setPairedExtensionOrigin").mockRejectedValueOnce(
+      new BowerError("ATOMIC_WRITE_FAILED", "Simulated settings write failure"),
+    );
+    await expect(h.bridge.rotatePairingToken()).rejects.toMatchObject({
+      code: "ATOMIC_WRITE_FAILED",
+    });
+
+    const after = await h.bridge.getPairingCode();
+    expect(after.pairingCode).toBe(before.pairingCode);
+    expect((await h.settingsStore.getPairingInfo()).pairedExtensionOrigin).toBe(
+      VALID_EXTENSION_ORIGIN,
+    );
+    const session = await performAuthenticatedHandshake({
+      baseUrl: h.baseUrl,
+      pairingCode: after.pairingCode,
+    });
+    expect(session.sessionId).toBeTruthy();
   });
 });

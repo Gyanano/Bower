@@ -191,6 +191,7 @@ async function callGeminiStructured<T>(params: {
       throw firstErr;
     }
     const repairText = await session.requestJson([
+      ...baseParts,
       {
         text: `${params.prompt}\n\nYour previous response failed JSON/schema validation (${firstErr.message}). Return ONLY a single valid JSON object matching the exact schema:\n${JSON.stringify(params.jsonSchema)}`,
       },

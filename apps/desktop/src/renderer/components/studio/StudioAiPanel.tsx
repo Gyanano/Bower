@@ -41,7 +41,8 @@ export function useStudioAi(options: StudioAiControllerOptions): {
         onShowStatusToast: (tone, title, subtitle) =>
           optionsRef.current.onShowStatusToast?.(tone, title, subtitle),
         onOpenAiKeyDrawer: (reasonHint) => optionsRef.current.onOpenAiKeyDrawer?.(reasonHint),
-        onProposalAccepted: (detail) => optionsRef.current.onProposalAccepted?.(detail),
+        onProposalAccepted: (detail, context) =>
+          optionsRef.current.onProposalAccepted?.(detail, context),
       }),
   );
   const [state, setState] = React.useState<StudioAiState>(() => controller.getState());

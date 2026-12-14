@@ -1630,6 +1630,21 @@ export class SqliteIndexManager {
     return row?.found === 1;
   }
 
+  hasNonDemoContent(): boolean {
+    const db = this.requireDb();
+    const row = db
+      .prepare(
+        `SELECT (
+          EXISTS(SELECT 1 FROM inspirations_index WHERE is_demo = 0) OR
+          EXISTS(SELECT 1 FROM boards_index WHERE is_demo = 0) OR
+          EXISTS(SELECT 1 FROM tastes_index WHERE is_demo = 0) OR
+          EXISTS(SELECT 1 FROM components_index WHERE is_demo = 0)
+        ) AS found`,
+      )
+      .get() as { found?: number } | undefined;
+    return row?.found === 1;
+  }
+
   listOwnedBlobShas(): Set<string> {
     const db = this.requireDb();
     const rows = db.prepare("SELECT DISTINCT blob_sha256 FROM inspirations_index").all() as Array<{
