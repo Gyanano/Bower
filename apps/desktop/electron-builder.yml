@@ -6,6 +6,8 @@ artifactName: Bower-${os}-${arch}-v${version}.${ext}
 directories:
   output: ../../release
 
+afterPack: ./scripts/after-pack.cjs
+
 asar: true
 asarUnpack:
   - "**/node_modules/sharp/**"

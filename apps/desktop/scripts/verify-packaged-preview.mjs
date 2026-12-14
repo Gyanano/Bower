@@ -1,10 +1,13 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const requireFromScript = createRequire(import.meta.url);
+const { inspectWindowsIntegrity } = requireFromScript("./after-pack.cjs");
 const desktopDir = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(desktopDir, "../..");
 const resourcesDir = path.resolve(
@@ -50,6 +53,12 @@ function assertPackagedLayout() {
   const asarPath = path.join(resourcesDir, "app.asar");
   if (!fs.existsSync(asarPath)) {
     throw new Error(`Missing packaged app.asar: ${asarPath}`);
+  }
+  if (process.platform === "win32") {
+    const integrity = inspectWindowsIntegrity(bowerExe);
+    if (integrity.level === "low" || integrity.output.includes("Low Mandatory Level")) {
+      throw new Error(`Packaged executable has low integrity and cannot start: ${bowerExe}`);
+    }
   }
 }
 

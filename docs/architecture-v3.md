@@ -222,4 +222,4 @@ sequenceDiagram
 ## 12. 测试与质量基线
 
 - **工作区与扩展单测**：`corepack pnpm test` 覆盖 `@bower/shared`、`@bower/core`（含 `S2`/`S3`/`N3`、`EXPLAIN QUERY PLAN` 性能基准、多格式媒体与组件契约）、`@bower/desktop`（主进程 AI / DeepLink / Bridge / 媒体协议 / 沙盒 / 静态导出单测、真实 Loopback E2E、渲染器工作台验收、摄影棚光学与性能静态守卫）以及 `browser-extension/vitest.config.ts` 扩展单测。
-- **句柄与编码约定**：所有测试临时目录建立在 `os.tmpdir()` 并于 `afterEach` 关闭 HTTP Socket、SQLite 句柄后重试清理；Windows 下 `.cjs` 打包产物、`asarUnpack` 原生依赖（`sharp` / `@img` / `esbuild` / `@esbuild`）及 `extraResources`（`starter-demo/` 5 张 960×640 WebP `< 400 KB`）通过 `build:desktop:dir` 与双主题隔离 GUI 冒烟实测验证。
+- **句柄与编码约定**：所有测试临时目录建立在 `os.tmpdir()` 并于 `afterEach` 关闭 HTTP Socket、SQLite 句柄后重试清理；Windows 下 `.cjs` 打包产物、`asarUnpack` 原生依赖（`sharp` / `@img` / `esbuild` / `@esbuild`）及 `extraResources`（`starter-demo/` 5 张 960×640 WebP `< 400 KB`）通过 `build:desktop:dir` 与双主题隔离 GUI 冒烟实测验证；`electron-builder` 的 `afterPack` 钩子将 Windows 打包输出中被标记为 `Low Mandatory Level` 的 `Bower.exe` 与目录提升为 `Medium` 完整性，`verify-packaged-preview.mjs` 在运行前校验打包可执行文件不为低完整性。
