@@ -6,7 +6,7 @@ import type {
   UpdateInspirationInput,
   VaultSessionRef,
 } from "@bower/shared";
-import { ExternalLink, Eye, Plus, Sparkles, Trash2, X } from "lucide-react";
+import { Check, Copy, ExternalLink, Eye, Plus, Sparkles, Trash2, X } from "lucide-react";
 import * as React from "react";
 import { AiStatusRing } from "@/components/kokonutui/ai-status-ring";
 import { openQuickLookExternalUrl } from "@/components/smoothui/quick-look-modal";
@@ -199,6 +199,7 @@ export function InspirationInspectorDrawer({
   const [confirmDeleteOpen, setConfirmDeleteOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
   const [fallback480, setFallback480] = React.useState(false);
+  const [copiedBrief, setCopiedBrief] = React.useState(false);
   const [loadedDetail, setLoadedDetail] = React.useState<{
     itemId: string;
     sessionKey: string;
@@ -574,18 +575,45 @@ export function InspirationInspectorDrawer({
           ? "completed"
           : "idle";
 
-  const primaryColor = displayMeta.paletteOklch[0];
+  const handleCopyBrief = async () => {
+    const titleText = displayMeta.title?.trim() || "未命名灵感";
+    const lines = [
+      `# ${titleText}`,
+      displayMeta.width && displayMeta.height
+        ? `- 尺寸: ${displayMeta.width} × ${displayMeta.height}`
+        : null,
+      displayMeta.tags.length > 0
+        ? `- 标签: ${displayMeta.tags.map((t) => `#${t}`).join(" ")}`
+        : null,
+      paletteHexes.length > 0 ? `- 主色板: ${paletteHexes.join(", ")}` : null,
+      displayMeta.aiAnalysis?.summary || displayMeta.notes
+        ? `- 说明: ${displayMeta.aiAnalysis?.summary || displayMeta.notes}`
+        : null,
+      displayMeta.sourcePageUrl || displayMeta.sourceImageUrl
+        ? `- 来源: ${displayMeta.sourcePageUrl ?? displayMeta.sourceImageUrl}`
+        : null,
+    ].filter((line): line is string => Boolean(line));
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      setCopiedBrief(true);
+      window.setTimeout(() => setCopiedBrief(false), 1500);
+    } catch {
+      // Clipboard may be unavailable.
+    }
+  };
 
   return (
     <>
       <Drawer
         open={Boolean(item)}
+        modal={false}
         onOpenChange={(nextOpen) => {
           if (!nextOpen) onClose();
         }}
         title="灵感详情"
         ariaLabel="灵感详情抽屉"
         size="sm"
+        descriptionClassName="whitespace-normal break-words leading-snug"
         headerBadge={
           item.isDemo ? (
             <span className="shrink-0 rounded-[5px] bg-[var(--bower-host-accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--bower-host-accent-soft-ink)]">
@@ -612,23 +640,39 @@ export function InspirationInspectorDrawer({
         }
         footer={
           <>
-            <Button
-              variant="primary"
-              size="sm"
-              className="flex-1"
-              disabled={!primaryColor}
-              disabledReason={!primaryColor ? "此图片未提取到主色" : undefined}
-              onClick={() => {
-                if (primaryColor && onPickAccentColor) {
-                  onPickAccentColor(primaryColor);
-                  onClose();
-                } else if (primaryColor) {
-                  onSelectColorFilter(primaryColor, paletteHexes[0] ?? primaryColor);
-                }
-              }}
-            >
-              取主色到我的风格
-            </Button>
+            {onAiReplicate && !item.isDemo ? (
+              <Button
+                variant="primary"
+                size="sm"
+                className="flex-1"
+                onClick={() => onAiReplicate(displayMeta)}
+              >
+                <Sparkles className="size-3.5" />
+                <span>AI 复刻组件</span>
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                size="sm"
+                className="flex-1"
+                onClick={() => void handleCopyBrief()}
+              >
+                {copiedBrief ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                <span>{copiedBrief ? "已复制简报" : "复制灵感简报"}</span>
+              </Button>
+            )}
+            {onAiReplicate && !item.isDemo && (
+              <Button
+                variant="soft"
+                size="sm"
+                onClick={() => void handleCopyBrief()}
+                aria-label="复制灵感简报"
+                title="复制灵感简报"
+              >
+                {copiedBrief ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                <span>{copiedBrief ? "已复制" : "简报"}</span>
+              </Button>
+            )}
             <Button variant="dangerSoft" size="sm" onClick={() => setConfirmDeleteOpen(true)}>
               <Trash2 className="size-3.5" />
               <span>移除</span>

@@ -10,7 +10,9 @@ import {
   GEMINI_API_ORIGIN,
   type InspirationMeta,
   normalizeHttpOrigin,
+  oklabDistance,
   oklchToHex,
+  oklchToOklab,
   parsePersonalRulesFromDesignMd,
   renderTasteCssVariables,
   splitDesignMdSections,
@@ -223,29 +225,120 @@ export function isInboxInspiration(item: Pick<InspirationMeta, "isDemo" | "board
   return item.isDemo !== true && item.boardSlugs.length === 0;
 }
 
+export interface DeduplicateCorpusSwatchesOptions {
+  maxSwatches?: number;
+  maxNeutrals?: number;
+  distanceThreshold?: number;
+  accentChromaThreshold?: number;
+}
+
+/**
+ * Clusters corpus swatches in perceptual OKLab space, prioritizing distinct chromatic accents.
+ */
+export function deduplicateCorpusSwatches(
+  colors: readonly string[],
+  options: DeduplicateCorpusSwatchesOptions = {},
+): string[] {
+  const maxSwatches = Math.max(1, options.maxSwatches ?? 12);
+  const maxNeutrals = Math.max(1, options.maxNeutrals ?? 3);
+  const baseThreshold = Math.max(0.03, options.distanceThreshold ?? 0.09);
+  const relaxedThreshold = Math.max(0.04, baseThreshold * 0.58);
+  const accentChromaThreshold = options.accentChromaThreshold ?? 0.04;
+
+  interface ParsedSwatch {
+    raw: string;
+    chroma: number;
+    lab: ReturnType<typeof oklchToOklab>;
+    isAccent: boolean;
+  }
+
+  const parsedEntries: ParsedSwatch[] = [];
+  const seenNormalized = new Set<string>();
+  for (const rawColor of colors) {
+    const normalized = rawColor.trim();
+    if (!normalized || seenNormalized.has(normalized)) {
+      continue;
+    }
+    seenNormalized.add(normalized);
+    const parsed = tryParseColorToOklch(normalized);
+    if (!parsed) {
+      continue;
+    }
+    parsedEntries.push({
+      raw: normalized,
+      chroma: parsed.C,
+      lab: oklchToOklab(parsed),
+      isAccent: parsed.C > accentChromaThreshold,
+    });
+  }
+
+  if (parsedEntries.length === 0) {
+    return [];
+  }
+
+  const accents = parsedEntries
+    .filter((entry) => entry.isAccent)
+    .sort((left, right) => right.chroma - left.chroma);
+  const neutrals = parsedEntries.filter((entry) => !entry.isAccent);
+
+  const selected: ParsedSwatch[] = [];
+  let selectedNeutrals = 0;
+
+  const trySelect = (
+    pool: readonly ParsedSwatch[],
+    threshold: number,
+    isNeutralPool: boolean,
+  ): void => {
+    for (const candidate of pool) {
+      if (selected.length >= maxSwatches) {
+        return;
+      }
+      if (isNeutralPool && selectedNeutrals >= maxNeutrals) {
+        return;
+      }
+      const tooClose = selected.some(
+        (existing) => oklabDistance(existing.lab, candidate.lab) < threshold,
+      );
+      if (tooClose) {
+        continue;
+      }
+      selected.push(candidate);
+      if (isNeutralPool) {
+        selectedNeutrals += 1;
+      }
+    }
+  };
+
+  trySelect(accents, baseThreshold, false);
+  trySelect(neutrals, Math.max(baseThreshold, 0.095), true);
+
+  if (selected.length < Math.min(8, maxSwatches)) {
+    trySelect(accents, relaxedThreshold, false);
+    if (selected.length < Math.min(8, maxSwatches)) {
+      trySelect(neutrals, Math.max(relaxedThreshold, 0.06), true);
+    }
+  }
+
+  return selected.map((entry) => entry.raw);
+}
+
 export function aggregateCorpusPalette(
   inspirations: readonly InspirationMeta[],
-  maxColors = 16,
+  maxColors = 12,
 ): string[] {
-  const seen = new Set<string>();
-  const collected: string[] = [];
+  const candidates: string[] = [];
   for (const item of inspirations) {
     if (item.excludedFromTaste === true) {
       continue;
     }
     for (const raw of item.paletteOklch) {
       const normalized = raw.trim();
-      if (!normalized || seen.has(normalized)) {
-        continue;
-      }
-      seen.add(normalized);
-      collected.push(normalized);
-      if (collected.length >= maxColors) {
-        return collected;
+      if (normalized) {
+        candidates.push(normalized);
       }
     }
   }
-  return collected;
+  return deduplicateCorpusSwatches(candidates, { maxSwatches: maxColors });
 }
 
 export interface ContrastGuardSummary {

@@ -225,15 +225,48 @@ export function extractClipboardImageFiles(
   return collected;
 }
 
+export const ACCEPTED_DROPPED_IMAGE_EXT_PATTERN = /\.(png|jpe?g|webp|gif|avif)$/i;
+export const ACCEPTED_DROPPED_VIDEO_EXT_PATTERN = /\.(mp4|webm)$/i;
+export const ACCEPTED_DROPPED_VIDEO_MIMES = new Set(["video/mp4", "video/webm"]);
+
+export function isSupportedDroppedMediaFile(file: Pick<File, "type" | "name">): boolean {
+  const mime = file.type.toLowerCase();
+  if (
+    mime.startsWith(SUPPORTED_IMAGE_PREFIX) ||
+    ACCEPTED_DROPPED_IMAGE_EXT_PATTERN.test(file.name)
+  ) {
+    return true;
+  }
+  if (
+    ACCEPTED_DROPPED_VIDEO_MIMES.has(mime) ||
+    ACCEPTED_DROPPED_VIDEO_EXT_PATTERN.test(file.name)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function extractDroppedImageFiles(
   files: FileList | readonly File[] | null | undefined,
 ): File[] {
   if (!files) {
     return [];
   }
-  const acceptedExt = /\.(png|jpe?g|webp|gif|avif)$/i;
   return Array.from(files).filter(
     (file) =>
-      file.type.toLowerCase().startsWith(SUPPORTED_IMAGE_PREFIX) || acceptedExt.test(file.name),
+      file.type.toLowerCase().startsWith(SUPPORTED_IMAGE_PREFIX) ||
+      ACCEPTED_DROPPED_IMAGE_EXT_PATTERN.test(file.name),
   );
+}
+
+/**
+ * Extracts all supported static images, animated GIFs, and MP4/WebM loops from one drop batch.
+ */
+export function extractDroppedMediaFiles(
+  files: FileList | readonly File[] | null | undefined,
+): File[] {
+  if (!files) {
+    return [];
+  }
+  return Array.from(files).filter((file) => isSupportedDroppedMediaFile(file));
 }

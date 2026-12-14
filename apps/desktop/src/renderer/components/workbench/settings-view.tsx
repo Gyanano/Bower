@@ -42,6 +42,8 @@ export interface SettingsViewProps {
   onRotatePairingToken: () => Promise<void>;
   onOpenPairingModal: () => void;
   onOpenVault: () => Promise<void>;
+  onOpenVaultDirectory?: () => Promise<void> | void;
+  onCopyVaultPath?: (vaultDir: string) => Promise<void> | void;
   onRebuildIndex: () => Promise<void>;
   onRestoreDemoBoard: () => Promise<void>;
   onOpenAiKeyDrawer?: () => void;
@@ -82,6 +84,8 @@ export function SettingsView({
   onRotatePairingToken,
   onOpenPairingModal,
   onOpenVault,
+  onOpenVaultDirectory,
+  onCopyVaultPath,
   onRebuildIndex,
   onRestoreDemoBoard,
   onOpenAiKeyDrawer,
@@ -272,7 +276,7 @@ export function SettingsView({
               AI 深度分析密钥
             </h3>
             <p className="text-[12px] text-[var(--bower-host-ink-2)]">
-              密钥只存储在系统钥匙串中，仅在你点击“单图解析”或“深度归纳”时按需调用
+              密钥只存储在系统钥匙串中，仅在你点击视觉分析、风格归纳或 AI 复刻时按需使用
             </p>
           </div>
 
@@ -558,6 +562,46 @@ export function SettingsView({
             你的所有图片与风格文件均保存在本地文件夹中，可随时切换工作目录
           </p>
         </div>
+
+        {vaultStatus?.vaultDir && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-3 py-2">
+            <span
+              className="min-w-0 flex-1 select-all break-all font-mono text-[11.5px] text-[var(--bower-host-ink-2)]"
+              title={vaultStatus.vaultDir}
+            >
+              {vaultStatus.vaultDir}
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {onOpenVaultDirectory && (
+                <Button
+                  variant="soft"
+                  size="xs"
+                  disabled={!bridgeAvailable || busyAction !== null}
+                  onClick={() => void onOpenVaultDirectory()}
+                >
+                  <FolderOpen className="size-3.5" />
+                  <span>打开目录</span>
+                </Button>
+              )}
+              <Button
+                variant="soft"
+                size="xs"
+                onClick={() => {
+                  const dir = vaultStatus.vaultDir;
+                  if (!dir) return;
+                  if (onCopyVaultPath) {
+                    void onCopyVaultPath(dir);
+                  } else if (typeof navigator !== "undefined" && navigator.clipboard) {
+                    void navigator.clipboard.writeText(dir);
+                  }
+                }}
+              >
+                <Copy className="size-3.5" />
+                <span>复制路径</span>
+              </Button>
+            </div>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
           <Button

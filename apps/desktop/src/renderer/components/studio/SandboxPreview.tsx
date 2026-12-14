@@ -95,6 +95,7 @@ export interface SandboxPreviewProps {
   title?: string;
   className?: string;
   active?: boolean;
+  canvasColorScheme?: "light" | "dark";
   onStatusChange?: (status: SandboxPreviewStatus, message?: string) => void;
 }
 
@@ -104,6 +105,7 @@ export function SandboxPreview({
   title = "组件预览",
   className,
   active = true,
+  canvasColorScheme,
   onStatusChange,
 }: SandboxPreviewProps) {
   const ownerRef = React.useRef<symbol | null>(null);
@@ -174,6 +176,29 @@ export function SandboxPreview({
     };
   }, [isActiveOwner, resolvedUrl, onStatusChange]);
 
+  React.useEffect(() => {
+    const iframe = iframeRef.current;
+    if (!isActiveOwner || !resolvedUrl) {
+      if (iframe) {
+        try {
+          iframe.src = "about:blank";
+        } catch {
+          // Ignore detached iframe teardown errors.
+        }
+      }
+      return;
+    }
+    return () => {
+      if (iframe) {
+        try {
+          iframe.src = "about:blank";
+        } catch {
+          // Ignore detached iframe teardown errors.
+        }
+      }
+    };
+  }, [isActiveOwner, resolvedUrl]);
+
   if (!isActiveOwner || !resolvedUrl) {
     return (
       <div
@@ -200,6 +225,7 @@ export function SandboxPreview({
         referrerPolicy="no-referrer"
         allow=""
         title={title}
+        style={canvasColorScheme ? { colorScheme: canvasColorScheme } : undefined}
         className="block h-full w-full border-0 bg-transparent"
       />
       {status === "loading" && (

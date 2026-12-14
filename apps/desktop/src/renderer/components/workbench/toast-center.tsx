@@ -29,8 +29,16 @@ export interface StatusToastItem {
   tone: "info" | "success" | "error";
   title: string;
   subtitle?: string;
+  category?: string;
+  createdAt?: number;
   actionLabel?: string;
   onAction?: () => void;
+}
+
+export interface ImportProgressToastState {
+  completed: number;
+  total: number;
+  currentName?: string;
 }
 
 export interface ToastCenterProps {
@@ -44,12 +52,56 @@ export interface ToastCenterProps {
   onDismissUndoDemoToast: () => void;
   statusToasts: readonly StatusToastItem[];
   onDismissStatusToast: (id: string) => void;
+  importProgress?: ImportProgressToastState | null;
 }
 
-const DIMENSION_TOAST_MS = 2500;
-const UNDO_DEMO_TOAST_MS = 5000;
-const STATUS_TOAST_MS = 5500;
-const STATUS_ACTION_TOAST_MS = 9000;
+export const DIMENSION_TOAST_MS = 2500;
+export const UNDO_DEMO_TOAST_MS = 5000;
+export const STATUS_TOAST_MS = 3500;
+export const STATUS_ACTION_TOAST_MS = 5500;
+export const MAX_VISIBLE_STATUS_TOASTS = 2;
+
+export function inferToastCategory(
+  toast: Pick<StatusToastItem, "category" | "title" | "subtitle">,
+): string {
+  if (toast.category?.trim()) {
+    return toast.category.trim();
+  }
+  const text = `${toast.title} ${toast.subtitle ?? ""}`;
+  if (/导入|收图|import/i.test(text)) return "import";
+  if (
+    /保存组件|组件已保存|组件保存|新建手工组件|参考素材|重新载入最新组件|创建组件|导出静态/i.test(
+      text,
+    )
+  ) {
+    return "component";
+  }
+  if (/风格|主色|蒸馏|taste/i.test(text)) return "taste";
+  if (/复制|copy|简报|规范/i.test(text)) return "clipboard";
+  if (/密钥|AI/i.test(text)) return "ai";
+  return toast.title.trim();
+}
+
+/**
+ * Deduplicates status toasts by logical category and caps visible queue at MAX_VISIBLE_STATUS_TOASTS.
+ */
+export function enqueueStatusToast(
+  current: readonly StatusToastItem[],
+  next: StatusToastItem,
+  nowMs = Date.now(),
+): StatusToastItem[] {
+  const category = inferToastCategory(next);
+  const stamped: StatusToastItem = {
+    ...next,
+    category,
+    createdAt: next.createdAt ?? nowMs,
+  };
+  const filtered = current.filter((item) => inferToastCategory(item) !== category);
+  const combined = [...filtered, stamped];
+  return combined.length > MAX_VISIBLE_STATUS_TOASTS
+    ? combined.slice(combined.length - MAX_VISIBLE_STATUS_TOASTS)
+    : combined;
+}
 
 /**
  * Zero-polling ToastCenter (P1-2): uses CSS @keyframes scaleX() + animation-play-state: paused
@@ -66,6 +118,7 @@ export function ToastCenter({
   onDismissUndoDemoToast,
   statusToasts,
   onDismissStatusToast,
+  importProgress = null,
 }: ToastCenterProps) {
   const [dimHovered, setDimHovered] = React.useState(false);
   const [undoHovered, setUndoHovered] = React.useState(false);
@@ -208,12 +261,13 @@ export function ToastCenter({
     if (statusToasts.length === 0) {
       return;
     }
-    const timers = statusToasts.map((item) =>
-      window.setTimeout(
-        () => onDismissStatusToast(item.id),
-        item.actionLabel ? STATUS_ACTION_TOAST_MS : STATUS_TOAST_MS,
-      ),
-    );
+    const timers = statusToasts.map((item) => {
+      const durationMs = item.actionLabel ? STATUS_ACTION_TOAST_MS : STATUS_TOAST_MS;
+      const elapsedMs =
+        typeof item.createdAt === "number" ? Math.max(0, Date.now() - item.createdAt) : 0;
+      const remainingMs = Math.max(200, durationMs - elapsedMs);
+      return window.setTimeout(() => onDismissStatusToast(item.id), remainingMs);
+    });
     return () => {
       for (const t of timers) {
         window.clearTimeout(t);
@@ -221,15 +275,24 @@ export function ToastCenter({
     };
   }, [statusToasts, onDismissStatusToast]);
 
+  const visibleStatusToasts = statusToasts.slice(-MAX_VISIBLE_STATUS_TOASTS);
+  const progressPercent =
+    importProgress && importProgress.total > 0
+      ? Math.max(
+          0,
+          Math.min(100, Math.round((importProgress.completed / importProgress.total) * 100)),
+        )
+      : 0;
+
   return (
     <>
       {/* Top-Right Status / Feedback Toasts (opaque solid surface) */}
-      {statusToasts.length > 0 && (
+      {visibleStatusToasts.length > 0 && (
         <div
           aria-live="polite"
           className="pointer-events-none fixed top-16 right-5 z-[65] flex w-full max-w-sm flex-col gap-2"
         >
-          {statusToasts.map((toast) => {
+          {visibleStatusToasts.map((toast) => {
             const Icon =
               toast.tone === "error" ? AlertCircle : toast.tone === "success" ? CheckCircle2 : Info;
             return (
@@ -289,9 +352,34 @@ export function ToastCenter({
         </div>
       )}
 
-      {/* Bottom Floating Center Dock: Undo Demo Toast & 2.5s Dimension Capture Toast */}
-      {(undoDemoToast || dimensionToast) && (
+      {/* Bottom Floating Center Dock: Import Progress Pill, Undo Demo Toast & Dimension Capture Toast */}
+      {(importProgress || undoDemoToast || dimensionToast) && (
         <div className="pointer-events-none fixed inset-x-0 bottom-5 z-[60] flex flex-col items-center gap-2.5 px-4">
+          {importProgress && importProgress.total > 0 && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="pointer-events-auto w-full max-w-sm rounded-[11px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-4 py-2.5 text-[var(--bower-host-ink)] shadow-[var(--bower-host-elevated-shadow)]"
+            >
+              <div className="flex items-center justify-between gap-2 text-[12px]">
+                <span className="font-medium tabular-nums">
+                  正在导入素材 {importProgress.completed} / {importProgress.total}
+                </span>
+                {importProgress.currentName && (
+                  <span className="max-w-[160px] truncate font-mono text-[11px] text-[var(--bower-host-ink-3)]">
+                    {importProgress.currentName}
+                  </span>
+                )}
+              </div>
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bower-host-recess)]">
+                <div
+                  className="h-full rounded-full bg-[var(--bower-host-accent)] transition-[width] duration-150"
+                  style={{ width: `${progressPercent}%` }}
+                />
+              </div>
+            </div>
+          )}
+
           {undoDemoToast && (
             <div
               role="status"

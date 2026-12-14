@@ -73,12 +73,20 @@ export interface ImportImageBinaryMeta {
   expectedSession?: VaultSessionRef;
 }
 
+export interface ImportBatchProgress {
+  completed: number;
+  total: number;
+  currentName: string;
+}
+
 export interface SessionBoundImportBatchInput {
   bridge: Pick<BowerHostBridge, "inspirations">;
   files: readonly File[];
   captureSource: CaptureSource;
   boardSlugs: readonly string[];
   getCurrentSession: () => VaultSessionRef | null;
+  onProgress?: (progress: ImportBatchProgress) => void;
+  onItemImported?: (item: InspirationViewItem, progress: ImportBatchProgress) => void;
 }
 
 export interface SessionBoundImportBatchResult {
@@ -562,8 +570,21 @@ export async function runSessionBoundImageImportBatch(
   const isSessionCurrent = () => sessionsMatch(input.getCurrentSession(), captureSession);
   const importedItems: InspirationViewItem[] = [];
   const failedFiles: Array<{ fileName: string; error: unknown }> = [];
+  const total = input.files.length;
 
-  for (const file of input.files) {
+  if (total > 0) {
+    input.onProgress?.({
+      completed: 0,
+      total,
+      currentName: input.files[0]?.name?.trim() || "素材",
+    });
+  }
+
+  for (let index = 0; index < input.files.length; index += 1) {
+    const file = input.files[index];
+    if (!file) {
+      continue;
+    }
     if (!isSessionCurrent()) {
       return {
         captureSession,
@@ -572,8 +593,8 @@ export async function runSessionBoundImageImportBatch(
         failedFiles: [],
       };
     }
+    const cleanName = file.name?.trim() || `clipboard-${Date.now()}.png`;
     try {
-      const cleanName = file.name?.trim() || `clipboard-${Date.now()}.png`;
       const baseTitle = cleanName.replace(/\.[^.]+$/, "").trim() || "灵感截图";
       const res = await importImageBinary(
         input.bridge,
@@ -595,7 +616,15 @@ export async function runSessionBoundImageImportBatch(
           failedFiles: [],
         };
       }
-      importedItems.push(hydrateInspiration(res.inspiration));
+      const hydrated = hydrateInspiration(res.inspiration);
+      importedItems.push(hydrated);
+      const progress: ImportBatchProgress = {
+        completed: index + 1,
+        total,
+        currentName: cleanName,
+      };
+      input.onItemImported?.(hydrated, progress);
+      input.onProgress?.(progress);
     } catch (error) {
       const errCode =
         typeof error === "object" &&
@@ -617,6 +646,11 @@ export async function runSessionBoundImageImportBatch(
         };
       }
       failedFiles.push({ fileName: file.name || "截图", error });
+      input.onProgress?.({
+        completed: index + 1,
+        total,
+        currentName: cleanName,
+      });
     }
   }
 

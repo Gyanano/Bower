@@ -4,6 +4,7 @@ import type {
   ComponentPreviewViewport,
 } from "@bower/shared";
 import { SegmentedControl } from "@/components/ui";
+import { cn } from "@/lib/utils";
 
 export const PREVIEW_VIEWPORT_PRESETS: ReadonlyArray<{
   id: string;
@@ -21,6 +22,7 @@ const BACKGROUND_OPTIONS: ReadonlyArray<{ value: ComponentPreviewBackground; lab
   { value: "host", label: "宿主" },
   { value: "light", label: "浅色" },
   { value: "dark", label: "深色" },
+  { value: "checker", label: "棋盘格" },
 ];
 
 const SCALE_OPTIONS: ReadonlyArray<{ value: string; label: string; scale: number }> = [
@@ -50,8 +52,8 @@ export function PreviewControls({ params, onChange, className }: PreviewControls
     SCALE_OPTIONS.find((option) => Math.abs(option.scale - params.scale) < 0.001)?.value ?? "1";
 
   return (
-    <div className={className}>
-      <div className="flex flex-wrap items-center gap-2">
+    <div className={cn("flex flex-wrap items-center justify-between gap-2", className)}>
+      <div className="flex flex-wrap items-center gap-1.5">
         <SegmentedControl
           ariaLabel="预览视口"
           options={PREVIEW_VIEWPORT_PRESETS.map((preset) => ({
@@ -92,7 +94,7 @@ export function PreviewControls({ params, onChange, className }: PreviewControls
           }}
         />
       </div>
-      <div className="mt-2 font-mono text-[11px] tabular-nums text-[var(--bower-host-ink-3)]">
+      <div className="font-mono text-[11px] tabular-nums text-[var(--bower-host-ink-3)]">
         {params.viewport.width} × {params.viewport.height} · {Math.round(params.scale * 100)}%
       </div>
     </div>

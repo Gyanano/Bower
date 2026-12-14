@@ -1,17 +1,19 @@
-import type {
-  BowerHostBridge,
-  CompileComponentPreviewResult,
-  ComponentDetail,
-  ComponentMeta,
-  ComponentPreviewBackground,
-  ComponentPreviewParams,
-  ComponentPublication,
-  TasteDetail,
-  TasteManifest,
-  UpsertComponentInput,
-  VaultSessionRef,
+import {
+  type BowerHostBridge,
+  type CompileComponentPreviewResult,
+  type ComponentDetail,
+  type ComponentMeta,
+  type ComponentPreviewBackground,
+  type ComponentPreviewParams,
+  type ComponentPublication,
+  formatMediaSessionKey,
+  type TasteDetail,
+  type TasteManifest,
+  tryParseColorToOklch,
+  type UpsertComponentInput,
+  type VaultSessionRef,
 } from "@bower/shared";
-import { Download, RefreshCw, Save } from "lucide-react";
+import { Columns2, Download, Pause, Play, RefreshCw, Save } from "lucide-react";
 import * as React from "react";
 import { ComponentCodePanel } from "@/components/studio/ComponentCodePanel";
 import { PreviewControls } from "@/components/studio/PreviewControls";
@@ -23,6 +25,14 @@ import {
   getStudioProposalPreview,
   type StudioAiBridgeLike,
 } from "@/components/studio/studio-ai";
+import {
+  hydrateInspiration,
+  type InspirationViewItem,
+  getBlobUrl as resolveBridgeBlobUrl,
+  getThumbUrl as resolveBridgeThumbUrl,
+  resolveMediaBadgeKind,
+} from "@/lib/host-bridge-adapter";
+import { cn } from "@/lib/utils";
 
 export const DEFAULT_PREVIEW_PARAMS: ComponentPreviewParams = {
   viewport: { width: 720, height: 480 },
@@ -38,7 +48,56 @@ const STAGE_BACKGROUND: Record<ComponentPreviewBackground, string> = {
   host: "var(--bower-host-surface)",
   light: "#f8f5ef",
   dark: "#09090b",
+  checker: "#16161a",
 };
+
+function getStageContainerStyle(
+  background: ComponentPreviewBackground,
+  hostTheme: "light" | "dark",
+): React.CSSProperties {
+  if (background === "checker") {
+    return {
+      backgroundColor: hostTheme === "dark" ? "#16161a" : "#f4f4f6",
+      backgroundImage:
+        "linear-gradient(45deg, rgba(128,128,128,0.14) 25%, transparent 25%), linear-gradient(-45deg, rgba(128,128,128,0.14) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, rgba(128,128,128,0.14) 75%), linear-gradient(-45deg, transparent 75%, rgba(128,128,128,0.14) 75%)",
+      backgroundSize: "16px 16px",
+      backgroundPosition: "0 0, 0 8px, 8px -8px, -8px 0",
+    };
+  }
+  return { background: STAGE_BACKGROUND[background] };
+}
+
+function resolveCanvasColorScheme(
+  background: ComponentPreviewBackground,
+  hostTheme: "light" | "dark",
+  activeTaste: TasteDetail | null,
+): "light" | "dark" {
+  if (background === "dark") {
+    return "dark";
+  }
+  if (background === "light") {
+    return "light";
+  }
+  if (background === "taste") {
+    const rawBg = activeTaste?.tokens?.color?.["bg.canvas"]?.$value;
+    const parsed = typeof rawBg === "string" ? tryParseColorToOklch(rawBg) : null;
+    if (parsed) {
+      return parsed.L < 0.52 ? "dark" : "light";
+    }
+  }
+  return hostTheme;
+}
+
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  const tag = target.tagName.toLowerCase();
+  if (tag === "input" || tag === "textarea" || tag === "select") {
+    return true;
+  }
+  return target.isContentEditable;
+}
 
 export function parseComponentTags(raw: string): string[] {
   const seen = new Set<string>();
@@ -182,6 +241,9 @@ export interface ComponentStudioProps {
   onComponentUpdated?: (detail: ComponentDetail) => void;
   onSelectComponentSlug?: (slug: string) => void;
   onOpenAiKeyDrawer?: (reasonHint?: string) => void;
+  onCreateManualFromSources?: (sourceIds: string[]) => void;
+  creatingManualDraft?: boolean;
+  inspirations?: readonly InspirationViewItem[];
   hostTheme?: "light" | "dark";
   session?: VaultSessionRef | null;
   prefillSourceId?: string | null;
@@ -198,6 +260,10 @@ export function ComponentStudio({
   onComponentUpdated,
   onSelectComponentSlug,
   onOpenAiKeyDrawer,
+  onCreateManualFromSources,
+  creatingManualDraft = false,
+  inspirations = [],
+  hostTheme = "dark",
   session = null,
   prefillSourceId = null,
 }: ComponentStudioProps) {
@@ -222,6 +288,13 @@ export function ComponentStudio({
   const [saveError, setSaveError] = React.useState<string | null>(null);
   const [exporting, setExporting] = React.useState(false);
   const [exportError, setExportError] = React.useState<string | null>(null);
+  const [reloadingLatest, setReloadingLatest] = React.useState(false);
+  const [compareReferenceOpen, setCompareReferenceOpen] = React.useState(false);
+  const [refVideoPlaying, setRefVideoPlaying] = React.useState(true);
+  const [refVideoSpeed, setRefVideoSpeed] = React.useState<1 | 0.5>(1);
+  const [refVideoTime, setRefVideoTime] = React.useState(0);
+  const [refVideoDuration, setRefVideoDuration] = React.useState(0);
+  const refVideoRef = React.useRef<HTMLVideoElement | null>(null);
   const [refreshNonce, setRefreshNonce] = React.useState(0);
   const saveInFlightRef = React.useRef(false);
 
@@ -280,6 +353,11 @@ export function ComponentStudio({
     setCompileError(null);
     setSaveError(null);
     setPreviewStatus("loading");
+    setCompareReferenceOpen(false);
+    setRefVideoPlaying(true);
+    setRefVideoSpeed(1);
+    setRefVideoTime(0);
+    setRefVideoDuration(0);
   }, [component]);
 
   const compilePreview = bridge?.components?.compilePreview;
@@ -303,6 +381,7 @@ export function ComponentStudio({
         runtimeDeps: component.meta.runtimeDeps,
         previewParams,
         tasteSlug: activeTasteSlug || component.meta.tasteSlug,
+        hostTheme,
         forceRecompile: false,
       })
         .then((result) => {
@@ -330,15 +409,103 @@ export function ComponentStudio({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [component, compilePreview, draftCode, previewParams, activeTasteSlug, refreshNonce, session]);
+  }, [
+    component,
+    compilePreview,
+    draftCode,
+    previewParams,
+    activeTasteSlug,
+    hostTheme,
+    refreshNonce,
+    session,
+  ]);
 
   const displayedDetail = savedDetail ?? component;
+
+  const linkedReferenceItem = React.useMemo<InspirationViewItem | null>(() => {
+    const candidateIds = [
+      ...(displayedDetail?.meta.sourceInspirationIds ?? []),
+      ...(prefillSourceId ? [prefillSourceId] : []),
+    ];
+    for (const id of candidateIds) {
+      const existing = inspirations.find((item) => item.id === id);
+      if (existing) {
+        return existing;
+      }
+      const sourceMeta = aiState.sources.find((item) => item.id === id);
+      if (sourceMeta) {
+        return hydrateInspiration(sourceMeta);
+      }
+    }
+    return null;
+  }, [aiState.sources, displayedDetail?.meta.sourceInspirationIds, inspirations, prefillSourceId]);
+
+  const linkedReferenceKind = linkedReferenceItem
+    ? resolveMediaBadgeKind(linkedReferenceItem)
+    : "image";
+  const isLinkedReferenceVideo = Boolean(linkedReferenceItem) && linkedReferenceKind === "video";
+  const mediaBridge = bridge?.media ? (bridge as Pick<BowerHostBridge, "media">) : null;
+  const sessionKey = session ? formatMediaSessionKey(session) : undefined;
+  const linkedRefBlobUrl = linkedReferenceItem
+    ? resolveBridgeBlobUrl(mediaBridge, linkedReferenceItem.blobSha256, sessionKey) ||
+      `bower-media://blob/${linkedReferenceItem.blobSha256}${
+        sessionKey ? `?v=${encodeURIComponent(sessionKey)}` : ""
+      }`
+    : "";
+  const linkedRefThumbUrl = linkedReferenceItem
+    ? resolveBridgeThumbUrl(mediaBridge, linkedReferenceItem.blobSha256, 480, sessionKey) ||
+      `bower-media://thumb/${linkedReferenceItem.blobSha256}/480${
+        sessionKey ? `?v=${encodeURIComponent(sessionKey)}` : ""
+      }`
+    : "";
+
+  React.useEffect(() => {
+    if (!compareReferenceOpen || !linkedReferenceItem) {
+      return;
+    }
+    const video = refVideoRef.current;
+    if (!video) {
+      return;
+    }
+    video.playbackRate = refVideoSpeed;
+  }, [refVideoSpeed, compareReferenceOpen, linkedReferenceItem]);
+
+  React.useEffect(() => {
+    if (!compareReferenceOpen || !isLinkedReferenceVideo) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.code !== "Space" && event.key !== " ") {
+        return;
+      }
+      if (
+        isEditableKeyboardTarget(event.target) ||
+        isEditableKeyboardTarget(document.activeElement)
+      ) {
+        return;
+      }
+      const video = refVideoRef.current;
+      if (!video) {
+        return;
+      }
+      event.preventDefault();
+      if (video.paused) {
+        void video.play();
+        setRefVideoPlaying(true);
+      } else {
+        video.pause();
+        setRefVideoPlaying(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [compareReferenceOpen, isLinkedReferenceVideo]);
 
   if (!displayedDetail) {
     return (
       <div className="space-y-3">
-        <section className="flex h-24 items-center justify-center rounded-[9px] bg-[var(--bower-host-well)] p-4 text-center text-[12px] text-[var(--bower-host-ink-3)]">
-          请从左侧选择组件以打开预览与复制面板，或直接使用 AI 复刻生成新组件
+        <section className="flex h-20 items-center justify-center rounded-[9px] bg-[var(--bower-host-well)] p-4 text-center text-[12px] text-[var(--bower-host-ink-3)]">
+          请从左侧选择组件，或直接点击「+ 新建组件」与下方的参考草稿入口开始创作
         </section>
         <StudioAiPanel
           controller={aiController}
@@ -346,6 +513,8 @@ export function ComponentStudio({
           component={null}
           onShowStatusToast={onShowStatusToast}
           seedSourceId={prefillSourceId}
+          onCreateManualFromSources={onCreateManualFromSources}
+          creatingManualDraft={creatingManualDraft}
         />
       </div>
     );
@@ -468,6 +637,59 @@ export function ComponentStudio({
   const aiProposalPreview = getStudioProposalPreview(aiState);
   const proposalVisible = Boolean(aiProposal && aiState.proposalJob);
 
+  const canReloadLatest =
+    Boolean(displayedDetail) && typeof bridge?.components?.get === "function" && !reloadingLatest;
+  const isConflictError =
+    Boolean(
+      saveError &&
+        /实例信息已变化|实例已变化|重新载入|version conflict|instanceuid|VERSION_CONFLICT|ENTITY_INSTANCE_MISMATCH/i.test(
+          saveError,
+        ),
+    ) || !displayedDetail.meta.instanceUid;
+
+  const handleReloadLatest = async () => {
+    if (!displayedDetail || typeof bridge?.components?.get !== "function" || reloadingLatest) {
+      return;
+    }
+    setReloadingLatest(true);
+    try {
+      const latest = await bridge.components.get(displayedDetail.meta.slug);
+      if (!latest) {
+        onShowStatusToast("error", "重新载入失败", "未在本地库中找到该组件");
+        return;
+      }
+      setSavedDetail(latest);
+      setDraftCode(latest.code);
+      setDraftName(latest.meta.name);
+      setDraftSummary(latest.meta.summary ?? "");
+      setDraftTagsText((latest.meta.tags ?? []).join("，"));
+      setPreviewParams(latest.meta.previewParams ?? DEFAULT_PREVIEW_PARAMS);
+      setPublication(normalizePublication(latest.meta.publication));
+      setSaveError(null);
+      setCompileError(null);
+      setRefreshNonce((value) => value + 1);
+      onComponentUpdated?.(latest);
+      onShowStatusToast(
+        "info",
+        "已重新载入最新组件",
+        `${latest.meta.name} · v${latest.meta.version}`,
+      );
+    } catch (error) {
+      const message = formatStudioError(error);
+      setSaveError(message);
+      onShowStatusToast("error", "重新载入失败", message);
+    } finally {
+      setReloadingLatest(false);
+    }
+  };
+
+  const canvasColorScheme = resolveCanvasColorScheme(
+    previewParams.background,
+    hostTheme,
+    activeTaste,
+  );
+  const stageContainerStyle = getStageContainerStyle(previewParams.background, hostTheme);
+
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -541,11 +763,248 @@ export function ComponentStudio({
       {(saveError || exportError) && (
         <div
           role="alert"
-          className="rounded-[7px] bg-[var(--bower-host-danger-soft)] px-3 py-2 text-[12px] text-[var(--bower-host-danger)]"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-[7px] bg-[var(--bower-host-danger-soft)] px-3 py-2 text-[12px] text-[var(--bower-host-danger)]"
         >
-          {saveError ?? exportError}
+          <span>{saveError ?? exportError}</span>
+          {saveError && isConflictError && canReloadLatest && (
+            <button
+              type="button"
+              onClick={() => void handleReloadLatest()}
+              disabled={reloadingLatest}
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border border-[var(--bower-host-danger)]/35 bg-[var(--bower-host-surface)] px-2.5 text-[11.5px] font-medium text-[var(--bower-host-ink)] transition-colors duration-150 hover:bg-[var(--bower-host-surface-hover)] disabled:opacity-50"
+            >
+              <RefreshCw className="size-3" />
+              <span>{reloadingLatest ? "载入中…" : "重新载入最新"}</span>
+            </button>
+          )}
         </div>
       )}
+
+      <div className="space-y-2 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] p-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <PreviewControls
+            params={previewParams}
+            onChange={setPreviewParams}
+            className="min-w-0 flex-1"
+          />
+          {linkedReferenceItem && (
+            <button
+              type="button"
+              aria-pressed={compareReferenceOpen}
+              onClick={() => setCompareReferenceOpen((prev) => !prev)}
+              className={cn(
+                "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] border px-2.5 text-[11.5px] font-medium outline-none transition-colors duration-150 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]",
+                compareReferenceOpen
+                  ? "border-transparent bg-[var(--bower-host-selected-bg)] text-[var(--bower-host-selected-ink)]"
+                  : "border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] text-[var(--bower-host-ink)] hover:border-[var(--bower-host-accent)]",
+              )}
+            >
+              <Columns2 className="size-3.5" />
+              <span>对照参考</span>
+            </button>
+          )}
+        </div>
+
+        <div
+          className={cn(
+            compareReferenceOpen && linkedReferenceItem ? "grid gap-3 md:grid-cols-2" : undefined,
+          )}
+        >
+          {compareReferenceOpen && linkedReferenceItem && (
+            <div className="flex min-h-[260px] flex-col justify-between gap-2 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] p-2.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--bower-host-ink-2)]">
+                <span className="truncate font-medium">
+                  参考素材 · {linkedReferenceItem.title || "未命名灵感"}
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-[var(--bower-host-ink-3)]">
+                  {isLinkedReferenceVideo ? "动效对比" : "静态对照"}
+                </span>
+              </div>
+
+              <div className="relative flex min-h-[200px] flex-1 items-center justify-center overflow-hidden rounded-[7px] border border-[var(--bower-host-anti-bleed)] bg-[var(--bower-host-well)] p-2">
+                {isLinkedReferenceVideo ? (
+                  <video
+                    ref={refVideoRef}
+                    key={linkedReferenceItem.id}
+                    src={linkedRefBlobUrl}
+                    poster={linkedRefThumbUrl}
+                    autoPlay
+                    muted
+                    loop
+                    playsInline
+                    onLoadedMetadata={(event) => {
+                      const duration = event.currentTarget.duration;
+                      setRefVideoDuration(Number.isFinite(duration) ? duration : 0);
+                      event.currentTarget.playbackRate = refVideoSpeed;
+                    }}
+                    onTimeUpdate={(event) => {
+                      setRefVideoTime(event.currentTarget.currentTime);
+                    }}
+                    onPlay={() => setRefVideoPlaying(true)}
+                    onPause={() => setRefVideoPlaying(false)}
+                    className="max-h-[320px] max-w-full rounded-[6px] object-contain"
+                  />
+                ) : (
+                  <img
+                    src={linkedRefBlobUrl || linkedRefThumbUrl}
+                    alt={linkedReferenceItem.title || "参考素材"}
+                    className="max-h-[320px] max-w-full rounded-[6px] object-contain"
+                  />
+                )}
+              </div>
+
+              {isLinkedReferenceVideo && (
+                <div className="flex items-center gap-2 rounded-[7px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] px-2.5 py-1.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const video = refVideoRef.current;
+                      if (!video) return;
+                      if (video.paused) {
+                        void video.play();
+                        setRefVideoPlaying(true);
+                      } else {
+                        video.pause();
+                        setRefVideoPlaying(false);
+                      }
+                    }}
+                    aria-label={refVideoPlaying ? "暂停参考视频" : "播放参考视频"}
+                    title="播放 / 暂停 (Space)"
+                    className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[5px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-2 font-medium text-[var(--bower-host-ink)]"
+                  >
+                    {refVideoPlaying ? <Pause className="size-3" /> : <Play className="size-3" />}
+                    <span>{refVideoPlaying ? "暂停" : "播放"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setRefVideoSpeed((prev) => (prev === 1 ? 0.5 : 1))}
+                    aria-label="切换参考播放倍速"
+                    className="inline-flex h-6 shrink-0 cursor-pointer items-center rounded-[5px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-2 font-mono text-[11px] tabular-nums text-[var(--bower-host-ink)]"
+                  >
+                    {refVideoSpeed === 0.5 ? "0.5x" : "1x"}
+                  </button>
+
+                  <input
+                    type="range"
+                    aria-label="参考视频逐帧进度"
+                    min={0}
+                    max={refVideoDuration > 0 ? refVideoDuration : 1}
+                    step={0.02}
+                    value={Math.min(refVideoTime, refVideoDuration > 0 ? refVideoDuration : 1)}
+                    onChange={(event) => {
+                      const nextTime = Number.parseFloat(event.target.value);
+                      setRefVideoTime(nextTime);
+                      const video = refVideoRef.current;
+                      if (video && Number.isFinite(nextTime)) {
+                        video.pause();
+                        video.currentTime = nextTime;
+                        setRefVideoPlaying(false);
+                      }
+                    }}
+                    className="min-w-0 flex-1 accent-[var(--bower-host-accent)]"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          <div
+            className="overflow-auto rounded-[9px] border border-[var(--bower-host-border)] p-3"
+            style={stageContainerStyle}
+          >
+            <div className="mx-auto" style={{ width: scaledWidth, height: scaledHeight }}>
+              <div
+                style={{
+                  width: previewParams.viewport.width,
+                  height: previewParams.viewport.height,
+                  transform: `scale(${previewParams.scale})`,
+                  transformOrigin: "top left",
+                }}
+              >
+                {proposalVisible ? (
+                  aiProposalPreview ? (
+                    <SandboxPreview
+                      cacheKey={aiProposalPreview.cacheKey}
+                      previewUrl={aiProposalPreview.previewUrl}
+                      title={`${aiProposalPreview.summary} 预览`}
+                      active
+                      canvasColorScheme={canvasColorScheme}
+                      onStatusChange={(status) => {
+                        setPreviewStatus(status);
+                      }}
+                    />
+                  ) : aiState.proposalCompileError ? (
+                    <div
+                      role="alert"
+                      className="flex h-full w-full items-center justify-center rounded-[7px] bg-[var(--bower-host-danger-soft)] p-4 text-center text-[12px] text-[var(--bower-host-danger)]"
+                    >
+                      {aiState.proposalCompileError}
+                    </div>
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center text-[12px] text-[var(--bower-host-ink-3)]">
+                      正在准备 AI 提案预览…
+                    </div>
+                  )
+                ) : compileError ? (
+                  <div
+                    role="alert"
+                    className="flex h-full w-full items-center justify-center rounded-[7px] bg-[var(--bower-host-danger-soft)] p-4 text-center text-[12px] text-[var(--bower-host-danger)]"
+                  >
+                    {compileError}
+                  </div>
+                ) : previewResult ? (
+                  <SandboxPreview
+                    cacheKey={previewResult.cacheKey}
+                    previewUrl={previewResult.previewUrl}
+                    title={`${displayedDetail.meta.name} 预览`}
+                    active
+                    canvasColorScheme={canvasColorScheme}
+                    onStatusChange={(status, message) => {
+                      setPreviewStatus(status);
+                      if (status === "error" && message) {
+                        setCompileError(null);
+                      }
+                    }}
+                  />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center text-[12px] text-[var(--bower-host-ink-3)]">
+                    {compiling || typeof compilePreview === "function"
+                      ? "正在准备预览…"
+                      : "当前环境暂不可预览"}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--bower-host-ink-3)]">
+          <span>
+            {proposalVisible
+              ? aiProposalPreview
+                ? "AI 提案预览已就绪"
+                : aiState.proposalCompileError
+                  ? "AI 提案预览失败"
+                  : "正在编译 AI 提案预览…"
+              : compiling
+                ? "正在编译预览…"
+                : previewStatus === "ready"
+                  ? "预览已就绪"
+                  : previewStatus === "error"
+                    ? "预览运行出错"
+                    : previewResult
+                      ? `缓存 ${previewResult.cacheKey.slice(0, 12)} · ${Math.round(previewResult.durationMs)} ms`
+                      : "尚无预览"}
+          </span>
+          {proposalVisible && aiProposalPreview ? (
+            <span className="font-mono tabular-nums">AI 提案预览</span>
+          ) : previewResult && !proposalVisible ? (
+            <span className="font-mono tabular-nums">
+              {Math.max(1, Math.round(previewResult.bundleBytes / 1024))} KiB
+            </span>
+          ) : null}
+        </div>
+      </div>
 
       <div className="grid gap-2 sm:grid-cols-2">
         <label className="flex flex-col gap-1 text-[11px] text-[var(--bower-host-ink-2)]">
@@ -579,108 +1038,14 @@ export function ComponentStudio({
         </label>
       </div>
 
-      <div className="space-y-2 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] p-3">
-        <PreviewControls params={previewParams} onChange={setPreviewParams} />
-        <div
-          className="overflow-auto rounded-[9px] border border-[var(--bower-host-border)] p-3"
-          style={{ background: STAGE_BACKGROUND[previewParams.background] }}
-        >
-          <div className="mx-auto" style={{ width: scaledWidth, height: scaledHeight }}>
-            <div
-              style={{
-                width: previewParams.viewport.width,
-                height: previewParams.viewport.height,
-                transform: `scale(${previewParams.scale})`,
-                transformOrigin: "top left",
-              }}
-            >
-              {proposalVisible ? (
-                aiProposalPreview ? (
-                  <SandboxPreview
-                    cacheKey={aiProposalPreview.cacheKey}
-                    previewUrl={aiProposalPreview.previewUrl}
-                    title={`${aiProposalPreview.summary} 预览`}
-                    active
-                    onStatusChange={(status) => {
-                      setPreviewStatus(status);
-                    }}
-                  />
-                ) : aiState.proposalCompileError ? (
-                  <div
-                    role="alert"
-                    className="flex h-full w-full items-center justify-center rounded-[7px] bg-[var(--bower-host-danger-soft)] p-4 text-center text-[12px] text-[var(--bower-host-danger)]"
-                  >
-                    {aiState.proposalCompileError}
-                  </div>
-                ) : (
-                  <div className="flex h-full w-full items-center justify-center text-[12px] text-[var(--bower-host-ink-3)]">
-                    正在准备 AI 提案预览…
-                  </div>
-                )
-              ) : compileError ? (
-                <div
-                  role="alert"
-                  className="flex h-full w-full items-center justify-center rounded-[7px] bg-[var(--bower-host-danger-soft)] p-4 text-center text-[12px] text-[var(--bower-host-danger)]"
-                >
-                  {compileError}
-                </div>
-              ) : previewResult ? (
-                <SandboxPreview
-                  cacheKey={previewResult.cacheKey}
-                  previewUrl={previewResult.previewUrl}
-                  title={`${displayedDetail.meta.name} 预览`}
-                  active
-                  onStatusChange={(status, message) => {
-                    setPreviewStatus(status);
-                    if (status === "error" && message) {
-                      setCompileError(null);
-                    }
-                  }}
-                />
-              ) : (
-                <div className="flex h-full w-full items-center justify-center text-[12px] text-[var(--bower-host-ink-3)]">
-                  {compiling || typeof compilePreview === "function"
-                    ? "正在准备预览…"
-                    : "当前环境暂不可预览"}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--bower-host-ink-3)]">
-          <span>
-            {proposalVisible
-              ? aiProposalPreview
-                ? "AI 提案预览已就绪"
-                : aiState.proposalCompileError
-                  ? "AI 提案预览失败"
-                  : "正在编译 AI 提案预览…"
-              : compiling
-                ? "正在编译预览…"
-                : previewStatus === "ready"
-                  ? "预览已就绪"
-                  : previewStatus === "error"
-                    ? "预览运行出错"
-                    : previewResult
-                      ? `缓存 ${previewResult.cacheKey.slice(0, 12)} · ${Math.round(previewResult.durationMs)} ms`
-                      : "尚无预览"}
-          </span>
-          {proposalVisible && aiProposalPreview ? (
-            <span className="font-mono tabular-nums">AI 提案预览</span>
-          ) : previewResult && !proposalVisible ? (
-            <span className="font-mono tabular-nums">
-              {Math.max(1, Math.round(previewResult.bundleBytes / 1024))} KiB
-            </span>
-          ) : null}
-        </div>
-      </div>
-
       <StudioAiPanel
         controller={aiController}
         state={aiState}
         component={displayedDetail}
         onShowStatusToast={onShowStatusToast}
         seedSourceId={prefillSourceId}
+        onCreateManualFromSources={onCreateManualFromSources}
+        creatingManualDraft={creatingManualDraft}
       />
 
       <label className="flex flex-col gap-1 text-[11px] text-[var(--bower-host-ink-2)]">

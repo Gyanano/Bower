@@ -15,6 +15,12 @@ import { AnimatePresence, motion, useMotionValue, useReducedMotion } from "motio
 import * as React from "react";
 import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
 import { resolveMediaKindForBlobUrl } from "@/lib/host-bridge-adapter";
+import {
+  computeRegularPanBounds,
+  computeTallPageRenderWidth,
+  isTallFullPageDimensions,
+  type TallPageReaderMode,
+} from "@/lib/media-layout";
 import { cn } from "@/lib/utils";
 import { CopyPromptButton, type CopyPromptVariant } from "./copy-prompt-button";
 
@@ -63,6 +69,8 @@ export interface QuickLookItem {
   previewUrl?: string;
   mediaKind?: MediaKind;
   durationMs?: number;
+  width?: number | null;
+  height?: number | null;
   boardName?: string | null;
   summary?: string | null;
   promptEn?: string | null;
@@ -125,6 +133,13 @@ export function QuickLookModal({
   const prefersReducedMotion = useReducedMotion();
   const [zoom, setZoom] = React.useState(1);
   const [showOriginal, setShowOriginal] = React.useState(false);
+  const [tallMode, setTallMode] = React.useState<TallPageReaderMode>("fit-width");
+  const [loadedDims, setLoadedDims] = React.useState<{
+    id: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [stageSize, setStageSize] = React.useState({ width: 960, height: 640 });
   const [isDragging, setIsDragging] = React.useState(false);
   const [copiedHex, setCopiedHex] = React.useState<string | null>(null);
 
@@ -133,7 +148,11 @@ export function QuickLookModal({
   const panY = useMotionValue(0);
 
   const hexTimerRef = React.useRef<number | null>(null);
+  const stageWrapperRef = React.useRef<HTMLDivElement | null>(null);
   const stageRef = React.useRef<HTMLButtonElement | null>(null);
+  const tallScrollRef = React.useRef<HTMLDivElement | null>(null);
+  const imgRef = React.useRef<HTMLImageElement | null>(null);
+  const videoRef = React.useRef<HTMLVideoElement | null>(null);
   const zoomRef = React.useRef(1);
   const suppressBackdropCloseRef = React.useRef(false);
   const lastZoomFromOneAtRef = React.useRef(0);
@@ -159,29 +178,77 @@ export function QuickLookModal({
     items.length > 0 ? ((currentIndex % items.length) + items.length) % items.length : 0;
   const activeItem = items[safeIndex] ?? null;
 
-  const clampPan = React.useCallback((nextPan: { x: number; y: number }, targetZoom: number) => {
-    if (targetZoom <= 1) {
-      return { x: 0, y: 0 };
+  const activeMediaKind: MediaKind = activeItem
+    ? (activeItem.mediaKind ??
+      resolveMediaKindForBlobUrl(activeItem.imageUrl) ??
+      resolveMediaKindForBlobUrl(activeItem.previewUrl) ??
+      "image")
+    : "image";
+  const isVideoActive = activeMediaKind === "video";
+  const isGifActive = activeMediaKind === "gif";
+  const itemMatchedDims =
+    loadedDims && activeItem && loadedDims.id === activeItem.id ? loadedDims : null;
+  const resolvedWidth = activeItem?.width ?? itemMatchedDims?.width ?? null;
+  const resolvedHeight = activeItem?.height ?? itemMatchedDims?.height ?? null;
+  const isTallPageActive =
+    !isVideoActive && !isGifActive && isTallFullPageDimensions(resolvedWidth, resolvedHeight);
+
+  React.useEffect(() => {
+    const el = stageWrapperRef.current;
+    if (!el || !open) {
+      return;
     }
-    const rect = stageRef.current?.getBoundingClientRect();
-    const stageWidth = rect?.width ?? 900;
-    const stageHeight = rect?.height ?? 600;
-    const maxX = Math.max(260, (stageWidth * (targetZoom - 1)) / 2 + 160);
-    const maxY = Math.max(220, (stageHeight * (targetZoom - 1)) / 2 + 160);
-    return {
-      x: Math.max(-maxX, Math.min(maxX, nextPan.x)),
-      y: Math.max(-maxY, Math.min(maxY, nextPan.y)),
+    const updateSize = () => {
+      if (el.clientWidth > 0 && el.clientHeight > 0) {
+        setStageSize((prev) =>
+          prev.width === el.clientWidth && prev.height === el.clientHeight
+            ? prev
+            : { width: el.clientWidth, height: el.clientHeight },
+        );
+      }
     };
-  }, []);
+    updateSize();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [open]);
+
+  const clampPan = React.useCallback(
+    (nextPan: { x: number; y: number }, targetZoom: number) => {
+      if (targetZoom <= 1) {
+        return { x: 0, y: 0 };
+      }
+      const rect = stageRef.current?.getBoundingClientRect();
+      const stageWidth = rect?.width ?? stageSize.width;
+      const stageHeight = rect?.height ?? stageSize.height;
+      const { maxX, maxY } = computeRegularPanBounds({
+        stageWidth,
+        stageHeight,
+        naturalWidth: resolvedWidth,
+        naturalHeight: resolvedHeight,
+        zoom: targetZoom,
+      });
+      return {
+        x: Math.max(-maxX, Math.min(maxX, nextPan.x)),
+        y: Math.max(-maxY, Math.min(maxY, nextPan.y)),
+      };
+    },
+    [resolvedHeight, resolvedWidth, stageSize.height, stageSize.width],
+  );
+
+  const minZoom = isTallPageActive ? 0.5 : 1;
 
   const applyZoom = React.useCallback(
     (nextOrUpdater: number | ((currentZoom: number) => number)) => {
       const raw =
         typeof nextOrUpdater === "function" ? nextOrUpdater(zoomRef.current) : nextOrUpdater;
-      const clamped = Math.max(1, Math.min(4, Number(raw.toFixed(2))));
+      const clamped = Math.max(minZoom, Math.min(4, Number(raw.toFixed(2))));
       zoomRef.current = clamped;
       setZoom(clamped);
-      if (clamped <= 1) {
+      if (isTallPageActive || clamped <= 1) {
         panX.set(0);
         panY.set(0);
         setIsDragging(false);
@@ -192,21 +259,52 @@ export function QuickLookModal({
         panY.set(next.y);
       }
     },
-    [clampPan, panX, panY],
+    [clampPan, isTallPageActive, minZoom, panX, panY],
   );
 
-  // Reset zoom/pan/original flag when switching images or closing
+  // Reset zoom/pan/tallMode when switching items or closing, and release full-res GPU buffers cleanly on close
   // biome-ignore lint/correctness/useExhaustiveDependencies: MotionValue setters and refs reset imperatively on item/open change
   React.useEffect(() => {
     zoomRef.current = 1;
     setZoom(1);
     setShowOriginal(false);
+    setTallMode("fit-width");
     panX.set(0);
     panY.set(0);
     setIsDragging(false);
     dragRef.current.active = false;
     dragRef.current.moved = false;
+    if (tallScrollRef.current) {
+      tallScrollRef.current.scrollTop = 0;
+    }
+    if (!open) {
+      const video = videoRef.current;
+      if (video) {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      }
+      const img = imgRef.current;
+      if (img) {
+        img.removeAttribute("src");
+      }
+    }
   }, [safeIndex, open]);
+
+  React.useEffect(() => {
+    return () => {
+      const video = videoRef.current;
+      if (video) {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      }
+      const img = imgRef.current;
+      if (img) {
+        img.removeAttribute("src");
+      }
+    };
+  }, []);
 
   React.useEffect(() => {
     return () => {
@@ -232,8 +330,9 @@ export function QuickLookModal({
     goPrevious,
     goNext,
     applyZoom,
+    isVideoActive,
   });
-  keyActionsRef.current = { onClose, goPrevious, goNext, applyZoom };
+  keyActionsRef.current = { onClose, goPrevious, goNext, applyZoom, isVideoActive };
 
   React.useEffect(() => {
     if (!open) return;
@@ -241,11 +340,29 @@ export function QuickLookModal({
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
 
+    const isEditableElement = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName.toLowerCase();
+      return tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
+    };
+
     const handleKeyDown = (event: KeyboardEvent) => {
       const actions = keyActionsRef.current;
       if (event.key === "Escape") {
         event.preventDefault();
         actions.onClose();
+      } else if (actions.isVideoActive && (event.code === "Space" || event.key === " ")) {
+        if (isEditableElement(event.target) || isEditableElement(document.activeElement)) {
+          return;
+        }
+        const video = videoRef.current;
+        if (!video) return;
+        event.preventDefault();
+        if (video.paused) {
+          void video.play();
+        } else {
+          video.pause();
+        }
       } else if (event.key === "ArrowLeft") {
         event.preventDefault();
         actions.goPrevious();
@@ -334,6 +451,15 @@ export function QuickLookModal({
     applyZoom((z) => z + step);
   };
 
+  const handleTallStageWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    event.stopPropagation();
+    if ((event.ctrlKey || event.metaKey) && event.deltaY !== 0) {
+      event.preventDefault();
+      const step = event.deltaY < 0 ? 0.2 : -0.2;
+      applyZoom((z) => z + step);
+    }
+  };
+
   const handleCopyHex = async (hex: string) => {
     try {
       await navigator.clipboard.writeText(hex);
@@ -363,27 +489,41 @@ export function QuickLookModal({
   const resolvedTags = (activeItem?.tags ?? []).slice(0, 8);
   const resolvedColors = (activeItem?.colors ?? []).slice(0, 8);
 
-  const activeMediaKind: MediaKind = activeItem
-    ? (activeItem.mediaKind ??
-      resolveMediaKindForBlobUrl(activeItem.imageUrl) ??
-      resolveMediaKindForBlobUrl(activeItem.previewUrl) ??
-      "image")
-    : "image";
-  const isVideoActive = activeMediaKind === "video";
-  const isGifActive = activeMediaKind === "gif";
   const hasSeparatePreview = Boolean(
     activeItem?.previewUrl &&
       activeItem.previewUrl !== activeItem.imageUrl &&
       !isVideoActive &&
-      !isGifActive,
+      !isGifActive &&
+      !isTallPageActive,
   );
   const displayImageSrc = activeItem
-    ? isGifActive
+    ? isGifActive || isTallPageActive
       ? activeItem.imageUrl
       : showOriginal || !activeItem.previewUrl
         ? activeItem.imageUrl
         : activeItem.previewUrl
     : "";
+
+  const tallRenderWidth = isTallPageActive
+    ? computeTallPageRenderWidth({
+        mode: tallMode,
+        stageWidth: stageSize.width,
+        stageHeight: stageSize.height,
+        naturalWidth: resolvedWidth ?? 1440,
+        naturalHeight: resolvedHeight ?? 3600,
+        zoom,
+      })
+    : 0;
+
+  const resolvedModeHint = labels?.dragHint
+    ? labels.dragHint
+    : isVideoActive
+      ? "Space 播放/暂停 · ←/→ 切换 · Esc 关闭"
+      : isTallPageActive
+        ? "滚轮浏览整页 · Ctrl+滚轮缩放 · ←/→ 切换"
+        : language === "zh-CN"
+          ? "滚轮缩放 · 放大后拖拽平移 · 双击还原"
+          : "Scroll to zoom · Drag to pan";
 
   return (
     <AnimatePresence>
@@ -396,9 +536,12 @@ export function QuickLookModal({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: prefersReducedMotion ? 0.01 : 0.16 }}
-          onClick={() => {
+          onClick={(event) => {
             if (suppressBackdropCloseRef.current) {
               suppressBackdropCloseRef.current = false;
+              return;
+            }
+            if (tallScrollRef.current?.contains(event.target as Node)) {
               return;
             }
             onClose();
@@ -437,18 +580,54 @@ export function QuickLookModal({
                 </div>
                 <p className="font-mono text-[11px] tabular-nums text-white/60">
                   {safeIndex + 1} / {items.length}
+                  {resolvedWidth && resolvedHeight ? ` · ${resolvedWidth} × ${resolvedHeight}` : ""}
                   <span className="ml-2 hidden font-sans text-white/45 md:inline">
-                    ·{" "}
-                    {labels?.dragHint ??
-                      (language === "zh-CN"
-                        ? "滚轮缩放 · 放大后拖拽平移 · 双击还原"
-                        : "Scroll to zoom · Drag to pan")}
+                    · {resolvedModeHint}
                   </span>
                 </p>
               </div>
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
+              {isTallPageActive && (
+                <fieldset
+                  aria-label="长页阅读模式"
+                  className="m-0 inline-flex h-8 items-center rounded-[8px] border border-white/14 bg-white/8 p-0.5 text-[11.5px]"
+                >
+                  {(
+                    [
+                      { value: "fit-width", label: "适宽阅读" },
+                      { value: "actual", label: "100% 原像素" },
+                      { value: "overview", label: "全览整页" },
+                    ] as const
+                  ).map((option) => {
+                    const selected = tallMode === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => {
+                          setTallMode(option.value);
+                          applyZoom(1);
+                          if (tallScrollRef.current) {
+                            tallScrollRef.current.scrollTop = 0;
+                          }
+                        }}
+                        className={cn(
+                          "h-7 cursor-pointer rounded-[6px] px-2.5 font-medium transition-colors duration-150",
+                          selected
+                            ? "bg-white text-[#111112]"
+                            : "text-white/80 hover:bg-white/12 hover:text-white",
+                        )}
+                      >
+                        {option.label}
+                      </button>
+                    );
+                  })}
+                </fieldset>
+              )}
+
               {hasSeparatePreview && (
                 <button
                   type="button"
@@ -469,7 +648,7 @@ export function QuickLookModal({
                 <div className="inline-flex h-8 items-center rounded-[8px] border border-white/12 bg-white/8 p-0.5 text-white/85">
                   <button
                     type="button"
-                    disabled={zoom <= 1}
+                    disabled={zoom <= minZoom}
                     onClick={() => applyZoom((z) => z - 0.35)}
                     aria-label={labels?.zoomOut ?? (language === "zh-CN" ? "缩小" : "Zoom out")}
                     className="flex size-7 cursor-pointer items-center justify-center rounded-[6px] transition-colors duration-150 hover:bg-white/14 disabled:pointer-events-none disabled:opacity-35"
@@ -491,7 +670,7 @@ export function QuickLookModal({
                 </div>
               )}
 
-              {zoom > 1 && !isVideoActive && (
+              {Math.abs(zoom - 1) > 0.01 && !isVideoActive && (
                 <button
                   type="button"
                   onClick={() => applyZoom(1)}
@@ -546,8 +725,11 @@ export function QuickLookModal({
             </div>
           </motion.div>
 
-          {/* Center Stage (fixed vertical slot; bottom HUD never shifts image height) */}
-          <div className="relative my-3 flex min-h-0 flex-1 items-center justify-center">
+          {/* Center Stage (full flex-1 slot between HUDs; supports tall-page scroll reader & pan zoom) */}
+          <div
+            ref={stageWrapperRef}
+            className="relative my-2 flex min-h-0 flex-1 items-center justify-center"
+          >
             {items.length > 1 && (
               <button
                 type="button"
@@ -563,8 +745,9 @@ export function QuickLookModal({
             )}
 
             {isVideoActive ? (
-              <div className="relative flex h-[62vh] w-full max-w-5xl items-center justify-center overflow-hidden rounded-[16px] select-none">
+              <div className="relative flex h-full w-full max-w-5xl items-center justify-center overflow-hidden rounded-[16px] select-none">
                 <video
+                  ref={videoRef}
                   key={activeItem.id}
                   src={activeItem.imageUrl}
                   poster={activeItem.previewUrl}
@@ -575,7 +758,34 @@ export function QuickLookModal({
                   playsInline
                   preload="metadata"
                   onClick={(event) => event.stopPropagation()}
-                  className="max-h-[60vh] max-w-full rounded-[10px] border border-white/12 object-contain shadow-2xl select-none"
+                  className="max-h-full max-w-full rounded-[10px] border border-white/12 object-contain shadow-2xl select-none"
+                />
+              </div>
+            ) : isTallPageActive ? (
+              <div
+                ref={tallScrollRef}
+                onWheel={handleTallStageWheel}
+                className="flex h-full w-full items-start justify-center overflow-x-auto overflow-y-auto rounded-[16px] px-4 py-3"
+              >
+                <img
+                  ref={imgRef}
+                  key={`${activeItem.id}:tall:${tallMode}`}
+                  src={displayImageSrc}
+                  alt={resolvedTitle}
+                  decoding="async"
+                  onLoad={(event) => {
+                    const w = event.currentTarget.naturalWidth;
+                    const h = event.currentTarget.naturalHeight;
+                    if (w > 0 && h > 0) {
+                      setLoadedDims({ id: activeItem.id, width: w, height: h });
+                    }
+                    if (tallScrollRef.current) {
+                      tallScrollRef.current.scrollTop = 0;
+                    }
+                  }}
+                  style={{ width: `${tallRenderWidth}px`, height: "auto" }}
+                  className="block max-w-none shrink-0 rounded-[8px] border border-white/12 shadow-2xl select-none"
+                  draggable={false}
                 />
               </div>
             ) : (
@@ -613,17 +823,25 @@ export function QuickLookModal({
                   applyZoom(zoom > 1 ? 1 : 2);
                 }}
                 className={cn(
-                  "relative flex h-[62vh] w-full max-w-5xl items-center justify-center overflow-hidden rounded-[16px] select-none",
+                  "relative flex h-full w-full max-w-5xl items-center justify-center overflow-hidden rounded-[16px] select-none",
                   zoom > 1 && "touch-none",
                   zoom === 1 ? "cursor-zoom-in" : isDragging ? "cursor-grabbing" : "cursor-grab",
                 )}
               >
                 <AnimatePresence mode="wait" initial={false}>
                   <motion.img
+                    ref={imgRef}
                     key={`${activeItem.id}:${isGifActive ? "gif" : showOriginal ? "orig" : "prev"}`}
                     src={displayImageSrc}
                     alt={resolvedTitle}
                     decoding="async"
+                    onLoad={(event) => {
+                      const w = event.currentTarget.naturalWidth;
+                      const h = event.currentTarget.naturalHeight;
+                      if (w > 0 && h > 0) {
+                        setLoadedDims({ id: activeItem.id, width: w, height: h });
+                      }
+                    }}
                     initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.99 }}
                     animate={{ opacity: 1, scale: zoom }}
                     exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.99 }}
@@ -631,7 +849,7 @@ export function QuickLookModal({
                       isDragging || prefersReducedMotion ? { duration: 0 } : MODAL_TRANSITION
                     }
                     style={{ x: panX, y: panY }}
-                    className="max-h-[60vh] max-w-full rounded-[10px] border border-white/12 object-contain shadow-2xl select-none"
+                    className="max-h-full max-w-full rounded-[10px] border border-white/12 object-contain shadow-2xl select-none"
                     draggable={false}
                   />
                 </AnimatePresence>

@@ -18,6 +18,8 @@ export interface DrawerProps {
   closeLabel?: string;
   className?: string;
   bodyClassName?: string;
+  descriptionClassName?: string;
+  modal?: boolean;
   children: React.ReactNode;
 }
 
@@ -47,6 +49,8 @@ export function Drawer({
   closeLabel = "关闭",
   className,
   bodyClassName,
+  descriptionClassName,
+  modal = true,
   children,
 }: DrawerProps) {
   if (!open) {
@@ -55,11 +59,18 @@ export function Drawer({
 
   const content = (
     <>
-      <Dialog.Overlay forceMount className="fixed inset-0 z-50 bg-black/32 dark:bg-black/62" />
+      {modal && (
+        <Dialog.Overlay forceMount className="fixed inset-0 z-50 bg-black/32 dark:bg-black/62" />
+      )}
       <Dialog.Content
         forceMount
-        aria-modal="true"
+        aria-modal={modal ? "true" : undefined}
         aria-label={ariaLabel}
+        onInteractOutside={(event) => {
+          if (!modal) {
+            event.preventDefault();
+          }
+        }}
         className={cn(
           "fixed z-50 flex flex-col overflow-hidden border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-canvas)] text-[var(--bower-host-ink)] shadow-[var(--bower-host-elevated-shadow)] outline-none",
           side === "right"
@@ -80,7 +91,12 @@ export function Drawer({
               {headerBadge}
             </div>
             {description ? (
-              <Dialog.Description className="mt-0.5 truncate text-[12px] text-[var(--bower-host-ink-2)]">
+              <Dialog.Description
+                className={cn(
+                  "mt-0.5 text-[12px] text-[var(--bower-host-ink-2)]",
+                  descriptionClassName ?? "truncate",
+                )}
+              >
                 {description}
               </Dialog.Description>
             ) : (
@@ -114,7 +130,7 @@ export function Drawer({
   );
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={open} modal={modal} onOpenChange={onOpenChange}>
       {typeof document !== "undefined" ? <Dialog.Portal>{content}</Dialog.Portal> : content}
     </Dialog.Root>
   );
