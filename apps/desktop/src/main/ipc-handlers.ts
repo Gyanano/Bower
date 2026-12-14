@@ -74,6 +74,7 @@ import type { AiJobManager } from "./ai-job-manager.js";
 import type { DesktopStartupState } from "./bootstrap.js";
 import type { BridgeCredentialsStore } from "./bridge-credentials.js";
 import type { ExtensionBridgeServer } from "./extension-bridge.js";
+import { defaultVideoPosterExtractor } from "./media-probe.js";
 import type { MainPerfTracker } from "./perf-diagnostics.js";
 import type { DeepLinkRouter } from "./protocol.js";
 import type { AiKeyOriginBindingStore } from "./safe-storage.js";
@@ -424,8 +425,10 @@ export function registerIpcHandlers(deps: {
   });
 
   registerTrackedIpc(IPC_CHANNELS.inspirations.importMedia, async (_event, rawInput) => {
-    ImportMediaInputSchema.parse(rawInput);
-    throw new BowerError("NOT_IMPLEMENTED", "inspirations.importMedia is not implemented yet");
+    await ensureBootstrapped();
+    const input = ImportMediaInputSchema.parse(rawInput);
+    vaultManager.setVideoPosterExtractor(defaultVideoPosterExtractor);
+    return vaultManager.importMedia(input);
   });
 
   registerTrackedIpc(IPC_CHANNELS.inspirations.update, async (_event, rawInput) => {

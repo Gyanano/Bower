@@ -15,6 +15,78 @@ const BLOB_PATH_REGEX = /^\/([0-9a-f]{64})$/;
 const THUMB_PATH_REGEX = /^\/([0-9a-f]{64})(?:\/(96|240|480|960))?$/;
 const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
 
+export type ParsedRangeHeader =
+  { kind: "none" } | { kind: "partial"; start: number; end: number } | { kind: "unsatisfiable" };
+
+export function parseRangeHeader(
+  rawHeader: string | null | undefined,
+  sizeBytes: number,
+): ParsedRangeHeader {
+  if (!rawHeader) {
+    return { kind: "none" };
+  }
+  const trimmed = rawHeader.trim();
+  if (!/^bytes=/i.test(trimmed)) {
+    return { kind: "none" };
+  }
+  const spec = trimmed.slice("bytes=".length).trim();
+  if (!spec || spec.includes(",")) {
+    return { kind: "none" };
+  }
+  const match = /^(\d*)-(\d*)$/.exec(spec);
+  if (!match) {
+    return { kind: "none" };
+  }
+  const startRaw = match[1] ?? "";
+  const endRaw = match[2] ?? "";
+  if (!startRaw && !endRaw) {
+    return { kind: "none" };
+  }
+  if (!startRaw) {
+    if (!/^\d+$/.test(endRaw)) {
+      return { kind: "none" };
+    }
+    const suffix = Number(endRaw);
+    if (!Number.isFinite(suffix) || suffix === 0) {
+      return { kind: "unsatisfiable" };
+    }
+    if (!Number.isSafeInteger(suffix) || suffix >= sizeBytes) {
+      if (sizeBytes <= 0) {
+        return { kind: "unsatisfiable" };
+      }
+      return { kind: "partial", start: 0, end: sizeBytes - 1 };
+    }
+    return { kind: "partial", start: sizeBytes - suffix, end: sizeBytes - 1 };
+  }
+  if (!/^\d+$/.test(startRaw) || (endRaw && !/^\d+$/.test(endRaw))) {
+    return { kind: "none" };
+  }
+  const start = Number(startRaw);
+  if (!Number.isSafeInteger(start) || start >= sizeBytes) {
+    return { kind: "unsatisfiable" };
+  }
+  let end = sizeBytes - 1;
+  if (endRaw) {
+    const requestedEnd = Number(endRaw);
+    if (!Number.isSafeInteger(requestedEnd)) {
+      end = sizeBytes - 1;
+    } else {
+      if (start > requestedEnd) {
+        return { kind: "unsatisfiable" };
+      }
+      end = Math.min(requestedEnd, sizeBytes - 1);
+    }
+  }
+  return { kind: "partial", start, end };
+}
+
+function matchesIfRange(headerValue: string | null | undefined, etag: string): boolean {
+  if (!headerValue) {
+    return true;
+  }
+  return headerValue.trim() === etag;
+}
+
 export interface MediaProtocolOptions {
   perfTracker?: MainPerfTracker;
   waitForBootstrap?: () => Promise<unknown>;
@@ -93,8 +165,9 @@ function createSafeFileWebStream(
   absPath: string,
   signal?: AbortSignal,
   activeStreams?: Set<ReadStream>,
+  range?: { start: number; end: number },
 ): ReadableStream<Uint8Array> {
-  const nodeStream = createReadStream(absPath);
+  const nodeStream = createReadStream(absPath, range);
   if (signal?.aborted) {
     nodeStream.destroy();
     return Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>;
@@ -203,24 +276,76 @@ export function registerMediaProtocolHandler(
             headers: { "Content-Type": "text/plain; charset=utf-8" },
           });
         }
-        if (matchesIfNoneMatch(ifNoneMatch, resolved.etag)) {
+
+        const isHead = method === "HEAD";
+        const rangeHeader = request.headers?.get?.("range") ?? null;
+        const ifRange = request.headers?.get?.("if-range") ?? null;
+        const effectiveRangeHeader =
+          rangeHeader && matchesIfRange(ifRange, resolved.etag) ? rangeHeader : null;
+        const parsedRange = isHead
+          ? ({ kind: "none" } as ParsedRangeHeader)
+          : parseRangeHeader(effectiveRangeHeader, resolved.sizeBytes);
+
+        if (parsedRange.kind === "unsatisfiable") {
+          return new Response(null, {
+            status: 416,
+            headers: {
+              "Content-Range": `bytes */${resolved.sizeBytes}`,
+              "Content-Length": "0",
+              "Accept-Ranges": "bytes",
+              ETag: resolved.etag,
+              "Cache-Control": IMMUTABLE_CACHE_CONTROL,
+              "Access-Control-Allow-Origin": "*",
+            },
+          });
+        }
+
+        if (parsedRange.kind === "none" && matchesIfNoneMatch(ifNoneMatch, resolved.etag)) {
           return new Response(null, {
             status: 304,
             headers: {
               ETag: resolved.etag,
               "Cache-Control": IMMUTABLE_CACHE_CONTROL,
+              "Accept-Ranges": "bytes",
             },
           });
+        }
+
+        if (parsedRange.kind === "partial") {
+          const headers = new Headers({
+            "Content-Type": resolved.mimeType,
+            "Content-Length": String(parsedRange.end - parsedRange.start + 1),
+            "Content-Range": `bytes ${parsedRange.start}-${parsedRange.end}/${resolved.sizeBytes}`,
+            "Accept-Ranges": "bytes",
+            ETag: resolved.etag,
+            "Cache-Control": IMMUTABLE_CACHE_CONTROL,
+            "Access-Control-Allow-Origin": "*",
+          });
+          if (isHead) {
+            return new Response(null, { status: 206, headers });
+          }
+          return new Response(
+            createSafeFileWebStream(resolved.absPath, request.signal, activeStreams, {
+              start: parsedRange.start,
+              end: parsedRange.end,
+            }),
+            {
+              status: 206,
+              headers,
+            },
+          );
         }
 
         const headers = new Headers({
           "Content-Type": resolved.mimeType,
           "Content-Length": String(resolved.sizeBytes),
+          "Accept-Ranges": "bytes",
           ETag: resolved.etag,
           "Cache-Control": IMMUTABLE_CACHE_CONTROL,
+          "Access-Control-Allow-Origin": "*",
         });
 
-        if (method === "HEAD") {
+        if (isHead) {
           return new Response(null, { status: 200, headers });
         }
         return new Response(

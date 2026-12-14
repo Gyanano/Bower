@@ -43,6 +43,9 @@ import {
   type ImportImageInput,
   ImportImageInputSchema,
   type ImportImageResult,
+  type ImportMediaInput,
+  ImportMediaInputSchema,
+  type ImportMediaResult,
   type InspirationListPageInput,
   type InspirationListPageOutput,
   type InspirationMeta,
@@ -50,6 +53,7 @@ import {
   type InspirationScopeCounts,
   isThumbSize,
   type ListInspirationsQuery,
+  MAX_VIDEO_BYTES,
   type RebuildIndexResult,
   type RestoreDemoBoardInput,
   RestoreDemoBoardInputSchema,
@@ -90,7 +94,10 @@ import {
   CasStore,
   computeSha256,
   detectImageFormat,
+  detectMediaFormat,
   type GarbageCollectionResult,
+  getMaxBytesForMediaFormat,
+  isMediaExtensionCompatible,
   MAX_IMAGE_BYTES,
   mimeTypeFromExt,
 } from "./cas-store.js";
@@ -101,6 +108,7 @@ import {
   assertOptionalRealDirectory,
   assertOptionalRegularFile,
   assertSafeDirectChildEntry,
+  isCanonicalPathInsideOrEqual,
   normalizePathForComparison,
   resolveCanonicalPath,
   resolveSafeSubdir,
@@ -129,7 +137,10 @@ import {
   buildThumbEtag,
   ensureThumbInCanonicalCache,
   inspectAndGenerateThumb,
+  isVideoMimeType,
   type ThumbGenerationResult,
+  type VideoPosterExtractor,
+  validateVideoProbeResult,
 } from "./thumbnails.js";
 
 export interface VaultManagerTestHooks {
@@ -194,6 +205,7 @@ export interface VaultManagerOptions {
   validateVaultDir?: (canonicalVaultDir: string) => void;
   busyTimeoutMs?: number;
   testHooks?: VaultManagerTestHooks;
+  videoPosterExtractor?: VideoPosterExtractor;
 }
 
 export interface ImportExtensionClipInput {
@@ -496,14 +508,20 @@ export class VaultManager {
   private vaultEpochCounter = 0;
   private closingCount = 0;
   private forbiddenDirs: string[];
+  private videoPosterExtractor: VideoPosterExtractor | undefined;
 
   constructor(options?: VaultManagerOptions) {
     this.options = options ?? {};
+    this.videoPosterExtractor = this.options.videoPosterExtractor;
     this.forbiddenDirs = (this.options.forbiddenDirs ?? []).map((dir) => resolveCanonicalPath(dir));
   }
 
   setForbiddenDirs(dirs: readonly string[]): void {
     this.forbiddenDirs = dirs.map((dir) => resolveCanonicalPath(dir));
+  }
+
+  setVideoPosterExtractor(extractor: VideoPosterExtractor | undefined): void {
+    this.videoPosterExtractor = extractor;
   }
 
   private validateCandidateVaultBoundaries(
@@ -2860,6 +2878,288 @@ export class VaultManager {
     });
   }
 
+  async importMedia(rawInput: ImportMediaInput): Promise<ImportMediaResult> {
+    const input = ImportMediaInputSchema.parse(rawInput);
+
+    return this.runWithContextLock(async (ctx) => {
+      if (input.expectedSession) {
+        this.assertSessionMatches(ctx, input.expectedSession);
+      }
+      if (ctx.needsReconcile) {
+        await this.reconcileAuthoritativeState(ctx);
+      }
+      if (input.expectedSession) {
+        this.assertSessionMatches(ctx, input.expectedSession);
+      }
+
+      const rawPath = input.filePath;
+      if (
+        !path.isAbsolute(rawPath) ||
+        rawPath.includes("\0") ||
+        /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(rawPath)
+      ) {
+        throw new BowerError("PATH_TRAVERSAL", "Media source path must be a clean absolute path", {
+          filePath: rawPath,
+        });
+      }
+      const lexicalPath = path.resolve(rawPath);
+      let lexicalStat: fs.Stats;
+      try {
+        lexicalStat = await fsp.lstat(lexicalPath);
+      } catch (err) {
+        if (
+          typeof err === "object" &&
+          err !== null &&
+          "code" in err &&
+          (err as { code?: unknown }).code === "ENOENT"
+        ) {
+          throw new BowerError("NOT_FOUND", "Media source file not found");
+        }
+        throw err;
+      }
+      if (lexicalStat.isSymbolicLink() || !lexicalStat.isFile()) {
+        throw new BowerError("PATH_TRAVERSAL", "Media source must be a regular non-symlink file");
+      }
+      const resolvedFile = resolveCanonicalPath(lexicalPath);
+      if (
+        isCanonicalPathInsideOrEqual(ctx.vaultDir, resolvedFile) ||
+        isCanonicalPathInsideOrEqual(ctx.cacheDir, resolvedFile)
+      ) {
+        throw new BowerError(
+          "PATH_TRAVERSAL",
+          "Media source path cannot originate inside the active Vault or cache",
+        );
+      }
+
+      await this.options.testHooks?.beforeImportFileRead?.(resolvedFile);
+      if (ctx.closed || this.activeContext !== ctx) {
+        throw new BowerError(
+          "VAULT_NOT_OPEN",
+          "Vault was closed or switched before file read completed",
+        );
+      }
+      if (input.expectedSession) {
+        this.assertSessionMatches(ctx, input.expectedSession);
+      }
+
+      const canonicalStat = await fsp.lstat(resolvedFile);
+      if (canonicalStat.isSymbolicLink() || !canonicalStat.isFile()) {
+        throw new BowerError("PATH_TRAVERSAL", "Media source must be a regular non-symlink file");
+      }
+      if (canonicalStat.size > MAX_VIDEO_BYTES) {
+        throw new BowerError("FILE_TOO_LARGE", `Media exceeds ${MAX_VIDEO_BYTES} bytes limit`, {
+          sizeBytes: canonicalStat.size,
+          maxBytes: MAX_VIDEO_BYTES,
+        });
+      }
+
+      const bytes = await fsp.readFile(resolvedFile);
+      if (ctx.closed || this.activeContext !== ctx) {
+        throw new BowerError(
+          "VAULT_NOT_OPEN",
+          "Vault was closed or switched before file read completed",
+        );
+      }
+      if (input.expectedSession) {
+        this.assertSessionMatches(ctx, input.expectedSession);
+      }
+
+      const format = detectMediaFormat(bytes);
+      const maxBytes = getMaxBytesForMediaFormat(format);
+      if (bytes.byteLength > maxBytes) {
+        throw new BowerError("FILE_TOO_LARGE", `Media exceeds ${maxBytes} bytes limit`, {
+          sizeBytes: bytes.byteLength,
+          maxBytes,
+        });
+      }
+      const candidateExtensions = [
+        input.fileName ? path.extname(input.fileName) : "",
+        path.extname(resolvedFile),
+      ];
+      for (const candidateExt of candidateExtensions) {
+        if (candidateExt && !isMediaExtensionCompatible(candidateExt, format)) {
+          throw new BowerError(
+            "UNSUPPORTED_MEDIA_FORMAT",
+            "Media file extension does not match its detected content signature",
+            { extension: candidateExt, detectedExt: format.ext },
+          );
+        }
+      }
+
+      const isVideo = isVideoMimeType(format.mimeType);
+      const extractor = this.videoPosterExtractor;
+      if (isVideo && !extractor) {
+        throw new BowerError(
+          "MEDIA_PROBE_FAILED",
+          "Video import requires a configured video poster extractor",
+        );
+      }
+
+      const derivedName = (
+        input.fileName?.trim() || path.basename(resolvedFile, path.extname(resolvedFile))
+      )
+        .replace(/\.[^.]+$/, "")
+        .trim();
+
+      let stored: Awaited<ReturnType<CasStore["putBlob"]>> | null = null;
+      let metaCommitted = false;
+      this.setContextDirtyState(ctx, true);
+      try {
+        stored = await ctx.casStore.putBlob(bytes);
+        const thumbResult = isVideo
+          ? await inspectAndGenerateThumb({
+              sourceKind: "video",
+              videoPosterExtractor: extractor,
+              videoSource: {
+                absPath: stored.absPath,
+                sha256: stored.sha256,
+                mimeType: format.mimeType as "video/mp4" | "video/webm",
+                sessionKey: formatMediaSessionKey({
+                  vaultEpoch: ctx.vaultEpoch,
+                  vaultInstanceKey: ctx.vaultInstanceKey,
+                }),
+              },
+              sha256: stored.sha256,
+              vaultDir: ctx.vaultDir,
+              cacheDir: ctx.cacheDir,
+              extraSizes: [96, 240, 960],
+            })
+          : await inspectAndGenerateThumb({
+              source: bytes,
+              sha256: stored.sha256,
+              vaultDir: ctx.vaultDir,
+              cacheDir: ctx.cacheDir,
+              extraSizes: [96, 240],
+            });
+
+        const id = `insp_${crypto.randomBytes(8).toString("hex")}`;
+        const now = new Date().toISOString();
+        const fallbackTitle = derivedName || `Inspiration ${stored.sha256.slice(0, 8)}`;
+        const mediaKind = isVideo
+          ? "video"
+          : (thumbResult.mediaKind ?? (format.mimeType === "image/gif" ? "gif" : "image"));
+
+        const meta = InspirationMetaSchema.parse({
+          id,
+          instanceUid: crypto.randomUUID(),
+          blobSha256: stored.sha256,
+          mimeType: stored.mimeType,
+          ext: stored.ext,
+          sizeBytes: stored.sizeBytes,
+          width: thumbResult.width,
+          height: thumbResult.height,
+          mediaKind,
+          durationMs: thumbResult.durationMs,
+          frameCount: thumbResult.frameCount,
+          posterSha256: isVideo ? thumbResult.posterSha256 : undefined,
+          hasAudio: isVideo ? thumbResult.hasAudio : undefined,
+          title: input.title ?? fallbackTitle,
+          notes: input.notes ?? "",
+          sourcePageUrl: input.sourcePageUrl,
+          sourceImageUrl: input.sourceImageUrl,
+          captureSource: input.captureSource,
+          boardSlugs: [...new Set(input.boardSlugs)],
+          tags: [...new Set(input.tags)],
+          dimensions: input.dimensions.length > 0 ? [...new Set(input.dimensions)] : undefined,
+          excludedFromTaste: input.excludedFromTaste,
+          paletteOklch: thumbResult.paletteOklch,
+          isDemo: input.isDemo,
+          status: "active",
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        await this.options.testHooks?.beforeImportMetaCommit?.({
+          vaultDir: ctx.vaultDir,
+          id,
+          sha256: stored.sha256,
+        });
+
+        const metaPath = assertSafeDirectChildEntry(
+          ctx.vaultDir,
+          ["inspirations", "meta"],
+          `${id}.json`,
+        );
+        await writeJsonAtomic(metaPath, meta, { rootDir: ctx.vaultDir });
+        metaCommitted = true;
+        await ctx.indexManager.syncInspirationFile(meta, metaPath);
+        ctx.ownedBlobShas.add(meta.blobSha256);
+        this.warmThumbLruFromGeneration(ctx, stored.sha256, thumbResult);
+
+        const createdPersonalTaste = await this.maybeAutoCreatePersonalTasteOnContext(ctx, meta);
+        this.setContextDirtyState(ctx, false);
+
+        const latestCounts = ctx.indexManager.getCounts();
+        const latestScopeCounts = ctx.indexManager.getScopeCounts();
+        this.emitVaultEvent(ctx, {
+          type: "inspiration:created",
+          ...this.createEventBase(ctx),
+          entity: "inspiration",
+          action: "created",
+          id: meta.id,
+          inspiration: toInspirationListItem(meta, false),
+          counts: latestCounts,
+          scopeCounts: latestScopeCounts,
+          requiresFullRefresh: false,
+        });
+        if (createdPersonalTaste) {
+          this.emitVaultEvent(ctx, {
+            type: "taste:upserted",
+            ...this.createEventBase(ctx),
+            entity: "taste",
+            action: "created",
+            slug: createdPersonalTaste.manifest.slug,
+            taste: createdPersonalTaste.manifest,
+            tasteSummary: createdPersonalTaste.manifest,
+            counts: latestCounts,
+            scopeCounts: latestScopeCounts,
+            requiresFullRefresh: false,
+          });
+        }
+
+        return {
+          inspiration: meta,
+          deduplicated: stored.deduplicated,
+          thumbGenerated: thumbResult.generated,
+        };
+      } catch (err) {
+        if (!metaCommitted && stored && !stored.deduplicated) {
+          let cleanupOk = true;
+          for (const size of [96, 240, 480, 960] as const) {
+            try {
+              const thumbPath = path.join(
+                ctx.canonicalThumbsRoot,
+                stored.sha256.slice(0, 2),
+                `${stored.sha256}_${size}.webp`,
+              );
+              await removeFileIfExists(thumbPath);
+            } catch {
+              cleanupOk = false;
+            }
+          }
+          try {
+            await removeFileIfExists(stored.absPath);
+            await fsp.rmdir(path.dirname(stored.absPath)).catch(() => undefined);
+            const thumbsRoot = path.join(ctx.cacheDir, "thumbs");
+            await fsp
+              .rmdir(path.join(thumbsRoot, stored.sha256.slice(0, 2)))
+              .catch(() => undefined);
+            await fsp.rmdir(path.join(thumbsRoot, ".tmp")).catch(() => undefined);
+          } catch {
+            cleanupOk = false;
+          }
+          if (cleanupOk && !ctx.closed) {
+            this.setContextDirtyState(ctx, false);
+          }
+        }
+        if (ctx.needsReconcile && !ctx.closed) {
+          this.setContextDirtyState(ctx, true);
+        }
+        throw err;
+      }
+    });
+  }
+
   /**
    * [B4] Idempotent extension clip ingress backed by SSOT `clip-receipts/<clientClipId>.json`.
    * - Same `clientClipId` + same `sha256` -> idempotent replay returning existing inspiration
@@ -4396,6 +4696,39 @@ export class VaultManager {
       canonicalThumbsRoot: ctx.canonicalThumbsRoot,
       sha256: safeSha,
       size,
+      resolveSourceAsync: async () => {
+        this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha);
+        const blobEntry = await this.resolveBlobFileAsync(safeSha, capturedSession);
+        this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha);
+        if (!isVideoMimeType(blobEntry.mimeType)) {
+          return { path: blobEntry.absPath, kind: "image" };
+        }
+        return {
+          path: blobEntry.absPath,
+          kind: "video",
+          extractVideoPoster: async () => {
+            const extractor = this.videoPosterExtractor;
+            if (!extractor) {
+              throw new BowerError(
+                "MEDIA_PROBE_FAILED",
+                "Video thumbnail generation requires a configured video poster extractor",
+              );
+            }
+            const probeResult = await extractor({
+              absPath: blobEntry.absPath,
+              sha256: safeSha,
+              mimeType: blobEntry.mimeType as "video/mp4" | "video/webm",
+              sessionKey: formatMediaSessionKey({
+                vaultEpoch: capturedEpoch,
+                vaultInstanceKey: capturedInstanceKey,
+              }),
+            });
+            const validated = validateVideoProbeResult(probeResult);
+            this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha);
+            return validated.posterJpeg;
+          },
+        };
+      },
       beforeWorkerTranscode: async () => {
         await this.options.testHooks?.beforeThumbTranscode?.({
           vaultDir: ctx.vaultDir,

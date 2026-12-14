@@ -42,7 +42,7 @@ import {
   resolveSafeSubdir,
 } from "./path-boundary.js";
 
-export const INDEX_SCHEMA_VERSION = 2;
+export const INDEX_SCHEMA_VERSION = 3;
 
 type IndexedEntityType = "inspiration" | "board" | "taste" | "component" | "clip_receipt";
 
@@ -269,6 +269,9 @@ export class SqliteIndexManager {
           board_slugs_json TEXT NOT NULL,
           tags_json TEXT NOT NULL,
           dimensions_json TEXT NOT NULL DEFAULT '[]',
+          media_kind TEXT NOT NULL DEFAULT 'image',
+          mime_type TEXT NOT NULL DEFAULT '',
+          duration_ms INTEGER,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           meta_json TEXT NOT NULL
@@ -283,6 +286,8 @@ export class SqliteIndexManager {
           ON inspirations_index (status);
         CREATE INDEX idx_inspirations_blob_sha256
           ON inspirations_index (blob_sha256);
+        CREATE INDEX idx_inspirations_media_kind
+          ON inspirations_index (media_kind);
 
         CREATE TABLE clip_receipts_index (
           client_clip_id TEXT PRIMARY KEY,
@@ -565,6 +570,19 @@ export class SqliteIndexManager {
     }
   }
 
+  private inferMediaKind(meta: InspirationMeta): string {
+    if (meta.mediaKind) {
+      return meta.mediaKind;
+    }
+    if (meta.mimeType === "video/mp4" || meta.mimeType === "video/webm") {
+      return "video";
+    }
+    if (meta.mimeType === "image/gif") {
+      return "gif";
+    }
+    return "image";
+  }
+
   private upsertInspirationRow(
     db: DatabaseSync,
     meta: InspirationMeta,
@@ -574,8 +592,8 @@ export class SqliteIndexManager {
       `INSERT INTO inspirations_index (
         id, blob_sha256, title, notes, capture_source, status, is_demo,
         excluded_from_taste, client_clip_id, board_slugs_json, tags_json,
-        dimensions_json, created_at, updated_at, meta_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        dimensions_json, media_kind, mime_type, duration_ms, created_at, updated_at, meta_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         blob_sha256 = excluded.blob_sha256,
         title = excluded.title,
@@ -588,6 +606,9 @@ export class SqliteIndexManager {
         board_slugs_json = excluded.board_slugs_json,
         tags_json = excluded.tags_json,
         dimensions_json = excluded.dimensions_json,
+        media_kind = excluded.media_kind,
+        mime_type = excluded.mime_type,
+        duration_ms = excluded.duration_ms,
         created_at = excluded.created_at,
         updated_at = excluded.updated_at,
         meta_json = excluded.meta_json`,
@@ -604,6 +625,9 @@ export class SqliteIndexManager {
       JSON.stringify(meta.boardSlugs),
       JSON.stringify(meta.tags),
       JSON.stringify(meta.dimensions ?? []),
+      this.inferMediaKind(meta),
+      meta.mimeType,
+      meta.durationMs ?? null,
       meta.createdAt,
       meta.updatedAt,
       JSON.stringify(meta),
@@ -1637,6 +1661,7 @@ export class SqliteIndexManager {
     unassignedOnly?: boolean;
     tag?: string;
     dimension?: string;
+    mediaKind?: string;
     excludedFromTaste?: boolean;
   }): { clauses: string[]; whereClause: string; params: Array<string | number> } {
     const clauses: string[] = [];
@@ -1663,6 +1688,10 @@ export class SqliteIndexManager {
     if (query.dimension) {
       clauses.push("EXISTS (SELECT 1 FROM json_each(i.dimensions_json) WHERE value = ?)");
       params.push(query.dimension);
+    }
+    if (query.mediaKind) {
+      clauses.push("i.media_kind = ?");
+      params.push(query.mediaKind);
     }
     if (query.excludedFromTaste !== undefined) {
       clauses.push("i.excluded_from_taste = ?");

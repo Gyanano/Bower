@@ -1,19 +1,24 @@
+import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import {
   assertSha256Hex,
   BowerError,
   DEFAULT_THUMB_SIZE,
+  MAX_VIDEO_DURATION_MS,
+  MAX_VIDEO_EDGE,
+  type MediaKind,
   THUMB_SIZES,
   type ThumbSize,
 } from "@bower/shared";
 import sharp from "sharp";
-import { writeFileAtomic } from "./atomic-fs.js";
+import { removeFileIfExists, writeFileAtomic } from "./atomic-fs.js";
 import {
   buildCanonicalThumbPath,
   resolveSafeThumbFilePath,
   resolveSafeThumbsRoot,
 } from "./cache-paths.js";
+import { computeSha256 } from "./cas-store.js";
 import { extractPaletteFromRgba, SHARP_SAFE_OPTIONS } from "./palette.js";
 import {
   assertCanonicalPathInside,
@@ -33,6 +38,31 @@ export interface ImageDimensions {
   height?: number;
 }
 
+export interface VideoSourceInput {
+  absPath: string;
+  sha256: string;
+  mimeType: "video/mp4" | "video/webm";
+  sessionKey?: string;
+}
+
+export interface VideoPosterProbeResult {
+  width: number;
+  height: number;
+  durationMs: number;
+  posterJpeg: Uint8Array;
+  hasAudio?: boolean;
+}
+
+export type VideoPosterExtractor = (input: VideoSourceInput) => Promise<VideoPosterProbeResult>;
+
+export interface ValidatedVideoProbeResult {
+  width: number;
+  height: number;
+  durationMs: number;
+  posterJpeg: Uint8Array;
+  hasAudio: boolean;
+}
+
 export interface ThumbGeneratedEntry {
   size: ThumbSize;
   thumbPath: string;
@@ -47,6 +77,63 @@ export interface ThumbGenerationResult extends ImageDimensions {
   paletteOklch: string[];
   generatedPaths?: string[];
   entries?: ThumbGeneratedEntry[];
+  mediaKind?: MediaKind;
+  durationMs?: number;
+  frameCount?: number;
+  posterSha256?: string;
+  hasAudio?: boolean;
+}
+
+export function validateVideoProbeResult(
+  result: VideoPosterProbeResult,
+): ValidatedVideoProbeResult {
+  const { width, height, durationMs, posterJpeg } = result;
+  if (
+    typeof width !== "number" ||
+    typeof height !== "number" ||
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    throw new BowerError("MEDIA_PROBE_FAILED", "Video probe returned invalid dimensions", {
+      width,
+      height,
+    });
+  }
+  if (width > MAX_VIDEO_EDGE || height > MAX_VIDEO_EDGE) {
+    throw new BowerError(
+      "MEDIA_DIMENSIONS_UNSUPPORTED",
+      `Video edge exceeds ${MAX_VIDEO_EDGE}px limit`,
+      { width, height, maxEdge: MAX_VIDEO_EDGE },
+    );
+  }
+  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) {
+    throw new BowerError("MEDIA_PROBE_FAILED", "Video probe returned invalid duration", {
+      durationMs,
+    });
+  }
+  if (durationMs > MAX_VIDEO_DURATION_MS) {
+    throw new BowerError(
+      "MEDIA_TOO_LONG",
+      `Video duration exceeds ${MAX_VIDEO_DURATION_MS}ms limit`,
+      { durationMs, maxDurationMs: MAX_VIDEO_DURATION_MS },
+    );
+  }
+  if (!(posterJpeg instanceof Uint8Array) || posterJpeg.byteLength === 0) {
+    throw new BowerError("MEDIA_PROBE_FAILED", "Video probe returned an empty poster frame");
+  }
+  return {
+    width,
+    height,
+    durationMs: Math.round(durationMs),
+    posterJpeg,
+    hasAudio: result.hasAudio === true,
+  };
+}
+
+export function isVideoMimeType(mimeType: string): mimeType is "video/mp4" | "video/webm" {
+  return mimeType === "video/mp4" || mimeType === "video/webm";
 }
 
 export interface ThumbCacheEntry {
@@ -244,7 +331,7 @@ async function generateSingleThumbFromPipeline(options: {
  * and ensures WebP thumbnails exist inside the external OS cache without synchronous fs calls.
  */
 export async function inspectAndGenerateThumb(options: {
-  source: Uint8Array | string;
+  source?: Uint8Array | string;
   sha256: string;
   vaultDir: string;
   cacheDir: string;
@@ -252,6 +339,9 @@ export async function inspectAndGenerateThumb(options: {
   extractPalette?: boolean;
   size?: ThumbSize;
   extraSizes?: readonly ThumbSize[];
+  sourceKind?: "image" | "video";
+  videoPosterExtractor?: VideoPosterExtractor;
+  videoSource?: VideoSourceInput;
 }): Promise<ThumbGenerationResult> {
   const safeSha = assertSha256Hex(options.sha256, "sha256");
   const primarySize: ThumbSize = options.size ?? THUMB_WIDTH;
@@ -259,25 +349,70 @@ export async function inspectAndGenerateThumb(options: {
   const thumbsRoot = resolveSafeThumbsRoot(options.vaultDir, options.cacheDir);
   const shouldExtractPalette = options.extractPalette ?? true;
 
-  let sourceInput: Buffer;
-  if (typeof options.source === "string") {
-    const canonicalSource = options.sourceRootDir
-      ? assertCanonicalPathInside(options.sourceRootDir, options.source)
-      : resolveCanonicalPath(options.source);
-    sourceInput = await fsp.readFile(canonicalSource);
-  } else {
-    sourceInput = Buffer.isBuffer(options.source)
-      ? options.source
-      : Buffer.from(options.source.buffer, options.source.byteOffset, options.source.byteLength);
-  }
+  let rootPipeline: ReturnType<typeof sharp>;
+  let dimensions: ImageDimensions;
+  let mediaKind: MediaKind = "image";
+  let durationMs: number | undefined;
+  let frameCount: number | undefined;
+  let posterSha256: string | undefined;
+  let hasAudio: boolean | undefined;
 
-  const rootPipeline = sharp(sourceInput, SHARP_SAFE_OPTIONS);
-  const metadata = await rootPipeline.clone().metadata();
-  const dimensions: ImageDimensions = {
-    width: typeof metadata.width === "number" && metadata.width > 0 ? metadata.width : undefined,
-    height:
-      typeof metadata.height === "number" && metadata.height > 0 ? metadata.height : undefined,
-  };
+  if (options.sourceKind === "video") {
+    if (!options.videoPosterExtractor || !options.videoSource) {
+      throw new BowerError(
+        "MEDIA_PROBE_FAILED",
+        "Video thumbnail generation requires a video poster extractor",
+      );
+    }
+    const probeResult = await options.videoPosterExtractor(options.videoSource);
+    const validated = validateVideoProbeResult(probeResult);
+    const posterBuffer = Buffer.from(
+      validated.posterJpeg.buffer,
+      validated.posterJpeg.byteOffset,
+      validated.posterJpeg.byteLength,
+    );
+    rootPipeline = sharp(posterBuffer, SHARP_SAFE_OPTIONS);
+    dimensions = { width: validated.width, height: validated.height };
+    mediaKind = "video";
+    durationMs = validated.durationMs;
+    posterSha256 = computeSha256(validated.posterJpeg);
+    hasAudio = validated.hasAudio;
+  } else {
+    if (options.source === undefined) {
+      throw new BowerError("VALIDATION_ERROR", "Image thumbnail generation requires a source");
+    }
+    let sourceInput: Buffer;
+    if (typeof options.source === "string") {
+      const canonicalSource = options.sourceRootDir
+        ? assertCanonicalPathInside(options.sourceRootDir, options.source)
+        : resolveCanonicalPath(options.source);
+      sourceInput = await fsp.readFile(canonicalSource);
+    } else {
+      sourceInput = Buffer.isBuffer(options.source)
+        ? options.source
+        : Buffer.from(options.source.buffer, options.source.byteOffset, options.source.byteLength);
+    }
+    rootPipeline = sharp(sourceInput, SHARP_SAFE_OPTIONS);
+    const metadata = await rootPipeline.clone().metadata();
+    dimensions = {
+      width: typeof metadata.width === "number" && metadata.width > 0 ? metadata.width : undefined,
+      height:
+        typeof metadata.height === "number" && metadata.height > 0 ? metadata.height : undefined,
+    };
+    if (metadata.format === "gif") {
+      mediaKind = "gif";
+      if (typeof metadata.pages === "number" && metadata.pages > 0) {
+        frameCount = metadata.pages;
+      }
+      if (Array.isArray(metadata.delay) && metadata.delay.length > 0) {
+        const totalDelay = metadata.delay.reduce(
+          (sum, value) => sum + (Number.isFinite(value) && value > 0 ? value : 0),
+          0,
+        );
+        durationMs = Math.round(totalDelay);
+      }
+    }
+  }
 
   const palettePromise = shouldExtractPalette
     ? rootPipeline
@@ -316,6 +451,11 @@ export async function inspectAndGenerateThumb(options: {
     paletteOklch,
     generatedPaths: thumbResults.filter((item) => item.generated).map((item) => item.thumbPath),
     entries: thumbResults,
+    mediaKind,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(frameCount !== undefined ? { frameCount } : {}),
+    ...(posterSha256 !== undefined ? { posterSha256 } : {}),
+    ...(hasAudio !== undefined ? { hasAudio } : {}),
   };
 }
 
@@ -323,6 +463,35 @@ export async function inspectAndGenerateThumb(options: {
  * Serves an existing thumbnail from `canonicalThumbsRoot` with zero original-blob reads or Sharp calls,
  * or deduplicates concurrent misses into a worker-thread WebP transcode.
  */
+export interface ResolvedThumbMediaSource {
+  path: string;
+  kind: "image" | "video";
+  extractVideoPoster?: () => Promise<Uint8Array>;
+}
+
+async function writeTempPosterInCache(
+  canonicalThumbsRoot: string,
+  sha256: string,
+  posterJpeg: Uint8Array,
+): Promise<string> {
+  const tmpDirLiteral = path.join(canonicalThumbsRoot, ".tmp");
+  await fsp.mkdir(tmpDirLiteral, { recursive: true });
+  const tmpDirStat = await fsp.lstat(tmpDirLiteral);
+  if (tmpDirStat.isSymbolicLink() || !tmpDirStat.isDirectory()) {
+    throw new BowerError("PATH_TRAVERSAL", "Symlink or junction disallowed at thumbs temp dir", {
+      canonicalThumbsRoot,
+    });
+  }
+  const canonicalTmpDir = assertCanonicalPathInside(canonicalThumbsRoot, tmpDirLiteral);
+  const tempPath = path.join(
+    canonicalTmpDir,
+    `${sha256}-${crypto.randomBytes(6).toString("hex")}.jpg`,
+  );
+  const safeTempPath = assertCanonicalPathInside(canonicalThumbsRoot, tempPath);
+  await writeFileAtomic(safeTempPath, posterJpeg, { rootDir: canonicalThumbsRoot, sync: false });
+  return safeTempPath;
+}
+
 export async function ensureThumbInCanonicalCache(options: {
   vaultInstanceKey: string;
   vaultEpoch: number;
@@ -330,7 +499,10 @@ export async function ensureThumbInCanonicalCache(options: {
   canonicalThumbsRoot: string;
   sha256: string;
   size?: ThumbSize;
-  resolveBlobPathAsync: () => Promise<string>;
+  resolveBlobPathAsync?: () => Promise<string>;
+  resolveSourceAsync?: () => Promise<ResolvedThumbMediaSource>;
+  sourceKind?: "image" | "video";
+  extractVideoPoster?: () => Promise<Uint8Array>;
   beforeWorkerTranscode?: () => Promise<void> | void;
 }): Promise<EnsureCanonicalThumbResult> {
   const safeSha = assertSha256Hex(options.sha256, "sha256");
@@ -382,10 +554,26 @@ export async function ensureThumbInCanonicalCache(options: {
       };
     }
 
-    const blobPath = await options.resolveBlobPathAsync();
+    let resolvedSource: ResolvedThumbMediaSource;
+    if (options.resolveSourceAsync) {
+      resolvedSource = await options.resolveSourceAsync();
+    } else {
+      if (!options.resolveBlobPathAsync) {
+        throw new BowerError(
+          "VALIDATION_ERROR",
+          "Thumbnail cache miss requires a blob path or media source resolver",
+        );
+      }
+      resolvedSource = {
+        path: await options.resolveBlobPathAsync(),
+        kind: options.sourceKind ?? "image",
+        extractVideoPoster: options.extractVideoPoster,
+      };
+    }
+
     const verifiedBlob = await verifyExistingFileInsideCanonicalRootAsync(
       options.canonicalBlobsRoot,
-      blobPath,
+      resolvedSource.path,
     );
     if (!verifiedBlob) {
       throw new BowerError("BLOB_NOT_FOUND", `Blob not found for thumb: ${safeSha}`, {
@@ -393,14 +581,42 @@ export async function ensureThumbInCanonicalCache(options: {
       });
     }
 
+    let tempPosterPath: string | null = null;
+    let transcodeSourcePath = verifiedBlob.realPath;
+    if (resolvedSource.kind === "video") {
+      if (!resolvedSource.extractVideoPoster) {
+        throw new BowerError(
+          "MEDIA_PROBE_FAILED",
+          "Video thumbnail generation requires a video poster extractor",
+        );
+      }
+      const posterJpeg = await resolvedSource.extractVideoPoster();
+      if (!(posterJpeg instanceof Uint8Array) || posterJpeg.byteLength === 0) {
+        throw new BowerError("MEDIA_PROBE_FAILED", "Video probe returned an empty poster frame");
+      }
+      tempPosterPath = await writeTempPosterInCache(
+        options.canonicalThumbsRoot,
+        safeSha,
+        posterJpeg,
+      );
+      transcodeSourcePath = tempPosterPath;
+    }
+
     await options.beforeWorkerTranscode?.();
 
-    const workerRes = await transcodeThumbInWorker({
-      sourcePath: verifiedBlob.realPath,
-      destPath: thumbPath,
-      size,
-      quality: THUMB_QUALITY,
-    });
+    let workerRes: Awaited<ReturnType<typeof transcodeThumbInWorker>>;
+    try {
+      workerRes = await transcodeThumbInWorker({
+        sourcePath: transcodeSourcePath,
+        destPath: thumbPath,
+        size,
+        quality: THUMB_QUALITY,
+      });
+    } finally {
+      if (tempPosterPath) {
+        await removeFileIfExists(tempPosterPath).catch(() => undefined);
+      }
+    }
 
     const verifiedThumb = await verifyExistingFileInsideCanonicalRootAsync(
       options.canonicalThumbsRoot,

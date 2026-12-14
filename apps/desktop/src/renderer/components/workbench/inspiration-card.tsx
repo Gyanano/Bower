@@ -1,6 +1,6 @@
-import { Eye, Palette } from "lucide-react";
+import { Eye, Palette, Play } from "lucide-react";
 import * as React from "react";
-import type { InspirationViewItem } from "@/lib/host-bridge-adapter";
+import { type InspirationViewItem, resolveMediaBadgeKind } from "@/lib/host-bridge-adapter";
 import { cn } from "@/lib/utils";
 
 export interface InspirationCardProps {
@@ -11,6 +11,17 @@ export interface InspirationCardProps {
   onOpenInspector: (item: InspirationViewItem) => void;
   onOpenQuickLook: (item: InspirationViewItem) => void;
   onQuickSetAccent: (item: InspirationViewItem) => void;
+  onHoverVideoChange?: (item: InspirationViewItem | null, anchor: HTMLElement | null) => void;
+}
+
+export function formatMediaDuration(durationMs: number | undefined): string {
+  if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs < 0) {
+    return "";
+  }
+  const totalSeconds = Math.floor(durationMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
 }
 
 /**
@@ -25,6 +36,7 @@ export const InspirationCard = React.memo(function InspirationCard({
   onOpenInspector,
   onOpenQuickLook,
   onQuickSetAccent,
+  onHoverVideoChange,
 }: InspirationCardProps) {
   const [failedPrimaryUrl, setFailedPrimaryUrl] = React.useState(false);
   const [prevThumbUrl, setPrevThumbUrl] = React.useState(thumbUrl);
@@ -38,9 +50,21 @@ export const InspirationCard = React.memo(function InspirationCard({
   const displayTitle = item.title?.trim() || "未命名灵感";
   const isEmptyTitle = !item.title?.trim();
   const primaryHex = item.paletteHex[0] ?? "#8E8E93";
+  const mediaBadgeKind = resolveMediaBadgeKind(item);
+  const durationLabel = formatMediaDuration(item.durationMs);
 
   return (
     <article
+      onPointerEnter={(event) => {
+        if (mediaBadgeKind === "video" && onHoverVideoChange) {
+          onHoverVideoChange(item, event.currentTarget);
+        }
+      }}
+      onPointerLeave={() => {
+        if (mediaBadgeKind === "video" && onHoverVideoChange) {
+          onHoverVideoChange(null, null);
+        }
+      }}
       className={cn(
         "group calm-card relative flex min-w-0 flex-col rounded-[var(--bower-host-card-radius)] border bg-[var(--bower-host-surface)] p-2",
         "hover:border-[var(--bower-host-border-strong)]",
@@ -74,6 +98,20 @@ export const InspirationCard = React.memo(function InspirationCard({
             <span className="text-[12px] text-[var(--bower-host-ink-3)]">暂无预览</span>
           )}
         </button>
+
+        {mediaBadgeKind === "video" && (
+          <span className="pointer-events-none absolute bottom-2 left-2 inline-flex items-center gap-1 rounded-[5px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--bower-host-ink)]">
+            <Play className="size-2.5 fill-current" />
+            <span>{durationLabel || "视频"}</span>
+          </span>
+        )}
+
+        {mediaBadgeKind === "gif" && (
+          <span className="pointer-events-none absolute bottom-2 left-2 inline-flex items-center gap-1 rounded-[5px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--bower-host-ink)]">
+            <span>GIF</span>
+            {durationLabel && <span>{durationLabel}</span>}
+          </span>
+        )}
 
         {/* Hover-only solid mini actions (sibling buttons, opaque solid chrome) */}
         <div className="pointer-events-none absolute top-2 right-2 flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
