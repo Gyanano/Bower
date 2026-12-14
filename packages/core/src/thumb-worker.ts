@@ -31,6 +31,7 @@ export interface ShutdownThumbWorkerPoolOptions {
 
 export interface ThumbWorkerPoolOptions {
   maxPendingJobs?: number;
+  resolveSharpPath?: () => string;
 }
 
 interface WorkerOutboundSuccess {
@@ -209,7 +210,8 @@ export class ThumbWorkerPool {
   private readonly slots: PoolWorkerSlot[] = [];
   private readonly waitQueue: QueuedWorkerJob[] = [];
   private readonly maxPendingJobs: number;
-  private readonly sharpModulePath: string;
+  private sharpModulePath: string | null = null;
+  private readonly resolveSharpPath: () => string;
   private nextJobId = 1;
   private completedJobs = 0;
   private shuttingDown = false;
@@ -220,7 +222,14 @@ export class ThumbWorkerPool {
       1,
       Math.floor(options?.maxPendingJobs ?? MAX_THUMB_WORKER_PENDING_JOBS),
     );
-    this.sharpModulePath = resolveSharpModulePath();
+    this.resolveSharpPath = options?.resolveSharpPath ?? resolveSharpModulePath;
+  }
+
+  private getSharpModulePath(): string {
+    if (this.sharpModulePath === null) {
+      this.sharpModulePath = this.resolveSharpPath();
+    }
+    return this.sharpModulePath;
   }
 
   private getInFlightCount(): number {
@@ -340,9 +349,10 @@ export class ThumbWorkerPool {
   }
 
   private spawnSlot(): PoolWorkerSlot {
+    const sharpModulePath = this.getSharpModulePath();
     const worker = new Worker(THUMB_WORKER_EVAL_SCRIPT, {
       eval: true,
-      workerData: { sharpModulePath: this.sharpModulePath },
+      workerData: { sharpModulePath },
     });
     const slot: PoolWorkerSlot = {
       worker,

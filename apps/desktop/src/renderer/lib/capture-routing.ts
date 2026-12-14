@@ -40,7 +40,16 @@ export function resolveImportTarget(
 ): ResolvedImportTarget {
   if (scope.kind === "board") {
     const matchedBoard = boards.find((board) => board.slug === scope.slug);
-    if (matchedBoard?.isDemo === true) {
+    if (!matchedBoard) {
+      return {
+        boardSlugs: [],
+        redirectedFromDemo: false,
+        landedIn: "inbox",
+        toastMessage: "已存入收件箱",
+        actionKind: "none",
+      };
+    }
+    if (matchedBoard.isDemo === true) {
       return {
         boardSlugs: [],
         redirectedFromDemo: true,
@@ -50,13 +59,12 @@ export function resolveImportTarget(
       };
     }
 
-    const boardName = matchedBoard?.name ?? scope.slug;
     return {
-      boardSlugs: [scope.slug],
+      boardSlugs: [matchedBoard.slug],
       redirectedFromDemo: false,
       landedIn: "board",
-      boardName,
-      toastMessage: `已存入「${boardName}」`,
+      boardName: matchedBoard.name,
+      toastMessage: `已存入「${matchedBoard.name}」`,
       actionKind: "move-to-inbox",
     };
   }
@@ -68,6 +76,29 @@ export function resolveImportTarget(
     toastMessage: "已存入收件箱",
     actionKind: "none",
   };
+}
+
+export function shouldResetScopeOnVaultTransition(
+  prevVaultInstanceKey: string | null | undefined,
+  nextVaultInstanceKey: string | null | undefined,
+): boolean {
+  if (!nextVaultInstanceKey) {
+    return true;
+  }
+  if (!prevVaultInstanceKey) {
+    return false;
+  }
+  return prevVaultInstanceKey !== nextVaultInstanceKey;
+}
+
+export function sanitizeScopeForBoards(
+  scope: CaptureScope,
+  boards: readonly BoardEntity[],
+): CaptureScope {
+  if (scope.kind === "board" && !boards.some((board) => board.slug === scope.slug)) {
+    return { kind: "all" };
+  }
+  return scope;
 }
 
 export interface EditableElementLike {

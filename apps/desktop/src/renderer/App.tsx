@@ -62,7 +62,9 @@ import {
   isDemoBoard,
   resolveImportTarget,
   STARTER_DEMO_BOARD_SLUG,
+  sanitizeScopeForBoards,
   shouldIgnoreGlobalPasteEvent,
+  shouldResetScopeOnVaultTransition,
 } from "@/lib/capture-routing";
 import {
   attachDeepLinkLifecycle,
@@ -431,11 +433,13 @@ export function App() {
     setKeyStatuses(next);
   }, []);
 
-  const resetWorkspaceForTransition = useCallback(() => {
+  const resetWorkspaceForTransition = useCallback((options?: { resetScopeAndToasts?: boolean }) => {
     refreshTrackerRef.current.beginTransition();
     activeTasteSlugRef.current = "";
     nextPageOffsetRef.current = null;
     needsLoadedPageRecalibrationRef.current = false;
+    boardsRef.current = [];
+    inspirationsRef.current = [];
     setWorkspaceReady(false);
     setBoards([]);
     setAllInspirations([]);
@@ -455,6 +459,17 @@ export function App() {
     setSupplementalItemsById(new Map());
     setLoadingFilterResults(false);
     setKeyDrafts({ "openai-compatible": null, gemini: null });
+    if (options?.resetScopeAndToasts) {
+      setScope({ kind: "all" });
+      setSearchQuery("");
+      setDimensionFilter(null);
+      setActiveColorFilter(null);
+      setDimensionToast(null);
+      setUndoDemoToast(null);
+      setStatusToasts([]);
+      setTasteCorpusScope("all-personal");
+      setTasteCorpusBoardSlug(null);
+    }
   }, []);
 
   // Full workspace bootstrap / vault switch / manual reconcile ONLY (never called on routine single edits)
@@ -538,11 +553,28 @@ export function App() {
           return;
         }
 
+        const prevVaultInstanceKey = sessionRef.current?.vaultInstanceKey ?? null;
         sessionRef.current = batchSession;
         activeTasteSlugRef.current = nextTasteSlug;
         setVaultStatus(status);
         setStartupState((prev) => (status.isOpen ? { status: "ready", vault: status } : prev));
+        boardsRef.current = boardList;
         setBoards(boardList);
+        if (
+          shouldResetScopeOnVaultTransition(prevVaultInstanceKey, batchSession?.vaultInstanceKey)
+        ) {
+          setScope({ kind: "all" });
+          setSearchQuery("");
+          setDimensionFilter(null);
+          setActiveColorFilter(null);
+          setDimensionToast(null);
+          setUndoDemoToast(null);
+          setStatusToasts([]);
+          setTasteCorpusScope("all-personal");
+          setTasteCorpusBoardSlug(null);
+        } else {
+          setScope((prev) => sanitizeScopeForBoards(prev, boardList));
+        }
         inspirationsRef.current = inspPage.items;
         nextPageOffsetRef.current = inspPage.nextOffset ?? inspPage.items.length;
         needsLoadedPageRecalibrationRef.current = false;
@@ -652,7 +684,7 @@ export function App() {
           : null;
         await refreshWorkspaceData({ initialColdLoad: true });
       } else {
-        resetWorkspaceForTransition();
+        resetWorkspaceForTransition({ resetScopeAndToasts: true });
         sessionRef.current = null;
         setVaultStatus(null);
       }
@@ -996,7 +1028,11 @@ export function App() {
       }
 
       if (classified.category === "vault-switched") {
-        resetWorkspaceForTransition();
+        const shouldResetScope = shouldResetScopeOnVaultTransition(
+          sessionRef.current?.vaultInstanceKey,
+          classified.event.vaultInstanceKey,
+        );
+        resetWorkspaceForTransition({ resetScopeAndToasts: shouldResetScope });
         sessionRef.current = {
           vaultInstanceKey: classified.event.vaultInstanceKey,
           vaultEpoch: classified.event.vaultEpoch,
@@ -1006,7 +1042,7 @@ export function App() {
       }
 
       if (classified.category === "vault-closed") {
-        resetWorkspaceForTransition();
+        resetWorkspaceForTransition({ resetScopeAndToasts: true });
         sessionRef.current = null;
         setVaultStatus(null);
         void loadVaultSnapshot();
@@ -1183,7 +1219,12 @@ export function App() {
           return next;
         });
       }
-      if (patch.nextBoards) setBoards(patch.nextBoards);
+      if (patch.nextBoards) {
+        const nextBoards = patch.nextBoards;
+        boardsRef.current = nextBoards;
+        setBoards(nextBoards);
+        setScope((prev) => sanitizeScopeForBoards(prev, nextBoards));
+      }
       if (patch.nextTastes) setTastes(patch.nextTastes);
       if (patch.nextComponents) setComponents(patch.nextComponents);
       if (patch.nextCounts || patch.nextScopeCounts) {
@@ -1342,7 +1383,8 @@ export function App() {
         return;
       }
       const bridge = getHostBridge();
-      const target = resolveImportTarget(scope, boards);
+      const activeBoards = boardsRef.current;
+      const target = resolveImportTarget(sanitizeScopeForBoards(scope, activeBoards), activeBoards);
       const batch = await runSessionBoundImageImportBatch({
         bridge,
         files,
@@ -1400,7 +1442,7 @@ export function App() {
         resetNonce: 0,
       });
     },
-    [boards, pushStatusToast, scope, triggerRibbonPulse, vaultStatus?.isOpen],
+    [pushStatusToast, scope, triggerRibbonPulse, vaultStatus?.isOpen],
   );
 
   // Global Paste Handler (with editable + text guard)
@@ -1999,7 +2041,11 @@ export function App() {
         vaultDir: startupState.vaultDir,
         createIfMissing: true,
       });
-      resetWorkspaceForTransition();
+      const shouldResetScope = shouldResetScopeOnVaultTransition(
+        sessionRef.current?.vaultInstanceKey,
+        next.vaultInstanceKey,
+      );
+      resetWorkspaceForTransition({ resetScopeAndToasts: shouldResetScope });
       sessionRef.current = {
         vaultInstanceKey: next.vaultInstanceKey,
         vaultEpoch: next.vaultEpoch,
@@ -2025,7 +2071,11 @@ export function App() {
           vaultDir: picked.vaultDir,
           createIfMissing: true,
         });
-        resetWorkspaceForTransition();
+        const shouldResetScope = shouldResetScopeOnVaultTransition(
+          sessionRef.current?.vaultInstanceKey,
+          next.vaultInstanceKey,
+        );
+        resetWorkspaceForTransition({ resetScopeAndToasts: shouldResetScope });
         sessionRef.current = {
           vaultInstanceKey: next.vaultInstanceKey,
           vaultEpoch: next.vaultEpoch,
@@ -2236,7 +2286,9 @@ export function App() {
               松开即刻收图
             </div>
             <p className="mt-1 text-[12.5px] text-[var(--bower-host-ink-2)]">
-              {scope.kind === "board" && !isViewingDemo
+              {scope.kind === "board" &&
+              !isViewingDemo &&
+              boards.some((board) => board.slug === scope.slug)
                 ? "将直接存入当前画板"
                 : "将存入收件箱，立即参与风格提炼"}
             </p>

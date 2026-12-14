@@ -1104,3 +1104,258 @@ describe("[SPEC-R3-3] Same-vaultId switch transactional rollback and pre-commit 
     }
   });
 });
+
+describe("[R2-PreTrial & Spotcheck-NB5] Zero post-COMMIT SQL window on switch & rebuild ownedShas sync", () => {
+  it("keeps Vault A intact across list, search, getStatus, and media protocol when shared-cache full or incremental switch fails before publish", async () => {
+    const workspaceA = await createTempWorkspace();
+    const workspaceB = await createTempWorkspace();
+
+    const vault = new VaultManager({ cacheRootOverride: workspaceA.cacheRoot });
+    const events: VaultEvent[] = [];
+    vault.onVaultEvent((ev) => events.push(ev));
+
+    try {
+      await vault.open(workspaceA.vaultDir, {
+        name: "Vault A Primary",
+        createIfMissing: true,
+      });
+      const pngA = await createSamplePng({ width: 120, height: 90, rgb: [25, 115, 225] });
+      const impA = await vault.importImage({
+        bytesBase64: pngA.toString("base64"),
+        fileName: "a-only.png",
+        title: "A only",
+      });
+      // Reopen once so schemaMatchedOnOpen is true for incremental switch coverage in step 3
+      await vault.open(workspaceA.vaultDir, { createIfMissing: false });
+      const shaA = impA.inspiration.blobSha256;
+      const thumbA = await vault.resolveOrGenerateThumbEntry(shaA, 240);
+      expect(fs.existsSync(thumbA.thumbAbsPath)).toBe(true);
+
+      // Seed separate Vault B with "B private" (distinct blob shaB), then copy vault.json so A & B share vaultId/cacheDir.
+      const seedB = new VaultManager({ cacheRootOverride: workspaceB.cacheRoot });
+      await seedB.open(workspaceB.vaultDir, { name: "Vault B Private", createIfMissing: true });
+      const pngB = await createSamplePng({ width: 140, height: 100, rgb: [220, 45, 75] });
+      const impB = await seedB.importImage({
+        bytesBase64: pngB.toString("base64"),
+        fileName: "b-private.png",
+        title: "B private",
+      });
+      const shaB = impB.inspiration.blobSha256;
+      expect(shaB).not.toBe(shaA);
+      await seedB.close();
+      await fsp.copyFile(
+        path.join(workspaceA.vaultDir, "vault.json"),
+        path.join(workspaceB.vaultDir, "vault.json"),
+      );
+
+      const sessionA = vault.getSessionRef();
+      const canonicalVaultA = resolveCanonicalPath(workspaceA.vaultDir);
+      const canonicalVaultB = resolveCanonicalPath(workspaceB.vaultDir);
+
+      const assertVaultAOnlyIncludingMedia = async (unexpectedQuery: string) => {
+        const status = vault.getStatus();
+        expect(status.vaultDir).toBe(canonicalVaultA);
+        expect(status.vaultInstanceKey).toBe(sessionA.vaultInstanceKey);
+        expect(status.vaultEpoch).toBe(sessionA.vaultEpoch);
+        expect(status.counts.inspirations).toBe(1);
+        expect(status.scopeCounts?.all).toBe(1);
+
+        expect(vault.listInspirations({ includeDemo: true }).map((i) => i.title)).toEqual([
+          "A only",
+        ]);
+        expect(
+          vault
+            .listInspirationsPage({ includeDemo: true, compact: true })
+            .items.map((i) => i.title),
+        ).toEqual(["A only"]);
+        expect(vault.searchInspirations({ query: "only" }).map((i) => i.title)).toEqual(["A only"]);
+        expect(vault.searchInspirations({ query: unexpectedQuery })).toEqual([]);
+
+        const resolvedBlobA = await vault.resolveBlobFileAsync(shaA);
+        expect(fs.existsSync(resolvedBlobA.absPath)).toBe(true);
+        const resolvedThumbA = await vault.resolveOrGenerateThumbEntry(shaA, 240);
+        expect(fs.existsSync(resolvedThumbA.thumbAbsPath)).toBe(true);
+
+        await expect(vault.resolveBlobFileAsync(shaB)).rejects.toMatchObject({
+          code: "BLOB_NOT_FOUND",
+        });
+        await expect(vault.resolveOrGenerateThumbEntry(shaB, 240)).rejects.toMatchObject({
+          code: "BLOB_NOT_FOUND",
+        });
+        expect(events.some((ev) => ev.type === "vault:switched")).toBe(false);
+      };
+
+      // 1. Full switch path (replaceAllFromSnapshot): fault inside collectOwnedBlobShasFromSnapshot
+      events.length = 0;
+      const origCollect = SqliteIndexManager.prototype.collectOwnedBlobShasFromSnapshot;
+      const collectSpy = vi
+        .spyOn(SqliteIndexManager.prototype, "collectOwnedBlobShasFromSnapshot")
+        .mockImplementation(function (this: SqliteIndexManager, snapshot) {
+          if (resolveCanonicalPath(this.vaultDir) === canonicalVaultB) {
+            throw new BowerError("INDEX_ERROR", "Injected ownedBlobShas snapshot fault");
+          }
+          return origCollect.call(this, snapshot);
+        });
+      await expect(
+        vault.open(workspaceB.vaultDir, { createIfMissing: false }),
+      ).rejects.toMatchObject({
+        code: "INDEX_ERROR",
+      });
+      collectSpy.mockRestore();
+      await assertVaultAOnlyIncludingMedia("private");
+
+      // 2. Full switch path: fault inside transactional getScopeCounts() rolls back B writes cleanly
+      events.length = 0;
+      const origGetScopeCounts = SqliteIndexManager.prototype.getScopeCounts;
+      const scopeCountsSpy = vi
+        .spyOn(SqliteIndexManager.prototype, "getScopeCounts")
+        .mockImplementation(function (this: SqliteIndexManager) {
+          if (resolveCanonicalPath(this.vaultDir) === canonicalVaultB) {
+            throw new BowerError("INDEX_ERROR", "Injected transactional scopeCounts fault");
+          }
+          return origGetScopeCounts.call(this);
+        });
+      await expect(
+        vault.open(workspaceB.vaultDir, { createIfMissing: false }),
+      ).rejects.toMatchObject({
+        code: "INDEX_ERROR",
+      });
+      scopeCountsSpy.mockRestore();
+      await assertVaultAOnlyIncludingMedia("private");
+
+      // 3. Incremental switch path (same-path reopen -> applyIncrementalReconcile):
+      // Seed an external B inspiration file in Vault A dir, then fault inside tx listOwnedBlobShas()
+      const extInspId = "insp_ext_incremental_fail";
+      const extMetaPath = path.join(
+        workspaceA.vaultDir,
+        "inspirations",
+        "meta",
+        `${extInspId}.json`,
+      );
+      const extMeta = InspirationMetaSchema.parse({
+        id: extInspId,
+        instanceUid: crypto.randomUUID(),
+        blobSha256: shaB,
+        mimeType: "image/png",
+        ext: "png",
+        sizeBytes: pngB.byteLength,
+        width: 140,
+        height: 100,
+        title: "B incremental",
+        notes: "",
+        captureSource: "manual",
+        boardSlugs: [],
+        tags: [],
+        paletteOklch: ["oklch(0.6 0.15 20)"],
+        status: "active",
+        createdAt: "2026-12-14T00:00:00.000Z",
+        updatedAt: "2026-12-14T00:00:00.000Z",
+      });
+      await fsp.mkdir(path.join(workspaceA.vaultDir, "inspirations", "blobs", shaB.slice(0, 2)), {
+        recursive: true,
+      });
+      await fsp.copyFile(
+        path.join(workspaceB.vaultDir, "inspirations", "blobs", shaB.slice(0, 2), `${shaB}.png`),
+        path.join(workspaceA.vaultDir, "inspirations", "blobs", shaB.slice(0, 2), `${shaB}.png`),
+      );
+      await fsp.writeFile(extMetaPath, JSON.stringify(extMeta), "utf8");
+
+      events.length = 0;
+      const incSpy = vi.spyOn(SqliteIndexManager.prototype, "applyIncrementalReconcile");
+      const origListOwned = SqliteIndexManager.prototype.listOwnedBlobShas;
+      const listOwnedTxSpy = vi
+        .spyOn(SqliteIndexManager.prototype, "listOwnedBlobShas")
+        .mockImplementationOnce(function (this: SqliteIndexManager) {
+          throw new BowerError("INDEX_ERROR", "Injected tx listOwnedBlobShas fault");
+        });
+      await expect(
+        vault.open(workspaceA.vaultDir, { createIfMissing: false }),
+      ).rejects.toMatchObject({
+        code: "INDEX_ERROR",
+      });
+      expect(incSpy).toHaveBeenCalledTimes(1);
+      expect(listOwnedTxSpy).toHaveBeenCalledTimes(1);
+      incSpy.mockRestore();
+      listOwnedTxSpy.mockRestore();
+      await assertVaultAOnlyIncludingMedia("incremental");
+
+      // Active Vault A remains writable (candidate index handle was closed cleanly)
+      await fsp.rm(extMetaPath, { force: true });
+      const postFailureBoard = await vault.upsertBoard({
+        slug: "after-rollback-ok",
+        name: "After Rollback OK",
+      });
+      expect(postFailureBoard.slug).toBe("after-rollback-ok");
+
+      // 4. Full switch A -> B succeeds with ZERO listOwnedBlobShas() SQL queries after COMMIT
+      events.length = 0;
+      const forbiddenListOwnedSpy = vi
+        .spyOn(SqliteIndexManager.prototype, "listOwnedBlobShas")
+        .mockImplementation(function (this: SqliteIndexManager) {
+          if (resolveCanonicalPath(this.vaultDir) === canonicalVaultB) {
+            throw new Error(
+              "listOwnedBlobShas SQL must never run on replaceAllFromSnapshot switch",
+            );
+          }
+          return origListOwned.call(this);
+        });
+      const switchedStatusB = await vault.open(workspaceB.vaultDir, { createIfMissing: false });
+      expect(forbiddenListOwnedSpy).not.toHaveBeenCalled();
+      forbiddenListOwnedSpy.mockRestore();
+
+      expect(switchedStatusB.vaultDir).toBe(canonicalVaultB);
+      expect(vault.listInspirations({ includeDemo: true }).map((i) => i.title)).toEqual([
+        "B private",
+      ]);
+      const resolvedBlobB = await vault.resolveBlobFileAsync(shaB);
+      expect(fs.existsSync(resolvedBlobB.absPath)).toBe(true);
+      await expect(vault.resolveBlobFileAsync(shaA)).rejects.toMatchObject({
+        code: "BLOB_NOT_FOUND",
+      });
+    } finally {
+      await vault.close();
+    }
+  });
+
+  it("[Spotcheck-NB5] deleteBoard rebuildFromVault path refreshes ownedBlobShas", async () => {
+    const workspace = await createTempWorkspace();
+    const vault = await openTestVault(workspace, { name: "DeleteBoard Rebuild Vault" });
+
+    try {
+      await vault.upsertBoard({ slug: "ephemeral-board", name: "Ephemeral Board" });
+      const png = await createSamplePng({ width: 100, height: 80, rgb: [80, 140, 220] });
+      const imported = await vault.importImage({
+        bytesBase64: png.toString("base64"),
+        fileName: "board-shot.png",
+        title: "Board Shot",
+        boardSlugs: ["ephemeral-board"],
+      });
+
+      const callOrder: string[] = [];
+      const origRebuild = SqliteIndexManager.prototype.rebuildFromVault;
+      const rebuildSpy = vi
+        .spyOn(SqliteIndexManager.prototype, "rebuildFromVault")
+        .mockImplementation(function (this: SqliteIndexManager) {
+          callOrder.push("rebuildFromVault");
+          return origRebuild.call(this);
+        });
+      const origListOwned = SqliteIndexManager.prototype.listOwnedBlobShas;
+      const listOwnedSpy = vi
+        .spyOn(SqliteIndexManager.prototype, "listOwnedBlobShas")
+        .mockImplementation(function (this: SqliteIndexManager) {
+          callOrder.push("listOwnedBlobShas");
+          return origListOwned.call(this);
+        });
+      vi.spyOn(SqliteIndexManager.prototype, "listInspirations").mockReturnValueOnce([
+        imported.inspiration,
+      ]);
+
+      await vault.deleteBoard("ephemeral-board");
+      expect(rebuildSpy).toHaveBeenCalledTimes(1);
+      expect(listOwnedSpy).toHaveBeenCalledTimes(1);
+      expect(callOrder).toEqual(["rebuildFromVault", "listOwnedBlobShas"]);
+    } finally {
+      await vault.close();
+    }
+  });
+});

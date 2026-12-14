@@ -1672,28 +1672,31 @@ export class VaultManager {
                 );
               }
 
-              this.validateCandidateVaultBoundaries(vaultDir, resolvedVault, {
-                credentialsDir,
-                forbiddenDirs: openOptions?.forbiddenDirs,
-                validateVaultDir: openOptions?.validateVaultDir,
-                cacheDir,
-              });
-              this.validateVaultLayoutPaths(resolvedVault);
-
-              const applyBeforeCommit = openOptions?.onBeforeCommit?.(resolvedVault);
+              let applyBeforeCommit: (() => void) | undefined;
               let legacyGuardUpdated = false;
-              if (!openOptions?.onBeforeCommit && openOptions?.onCommit) {
-                openOptions.onCommit(resolvedVault);
-                legacyGuardUpdated = true;
-              }
-
               let reconciled: {
                 updated: number;
                 removed: number;
                 reconciledAt: string;
                 counts: VaultStatus["counts"];
+                scopeCounts: InspirationScopeCounts;
+                ownedBlobShas: Set<string>;
               };
               try {
+                this.validateCandidateVaultBoundaries(vaultDir, resolvedVault, {
+                  credentialsDir,
+                  forbiddenDirs: openOptions?.forbiddenDirs,
+                  validateVaultDir: openOptions?.validateVaultDir,
+                  cacheDir,
+                });
+                this.validateVaultLayoutPaths(resolvedVault);
+
+                applyBeforeCommit = openOptions?.onBeforeCommit?.(resolvedVault);
+                if (!openOptions?.onBeforeCommit && openOptions?.onCommit) {
+                  openOptions.onCommit(resolvedVault);
+                  legacyGuardUpdated = true;
+                }
+
                 reconciled = candidateIndex.applyIncrementalReconcile(plan, {
                   extraUpserts,
                   vaultInstanceKey,
@@ -1731,13 +1734,14 @@ export class VaultManager {
                 indexDirtyPersisted: repairedNeedsReconcile,
                 casStore: candidateCasStore,
                 indexManager: candidateIndex,
-                ownedBlobShas: candidateIndex.listOwnedBlobShas(),
+                ownedBlobShas: reconciled.ownedBlobShas,
                 mutex: new AsyncMutex(),
                 closed: false,
               };
               const prebuiltStatus = this.buildCommittedStatus({
                 ctx: candidateCtx,
                 counts: reconciled.counts,
+                scopeCounts: reconciled.scopeCounts,
                 lastReconciledAt: reconciled.reconciledAt,
               });
 
@@ -1828,7 +1832,12 @@ export class VaultManager {
               busyTimeoutMs: this.options.busyTimeoutMs,
             });
 
-            let replaced: { rebuiltAt: string; counts: VaultStatus["counts"] };
+            let replaced: {
+              rebuiltAt: string;
+              counts: VaultStatus["counts"];
+              scopeCounts: InspirationScopeCounts;
+              ownedBlobShas: Set<string>;
+            };
             try {
               candidateIndex.open();
               replaced = candidateIndex.replaceAllFromSnapshot(finalSnapshot, {
@@ -1865,13 +1874,14 @@ export class VaultManager {
               indexDirtyPersisted: repairedNeedsReconcile,
               casStore: candidateCasStore,
               indexManager: candidateIndex,
-              ownedBlobShas: candidateIndex.listOwnedBlobShas(),
+              ownedBlobShas: replaced.ownedBlobShas,
               mutex: new AsyncMutex(),
               closed: false,
             };
             const prebuiltStatus = this.buildCommittedStatus({
               ctx: candidateCtx,
               counts: replaced.counts,
+              scopeCounts: replaced.scopeCounts,
               lastReconciledAt: replaced.rebuiltAt,
             });
 
@@ -1954,6 +1964,8 @@ export class VaultManager {
       let reconciled: {
         reconciledAt: string;
         counts: VaultStatus["counts"];
+        scopeCounts: InspirationScopeCounts;
+        ownedBlobShas: Set<string>;
       };
 
       const hasExistingIndex = fs.existsSync(expectedDbPath);
@@ -2003,6 +2015,8 @@ export class VaultManager {
             reconciled = {
               reconciledAt: applied.reconciledAt,
               counts: applied.counts,
+              scopeCounts: applied.scopeCounts,
+              ownedBlobShas: applied.ownedBlobShas,
             };
           } else {
             let snapshot = await SqliteIndexManager.readValidatedVaultSnapshot(resolvedVault);
@@ -2043,6 +2057,8 @@ export class VaultManager {
             reconciled = {
               reconciledAt: rebuilt.rebuiltAt,
               counts: rebuilt.counts,
+              scopeCounts: rebuilt.scopeCounts,
+              ownedBlobShas: rebuilt.ownedBlobShas,
             };
           }
         } catch (err) {
@@ -2098,6 +2114,8 @@ export class VaultManager {
           reconciled = {
             reconciledAt: rebuilt.rebuiltAt,
             counts: rebuilt.counts,
+            scopeCounts: rebuilt.scopeCounts,
+            ownedBlobShas: rebuilt.ownedBlobShas,
           };
         } catch (err) {
           try {
@@ -2132,7 +2150,7 @@ export class VaultManager {
         indexDirtyPersisted: candidateNeedsReconcile,
         casStore,
         indexManager,
-        ownedBlobShas: indexManager.listOwnedBlobShas(),
+        ownedBlobShas: reconciled.ownedBlobShas,
         mutex: new AsyncMutex(),
         closed: false,
       };
@@ -2140,6 +2158,7 @@ export class VaultManager {
       const prebuiltStatus = this.buildCommittedStatus({
         ctx: candidateCtx,
         counts: reconciled.counts,
+        scopeCounts: reconciled.scopeCounts,
         lastReconciledAt: reconciled.reconciledAt,
       });
 
@@ -3547,6 +3566,7 @@ export class VaultManager {
         }).length > 0
       ) {
         await ctx.indexManager.rebuildFromVault();
+        this.refreshOwnedBlobShas(ctx);
       }
 
       await removeFileIfExists(boardPath);

@@ -57,6 +57,8 @@ import {
   buildDirtyTitlePatch,
   createInspectorDetailLoader,
   InspirationInspectorDrawer,
+  runVersionedFieldCommit,
+  shouldClearDirtyFieldAfterSave,
 } from "@/components/workbench/inspiration-inspector-drawer";
 import {
   computeColumnCount,
@@ -75,10 +77,13 @@ import {
 } from "@/components/workbench/taste-workbench";
 import { ToastCenter } from "@/components/workbench/toast-center";
 import {
+  type CaptureScope,
   isDemoBoard,
   resolveImportTarget,
   STARTER_DEMO_BOARD_SLUG,
+  sanitizeScopeForBoards,
   shouldIgnoreGlobalPasteEvent,
+  shouldResetScopeOnVaultTransition,
 } from "@/lib/capture-routing";
 import {
   attachDeepLinkLifecycle,
@@ -3030,5 +3035,370 @@ describe("Stage 2c Renderer Acceptance", () => {
     expect(appSrc).toContain("onToggleTheme={handleToggleTheme}");
     const globalsCss = fs.readFileSync(path.join(RENDERER_ROOT, "styles/globals.css"), "utf8");
     expect(globalsCss).toContain("--color-destructive-foreground: var(--bower-host-danger-fg);");
+  });
+
+  it("24. [R2-NB1] resets gallery scope on cross-vault switch A->B and falls back invalid boardSlug to inbox (inboxCount = 1)", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-r2-nb1-scope-"));
+    const vaultADir = path.join(root, "vault-a");
+    const vaultBDir = path.join(root, "vault-b");
+    const vault = new VaultManager({ cacheRootOverride: path.join(root, "cache") });
+    const vaultEvents: VaultEvent[] = [];
+    vault.onVaultEvent((ev) => vaultEvents.push(ev));
+
+    try {
+      await vault.open(vaultADir, { name: "Vault A", createIfMissing: true });
+      await vault.upsertBoard({ slug: "a-board", name: "A Board" });
+      const statusA = vault.getStatus();
+      const sessionA: VaultSessionRef = {
+        vaultInstanceKey: statusA.vaultInstanceKey,
+        vaultEpoch: statusA.vaultEpoch,
+      };
+
+      let activeScope: CaptureScope = { kind: "board", slug: "a-board" };
+      expect(resolveImportTarget(activeScope, vault.listBoards())).toMatchObject({
+        boardSlugs: ["a-board"],
+        landedIn: "board",
+      });
+
+      // Switch Vault A -> empty Vault B
+      vaultEvents.length = 0;
+      const statusB = await vault.open(vaultBDir, { name: "Vault B", createIfMissing: true });
+      const switchEvent = vaultEvents.find((ev) => ev.type === "vault:switched");
+      expect(switchEvent).toBeDefined();
+      if (switchEvent?.type !== "vault:switched") {
+        throw new Error("Expected vault:switched event");
+      }
+      const classified = classifyVaultEvent(switchEvent, sessionA);
+      expect(classified).toMatchObject({ accept: true, category: "vault-switched" });
+      expect(
+        shouldResetScopeOnVaultTransition(sessionA.vaultInstanceKey, statusB.vaultInstanceKey),
+      ).toBe(true);
+      activeScope = { kind: "all" };
+
+      // Defensive guard: even if a stale board scope is passed for Vault B, resolveImportTarget & sanitizeScopeForBoards fall back to inbox / all
+      expect(
+        sanitizeScopeForBoards({ kind: "board", slug: "a-board" }, vault.listBoards()),
+      ).toEqual({
+        kind: "all",
+      });
+      const fallbackTarget = resolveImportTarget(
+        { kind: "board", slug: "a-board" },
+        vault.listBoards(),
+      );
+      expect(fallbackTarget).toEqual({
+        boardSlugs: [],
+        redirectedFromDemo: false,
+        landedIn: "inbox",
+        toastMessage: "已存入收件箱",
+        actionKind: "none",
+      });
+
+      const targetB = resolveImportTarget(activeScope, vault.listBoards());
+      expect(targetB.boardSlugs).toEqual([]);
+
+      const png = await sharp({
+        create: { width: 80, height: 60, channels: 3, background: { r: 70, g: 130, b: 190 } },
+      })
+        .png()
+        .toBuffer();
+      const bridgeShim = {
+        inspirations: {
+          importImage: (input: Parameters<VaultManager["importImage"]>[0]) =>
+            vault.importImage(input),
+        } as unknown as BowerHostBridge["inspirations"],
+      };
+      const sessionB: VaultSessionRef = {
+        vaultInstanceKey: statusB.vaultInstanceKey,
+        vaultEpoch: statusB.vaultEpoch,
+      };
+      const imported = await runSessionBoundImageImportBatch({
+        bridge: bridgeShim,
+        files: [
+          {
+            name: "b-inbox.png",
+            arrayBuffer: async () =>
+              png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength),
+          } as unknown as File,
+        ],
+        captureSource: "paste",
+        boardSlugs: targetB.boardSlugs,
+        getCurrentSession: () => sessionB,
+      });
+
+      expect(imported.abortedBySessionChange).toBe(false);
+      expect(imported.importedItems).toHaveLength(1);
+      expect(imported.importedItems[0]?.boardSlugs).toEqual([]);
+      expect(vault.listBoards()).toEqual([]);
+      expect(vault.getStatus().scopeCounts?.inbox).toBe(1);
+      expect(vault.listInspirationsPage({ unassignedOnly: true, includeDemo: false }).total).toBe(
+        1,
+      );
+
+      const appSrc = fs.readFileSync(path.join(RENDERER_ROOT, "App.tsx"), "utf8");
+      expect(appSrc).toContain("shouldResetScopeOnVaultTransition");
+      expect(appSrc).toContain("sanitizeScopeForBoards");
+      expect(appSrc).toContain('setScope({ kind: "all" })');
+      expect(appSrc).toContain("setDimensionToast(null)");
+      expect(appSrc).toContain("setStatusToasts([])");
+    } finally {
+      await vault.close();
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("25. [R2-NB2] gates inspector title/notes dirty-flag clearing with monotonic editVersion across slow overlapping saves and item switches", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-r2-nb2-inspector-"));
+    const vault = new VaultManager({ cacheRootOverride: path.join(root, "cache") });
+
+    try {
+      const status = await vault.open(path.join(root, "vault"), {
+        name: "Inspector Version Vault",
+        createIfMissing: true,
+      });
+      const sessionKey = formatMediaSessionKey({
+        vaultInstanceKey: status.vaultInstanceKey,
+        vaultEpoch: status.vaultEpoch,
+      });
+      const png = await sharp({
+        create: { width: 80, height: 60, channels: 3, background: { r: 40, g: 120, b: 200 } },
+      })
+        .png()
+        .toBuffer();
+
+      const itemA = (
+        await vault.importImage({
+          bytes: new Uint8Array(png),
+          fileName: "a.png",
+          title: "Initial Title A",
+          notes: "Initial Notes A",
+        })
+      ).inspiration;
+      const itemB = (
+        await vault.importImage({
+          bytes: new Uint8Array(png),
+          fileName: "b.png",
+          title: "Initial Title B",
+          notes: "Initial Notes B",
+        })
+      ).inspiration;
+
+      let activeItemId: string | null = itemA.id;
+      let authoritativeA = itemA;
+      let titleDraft = itemA.title;
+      let titleDirty = false;
+      let titleEditVersion = 0;
+
+      // 1. Slow title save v1 overlaps with user typing v2 before resolve -> dirty MUST stay true and draft MUST stay "Title v2"
+      titleEditVersion += 1;
+      titleDirty = true;
+      titleDraft = "Title v1";
+      const patchTitle1 = buildDirtyTitlePatch(authoritativeA, titleDraft, titleDirty);
+      if (!patchTitle1) throw new Error("Expected patchTitle1");
+
+      let releaseSlowTitle!: () => void;
+      let markTitleSaveEntered!: () => void;
+      const titleSaveEntered = new Promise<void>((resolve) => {
+        markTitleSaveEntered = resolve;
+      });
+      const capturedTitle1 = {
+        itemId: itemA.id,
+        sessionKey,
+        editVersion: titleEditVersion,
+      };
+      const slowTitlePromise = runVersionedFieldCommit({
+        captured: capturedTitle1,
+        patch: patchTitle1,
+        fallbackItem: { ...authoritativeA, title: "Title v1" },
+        save: async (patch) => {
+          const updated = await vault.updateInspiration(patch);
+          await new Promise<void>((resolve) => {
+            releaseSlowTitle = resolve;
+            markTitleSaveEntered();
+          });
+          return updated;
+        },
+        getCurrentState: () => ({
+          itemId: activeItemId,
+          sessionKey,
+          editVersion: titleEditVersion,
+        }),
+        onCommittedForSameTarget: (nextItem) => {
+          authoritativeA = nextItem;
+        },
+        onClearDirty: () => {
+          titleDirty = false;
+        },
+      });
+
+      // Wait until save reached slow await, then user types "Title v2"
+      await titleSaveEntered;
+      titleEditVersion += 1;
+      titleDirty = true;
+      titleDraft = "Title v2";
+      releaseSlowTitle();
+
+      const titleResult1 = await slowTitlePromise;
+      expect(titleResult1.clearedDirty).toBe(false);
+      expect(titleDirty).toBe(true);
+      expect(titleDraft).toBe("Title v2");
+
+      // Second blur/save commits "Title v2" cleanly and clears dirty flag
+      const patchTitle2 = buildDirtyTitlePatch(authoritativeA, titleDraft, titleDirty);
+      expect(patchTitle2).toEqual({ id: itemA.id, title: "Title v2" });
+      if (!patchTitle2) throw new Error("Expected patchTitle2");
+      const titleResult2 = await runVersionedFieldCommit({
+        captured: { itemId: itemA.id, sessionKey, editVersion: titleEditVersion },
+        patch: patchTitle2,
+        fallbackItem: { ...authoritativeA, title: "Title v2" },
+        save: (patch) => vault.updateInspiration(patch),
+        getCurrentState: () => ({
+          itemId: activeItemId,
+          sessionKey,
+          editVersion: titleEditVersion,
+        }),
+        onCommittedForSameTarget: (nextItem) => {
+          authoritativeA = nextItem;
+        },
+        onClearDirty: () => {
+          titleDirty = false;
+        },
+      });
+      expect(titleResult2.clearedDirty).toBe(true);
+      expect(titleDirty).toBe(false);
+      expect((await vault.getInspiration(itemA.id))?.title).toBe("Title v2");
+
+      // 2. Slow notes save v1 overlaps with typing v2 -> dirty stays true and second commit writes "Notes v2"
+      let notesDraft = authoritativeA.notes;
+      let notesDirty = false;
+      let notesEditVersion = 0;
+
+      notesEditVersion += 1;
+      notesDirty = true;
+      notesDraft = "Notes v1";
+      const patchNotes1 = buildDirtyNotesPatch(authoritativeA, notesDraft, notesDirty);
+      if (!patchNotes1) throw new Error("Expected patchNotes1");
+
+      let releaseSlowNotes!: () => void;
+      let markNotesSaveEntered!: () => void;
+      const notesSaveEntered = new Promise<void>((resolve) => {
+        markNotesSaveEntered = resolve;
+      });
+      const slowNotesPromise = runVersionedFieldCommit({
+        captured: { itemId: itemA.id, sessionKey, editVersion: notesEditVersion },
+        patch: patchNotes1,
+        fallbackItem: { ...authoritativeA, notes: "Notes v1" },
+        save: async (patch) => {
+          const updated = await vault.updateInspiration(patch);
+          await new Promise<void>((resolve) => {
+            releaseSlowNotes = resolve;
+            markNotesSaveEntered();
+          });
+          return updated;
+        },
+        getCurrentState: () => ({
+          itemId: activeItemId,
+          sessionKey,
+          editVersion: notesEditVersion,
+        }),
+        onCommittedForSameTarget: (nextItem) => {
+          authoritativeA = nextItem;
+        },
+        onClearDirty: () => {
+          notesDirty = false;
+        },
+      });
+
+      await notesSaveEntered;
+      notesEditVersion += 1;
+      notesDirty = true;
+      notesDraft = "Notes v2";
+      releaseSlowNotes();
+
+      const notesResult1 = await slowNotesPromise;
+      expect(notesResult1.clearedDirty).toBe(false);
+      expect(notesDirty).toBe(true);
+      expect(notesDraft).toBe("Notes v2");
+
+      const patchNotes2 = buildDirtyNotesPatch(authoritativeA, notesDraft, notesDirty);
+      expect(patchNotes2).toEqual({ id: itemA.id, notes: "Notes v2" });
+      if (!patchNotes2) throw new Error("Expected patchNotes2");
+      const notesResult2 = await runVersionedFieldCommit({
+        captured: { itemId: itemA.id, sessionKey, editVersion: notesEditVersion },
+        patch: patchNotes2,
+        fallbackItem: { ...authoritativeA, notes: "Notes v2" },
+        save: (patch) => vault.updateInspiration(patch),
+        getCurrentState: () => ({
+          itemId: activeItemId,
+          sessionKey,
+          editVersion: notesEditVersion,
+        }),
+        onCommittedForSameTarget: (nextItem) => {
+          authoritativeA = nextItem;
+        },
+        onClearDirty: () => {
+          notesDirty = false;
+        },
+      });
+      expect(notesResult2.clearedDirty).toBe(true);
+      expect(notesDirty).toBe(false);
+      expect((await vault.getInspiration(itemA.id))?.notes).toBe("Notes v2");
+      expect((await vault.getInspiration(itemA.id))?.title).toBe("Title v2");
+
+      // 3. Item switch mid-save: late resolution for itemA never updates itemB detail or clears itemB dirty state
+      let authoritativeB = itemB;
+      let itemBDirty = true;
+      const itemBVersion = 1;
+      let releaseSwitchSave!: () => void;
+      let markSwitchSaveEntered!: () => void;
+      const switchSaveEntered = new Promise<void>((resolve) => {
+        markSwitchSaveEntered = resolve;
+      });
+      const switchSavePromise = runVersionedFieldCommit({
+        captured: { itemId: itemA.id, sessionKey, editVersion: titleEditVersion },
+        patch: { id: itemA.id, title: "Title v3" },
+        fallbackItem: { ...authoritativeA, title: "Title v3" },
+        save: async (patch) => {
+          const updated = await vault.updateInspiration(patch);
+          await new Promise<void>((resolve) => {
+            releaseSwitchSave = resolve;
+            markSwitchSaveEntered();
+          });
+          return updated;
+        },
+        getCurrentState: () => ({ itemId: activeItemId, sessionKey, editVersion: itemBVersion }),
+        onCommittedForSameTarget: (nextItem) => {
+          authoritativeB = nextItem;
+        },
+        onClearDirty: () => {
+          itemBDirty = false;
+        },
+      });
+      await switchSaveEntered;
+      activeItemId = itemB.id;
+      releaseSwitchSave();
+
+      const switchRes = await switchSavePromise;
+      expect(switchRes.clearedDirty).toBe(false);
+      expect(itemBDirty).toBe(true);
+      expect(authoritativeB.id).toBe(itemB.id);
+      expect(authoritativeB.title).toBe("Initial Title B");
+      expect(
+        shouldClearDirtyFieldAfterSave(
+          { itemId: itemB.id, sessionKey, editVersion: 1 },
+          { itemId: itemA.id, sessionKey, editVersion: 1 },
+        ),
+      ).toBe(false);
+
+      const drawerSrc = fs.readFileSync(
+        path.join(RENDERER_ROOT, "components/workbench/inspiration-inspector-drawer.tsx"),
+        "utf8",
+      );
+      expect(drawerSrc).toContain("titleEditVersionRef");
+      expect(drawerSrc).toContain("notesEditVersionRef");
+      expect(drawerSrc).toContain("runVersionedFieldCommit");
+    } finally {
+      await vault.close();
+      await fsp.rm(root, { recursive: true, force: true });
+    }
   });
 });

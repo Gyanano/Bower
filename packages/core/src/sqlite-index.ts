@@ -1428,13 +1428,15 @@ export class SqliteIndexManager {
     removed: number;
     reconciledAt: string;
     counts: VaultCounts;
+    scopeCounts: InspirationScopeCounts;
+    ownedBlobShas: Set<string>;
   } {
     const extraUpserts = options?.extraUpserts ?? [];
     const reconciledAt = new Date().toISOString();
     const hasRowDeltas =
       plan.toRemove.length > 0 || plan.toUpsert.length > 0 || extraUpserts.length > 0;
 
-    const counts = this.runInTransaction((txDb) => {
+    const { counts, scopeCounts, ownedBlobShas } = this.runInTransaction((txDb) => {
       for (const row of plan.toRemove) {
         if (this.deleteEntityRecord(txDb, row.entity_type, row.entity_id, row.rel_path)) {
           this.adjustCachedCount(row.entity_type, -1);
@@ -1462,7 +1464,11 @@ export class SqliteIndexManager {
       if (hasRowDeltas) {
         this.cachedCounts = null;
       }
-      return this.getCounts();
+      return {
+        counts: this.getCounts(),
+        scopeCounts: this.getScopeCounts(),
+        ownedBlobShas: this.listOwnedBlobShas(),
+      };
     });
 
     return {
@@ -1470,6 +1476,8 @@ export class SqliteIndexManager {
       removed: plan.toRemove.length,
       reconciledAt,
       counts,
+      scopeCounts,
+      ownedBlobShas,
     };
   }
 
@@ -1481,9 +1489,21 @@ export class SqliteIndexManager {
     removed: number;
     reconciledAt: string;
     counts: VaultCounts;
+    scopeCounts: InspirationScopeCounts;
+    ownedBlobShas: Set<string>;
   }> {
     const plan = await this.prepareIncrementalReconcile();
     return this.applyIncrementalReconcile(plan);
+  }
+
+  collectOwnedBlobShasFromSnapshot(snapshot: readonly ValidatedVaultEntity[]): Set<string> {
+    const shas = new Set<string>();
+    for (const { parsed } of snapshot) {
+      if (parsed.type === "inspiration") {
+        shas.add(parsed.data.blobSha256);
+      }
+    }
+    return shas;
   }
 
   replaceAllFromSnapshot(
@@ -1495,10 +1515,13 @@ export class SqliteIndexManager {
   ): {
     rebuiltAt: string;
     counts: VaultCounts;
+    scopeCounts: InspirationScopeCounts;
+    ownedBlobShas: Set<string>;
   } {
+    const ownedBlobShas = this.collectOwnedBlobShasFromSnapshot(snapshot);
     const rebuiltAt = new Date().toISOString();
 
-    const counts = this.runInTransaction((db) => {
+    const { counts, scopeCounts } = this.runInTransaction((db) => {
       db.exec(`
         DELETE FROM indexed_files;
         DELETE FROM inspiration_colors;
@@ -1527,19 +1550,29 @@ export class SqliteIndexManager {
       }
 
       this.cachedCounts = null;
-      return this.getCounts();
+      return {
+        counts: this.getCounts(),
+        scopeCounts: this.getScopeCounts(),
+      };
     });
 
     return {
       rebuiltAt,
       counts,
+      scopeCounts,
+      ownedBlobShas,
     };
   }
 
   /**
    * Drops and rebuilds all index tables from Vault SSOT files.
    */
-  async rebuildFromVault(): Promise<{ rebuiltAt: string; counts: VaultCounts }> {
+  async rebuildFromVault(): Promise<{
+    rebuiltAt: string;
+    counts: VaultCounts;
+    scopeCounts: InspirationScopeCounts;
+    ownedBlobShas: Set<string>;
+  }> {
     const snapshot = await this.loadValidatedVaultSnapshot();
     return this.replaceAllFromSnapshot(snapshot);
   }

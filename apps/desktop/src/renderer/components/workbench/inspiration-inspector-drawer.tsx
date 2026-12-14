@@ -55,6 +55,50 @@ export function buildDirtyNotesPatch(
   return { id: authoritativeItem.id, notes: notesDraft };
 }
 
+export interface CapturedFieldSaveToken {
+  itemId: string;
+  sessionKey: string;
+  editVersion: number;
+}
+
+export function shouldClearDirtyFieldAfterSave(
+  current: { itemId: string | null; sessionKey: string; editVersion: number },
+  captured: CapturedFieldSaveToken,
+): boolean {
+  return (
+    current.itemId === captured.itemId &&
+    current.sessionKey === captured.sessionKey &&
+    current.editVersion === captured.editVersion
+  );
+}
+
+export async function runVersionedFieldCommit<
+  TItem extends { id: string; updatedAt: string },
+>(params: {
+  captured: CapturedFieldSaveToken;
+  patch: UpdateInspirationInput;
+  fallbackItem: TItem;
+  save: (patch: UpdateInspirationInput) => Promise<TItem | undefined>;
+  getCurrentState: () => { itemId: string | null; sessionKey: string; editVersion: number };
+  onCommittedForSameTarget: (nextItem: TItem) => void;
+  onClearDirty: () => void;
+}): Promise<{ clearedDirty: boolean; nextItem: TItem }> {
+  const updated = await params.save(params.patch);
+  const nextItem = updated && updated.id === params.captured.itemId ? updated : params.fallbackItem;
+  const current = params.getCurrentState();
+  if (
+    current.itemId === params.captured.itemId &&
+    current.sessionKey === params.captured.sessionKey
+  ) {
+    params.onCommittedForSameTarget(nextItem);
+  }
+  const clearedDirty = shouldClearDirtyFieldAfterSave(current, params.captured);
+  if (clearedDirty) {
+    params.onClearDirty();
+  }
+  return { clearedDirty, nextItem };
+}
+
 export interface InspectorDetailLoader {
   load: (options: {
     itemId: string;
@@ -147,12 +191,19 @@ export function InspirationInspectorDrawer({
   }
   const titleDirtyRef = React.useRef(false);
   const notesDirtyRef = React.useRef(false);
+  const titleEditVersionRef = React.useRef(0);
+  const notesEditVersionRef = React.useRef(0);
+  const inFlightSavesRef = React.useRef(0);
 
   const sessionRef = React.useRef(session);
   sessionRef.current = session;
   const sessionKey = formatInspectorSessionKey(session);
   const itemId = item?.id ?? null;
   const itemUpdatedAt = item?.updatedAt ?? null;
+  const activeItemIdRef = React.useRef<string | null>(itemId);
+  activeItemIdRef.current = itemId;
+  const activeSessionKeyRef = React.useRef<string>(sessionKey);
+  activeSessionKeyRef.current = sessionKey;
   const isDetailReady = Boolean(
     item &&
       loadedDetail &&
@@ -168,6 +219,8 @@ export function InspirationInspectorDrawer({
       lastLoadedUpdatedAtRef.current = null;
       titleDirtyRef.current = false;
       notesDirtyRef.current = false;
+      titleEditVersionRef.current = 0;
+      notesEditVersionRef.current = 0;
       loader?.invalidate(null, sessionRef.current);
       setLoadedDetail(null);
       setLoadingDetail(false);
@@ -184,6 +237,8 @@ export function InspirationInspectorDrawer({
       lastLoadedUpdatedAtRef.current = null;
       titleDirtyRef.current = false;
       notesDirtyRef.current = false;
+      titleEditVersionRef.current = 0;
+      notesEditVersionRef.current = 0;
       setTitleDraft("");
       setNotesDraft("");
       setTagDraft("");
@@ -276,22 +331,39 @@ export function InspirationInspectorDrawer({
       titleDirtyRef.current = false;
       return;
     }
+    const captured: CapturedFieldSaveToken = {
+      itemId: authoritativeItem.id,
+      sessionKey,
+      editVersion: titleEditVersionRef.current,
+    };
+    inFlightSavesRef.current += 1;
     setSaving(true);
     try {
-      const updated = await onUpdate(patch);
-      const nextItem =
-        updated && updated.id === authoritativeItem.id
-          ? updated
-          : { ...authoritativeItem, title: cleanTitle };
-      lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
-      setLoadedDetail((prev) =>
-        prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
-          ? { ...prev, data: nextItem }
-          : prev,
-      );
-      titleDirtyRef.current = false;
+      await runVersionedFieldCommit({
+        captured,
+        patch,
+        fallbackItem: { ...authoritativeItem, title: cleanTitle },
+        save: onUpdate,
+        getCurrentState: () => ({
+          itemId: activeItemIdRef.current,
+          sessionKey: activeSessionKeyRef.current,
+          editVersion: titleEditVersionRef.current,
+        }),
+        onCommittedForSameTarget: (nextItem) => {
+          lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
+          setLoadedDetail((prev) =>
+            prev && prev.itemId === nextItem.id && prev.sessionKey === captured.sessionKey
+              ? { ...prev, data: nextItem }
+              : prev,
+          );
+        },
+        onClearDirty: () => {
+          titleDirtyRef.current = false;
+        },
+      });
     } finally {
-      setSaving(false);
+      inFlightSavesRef.current = Math.max(0, inFlightSavesRef.current - 1);
+      setSaving(inFlightSavesRef.current > 0);
     }
   };
 
@@ -304,22 +376,39 @@ export function InspirationInspectorDrawer({
       notesDirtyRef.current = false;
       return;
     }
+    const captured: CapturedFieldSaveToken = {
+      itemId: authoritativeItem.id,
+      sessionKey,
+      editVersion: notesEditVersionRef.current,
+    };
+    inFlightSavesRef.current += 1;
     setSaving(true);
     try {
-      const updated = await onUpdate(patch);
-      const nextItem =
-        updated && updated.id === authoritativeItem.id
-          ? updated
-          : { ...authoritativeItem, notes: notesDraft };
-      lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
-      setLoadedDetail((prev) =>
-        prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
-          ? { ...prev, data: nextItem }
-          : prev,
-      );
-      notesDirtyRef.current = false;
+      await runVersionedFieldCommit({
+        captured,
+        patch,
+        fallbackItem: { ...authoritativeItem, notes: notesDraft },
+        save: onUpdate,
+        getCurrentState: () => ({
+          itemId: activeItemIdRef.current,
+          sessionKey: activeSessionKeyRef.current,
+          editVersion: notesEditVersionRef.current,
+        }),
+        onCommittedForSameTarget: (nextItem) => {
+          lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
+          setLoadedDetail((prev) =>
+            prev && prev.itemId === nextItem.id && prev.sessionKey === captured.sessionKey
+              ? { ...prev, data: nextItem }
+              : prev,
+          );
+        },
+        onClearDirty: () => {
+          notesDirtyRef.current = false;
+        },
+      });
     } finally {
-      setSaving(false);
+      inFlightSavesRef.current = Math.max(0, inFlightSavesRef.current - 1);
+      setSaving(inFlightSavesRef.current > 0);
     }
   };
 
@@ -539,6 +628,7 @@ export function InspirationInspectorDrawer({
                 placeholder={loadingDetail ? "正在加载完整标题…" : undefined}
                 onChange={(e) => {
                   if (!isDetailReady) return;
+                  titleEditVersionRef.current += 1;
                   titleDirtyRef.current = true;
                   setTitleDraft(e.target.value);
                 }}
@@ -567,6 +657,7 @@ export function InspirationInspectorDrawer({
                 disabled={!isDetailReady}
                 onChange={(e) => {
                   if (!isDetailReady) return;
+                  notesEditVersionRef.current += 1;
                   notesDirtyRef.current = true;
                   setNotesDraft(e.target.value);
                 }}

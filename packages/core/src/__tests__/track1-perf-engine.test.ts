@@ -89,7 +89,26 @@ describe("Track 1 Core Performance Engine (P0-1 / P0-3 / P0-5 / P1-7 / P2-14)", 
       // Subsequent LRU hit performs ZERO blob reads and ZERO worker/sharp transcodes
       readBlobSpy.mockClear();
       const workerCountBeforeHit = getThumbWorkerPoolStats().completedJobs;
-      const warmHit = await vault.resolveOrGenerateThumbEntry(sha, 960);
+      const warmDurationsMs: number[] = [];
+      let warmHit = await vault.resolveOrGenerateThumbEntry(sha, 960);
+      for (let i = 0; i < 50; i += 1) {
+        const tHit0 = performance.now();
+        warmHit = await vault.resolveOrGenerateThumbEntry(sha, 960);
+        warmDurationsMs.push(performance.now() - tHit0);
+      }
+      const sortedWarm = [...warmDurationsMs].sort((a, b) => a - b);
+      const warmP50Ms = sortedWarm[Math.floor(0.5 * sortedWarm.length)] ?? 0;
+      const warmP95Ms =
+        sortedWarm[Math.min(sortedWarm.length - 1, Math.ceil(0.95 * sortedWarm.length) - 1)] ?? 0;
+      console.info(
+        JSON.stringify({
+          benchmark: "warm_thumb_lru_hit",
+          runs: warmDurationsMs.length,
+          p50Ms: Number(warmP50Ms.toFixed(3)),
+          p95Ms: Number(warmP95Ms.toFixed(3)),
+          maxMs: Number(Math.max(...warmDurationsMs).toFixed(3)),
+        }),
+      );
       expect(warmHit.cacheHit).toBe(true);
       expect(warmHit.workerThreadId).toBeNull();
       expect(readBlobSpy).not.toHaveBeenCalled();
@@ -179,6 +198,14 @@ describe("Track 1 Core Performance Engine (P0-1 / P0-3 / P0-5 / P1-7 / P2-14)", 
       expect(page.nextOffset).toBe(60);
 
       const serializedBytes = Buffer.byteLength(JSON.stringify(page), "utf8");
+      console.info(
+        JSON.stringify({
+          benchmark: "list_page_500_compact_60",
+          total: page.total,
+          itemCount: page.items.length,
+          serializedBytes,
+        }),
+      );
       expect(serializedBytes).toBeLessThanOrEqual(256 * 1024);
 
       const expectedHex = samplePalette.map((swatch) => oklchToDisplayHex(swatch));
@@ -616,15 +643,40 @@ describe("Track 1 Core Performance Engine (P0-1 / P0-3 / P0-5 / P1-7 / P2-14)", 
     }
   });
 
-  it("[R1-Core-NB2] caches sharp module path in ThumbWorkerPool constructor and caps pending queue capacity", async () => {
+  it("[R1-Core-NB2 & Spotcheck-NB1] lazily resolves and caches sharp module path on first transcode and caps pending queue capacity", async () => {
     const workspace = await createTempWorkspace();
     expect(MAX_THUMB_WORKER_PENDING_JOBS).toBe(128);
 
-    const pool = new ThumbWorkerPool({ maxPendingJobs: 2 });
-    const existsSpy = vi.spyOn(fs, "existsSync");
+    // Lazy resolution: constructing ThumbWorkerPool never invokes resolveSharpPath until first transcode
+    const failingResolver = vi.fn(() => {
+      throw new BowerError("INTERNAL_ERROR", "Missing sharp in test environment");
+    });
+    const failingPool = new ThumbWorkerPool({ resolveSharpPath: failingResolver });
+    expect(failingResolver).not.toHaveBeenCalled();
     const sourcePath = path.join(workspace.vaultDir, "nb2-source.png");
     await fsp.mkdir(path.dirname(sourcePath), { recursive: true });
     await fsp.writeFile(sourcePath, await createSamplePng({ width: 200, height: 150 }));
+    await expect(
+      failingPool.transcode({
+        sourcePath,
+        destPath: path.join(workspace.cacheRoot, "nb2-fail.webp"),
+        size: 96,
+        quality: 80,
+      }),
+    ).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+    expect(failingResolver).toHaveBeenCalledTimes(1);
+    await failingPool.shutdown({ permanent: true });
+
+    const defaultPool = new ThumbWorkerPool();
+    const resolvedSharpPath = (
+      defaultPool as unknown as { getSharpModulePath: () => string }
+    ).getSharpModulePath();
+    await defaultPool.shutdown({ permanent: true });
+    const cachedResolver = vi.fn(() => resolvedSharpPath);
+
+    const pool = new ThumbWorkerPool({ maxPendingJobs: 2, resolveSharpPath: cachedResolver });
+    expect(cachedResolver).not.toHaveBeenCalled();
+    const existsSpy = vi.spyOn(fs, "existsSync");
 
     try {
       const p1 = pool.transcode({
@@ -650,6 +702,7 @@ describe("Track 1 Core Performance Engine (P0-1 / P0-3 / P0-5 / P1-7 / P2-14)", 
       const [r1, r2] = await Promise.all([p1, p2]);
       expect(r1.sizeBytes).toBeGreaterThan(0);
       expect(r2.sizeBytes).toBeGreaterThan(0);
+      expect(cachedResolver).toHaveBeenCalledTimes(1);
       expect(existsSpy).not.toHaveBeenCalled();
     } finally {
       await pool.shutdown({ permanent: true });
