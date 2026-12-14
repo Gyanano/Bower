@@ -115,6 +115,7 @@ export interface PreviewCompilerOptions {
 
 export interface CompilePreviewRequest {
   source: string;
+  session?: VaultSessionRef;
   runtimeDeps?: readonly ComponentRuntimeDep[];
   previewParams?: ComponentPreviewParams;
   tasteTokensCss?: string;
@@ -401,29 +402,73 @@ export class PreviewCompiler {
     return this.resolvePreviewRootForStatus(status);
   }
 
-  private async resolveActivePreviewRoot(): Promise<string> {
+  private resolvePreviewRootForSession(expected: VaultSessionRef): {
+    root: string;
+    cacheDir: string;
+  } {
     const status = this.vaultManager.getStatus();
-    const root = this.resolvePreviewRootForStatus(status);
-    if (!root || !status.cacheDir || !status.vaultInstanceKey) {
+    if (
+      !status.isOpen ||
+      !status.cacheDir ||
+      !status.vaultInstanceKey ||
+      typeof status.vaultEpoch !== "number"
+    ) {
       throw new BowerError("VAULT_NOT_OPEN", "A Vault must be open to compile component previews");
     }
-    const segments = [PREVIEW_CACHE_DIR_NAME, status.vaultInstanceKey, String(status.vaultEpoch)];
-    const literalRoot = await assertNoSymlinkAlongSegmentsAsync(status.cacheDir, segments);
+    if (
+      status.vaultInstanceKey !== expected.vaultInstanceKey ||
+      status.vaultEpoch !== expected.vaultEpoch
+    ) {
+      throw new BowerError(
+        "VAULT_TARGET_MISMATCH",
+        "Active Vault session changed during preview compilation",
+        {
+          expectedVaultInstanceKey: expected.vaultInstanceKey,
+          expectedVaultEpoch: expected.vaultEpoch,
+          actualVaultInstanceKey: status.vaultInstanceKey,
+          actualVaultEpoch: status.vaultEpoch,
+        },
+      );
+    }
+    const cacheDir = status.cacheDir;
+    const root = path.join(
+      cacheDir,
+      PREVIEW_CACHE_DIR_NAME,
+      expected.vaultInstanceKey,
+      String(expected.vaultEpoch),
+    );
+    if (status.vaultDir) {
+      assertCacheOutsideVault(status.vaultDir, root);
+    }
+    return { root: assertCanonicalPathInside(cacheDir, root), cacheDir };
+  }
+
+  private async ensurePreviewRootDirectory(
+    expected: VaultSessionRef,
+    cacheDir: string,
+    root: string,
+  ): Promise<void> {
+    const segments = [
+      PREVIEW_CACHE_DIR_NAME,
+      expected.vaultInstanceKey,
+      String(expected.vaultEpoch),
+    ];
+    const literalRoot = await assertNoSymlinkAlongSegmentsAsync(cacheDir, segments);
+    this.assertSessionStillActive(expected);
     await fsp.mkdir(literalRoot, { recursive: true });
-    const verifiedRoot = await assertNoSymlinkAlongSegmentsAsync(status.cacheDir, segments);
+    const verifiedRoot = await assertNoSymlinkAlongSegmentsAsync(cacheDir, segments);
     const rootStat = await fsp.lstat(verifiedRoot);
     if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
       throw new BowerError("PATH_TRAVERSAL", `Symlink or junction disallowed at: ${verifiedRoot}`, {
-        rootDir: status.cacheDir,
+        rootDir: cacheDir,
       });
     }
-    const safeRoot = assertCanonicalPathInside(status.cacheDir, verifiedRoot);
+    const safeRoot = assertCanonicalPathInside(cacheDir, verifiedRoot);
     if (safeRoot !== root) {
       throw new BowerError("PATH_TRAVERSAL", "Preview cache root escaped canonical location", {
-        rootDir: status.cacheDir,
+        rootDir: cacheDir,
       });
     }
-    return safeRoot;
   }
 
   private resolveSandboxRuntimeDir(): string | null {
@@ -768,18 +813,8 @@ export class PreviewCompiler {
         error instanceof Error ? error.message : "Invalid component preview params",
       );
     }
-    const startedStatus = this.vaultManager.getStatus();
-    if (
-      !startedStatus.isOpen ||
-      !startedStatus.vaultInstanceKey ||
-      typeof startedStatus.vaultEpoch !== "number"
-    ) {
-      throw new BowerError("VAULT_NOT_OPEN", "A Vault must be open to compile component previews");
-    }
-    const startedSession: VaultSessionRef = {
-      vaultInstanceKey: startedStatus.vaultInstanceKey,
-      vaultEpoch: startedStatus.vaultEpoch,
-    };
+    const startedSession = this.resolveStartedSession(request.session);
+    this.assertSessionStillActive(startedSession);
     const tasteTokensCss =
       request.tasteTokensCss ?? renderTasteCssVariables(deriveTasteTokens({}).tokens);
     const normalizedTasteCss = tasteTokensCss.endsWith("\n")
@@ -798,9 +833,12 @@ export class PreviewCompiler {
       vaultEpoch: startedSession.vaultEpoch,
     });
 
-    const root = await this.resolveActivePreviewRoot();
+    const rootInfo = this.resolvePreviewRootForSession(startedSession);
+    await this.ensurePreviewRootDirectory(startedSession, rootInfo.cacheDir, rootInfo.root);
     this.assertSessionStillActive(startedSession);
+    const root = rootInfo.root;
     await this.ensureLruInitialized(root);
+    this.assertSessionStillActive(startedSession);
     const cacheDir = path.resolve(root, cacheKey);
     assertCanonicalPathInside(root, cacheDir);
 
@@ -837,8 +875,8 @@ export class PreviewCompiler {
       );
       if (cached !== null) {
         this.assertSessionStillActive(startedSession);
-        await this.prepareCacheDir(root, cacheKey);
-        await this.writeCacheFile(root, cacheDir, "index.html", indexHtml);
+        await this.prepareCacheDir(root, cacheKey, startedSession);
+        await this.writeCacheFile(root, cacheDir, "index.html", indexHtml, startedSession);
         this.assertSessionStillActive(startedSession);
         await this.touchLru(root, cacheKey);
         return {
@@ -859,11 +897,11 @@ export class PreviewCompiler {
     const previewBaseCss = await this.readSandboxAsset("preview-base.css");
 
     this.assertSessionStillActive(startedSession);
-    await this.prepareCacheDir(root, cacheKey);
-    await this.writeCacheFile(root, cacheDir, "bundle.js", bundle);
-    await this.writeCacheFile(root, cacheDir, "tokens.css", normalizedTasteCss);
-    await this.writeCacheFile(root, cacheDir, "preview-base.css", previewBaseCss);
-    await this.writeCacheFile(root, cacheDir, "index.html", indexHtml);
+    await this.prepareCacheDir(root, cacheKey, startedSession);
+    await this.writeCacheFile(root, cacheDir, "bundle.js", bundle, startedSession);
+    await this.writeCacheFile(root, cacheDir, "tokens.css", normalizedTasteCss, startedSession);
+    await this.writeCacheFile(root, cacheDir, "preview-base.css", previewBaseCss, startedSession);
+    await this.writeCacheFile(root, cacheDir, "index.html", indexHtml, startedSession);
     this.assertSessionStillActive(startedSession);
     await this.touchLru(root, cacheKey);
 
@@ -874,6 +912,23 @@ export class PreviewCompiler {
       durationMs: Math.max(0, performance.now() - startedAt),
       bundleBytes: bundle.byteLength,
       warnings,
+    };
+  }
+
+  private resolveStartedSession(requested?: VaultSessionRef): VaultSessionRef {
+    if (requested) {
+      return {
+        vaultInstanceKey: requested.vaultInstanceKey,
+        vaultEpoch: requested.vaultEpoch,
+      };
+    }
+    const status = this.vaultManager.getStatus();
+    if (!status.isOpen || !status.vaultInstanceKey || typeof status.vaultEpoch !== "number") {
+      throw new BowerError("VAULT_NOT_OPEN", "A Vault must be open to compile component previews");
+    }
+    return {
+      vaultInstanceKey: status.vaultInstanceKey,
+      vaultEpoch: status.vaultEpoch,
     };
   }
 
@@ -897,8 +952,13 @@ export class PreviewCompiler {
     }
   }
 
-  private async prepareCacheDir(root: string, cacheKey: string): Promise<void> {
+  private async prepareCacheDir(
+    root: string,
+    cacheKey: string,
+    expectedSession: VaultSessionRef,
+  ): Promise<void> {
     const literalDir = await assertNoSymlinkAlongSegmentsAsync(root, [cacheKey]);
+    this.assertSessionStillActive(expectedSession);
     await fsp.mkdir(literalDir, { recursive: true });
     const verifiedDir = await assertNoSymlinkAlongSegmentsAsync(root, [cacheKey]);
     const stat = await fsp.lstat(verifiedDir);
@@ -915,6 +975,7 @@ export class PreviewCompiler {
     cacheDir: string,
     assetName: string,
     data: string | Uint8Array,
+    expectedSession: VaultSessionRef,
   ): Promise<void> {
     const safeDir = assertCanonicalPathInside(root, cacheDir);
     const destination = assertCanonicalPathInside(safeDir, path.join(safeDir, assetName));
@@ -955,6 +1016,7 @@ export class PreviewCompiler {
       }
     }
     await assertNoSymlinkAlongSegmentsAsync(root, [path.basename(safeDir), assetName]);
+    this.assertSessionStillActive(expectedSession);
     await writeFileAtomic(destination, data, { rootDir: root, sync: false });
   }
 

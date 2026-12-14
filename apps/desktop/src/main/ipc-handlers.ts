@@ -593,13 +593,19 @@ export function registerIpcHandlers(deps: {
         "Vault session is required for components.compilePreview",
       );
     }
-    assertActiveVaultSession(input.session, IPC_CHANNELS.components.compilePreview);
+    const requestSession: VaultSessionRef = {
+      vaultInstanceKey: input.session.vaultInstanceKey,
+      vaultEpoch: input.session.vaultEpoch,
+    };
+    const compileChannel = IPC_CHANNELS.components.compilePreview;
+    assertActiveVaultSession(requestSession, compileChannel);
     let source = input.code;
     let runtimeDeps = input.runtimeDeps;
     let previewParams = input.previewParams;
     let tasteSlug = input.tasteSlug;
     if (input.slug) {
       const detail = await vaultManager.getComponent(input.slug);
+      assertActiveVaultSession(requestSession, compileChannel);
       if (!detail) {
         throw new BowerError("COMPONENT_NOT_FOUND", `Component not found: ${input.slug}`, {
           slug: input.slug,
@@ -616,11 +622,14 @@ export function registerIpcHandlers(deps: {
     let tokens = deriveTasteTokens({}).tokens;
     if (tasteSlug) {
       const taste = await vaultManager.getTaste(tasteSlug);
+      assertActiveVaultSession(requestSession, compileChannel);
       if (taste) {
         tokens = taste.tokens;
       }
     }
+    assertActiveVaultSession(requestSession, compileChannel);
     return activePreviewCompiler.compile({
+      session: requestSession,
       source,
       runtimeDeps,
       previewParams,

@@ -1,5 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { buildComponentTasteSummary } from "@bower/core";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { buildComponentTasteSummary, VaultManager } from "@bower/core";
 import {
   type AiComponentProposal,
   type AiJobRecord,
@@ -12,7 +15,9 @@ import {
   type CompileComponentPreviewResult,
   type ComponentDetail,
   type ComponentMeta,
+  deriveTasteTokens,
   type InspirationMeta,
+  renderTasteCssVariables,
   type StartComponentRefineInput,
   type StartComponentReplicationInput,
   type VaultEvent,
@@ -42,6 +47,7 @@ import {
   isTrimmedAiProposalCode,
   STUDIO_AI_TRIMMED_CODE_PLACEHOLDER,
 } from "@/lib/host-bridge-adapter";
+import { PreviewCompiler } from "../../main/preview-compiler";
 
 const SESSION_KEY = "a".repeat(64);
 const SESSION = { vaultInstanceKey: SESSION_KEY, vaultEpoch: 1 };
@@ -546,6 +552,41 @@ async function waitForCondition(check: () => boolean, timeoutMs = 2000): Promise
   throw new Error("Timed out waiting for condition");
 }
 
+function createDeferredVoid(): { promise: Promise<void>; resolve: () => void } {
+  let resolve: () => void = () => undefined;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+async function collectFilesRecursive(dir: string): Promise<string[]> {
+  let entries: Array<{ name: string; isDirectory(): boolean }>;
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (
+      error &&
+      typeof error === "object" &&
+      "code" in error &&
+      (error as { code?: string }).code === "ENOENT"
+    ) {
+      return [];
+    }
+    throw error;
+  }
+  const files: string[] = [];
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...(await collectFilesRecursive(fullPath)));
+    } else {
+      files.push(fullPath);
+    }
+  }
+  return files;
+}
+
 function makeProposal(overrides: Partial<AiComponentProposal> = {}): AiComponentProposal {
   return {
     summary: "AI 磁吸按钮",
@@ -963,5 +1004,92 @@ describe("Studio AI renderer integration", () => {
     expect(studioAiRunClassName("ai-button", controller.getState().isAiRunning)).not.toContain(
       "ai-rainbow-active",
     );
+  });
+
+  it("[R2-B5] aborts proposal preview with zero compilePreview IPC and zero Vault B cache writes when Vault switches during getStatus", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-studio-ai-b5-"));
+    const vaultB = new VaultManager({ cacheRootOverride: path.join(root, "cache") });
+    try {
+      await vaultB.open(path.join(root, "vault-b"), { name: "Vault B", createIfMissing: true });
+      const statusB = vaultB.getStatus();
+      const statusBKey = statusB.vaultInstanceKey;
+      const statusBCacheDir = statusB.cacheDir;
+      if (!statusBKey || !statusBCacheDir) {
+        throw new Error("Expected open Vault B status");
+      }
+      const previewCompiler = new PreviewCompiler({
+        vaultManager: vaultB,
+        assetsDir: path.resolve(import.meta.dirname, "../../main/sandbox-assets"),
+      });
+      const fake = createFakeStudioBridge();
+      const controller = new StudioAiController({
+        bridge: fake.bridge,
+        getComponent: () => fake.components.get("studio-card") ?? null,
+      });
+      controller.attach();
+
+      const getStatusGate = createDeferredVoid();
+      let getStatusStarted = false;
+      fake.bridge.vault.getStatus = async () => {
+        getStatusStarted = true;
+        await getStatusGate.promise;
+        return statusB;
+      };
+      const compilePreviewSpy = vi.fn(
+        async (input: CompileComponentPreviewInput): Promise<CompileComponentPreviewResult> => {
+          return previewCompiler.compile({
+            session: input.session,
+            source: input.code ?? V1_CODE,
+            runtimeDeps: input.runtimeDeps,
+            forceRecompile: Boolean(input.forceRecompile),
+            tasteTokensCss: renderTasteCssVariables(deriveTasteTokens({}).tokens),
+          });
+        },
+      );
+      fake.bridge.components.compilePreview = compilePreviewSpy;
+
+      const job: AiJobRecord = {
+        ...makeJob("succeeded"),
+        jobId: "job_mock_b5_switch",
+        targetIdOrSlug: "studio-card",
+        componentReplicationResult: makeProposal(),
+      };
+      const originalCompileProposal = controller.compileProposal.bind(controller);
+      let compilePromise: Promise<CompileComponentPreviewResult | null> | null = null;
+      vi.spyOn(controller, "compileProposal").mockImplementation((targetJob) => {
+        compilePromise = originalCompileProposal(targetJob);
+        return compilePromise;
+      });
+
+      controller.handleJobEvent(job);
+      await waitForCondition(() => getStatusStarted);
+      fake.emitVaultEvent({
+        type: "vault:switched",
+        vaultInstanceKey: statusBKey,
+        vaultEpoch: statusB.vaultEpoch,
+        ts: FIXED_TIME,
+        vaultDir: "/mock/vault-b",
+        vaultId: "550e8400-e29b-41d4-a716-446655440000",
+        demoClearGeneration: 0,
+      });
+      getStatusGate.resolve();
+      await waitForCondition(() => compilePromise !== null);
+      const result = await compilePromise;
+
+      expect(result).toBeNull();
+      expect(compilePreviewSpy).not.toHaveBeenCalled();
+      expect(fake.compileInputs).toHaveLength(0);
+      expect(compilePromise).not.toBeNull();
+      const partitionDir = path.join(
+        statusBCacheDir,
+        "component-previews",
+        statusBKey,
+        String(statusB.vaultEpoch),
+      );
+      expect(await collectFilesRecursive(partitionDir)).toEqual([]);
+    } finally {
+      await vaultB.close().catch(() => undefined);
+      await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
   });
 });

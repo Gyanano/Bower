@@ -812,7 +812,14 @@ export class StudioAiController {
     }
     const seq = ++this.compileSeq;
     const tasteSlug = this.options.getTasteSlug?.().trim();
+    const proposalSession: VaultSessionRef = {
+      vaultInstanceKey: targetJob.vaultInstanceKey,
+      vaultEpoch: targetJob.vaultEpoch,
+    };
     const session = await this.ensureSession();
+    if (seq !== this.compileSeq || this.state.proposalJob?.jobId !== targetJob.jobId) {
+      return null;
+    }
     if (!session) {
       this.patch({
         proposalPreview: null,
@@ -820,9 +827,12 @@ export class StudioAiController {
       });
       return null;
     }
+    if (!sessionMatches(session, proposalSession)) {
+      return null;
+    }
     try {
       const result = await bridge.components.compilePreview({
-        session,
+        session: proposalSession,
         code: proposal.code,
         runtimeDeps: proposal.runtimeDeps,
         ...(proposal.previewParams ? { previewParams: proposal.previewParams } : {}),

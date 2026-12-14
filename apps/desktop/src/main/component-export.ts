@@ -470,6 +470,7 @@ export async function exportComponentBundle(
   }
   assertActiveExportSession(vaultManager, lockedSession);
   const compiled = await previewCompiler.compile({
+    session: lockedSession,
     source: detail.code,
     ...(detail.meta.runtimeDeps ? { runtimeDeps: detail.meta.runtimeDeps } : {}),
     ...(detail.meta.previewParams ? { previewParams: detail.meta.previewParams } : {}),
