@@ -8,6 +8,7 @@ import {
   BowerError,
   buildMediaBlobUrl,
   buildMediaThumbUrl,
+  formatMediaSessionKey,
 } from "@bower/shared";
 import sharp from "sharp";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -17,7 +18,7 @@ import { extractDeepLinkFromArgv } from "../protocol.js";
 const CANONICAL_SHA = "9f2c4d1b7a5e8036c4b2a1908f7e6d5c4b3a291807f6e5d4c3b2a1908f7e6d5c";
 
 const electronMock = vi.hoisted(() => ({
-  mediaHandler: null as null | ((request: { url: string }) => Promise<Response>),
+  mediaHandler: null as null | ((request: Request) => Promise<Response>),
   mediaScheme: "",
   privilegedSchemes: [] as Array<{ scheme: string; privileges: Record<string, unknown> }>,
 }));
@@ -40,7 +41,7 @@ vi.mock("electron", () => ({
     ) => {
       electronMock.privilegedSchemes.push(...schemes);
     },
-    handle: (scheme: string, handler: (request: { url: string }) => Promise<Response>) => {
+    handle: (scheme: string, handler: (request: Request) => Promise<Response>) => {
       electronMock.mediaScheme = scheme;
       electronMock.mediaHandler = handler;
     },
@@ -61,12 +62,12 @@ function expectInvalidDeepLink(rawUrl: string): void {
   expect(caught.code).toBe("INVALID_DEEP_LINK");
 }
 
-async function callMediaHandler(url: string): Promise<Response> {
+async function callMediaHandler(url: string, init?: RequestInit): Promise<Response> {
   const handler = electronMock.mediaHandler;
   if (!handler) {
     throw new Error("bower-media handler was not registered");
   }
-  return handler({ url });
+  return handler(init ? new Request(url, init) : ({ url } as Request));
 }
 
 describe("bower:// deep link parsing", () => {
@@ -237,9 +238,11 @@ describe("bower-media protocol handler", () => {
     const evilBlobShard = path.join(vaultStatus.vaultDir, "inspirations", "blobs", "cc");
     fs.symlinkSync(externalDir, evilBlobShard, linkType);
 
+    // Unowned digest is blocked by ownedBlobShas before hitting symlinked shard (404)
     const blobResp = await callMediaHandler(`bower-media://blob/${fakeSha}`);
-    expect(blobResp.status).toBe(403);
+    expect(blobResp.status).toBe(404);
 
+    // Owned digest with symlinked thumb shard still rejects with 403
     const evilThumbShard = path.join(vaultStatus.cacheDir, "thumbs", sha.slice(0, 2));
     await fsp.rm(evilThumbShard, { recursive: true, force: true });
     await fsp.writeFile(path.join(externalDir, `${sha}_480.webp`), "fake-webp-outside");
@@ -247,6 +250,31 @@ describe("bower-media protocol handler", () => {
 
     const thumbResp = await callMediaHandler(`bower-media://thumb/${sha}`);
     expect(thumbResp.status).toBe(403);
+
+    // Owned digest with symlinked blob shard also rejects with 403
+    const png2 = await sharp({
+      create: { width: 120, height: 90, channels: 3, background: { r: 80, g: 140, b: 220 } },
+    })
+      .png()
+      .toBuffer();
+    const owned2 = await vault?.importImage({
+      bytesBase64: png2.toString("base64"),
+      fileName: "owned-s1.png",
+      title: "Owned S1",
+    });
+    const owned2Sha = owned2?.inspiration.blobSha256;
+    if (!owned2Sha) throw new Error("Expected owned2Sha");
+    const ownedBlobShard = path.join(
+      vaultStatus.vaultDir,
+      "inspirations",
+      "blobs",
+      owned2Sha.slice(0, 2),
+    );
+    await fsp.rm(ownedBlobShard, { recursive: true, force: true });
+    await fsp.writeFile(path.join(externalDir, `${owned2Sha}.png`), "evil-owned-outside");
+    fs.symlinkSync(externalDir, ownedBlobShard, linkType);
+    const ownedBlobResp = await callMediaHandler(`bower-media://blob/${owned2Sha}`);
+    expect(ownedBlobResp.status).toBe(403);
   });
 
   it("[S1a] returns HTTP 403 when <cacheDir>/thumbs itself is symlinked/junctioned outside cache", async () => {
@@ -290,6 +318,152 @@ describe("bower-media protocol handler", () => {
         registerMediaProtocolHandler(vault);
       }
       await fsp.rm(s1Root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("[R1-B1] blocks shared-cache cross-vault 200, 304 ETag, stale ?v= query, and mid-flight async switch leaks", async () => {
+    const r1Root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-r1-b1-media-"));
+    const cacheRoot = path.join(r1Root, "cache");
+    const vaultADir = path.join(r1Root, "vault-a");
+    const vaultBDir = path.join(r1Root, "vault-b");
+
+    let pauseResolve = false;
+    let resolveEntered!: () => void;
+    const resolveEnteredPromise = new Promise<void>((res) => {
+      resolveEntered = res;
+    });
+    let releaseResolve!: () => void;
+    const resolveGatePromise = new Promise<void>((res) => {
+      releaseResolve = res;
+    });
+
+    let pauseTranscode = false;
+    let transcodeEntered!: () => void;
+    const transcodeEnteredPromise = new Promise<void>((res) => {
+      transcodeEntered = res;
+    });
+    let releaseTranscode!: () => void;
+    const transcodeGatePromise = new Promise<void>((res) => {
+      releaseTranscode = res;
+    });
+
+    const mgr = new VaultManager({
+      cacheRootOverride: cacheRoot,
+      testHooks: {
+        beforeThumbResolve: async () => {
+          if (pauseResolve) {
+            pauseResolve = false;
+            resolveEntered();
+            await resolveGatePromise;
+          }
+        },
+        beforeThumbTranscode: async () => {
+          if (pauseTranscode) {
+            pauseTranscode = false;
+            transcodeEntered();
+            await transcodeGatePromise;
+          }
+        },
+      },
+    });
+
+    try {
+      // Create empty Vault A and clone to Vault B (same vaultId, shared OS cache)
+      await mgr.open(vaultADir, { name: "Shared ID Vault", createIfMissing: true });
+      await mgr.close();
+      await fsp.cp(vaultADir, vaultBDir, { recursive: true });
+
+      const statusA = await mgr.open(vaultADir, { createIfMissing: false });
+      const sessionKeyA = formatMediaSessionKey({
+        vaultEpoch: statusA.vaultEpoch,
+        vaultInstanceKey: statusA.vaultInstanceKey,
+      });
+
+      const png = await sharp({
+        create: { width: 960, height: 640, channels: 3, background: { r: 24, g: 112, b: 198 } },
+      })
+        .png()
+        .toBuffer();
+      const imported = await mgr.importImage({
+        bytes: new Uint8Array(png),
+        fileName: "a-only.png",
+        title: "Vault A Exclusive",
+      });
+      const sha = imported.inspiration.blobSha256;
+
+      registerMediaProtocolHandler(mgr);
+
+      const resA = await callMediaHandler(`bower-media://thumb/${sha}?v=${sessionKeyA}`);
+      expect(resA.status).toBe(200);
+      const etagA = resA.headers.get("etag");
+      expect(etagA).toBeTruthy();
+      expect(etagA).toContain(statusA.vaultInstanceKey.slice(0, 12));
+      expect((await resA.arrayBuffer()).byteLength).toBeGreaterThan(0);
+
+      // Switch to copied Vault B (empty list, empty LRU, missing blob)
+      await mgr.open(vaultBDir, { createIfMissing: false });
+      expect(mgr.listInspirations()).toEqual([]);
+      expect(mgr.getThumbCacheStats().lruSize).toBe(0);
+      await expect(mgr.resolveBlobFileAsync(sha)).rejects.toMatchObject({ code: "BLOB_NOT_FOUND" });
+
+      // 1) Param-less 480 URL must return 404 (not 200 from shared cache disk)
+      const resBNoParam = await callMediaHandler(`bower-media://thumb/${sha}`);
+      expect(resBNoParam.status).toBe(404);
+
+      // 2) Carrying Vault A's ETag in If-None-Match must return 404 (not 304)
+      const resBEtag = await callMediaHandler(`bower-media://thumb/${sha}`, {
+        headers: { "if-none-match": etagA ?? "" },
+      });
+      expect(resBEtag.status).toBe(404);
+
+      // 3) Carrying Vault A's stale ?v= query must return 404
+      const resBStaleV = await callMediaHandler(`bower-media://thumb/${sha}?v=${sessionKeyA}`);
+      expect(resBStaleV.status).toBe(404);
+
+      // 4a) Mid-flight switch during async thumb probe returns 404 with zero leaked bytes
+      const statusA2 = await mgr.open(vaultADir, { createIfMissing: false });
+      const sessionKeyA2 = formatMediaSessionKey({
+        vaultEpoch: statusA2.vaultEpoch,
+        vaultInstanceKey: statusA2.vaultInstanceKey,
+      });
+      pauseResolve = true;
+      const inflightResolve = callMediaHandler(`bower-media://thumb/${sha}?v=${sessionKeyA2}`);
+      await resolveEnteredPromise;
+      await mgr.open(vaultBDir, { createIfMissing: false });
+      releaseResolve();
+      const afterResolveSwitch = await inflightResolve;
+      expect(afterResolveSwitch.status).toBe(404);
+      expect(await afterResolveSwitch.text()).toBe("Not Found");
+
+      // 4b) Mid-flight switch during worker transcode (960 size) returns 404 with zero leaked bytes
+      const statusA3 = await mgr.open(vaultADir, { createIfMissing: false });
+      const sessionKeyA3 = formatMediaSessionKey({
+        vaultEpoch: statusA3.vaultEpoch,
+        vaultInstanceKey: statusA3.vaultInstanceKey,
+      });
+      pauseTranscode = true;
+      const inflightTranscode = callMediaHandler(
+        `bower-media://thumb/${sha}/960?v=${sessionKeyA3}`,
+      );
+      await transcodeEnteredPromise;
+      await mgr.open(vaultBDir, { createIfMissing: false });
+      releaseTranscode();
+      const afterTranscodeSwitch = await inflightTranscode;
+      expect(afterTranscodeSwitch.status).toBe(404);
+      expect(await afterTranscodeSwitch.text()).toBe("Not Found");
+
+      // 4c) Active ReadStream opened for A is destroyed on switch so Windows cleanup leaks 0 handles
+      await mgr.open(vaultADir, { createIfMissing: false });
+      const streamRes = await callMediaHandler(`bower-media://thumb/${sha}`);
+      expect(streamRes.status).toBe(200);
+      await mgr.open(vaultBDir, { createIfMissing: false });
+      await streamRes.body?.cancel().catch(() => undefined);
+    } finally {
+      await mgr.close();
+      if (vault) {
+        registerMediaProtocolHandler(vault);
+      }
+      await fsp.rm(r1Root, { recursive: true, force: true });
     }
   });
 });

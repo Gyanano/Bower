@@ -29,6 +29,10 @@ export interface ShutdownThumbWorkerPoolOptions {
   permanent?: boolean;
 }
 
+export interface ThumbWorkerPoolOptions {
+  maxPendingJobs?: number;
+}
+
 interface WorkerOutboundSuccess {
   id: number;
   ok: true;
@@ -51,6 +55,10 @@ interface PendingWorkerJob {
   reject: (reason: Error) => void;
 }
 
+interface QueuedWorkerJob extends PendingWorkerJob {
+  request: ThumbTranscodeRequest;
+}
+
 interface PoolWorkerSlot {
   worker: Worker;
   pending: Map<number, PendingWorkerJob>;
@@ -59,6 +67,7 @@ interface PoolWorkerSlot {
 
 const MAX_THUMB_WORKERS = 2;
 const WORKER_IDLE_TTL_MS = 30_000;
+export const MAX_THUMB_WORKER_PENDING_JOBS = 128;
 
 // Executed inside node:worker_threads so sharp decode/resize/WebP encoding never blocks main.
 const THUMB_WORKER_EVAL_SCRIPT = `
@@ -198,17 +207,32 @@ function resolveSharpModulePath(): string {
 
 export class ThumbWorkerPool {
   private readonly slots: PoolWorkerSlot[] = [];
+  private readonly waitQueue: QueuedWorkerJob[] = [];
+  private readonly maxPendingJobs: number;
+  private readonly sharpModulePath: string;
   private nextJobId = 1;
   private completedJobs = 0;
-  private cachedSharpPath: string | null = null;
   private shuttingDown = false;
   private permanentlyClosed = false;
 
-  private getSharpPath(): string {
-    if (!this.cachedSharpPath) {
-      this.cachedSharpPath = resolveSharpModulePath();
+  constructor(options?: ThumbWorkerPoolOptions) {
+    this.maxPendingJobs = Math.max(
+      1,
+      Math.floor(options?.maxPendingJobs ?? MAX_THUMB_WORKER_PENDING_JOBS),
+    );
+    this.sharpModulePath = resolveSharpModulePath();
+  }
+
+  private getInFlightCount(): number {
+    let count = 0;
+    for (const slot of this.slots) {
+      count += slot.pending.size;
     }
-    return this.cachedSharpPath;
+    return count;
+  }
+
+  private getTotalPendingCount(): number {
+    return this.getInFlightCount() + this.waitQueue.length;
   }
 
   private clearIdleTimer(slot: PoolWorkerSlot): void {
@@ -220,7 +244,7 @@ export class ThumbWorkerPool {
 
   private armIdleTimer(slot: PoolWorkerSlot): void {
     this.clearIdleTimer(slot);
-    if (slot.pending.size > 0) {
+    if (slot.pending.size > 0 || this.waitQueue.length > 0) {
       return;
     }
     slot.worker.unref();
@@ -231,6 +255,71 @@ export class ThumbWorkerPool {
       }
     }, WORKER_IDLE_TTL_MS);
     slot.idleTimer.unref?.();
+  }
+
+  private dispatchJobToSlot(slot: PoolWorkerSlot, job: QueuedWorkerJob): void {
+    this.clearIdleTimer(slot);
+    slot.worker.ref();
+    const id = this.nextJobId;
+    this.nextJobId += 1;
+    slot.pending.set(id, { resolve: job.resolve, reject: job.reject });
+    try {
+      slot.worker.postMessage({
+        id,
+        sourcePath: job.request.sourcePath,
+        destPath: job.request.destPath,
+        size: job.request.size,
+        quality: job.request.quality,
+        effort: job.request.effort ?? 2,
+      });
+    } catch (err) {
+      slot.pending.delete(id);
+      if (slot.pending.size === 0 && !this.shuttingDown) {
+        this.armIdleTimer(slot);
+      }
+      job.reject(
+        BowerError.isBowerError(err) ? err : BowerError.fromUnknown(err, "INTERNAL_ERROR"),
+      );
+    }
+  }
+
+  private findIdleSlot(): PoolWorkerSlot | null {
+    for (const slot of this.slots) {
+      if (slot.pending.size === 0) {
+        return slot;
+      }
+    }
+    return null;
+  }
+
+  private drainWaitQueue(): void {
+    if (this.shuttingDown || this.permanentlyClosed) {
+      return;
+    }
+    while (this.waitQueue.length > 0) {
+      let slot = this.findIdleSlot();
+      if (!slot && this.slots.length < MAX_THUMB_WORKERS) {
+        try {
+          slot = this.spawnSlot();
+        } catch (err) {
+          const failure = BowerError.isBowerError(err)
+            ? err
+            : BowerError.fromUnknown(err, "INTERNAL_ERROR");
+          for (const queued of this.waitQueue.splice(0, this.waitQueue.length)) {
+            queued.reject(failure);
+          }
+          return;
+        }
+      }
+      if (!slot) {
+        return;
+      }
+      const next = this.waitQueue.shift();
+      if (!next) {
+        return;
+      }
+      this.dispatchJobToSlot(slot, next);
+    }
   }
 
   private removeSlot(slot: PoolWorkerSlot, error?: Error): void {
@@ -247,12 +336,13 @@ export class ThumbWorkerPool {
       }
       slot.pending.clear();
     }
+    this.drainWaitQueue();
   }
 
   private spawnSlot(): PoolWorkerSlot {
     const worker = new Worker(THUMB_WORKER_EVAL_SCRIPT, {
       eval: true,
-      workerData: { sharpModulePath: this.getSharpPath() },
+      workerData: { sharpModulePath: this.sharpModulePath },
     });
     const slot: PoolWorkerSlot = {
       worker,
@@ -266,9 +356,6 @@ export class ThumbWorkerPool {
         return;
       }
       slot.pending.delete(msg.id);
-      if (slot.pending.size === 0 && !this.shuttingDown) {
-        this.armIdleTimer(slot);
-      }
       if (msg.ok) {
         this.completedJobs += 1;
         job.resolve({
@@ -278,6 +365,14 @@ export class ThumbWorkerPool {
         });
       } else {
         job.reject(new BowerError("INTERNAL_ERROR", msg.message, { workerCode: msg.code }));
+      }
+      if (!this.shuttingDown && !this.permanentlyClosed && this.slots.includes(slot)) {
+        const queued = this.waitQueue.shift();
+        if (queued) {
+          this.dispatchJobToSlot(slot, queued);
+        } else if (slot.pending.size === 0) {
+          this.armIdleTimer(slot);
+        }
       }
     });
 
@@ -301,22 +396,6 @@ export class ThumbWorkerPool {
     return slot;
   }
 
-  private selectSlot(): PoolWorkerSlot {
-    if (this.slots.length === 0) {
-      return this.spawnSlot();
-    }
-    let best = this.slots[0];
-    for (const candidate of this.slots) {
-      if (best && candidate.pending.size < best.pending.size) {
-        best = candidate;
-      }
-    }
-    if (best && best.pending.size > 0 && this.slots.length < MAX_THUMB_WORKERS) {
-      return this.spawnSlot();
-    }
-    return best ?? this.spawnSlot();
-  }
-
   async transcode(request: ThumbTranscodeRequest): Promise<ThumbTranscodeResponse> {
     if (this.permanentlyClosed) {
       throw new BowerError("INTERNAL_ERROR", "Thumbnail worker pool is permanently shut down");
@@ -324,35 +403,37 @@ export class ThumbWorkerPool {
     if (this.shuttingDown) {
       this.shuttingDown = false;
     }
-    const slot = this.selectSlot();
-    this.clearIdleTimer(slot);
-    slot.worker.ref();
-
-    const id = this.nextJobId;
-    this.nextJobId += 1;
+    const totalPending = this.getTotalPendingCount();
+    if (totalPending >= this.maxPendingJobs) {
+      throw new BowerError(
+        "INTERNAL_ERROR",
+        `Thumbnail worker queue capacity exceeded (${this.maxPendingJobs})`,
+        {
+          pendingJobs: totalPending,
+          maxPendingJobs: this.maxPendingJobs,
+        },
+      );
+    }
 
     return new Promise<ThumbTranscodeResponse>((resolve, reject) => {
-      slot.pending.set(id, { resolve, reject });
-      slot.worker.postMessage({
-        id,
-        sourcePath: request.sourcePath,
-        destPath: request.destPath,
-        size: request.size,
-        quality: request.quality,
-        effort: request.effort ?? 2,
-      });
+      const job: QueuedWorkerJob = { request, resolve, reject };
+      let slot = this.findIdleSlot();
+      if (!slot && this.slots.length < MAX_THUMB_WORKERS) {
+        slot = this.spawnSlot();
+      }
+      if (slot) {
+        this.dispatchJobToSlot(slot, job);
+      } else {
+        this.waitQueue.push(job);
+      }
     });
   }
 
   getStats(): ThumbWorkerPoolStats {
-    let pendingJobs = 0;
-    for (const slot of this.slots) {
-      pendingJobs += slot.pending.size;
-    }
     return {
       activeWorkers: this.slots.length,
       maxWorkers: MAX_THUMB_WORKERS,
-      pendingJobs,
+      pendingJobs: this.getTotalPendingCount(),
       completedJobs: this.completedJobs,
     };
   }
@@ -361,6 +442,12 @@ export class ThumbWorkerPool {
     this.shuttingDown = true;
     if (options?.permanent) {
       this.permanentlyClosed = true;
+    }
+    if (this.waitQueue.length > 0) {
+      const abortErr = new BowerError("INTERNAL_ERROR", "Thumbnail worker pool shut down");
+      for (const queued of this.waitQueue.splice(0, this.waitQueue.length)) {
+        queued.reject(abortErr);
+      }
     }
     const current = this.slots.splice(0, this.slots.length);
     await Promise.all(

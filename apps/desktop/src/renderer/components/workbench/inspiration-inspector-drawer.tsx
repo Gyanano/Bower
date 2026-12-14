@@ -4,6 +4,7 @@ import type {
   DimensionTag,
   InspirationMeta,
   UpdateInspirationInput,
+  VaultSessionRef,
 } from "@bower/shared";
 import { ExternalLink, Eye, Plus, Sparkles, Trash2, X } from "lucide-react";
 import * as React from "react";
@@ -11,20 +12,96 @@ import { AiStatusRing } from "@/components/kokonutui/ai-status-ring";
 import { openQuickLookExternalUrl } from "@/components/smoothui/quick-look-modal";
 import { Button, ConfirmDialog, Drawer, Input, Pill, Switch, Textarea } from "@/components/ui";
 import { DIMENSION_ITEMS, isDemoBoard } from "@/lib/capture-routing";
+import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
 import {
   getOrComputePaletteHex,
   getThumbUrl as resolveBridgeThumbUrl,
 } from "@/lib/host-bridge-adapter";
 import { formatFileSize, formatShortDate } from "@/lib/utils";
 
+export function formatInspectorSessionKey(session: VaultSessionRef | null | undefined): string {
+  if (!session?.vaultInstanceKey) {
+    return "no-session";
+  }
+  return `${session.vaultInstanceKey}:${session.vaultEpoch}`;
+}
+
+export function buildDirtyTitlePatch(
+  authoritativeItem: InspirationMeta | null,
+  titleDraft: string,
+  isDirty: boolean,
+): UpdateInspirationInput | null {
+  if (!authoritativeItem || !isDirty) {
+    return null;
+  }
+  const cleanTitle = titleDraft.trim();
+  if (!cleanTitle || cleanTitle === authoritativeItem.title) {
+    return null;
+  }
+  return { id: authoritativeItem.id, title: cleanTitle };
+}
+
+export function buildDirtyNotesPatch(
+  authoritativeItem: InspirationMeta | null,
+  notesDraft: string,
+  isDirty: boolean,
+): UpdateInspirationInput | null {
+  if (!authoritativeItem || !isDirty) {
+    return null;
+  }
+  if (notesDraft === authoritativeItem.notes) {
+    return null;
+  }
+  return { id: authoritativeItem.id, notes: notesDraft };
+}
+
+export interface InspectorDetailLoader {
+  load: (options: {
+    itemId: string;
+    session: VaultSessionRef | null | undefined;
+    fetcher: (id: string) => Promise<InspirationMeta | null>;
+  }) => Promise<{ accepted: boolean; sessionKey: string; item: InspirationMeta | null }>;
+  invalidate: (itemId?: string | null, session?: VaultSessionRef | null) => void;
+}
+
+export function createInspectorDetailLoader(): InspectorDetailLoader {
+  let seq = 0;
+  let activeItemId: string | null = null;
+  let activeSessionKey = formatInspectorSessionKey(null);
+
+  return {
+    invalidate(itemId = null, session = null) {
+      seq += 1;
+      activeItemId = itemId;
+      activeSessionKey = formatInspectorSessionKey(session);
+    },
+    async load({ itemId, session, fetcher }) {
+      const requestSeq = ++seq;
+      const sessionKey = formatInspectorSessionKey(session);
+      activeItemId = itemId;
+      activeSessionKey = sessionKey;
+      const fetched = await fetcher(itemId);
+      const accepted =
+        requestSeq === seq && activeItemId === itemId && activeSessionKey === sessionKey;
+      return {
+        accepted,
+        sessionKey,
+        item: accepted ? fetched : null,
+      };
+    },
+  };
+}
+
 export interface InspirationInspectorDrawerProps {
   item: InspirationMeta | null;
+  session?: VaultSessionRef | null;
   boards: readonly BoardEntity[];
   activeJob: AiJobRecord | null;
   getThumbUrl: (sha256: string, size?: 96 | 240 | 480 | 960) => string;
+  loadDetail?: (id: string) => Promise<InspirationMeta | null>;
   onClose: () => void;
   onOpenQuickLook: (item: InspirationMeta) => void;
-  onUpdate: (input: UpdateInspirationInput) => Promise<void>;
+  onUpdate: (input: UpdateInspirationInput) => Promise<InspirationMeta | undefined>;
   onDelete: (id: string) => Promise<void>;
   onPickAccentColor?: (colorValue: string) => void;
   onSelectColorFilter: (targetOklch: string, label: string) => void;
@@ -34,9 +111,11 @@ export interface InspirationInspectorDrawerProps {
 
 export function InspirationInspectorDrawer({
   item,
+  session = null,
   boards,
   activeJob,
   getThumbUrl,
+  loadDetail,
   onClose,
   onOpenQuickLook,
   onUpdate,
@@ -53,71 +132,191 @@ export function InspirationInspectorDrawer({
   const [confirmDeleteOpen, setConfirmDeleteOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
   const [fallback480, setFallback480] = React.useState(false);
-  const lastItemIdRef = React.useRef<string | null>(null);
+  const [loadedDetail, setLoadedDetail] = React.useState<{
+    itemId: string;
+    sessionKey: string;
+    data: InspirationMeta;
+  } | null>(null);
+  const [loadingDetail, setLoadingDetail] = React.useState(false);
+  const [detailLoadError, setDetailLoadError] = React.useState<string | null>(null);
+  const lastTargetKeyRef = React.useRef<string | null>(null);
+  const lastLoadedUpdatedAtRef = React.useRef<string | null>(null);
+  const detailLoaderRef = React.useRef<InspectorDetailLoader | null>(null);
+  if (!detailLoaderRef.current) {
+    detailLoaderRef.current = createInspectorDetailLoader();
+  }
   const titleDirtyRef = React.useRef(false);
   const notesDirtyRef = React.useRef(false);
 
+  const sessionRef = React.useRef(session);
+  sessionRef.current = session;
+  const sessionKey = formatInspectorSessionKey(session);
+  const itemId = item?.id ?? null;
+  const itemUpdatedAt = item?.updatedAt ?? null;
+  const isDetailReady = Boolean(
+    item &&
+      loadedDetail &&
+      loadedDetail.itemId === item.id &&
+      loadedDetail.sessionKey === sessionKey,
+  );
+  const authoritativeItem = isDetailReady && loadedDetail ? loadedDetail.data : null;
+
   React.useEffect(() => {
-    if (!item) {
-      lastItemIdRef.current = null;
+    const loader = detailLoaderRef.current;
+    if (!itemId) {
+      lastTargetKeyRef.current = null;
+      lastLoadedUpdatedAtRef.current = null;
       titleDirtyRef.current = false;
       notesDirtyRef.current = false;
+      loader?.invalidate(null, sessionRef.current);
+      setLoadedDetail(null);
+      setLoadingDetail(false);
+      setDetailLoadError(null);
+      setTitleDraft("");
+      setNotesDraft("");
       return;
     }
-    if (lastItemIdRef.current !== item.id) {
-      lastItemIdRef.current = item.id;
+
+    const targetKey = `${sessionKey}:${itemId}`;
+    const isTargetSwitch = lastTargetKeyRef.current !== targetKey;
+    if (isTargetSwitch) {
+      lastTargetKeyRef.current = targetKey;
+      lastLoadedUpdatedAtRef.current = null;
       titleDirtyRef.current = false;
       notesDirtyRef.current = false;
-      setTitleDraft(item.title);
-      setNotesDraft(item.notes);
+      setTitleDraft("");
+      setNotesDraft("");
       setTagDraft("");
       setFallback480(false);
       setConfirmDeleteOpen(false);
+      setLoadedDetail(null);
+      setDetailLoadError(null);
+    } else if (lastLoadedUpdatedAtRef.current === itemUpdatedAt) {
       return;
     }
-    if (!titleDirtyRef.current) {
-      setTitleDraft(item.title);
+
+    const fetcher =
+      loadDetail ?? (hasHostBridge() ? (id: string) => getHostBridge().inspirations.get(id) : null);
+    if (!fetcher || !loader) {
+      setLoadingDetail(false);
+      return;
     }
-    if (!notesDirtyRef.current) {
-      setNotesDraft(item.notes);
+
+    let cancelled = false;
+    if (isTargetSwitch) {
+      setLoadingDetail(true);
     }
-  }, [item]);
+
+    void loader
+      .load({ itemId, session: sessionRef.current, fetcher })
+      .then((res) => {
+        if (cancelled || !res.accepted) {
+          return;
+        }
+        if (!res.item) {
+          setLoadedDetail(null);
+          setDetailLoadError("未能读取完整灵感详情");
+          return;
+        }
+        lastLoadedUpdatedAtRef.current = res.item.updatedAt;
+        setDetailLoadError(null);
+        setLoadedDetail({ itemId: res.item.id, sessionKey: res.sessionKey, data: res.item });
+        if (!titleDirtyRef.current) {
+          setTitleDraft(res.item.title);
+        }
+        if (!notesDirtyRef.current) {
+          setNotesDraft(res.item.notes);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDetailLoadError("详情加载失败，请关闭后重试");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingDetail(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      loader.invalidate(null, sessionRef.current);
+    };
+  }, [itemId, itemUpdatedAt, loadDetail, sessionKey]);
 
   const customBoards = React.useMemo(() => boards.filter((b) => !isDemoBoard(b)), [boards]);
+  const displayMeta = authoritativeItem ?? item;
   const paletteHexes = React.useMemo(
-    () => (item ? getOrComputePaletteHex(item.paletteOklch) : []),
-    [item],
+    () => (displayMeta ? getOrComputePaletteHex(displayMeta.paletteOklch) : []),
+    [displayMeta],
   );
 
-  if (!item) {
+  if (!item || !displayMeta) {
     return null;
   }
 
-  const currentDimensions = item.dimensions ?? [];
+  const currentDimensions = displayMeta.dimensions ?? [];
   const bridgeMediaShim = { media: { getThumbUrl, getBlobUrl: () => "" } };
-  const preview960 = resolveBridgeThumbUrl(bridgeMediaShim, item.blobSha256, 960);
-  const preview480 = resolveBridgeThumbUrl(bridgeMediaShim, item.blobSha256, 480);
+  const preview960 = resolveBridgeThumbUrl(bridgeMediaShim, displayMeta.blobSha256, 960);
+  const preview480 = resolveBridgeThumbUrl(bridgeMediaShim, displayMeta.blobSha256, 480);
 
-  const commitMetaFields = async () => {
+  const commitTitleField = async () => {
+    if (!authoritativeItem || !isDetailReady) {
+      return;
+    }
     const cleanTitle = titleDraft.trim();
     if (!cleanTitle) {
       titleDirtyRef.current = false;
-      setTitleDraft(item.title);
+      setTitleDraft(authoritativeItem.title);
       return;
     }
-    if (cleanTitle === item.title && notesDraft === item.notes) {
+    const patch = buildDirtyTitlePatch(authoritativeItem, titleDraft, titleDirtyRef.current);
+    if (!patch) {
       titleDirtyRef.current = false;
+      return;
+    }
+    setSaving(true);
+    try {
+      const updated = await onUpdate(patch);
+      const nextItem =
+        updated && updated.id === authoritativeItem.id
+          ? updated
+          : { ...authoritativeItem, title: cleanTitle };
+      lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
+      setLoadedDetail((prev) =>
+        prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
+          ? { ...prev, data: nextItem }
+          : prev,
+      );
+      titleDirtyRef.current = false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const commitNotesField = async () => {
+    if (!authoritativeItem || !isDetailReady) {
+      return;
+    }
+    const patch = buildDirtyNotesPatch(authoritativeItem, notesDraft, notesDirtyRef.current);
+    if (!patch) {
       notesDirtyRef.current = false;
       return;
     }
     setSaving(true);
     try {
-      await onUpdate({
-        id: item.id,
-        title: cleanTitle,
-        notes: notesDraft,
-      });
-      titleDirtyRef.current = false;
+      const updated = await onUpdate(patch);
+      const nextItem =
+        updated && updated.id === authoritativeItem.id
+          ? updated
+          : { ...authoritativeItem, notes: notesDraft };
+      lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
+      setLoadedDetail((prev) =>
+        prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
+          ? { ...prev, data: nextItem }
+          : prev,
+      );
       notesDirtyRef.current = false;
     } finally {
       setSaving(false);
@@ -125,32 +324,95 @@ export function InspirationInspectorDrawer({
   };
 
   const toggleDimension = async (dim: DimensionTag) => {
-    const exists = currentDimensions.includes(dim);
-    const next = exists ? currentDimensions.filter((d) => d !== dim) : [...currentDimensions, dim];
-    await onUpdate({ id: item.id, dimensions: next });
+    if (!authoritativeItem || !isDetailReady) return;
+    const baseDims = authoritativeItem.dimensions ?? [];
+    const exists = baseDims.includes(dim);
+    const next = exists ? baseDims.filter((d) => d !== dim) : [...baseDims, dim];
+    const updated = await onUpdate({ id: authoritativeItem.id, dimensions: next });
+    const nextItem =
+      updated && updated.id === authoritativeItem.id
+        ? updated
+        : { ...authoritativeItem, dimensions: next };
+    lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
+    setLoadedDetail((prev) =>
+      prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
+        ? { ...prev, data: nextItem }
+        : prev,
+    );
   };
 
   const toggleBoard = async (slug: string) => {
-    if (item.isDemo) return;
-    const exists = item.boardSlugs.includes(slug);
-    const next = exists ? item.boardSlugs.filter((s) => s !== slug) : [...item.boardSlugs, slug];
-    await onUpdate({ id: item.id, boardSlugs: next });
+    if (!authoritativeItem || !isDetailReady || authoritativeItem.isDemo) return;
+    const exists = authoritativeItem.boardSlugs.includes(slug);
+    const next = exists
+      ? authoritativeItem.boardSlugs.filter((s) => s !== slug)
+      : [...authoritativeItem.boardSlugs, slug];
+    const updated = await onUpdate({ id: authoritativeItem.id, boardSlugs: next });
+    const nextItem =
+      updated && updated.id === authoritativeItem.id
+        ? updated
+        : { ...authoritativeItem, boardSlugs: next };
+    lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
+    setLoadedDetail((prev) =>
+      prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
+        ? { ...prev, data: nextItem }
+        : prev,
+    );
   };
 
   const handleAddTag = async () => {
+    if (!authoritativeItem || !isDetailReady) return;
     const clean = tagDraft.trim().replace(/^#+/, "");
     if (!clean) return;
-    if (!item.tags.includes(clean)) {
-      await onUpdate({ id: item.id, tags: [...item.tags, clean] });
+    if (!authoritativeItem.tags.includes(clean)) {
+      const nextTags = [...authoritativeItem.tags, clean];
+      const updated = await onUpdate({ id: authoritativeItem.id, tags: nextTags });
+      const nextItem =
+        updated && updated.id === authoritativeItem.id
+          ? updated
+          : { ...authoritativeItem, tags: nextTags };
+      lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
+      setLoadedDetail((prev) =>
+        prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
+          ? { ...prev, data: nextItem }
+          : prev,
+      );
     }
     setTagDraft("");
   };
 
   const handleRemoveTag = async (tag: string) => {
-    await onUpdate({
-      id: item.id,
-      tags: item.tags.filter((t) => t !== tag),
+    if (!authoritativeItem || !isDetailReady) return;
+    const nextTags = authoritativeItem.tags.filter((t) => t !== tag);
+    const updated = await onUpdate({
+      id: authoritativeItem.id,
+      tags: nextTags,
     });
+    const nextItem =
+      updated && updated.id === authoritativeItem.id
+        ? updated
+        : { ...authoritativeItem, tags: nextTags };
+    lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
+    setLoadedDetail((prev) =>
+      prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
+        ? { ...prev, data: nextItem }
+        : prev,
+    );
+  };
+
+  const handleToggleExcluded = async (checked: boolean) => {
+    if (!authoritativeItem || !isDetailReady) return;
+    const updated = await onUpdate({ id: authoritativeItem.id, excludedFromTaste: checked });
+    const nextItem =
+      updated && updated.id === authoritativeItem.id
+        ? updated
+        : { ...authoritativeItem, excludedFromTaste: checked };
+    lastLoadedUpdatedAtRef.current = nextItem.updatedAt;
+    setLoadedDetail((prev) =>
+      prev && prev.itemId === nextItem.id && prev.sessionKey === sessionKey
+        ? { ...prev, data: nextItem }
+        : prev,
+    );
   };
 
   const aiRingStatus =
@@ -158,11 +420,11 @@ export function InspirationInspectorDrawer({
       ? "processing"
       : activeJob?.status === "failed"
         ? "failed"
-        : item.aiAnalysis
+        : authoritativeItem?.aiAnalysis
           ? "completed"
           : "idle";
 
-  const primaryColor = item.paletteOklch[0];
+  const primaryColor = displayMeta.paletteOklch[0];
 
   return (
     <>
@@ -191,7 +453,7 @@ export function InspirationInspectorDrawer({
           <Button
             variant="soft"
             size="xs"
-            onClick={() => onOpenQuickLook(item)}
+            onClick={() => onOpenQuickLook(displayMeta)}
             aria-label="查看大图"
           >
             <Eye className="size-3.5" />
@@ -229,7 +491,7 @@ export function InspirationInspectorDrawer({
           <div className="relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden rounded-[9px] border border-[var(--bower-host-anti-bleed)] bg-[var(--bower-host-well)] p-3">
             <button
               type="button"
-              onClick={() => onOpenQuickLook(item)}
+              onClick={() => onOpenQuickLook(displayMeta)}
               aria-label={`预览 ${item.title || "未命名灵感"}`}
               className="flex h-full w-full cursor-pointer items-center justify-center outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
             >
@@ -259,22 +521,32 @@ export function InspirationInspectorDrawer({
                   标题
                 </label>
                 <span className="h-4 text-[11px] text-[var(--bower-host-ink-3)]">
-                  {saving ? "正在保存…" : ""}
+                  {loadingDetail
+                    ? "正在读取完整详情…"
+                    : detailLoadError
+                      ? detailLoadError
+                      : saving
+                        ? "正在保存…"
+                        : ""}
                 </span>
               </div>
               <Input
                 id="inspector-title"
                 inputSize="sm"
-                value={titleDraft}
+                value={isDetailReady ? titleDraft : ""}
+                readOnly={!isDetailReady}
+                disabled={!isDetailReady}
+                placeholder={loadingDetail ? "正在加载完整标题…" : undefined}
                 onChange={(e) => {
+                  if (!isDetailReady) return;
                   titleDirtyRef.current = true;
                   setTitleDraft(e.target.value);
                 }}
-                onBlur={() => void commitMetaFields()}
+                onBlur={() => void commitTitleField()}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    void commitMetaFields();
+                    void commitTitleField();
                   }
                 }}
               />
@@ -290,13 +562,18 @@ export function InspirationInspectorDrawer({
               <Textarea
                 id="inspector-notes"
                 rows={3}
-                value={notesDraft}
+                value={isDetailReady ? notesDraft : ""}
+                readOnly={!isDetailReady}
+                disabled={!isDetailReady}
                 onChange={(e) => {
+                  if (!isDetailReady) return;
                   notesDirtyRef.current = true;
                   setNotesDraft(e.target.value);
                 }}
-                onBlur={() => void commitMetaFields()}
-                placeholder="记录这张参考图的配色、排版或交互亮点…"
+                onBlur={() => void commitNotesField()}
+                placeholder={
+                  loadingDetail ? "正在加载完整设计笔记…" : "记录这张参考图的配色、排版或交互亮点…"
+                }
                 className="resize-none"
               />
             </div>
@@ -372,6 +649,7 @@ export function InspirationInspectorDrawer({
                 <Pill
                   key={dim.id}
                   selected={currentDimensions.includes(dim.id)}
+                  disabled={!isDetailReady}
                   onClick={() => void toggleDimension(dim.id)}
                 >
                   {dim.label}
@@ -381,7 +659,7 @@ export function InspirationInspectorDrawer({
           </div>
 
           {/* Boards membership */}
-          {!item.isDemo && (
+          {!displayMeta.isDemo && (
             <div className="space-y-2">
               <span className="label-voice block">所属画板</span>
               {customBoards.length === 0 ? (
@@ -393,7 +671,8 @@ export function InspirationInspectorDrawer({
                   {customBoards.map((board) => (
                     <Pill
                       key={board.slug}
-                      selected={item.boardSlugs.includes(board.slug)}
+                      selected={displayMeta.boardSlugs.includes(board.slug)}
+                      disabled={!isDetailReady}
                       onClick={() => void toggleBoard(board.slug)}
                     >
                       {board.name}
@@ -407,9 +686,9 @@ export function InspirationInspectorDrawer({
           {/* Tags */}
           <div className="space-y-2">
             <span className="label-voice block">标签</span>
-            {item.tags.length > 0 && (
+            {displayMeta.tags.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
-                {item.tags.map((tag) => (
+                {displayMeta.tags.map((tag) => (
                   <span
                     key={tag}
                     className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-2 text-[11.5px] whitespace-nowrap"
@@ -417,9 +696,10 @@ export function InspirationInspectorDrawer({
                     <span>#{tag}</span>
                     <button
                       type="button"
+                      disabled={!isDetailReady}
                       onClick={() => void handleRemoveTag(tag)}
                       aria-label={`移除标签 ${tag}`}
-                      className="cursor-pointer text-[var(--bower-host-ink-3)] hover:text-[var(--bower-host-danger)]"
+                      className="cursor-pointer text-[var(--bower-host-ink-3)] hover:text-[var(--bower-host-danger)] disabled:cursor-not-allowed disabled:opacity-45"
                     >
                       <X className="size-3" />
                     </button>
@@ -431,6 +711,7 @@ export function InspirationInspectorDrawer({
               <Input
                 inputSize="sm"
                 value={tagDraft}
+                disabled={!isDetailReady}
                 onChange={(e) => setTagDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
@@ -442,7 +723,12 @@ export function InspirationInspectorDrawer({
                 aria-label="新增标签"
                 className="flex-1"
               />
-              <Button variant="soft" size="sm" onClick={() => void handleAddTag()}>
+              <Button
+                variant="soft"
+                size="sm"
+                disabled={!isDetailReady}
+                onClick={() => void handleAddTag()}
+              >
                 <Plus className="size-3.5" />
                 <span>添加</span>
               </Button>
@@ -461,10 +747,9 @@ export function InspirationInspectorDrawer({
             </div>
             <Switch
               size="sm"
-              checked={Boolean(item.excludedFromTaste)}
-              onCheckedChange={(checked) =>
-                void onUpdate({ id: item.id, excludedFromTaste: checked })
-              }
+              disabled={!isDetailReady}
+              checked={Boolean(displayMeta.excludedFromTaste)}
+              onCheckedChange={(checked) => void handleToggleExcluded(checked)}
               ariaLabel="不参与个人风格提炼"
             />
           </div>
@@ -481,18 +766,24 @@ export function InspirationInspectorDrawer({
                 </p>
               </div>
               <Button
-                variant={item.isDemo ? "soft" : "primary"}
+                variant={displayMeta.isDemo ? "soft" : "primary"}
                 size="xs"
-                disabled={Boolean(item.isDemo) || aiRingStatus === "processing"}
-                disabledReason={item.isDemo ? "演练板为离线示例" : undefined}
-                onClick={() => void onTriggerImageAnalysis(item)}
+                disabled={
+                  !isDetailReady || Boolean(displayMeta.isDemo) || aiRingStatus === "processing"
+                }
+                disabledReason={displayMeta.isDemo ? "演练板为离线示例" : undefined}
+                onClick={() => {
+                  if (authoritativeItem) {
+                    void onTriggerImageAnalysis(authoritativeItem);
+                  }
+                }}
               >
                 <Sparkles className="size-3.5" />
-                <span>{item.aiAnalysis ? "重新解析" : "开始解析"}</span>
+                <span>{authoritativeItem?.aiAnalysis ? "重新解析" : "开始解析"}</span>
               </Button>
             </div>
 
-            {item.isDemo ? (
+            {displayMeta.isDemo ? (
               <p className="rounded-[7px] bg-[var(--bower-host-well)] px-2.5 py-2 text-[12px] text-[var(--bower-host-ink-2)]">
                 演练板为离线示例，收集个人截图后可体验单图视觉解析。
               </p>
@@ -501,16 +792,18 @@ export function InspirationInspectorDrawer({
                 status={aiRingStatus}
                 size="sm"
                 label={
-                  aiRingStatus === "processing"
-                    ? "正在进行视觉解析…"
-                    : item.aiAnalysis
-                      ? `${item.aiAnalysis.provider} · ${item.aiAnalysis.model}`
-                      : activeJob?.errorMessage
-                        ? activeJob.errorMessage
-                        : "等待按需触发"
+                  loadingDetail && !authoritativeItem
+                    ? "正在读取完整详情…"
+                    : aiRingStatus === "processing"
+                      ? "正在进行视觉解析…"
+                      : authoritativeItem?.aiAnalysis
+                        ? `${authoritativeItem.aiAnalysis.provider} · ${authoritativeItem.aiAnalysis.model}`
+                        : activeJob?.errorMessage
+                          ? activeJob.errorMessage
+                          : "等待按需触发"
                 }
-                sublabel={item.aiAnalysis?.summary}
-                tags={item.aiAnalysis?.suggestedTags ?? []}
+                sublabel={authoritativeItem?.aiAnalysis?.summary}
+                tags={authoritativeItem?.aiAnalysis?.suggestedTags ?? []}
               />
             )}
           </div>

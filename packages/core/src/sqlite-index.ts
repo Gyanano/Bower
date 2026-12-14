@@ -1573,10 +1573,35 @@ export class SqliteIndexManager {
     return row?.found === 1;
   }
 
+  listOwnedBlobShas(): Set<string> {
+    const db = this.requireDb();
+    const rows = db.prepare("SELECT DISTINCT blob_sha256 FROM inspirations_index").all() as Array<{
+      blob_sha256: string;
+    }>;
+    return new Set(rows.map((row) => row.blob_sha256));
+  }
+
+  hasInspirationWithBlobSha256(sha256: string): boolean {
+    const db = this.requireDb();
+    const row = db
+      .prepare("SELECT 1 AS found FROM inspirations_index WHERE blob_sha256 = ? LIMIT 1")
+      .get(sha256) as { found?: number } | undefined;
+    return row?.found === 1;
+  }
+
+  getInspirationBlobSha256(id: string): string | null {
+    const db = this.requireDb();
+    const row = db.prepare("SELECT blob_sha256 FROM inspirations_index WHERE id = ?").get(id) as
+      | { blob_sha256?: string }
+      | undefined;
+    return row?.blob_sha256 ?? null;
+  }
+
   private buildInspirationFilterSql(query: {
     includeDemo: boolean;
     status?: string;
     boardSlug?: string;
+    unassignedOnly?: boolean;
     tag?: string;
     dimension?: string;
     excludedFromTaste?: boolean;
@@ -1594,6 +1619,9 @@ export class SqliteIndexManager {
     if (query.boardSlug) {
       clauses.push("EXISTS (SELECT 1 FROM json_each(i.board_slugs_json) WHERE value = ?)");
       params.push(query.boardSlug);
+    }
+    if (query.unassignedOnly) {
+      clauses.push("json_array_length(i.board_slugs_json) = 0");
     }
     if (query.tag) {
       clauses.push("EXISTS (SELECT 1 FROM json_each(i.tags_json) WHERE value = ?)");

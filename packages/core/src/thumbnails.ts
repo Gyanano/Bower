@@ -51,6 +51,7 @@ export interface ThumbGenerationResult extends ImageDimensions {
 
 export interface ThumbCacheEntry {
   vaultInstanceKey: string;
+  vaultEpoch: number;
   sha256: string;
   size: ThumbSize;
   thumbAbsPath: string;
@@ -64,16 +65,34 @@ export interface EnsureCanonicalThumbResult extends ThumbCacheEntry {
   workerThreadId: number | null;
 }
 
-export function buildThumbEtag(sha256: string, size: ThumbSize, sizeBytes: number): string {
-  return `"${sha256}-${size}-${sizeBytes}"`;
+export function buildThumbEtag(
+  vaultInstanceKey: string,
+  vaultEpoch: number,
+  sha256: string,
+  size: ThumbSize,
+): string {
+  return `"${vaultInstanceKey.slice(0, 12)}-${vaultEpoch}-${sha256}-${size}"`;
 }
 
-export function makeThumbLruKey(vaultInstanceKey: string, sha256: string, size: ThumbSize): string {
-  return `${vaultInstanceKey}:${sha256}:${size}`;
+export function buildBlobEtag(
+  vaultInstanceKey: string,
+  vaultEpoch: number,
+  sha256: string,
+): string {
+  return `"${vaultInstanceKey.slice(0, 12)}-${vaultEpoch}-${sha256}-blob"`;
+}
+
+export function makeThumbLruKey(
+  vaultInstanceKey: string,
+  sha256: string,
+  size: ThumbSize,
+  vaultEpoch = 0,
+): string {
+  return `${vaultInstanceKey}:${vaultEpoch}:${sha256}:${size}`;
 }
 
 /**
- * Bounded O(1) LRU index mapping `(vaultInstanceKey, sha256, size)` to verified thumbnail metadata.
+ * Bounded O(1) LRU index mapping `(vaultInstanceKey, vaultEpoch, sha256, size)` to verified thumbnail metadata.
  */
 export class BoundedThumbLruCache {
   readonly capacity: number;
@@ -87,8 +106,13 @@ export class BoundedThumbLruCache {
     return this.entries.size;
   }
 
-  get(vaultInstanceKey: string, sha256: string, size: ThumbSize): ThumbCacheEntry | null {
-    const key = makeThumbLruKey(vaultInstanceKey, sha256, size);
+  get(
+    vaultInstanceKey: string,
+    sha256: string,
+    size: ThumbSize,
+    vaultEpoch = 0,
+  ): ThumbCacheEntry | null {
+    const key = makeThumbLruKey(vaultInstanceKey, sha256, size, vaultEpoch);
     const existing = this.entries.get(key);
     if (!existing) {
       return null;
@@ -99,7 +123,7 @@ export class BoundedThumbLruCache {
   }
 
   set(entry: ThumbCacheEntry): void {
-    const key = makeThumbLruKey(entry.vaultInstanceKey, entry.sha256, entry.size);
+    const key = makeThumbLruKey(entry.vaultInstanceKey, entry.sha256, entry.size, entry.vaultEpoch);
     if (this.entries.has(key)) {
       this.entries.delete(key);
     }
@@ -113,9 +137,19 @@ export class BoundedThumbLruCache {
     }
   }
 
-  deleteBySha(vaultInstanceKey: string, sha256: string): void {
-    for (const size of THUMB_SIZES) {
-      this.entries.delete(makeThumbLruKey(vaultInstanceKey, sha256, size));
+  deleteBySha(vaultInstanceKey: string, sha256: string, vaultEpoch?: number): void {
+    if (vaultEpoch !== undefined) {
+      for (const size of THUMB_SIZES) {
+        this.entries.delete(makeThumbLruKey(vaultInstanceKey, sha256, size, vaultEpoch));
+      }
+      return;
+    }
+    const prefix = `${vaultInstanceKey}:`;
+    const shaNeedle = `:${sha256}:`;
+    for (const key of this.entries.keys()) {
+      if (key.startsWith(prefix) && key.includes(shaNeedle)) {
+        this.entries.delete(key);
+      }
     }
   }
 
@@ -291,11 +325,13 @@ export async function inspectAndGenerateThumb(options: {
  */
 export async function ensureThumbInCanonicalCache(options: {
   vaultInstanceKey: string;
+  vaultEpoch: number;
   canonicalBlobsRoot: string;
   canonicalThumbsRoot: string;
   sha256: string;
   size?: ThumbSize;
   resolveBlobPathAsync: () => Promise<string>;
+  beforeWorkerTranscode?: () => Promise<void> | void;
 }): Promise<EnsureCanonicalThumbResult> {
   const safeSha = assertSha256Hex(options.sha256, "sha256");
   const size: ThumbSize = options.size ?? THUMB_WIDTH;
@@ -308,18 +344,19 @@ export async function ensureThumbInCanonicalCache(options: {
   if (existing) {
     return {
       vaultInstanceKey: options.vaultInstanceKey,
+      vaultEpoch: options.vaultEpoch,
       sha256: safeSha,
       size,
       thumbAbsPath: existing.realPath,
       sizeBytes: existing.sizeBytes,
       mtimeMs: existing.mtimeMs,
-      etag: buildThumbEtag(safeSha, size, existing.sizeBytes),
+      etag: buildThumbEtag(options.vaultInstanceKey, options.vaultEpoch, safeSha, size),
       generated: false,
       workerThreadId: null,
     };
   }
 
-  const dedupKey = makeThumbLruKey(options.vaultInstanceKey, safeSha, size);
+  const dedupKey = makeThumbLruKey(options.vaultInstanceKey, safeSha, size, options.vaultEpoch);
   const existingFlight = inFlightCanonicalThumbs.get(dedupKey);
   if (existingFlight) {
     return existingFlight;
@@ -333,12 +370,13 @@ export async function ensureThumbInCanonicalCache(options: {
     if (rechecked) {
       return {
         vaultInstanceKey: options.vaultInstanceKey,
+        vaultEpoch: options.vaultEpoch,
         sha256: safeSha,
         size,
         thumbAbsPath: rechecked.realPath,
         sizeBytes: rechecked.sizeBytes,
         mtimeMs: rechecked.mtimeMs,
-        etag: buildThumbEtag(safeSha, size, rechecked.sizeBytes),
+        etag: buildThumbEtag(options.vaultInstanceKey, options.vaultEpoch, safeSha, size),
         generated: false,
         workerThreadId: null,
       };
@@ -354,6 +392,8 @@ export async function ensureThumbInCanonicalCache(options: {
         sha256: safeSha,
       });
     }
+
+    await options.beforeWorkerTranscode?.();
 
     const workerRes = await transcodeThumbInWorker({
       sourcePath: verifiedBlob.realPath,
@@ -372,12 +412,13 @@ export async function ensureThumbInCanonicalCache(options: {
 
     return {
       vaultInstanceKey: options.vaultInstanceKey,
+      vaultEpoch: options.vaultEpoch,
       sha256: safeSha,
       size,
       thumbAbsPath,
       sizeBytes,
       mtimeMs,
-      etag: buildThumbEtag(safeSha, size, sizeBytes),
+      etag: buildThumbEtag(options.vaultInstanceKey, options.vaultEpoch, safeSha, size),
       generated: true,
       workerThreadId: workerRes.workerThreadId,
     };

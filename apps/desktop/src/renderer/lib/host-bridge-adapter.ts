@@ -2,6 +2,7 @@ import {
   type AppThemePreference,
   type AppThemeState,
   type BoardEntity,
+  BowerError,
   type BowerHostBridge,
   type CaptureSource,
   type ComponentMeta,
@@ -18,6 +19,7 @@ import {
   type ThumbSize,
   type VaultCounts,
   type VaultEvent,
+  type VaultSessionRef,
 } from "@bower/shared";
 
 export type { ThumbSize };
@@ -29,6 +31,7 @@ export interface InspirationViewItem extends InspirationMeta {
 
 export interface ListInspirationsPageInput {
   boardSlug?: string;
+  unassignedOnly?: boolean;
   status?: InspirationStatus;
   tag?: string;
   dimension?: DimensionTag;
@@ -61,6 +64,22 @@ export interface ImportImageBinaryMeta {
   excludedFromTaste?: boolean;
   paletteOklch?: string[];
   isDemo?: boolean;
+  expectedSession?: VaultSessionRef;
+}
+
+export interface SessionBoundImportBatchInput {
+  bridge: Pick<BowerHostBridge, "inspirations">;
+  files: readonly File[];
+  captureSource: CaptureSource;
+  boardSlugs: readonly string[];
+  getCurrentSession: () => VaultSessionRef | null;
+}
+
+export interface SessionBoundImportBatchResult {
+  captureSession: VaultSessionRef;
+  abortedBySessionChange: boolean;
+  importedItems: InspirationViewItem[];
+  failedFiles: Array<{ fileName: string; error: unknown }>;
 }
 
 export type PerfDiagnosticsSnapshot = PerfDiagnostics;
@@ -179,22 +198,65 @@ export function hydrateInspirationsList(
 
 const BOWER_THUMB_SHA_PATTERN = /^bower-media:\/\/thumb\/([0-9a-f]{64})$/i;
 
+function sessionsMatch(
+  a: VaultSessionRef | null | undefined,
+  b: VaultSessionRef | null | undefined,
+): boolean {
+  return Boolean(
+    a && b && a.vaultInstanceKey === b.vaultInstanceKey && a.vaultEpoch === b.vaultEpoch,
+  );
+}
+
 export function getThumbUrl(
   bridge: Pick<BowerHostBridge, "media"> | null | undefined,
   sha256: string,
   size?: ThumbSize,
+  sessionKey?: string,
 ): string {
   if (!bridge || !sha256) {
     return "";
   }
-  const baseUrl = bridge.media.getThumbUrl(sha256, size);
-  if (size && size !== 480 && !baseUrl.endsWith(`/${size}`)) {
-    const matched = BOWER_THUMB_SHA_PATTERN.exec(baseUrl);
+  const rawUrl =
+    sessionKey === undefined
+      ? bridge.media.getThumbUrl(sha256, size)
+      : bridge.media.getThumbUrl(sha256, size, sessionKey);
+  if (!rawUrl) {
+    return "";
+  }
+  const qIdx = rawUrl.indexOf("?");
+  let pathPart = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+  const queryPart = qIdx >= 0 ? rawUrl.slice(qIdx) : "";
+  if (size && size !== 480 && !pathPart.endsWith(`/${size}`)) {
+    const matched = BOWER_THUMB_SHA_PATTERN.exec(pathPart);
     if (matched) {
-      return `bower-media://thumb/${matched[1]}/${size}`;
+      pathPart = `bower-media://thumb/${matched[1]}/${size}`;
     }
   }
-  return baseUrl;
+  if (sessionKey && !queryPart) {
+    return `${pathPart}?v=${encodeURIComponent(sessionKey)}`;
+  }
+  return `${pathPart}${queryPart}`;
+}
+
+export function getBlobUrl(
+  bridge: Pick<BowerHostBridge, "media"> | null | undefined,
+  sha256: string,
+  sessionKey?: string,
+): string {
+  if (!bridge || !sha256) {
+    return "";
+  }
+  const rawUrl =
+    sessionKey === undefined
+      ? bridge.media.getBlobUrl(sha256)
+      : bridge.media.getBlobUrl(sha256, sessionKey);
+  if (!rawUrl) {
+    return "";
+  }
+  if (sessionKey && !rawUrl.includes("?")) {
+    return `${rawUrl}?v=${encodeURIComponent(sessionKey)}`;
+  }
+  return rawUrl;
 }
 
 export async function listInspirationsPage(
@@ -208,6 +270,7 @@ export async function listInspirationsPage(
   if (typeof bridge.inspirations.listPage === "function") {
     const pageInput: InspirationListPageInput = {
       ...(input.boardSlug !== undefined ? { boardSlug: input.boardSlug } : {}),
+      ...(input.unassignedOnly !== undefined ? { unassignedOnly: input.unassignedOnly } : {}),
       ...(input.dimension !== undefined ? { dimension: input.dimension } : {}),
       includeDemo: input.includeDemo ?? true,
       offset,
@@ -226,6 +289,7 @@ export async function listInspirationsPage(
 
   const raw = await bridge.inspirations.list({
     boardSlug: input.boardSlug,
+    unassignedOnly: input.unassignedOnly,
     status: input.status,
     tag: input.tag,
     dimension: input.dimension,
@@ -260,6 +324,9 @@ function isBinaryPayloadRejectedError(error: unknown): boolean {
     typeof (error as { code?: unknown }).code === "string"
       ? (error as { code: string }).code
       : "";
+  if (code === "VAULT_TARGET_MISMATCH" || code === "VAULT_NOT_OPEN") {
+    return false;
+  }
   const message = error instanceof Error ? error.message : String(error);
   if (/not exceeding|exceeds|FILE_TOO_LARGE/i.test(message)) {
     return false;
@@ -274,8 +341,20 @@ export async function importImageBinary(
   bridge: Pick<BowerHostBridge, "inspirations">,
   file: File,
   meta: ImportImageBinaryMeta = {},
+  options?: { isSessionActive?: () => boolean },
 ): Promise<ImportImageResult> {
+  const assertSessionStillActive = () => {
+    if (options?.isSessionActive && !options.isSessionActive()) {
+      throw new BowerError(
+        "VAULT_TARGET_MISMATCH",
+        "Active Vault session changed before image import completed",
+      );
+    }
+  };
+
+  assertSessionStillActive();
   const bytes = new Uint8Array(await file.arrayBuffer());
+  assertSessionStillActive();
 
   try {
     return await bridge.inspirations.importImage({
@@ -286,6 +365,7 @@ export async function importImageBinary(
     if (!isBinaryPayloadRejectedError(error)) {
       throw error;
     }
+    assertSessionStillActive();
     const nativePath = (file as File & { path?: string }).path;
     if (typeof nativePath === "string" && nativePath.trim().length > 0) {
       return await bridge.inspirations.importImage({
@@ -293,12 +373,108 @@ export async function importImageBinary(
         filePath: nativePath,
       });
     }
+    assertSessionStillActive();
     const bytesBase64 = uint8ArrayToBase64(bytes);
     return await bridge.inspirations.importImage({
       ...meta,
       bytesBase64,
     });
   }
+}
+
+export async function runSessionBoundImageImportBatch(
+  input: SessionBoundImportBatchInput,
+): Promise<SessionBoundImportBatchResult> {
+  const initial = input.getCurrentSession();
+  if (!initial?.vaultInstanceKey) {
+    return {
+      captureSession: { vaultInstanceKey: "", vaultEpoch: 0 },
+      abortedBySessionChange: true,
+      importedItems: [],
+      failedFiles: [],
+    };
+  }
+  const captureSession: VaultSessionRef = {
+    vaultInstanceKey: initial.vaultInstanceKey,
+    vaultEpoch: initial.vaultEpoch,
+  };
+  const pinnedBoardSlugs = [...input.boardSlugs];
+  const isSessionCurrent = () => sessionsMatch(input.getCurrentSession(), captureSession);
+  const importedItems: InspirationViewItem[] = [];
+  const failedFiles: Array<{ fileName: string; error: unknown }> = [];
+
+  for (const file of input.files) {
+    if (!isSessionCurrent()) {
+      return {
+        captureSession,
+        abortedBySessionChange: true,
+        importedItems: [],
+        failedFiles: [],
+      };
+    }
+    try {
+      const cleanName = file.name?.trim() || `clipboard-${Date.now()}.png`;
+      const baseTitle = cleanName.replace(/\.[^.]+$/, "").trim() || "灵感截图";
+      const res = await importImageBinary(
+        input.bridge,
+        file,
+        {
+          fileName: cleanName,
+          title: baseTitle,
+          captureSource: input.captureSource,
+          boardSlugs: pinnedBoardSlugs,
+          expectedSession: captureSession,
+        },
+        { isSessionActive: isSessionCurrent },
+      );
+      if (!isSessionCurrent()) {
+        return {
+          captureSession,
+          abortedBySessionChange: true,
+          importedItems: [],
+          failedFiles: [],
+        };
+      }
+      importedItems.push(hydrateInspiration(res.inspiration));
+    } catch (error) {
+      const errCode =
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        typeof (error as { code?: unknown }).code === "string"
+          ? (error as { code: string }).code
+          : "";
+      if (
+        !isSessionCurrent() ||
+        errCode === "VAULT_TARGET_MISMATCH" ||
+        errCode === "VAULT_NOT_OPEN"
+      ) {
+        return {
+          captureSession,
+          abortedBySessionChange: true,
+          importedItems: [],
+          failedFiles: [],
+        };
+      }
+      failedFiles.push({ fileName: file.name || "截图", error });
+    }
+  }
+
+  if (!isSessionCurrent()) {
+    return {
+      captureSession,
+      abortedBySessionChange: true,
+      importedItems: [],
+      failedFiles: [],
+    };
+  }
+
+  return {
+    captureSession,
+    abortedBySessionChange: false,
+    importedItems,
+    failedFiles,
+  };
 }
 
 export async function getHostTheme(
@@ -368,6 +544,47 @@ export function advancePaginationOffset(
     return null;
   }
   return Math.max(0, currentOffset + delta);
+}
+
+export function removeLoadedInspiration(
+  current: readonly InspirationViewItem[],
+  currentOffset: number | null,
+  deletedId: string,
+): {
+  removed: boolean;
+  nextInspirations: InspirationViewItem[];
+  nextOffset: number | null;
+} {
+  if (!current.some((item) => item.id === deletedId)) {
+    return {
+      removed: false,
+      nextInspirations: current as InspirationViewItem[],
+      nextOffset: currentOffset,
+    };
+  }
+  return {
+    removed: true,
+    nextInspirations: current.filter((item) => item.id !== deletedId),
+    nextOffset: advancePaginationOffset(currentOffset, -1),
+  };
+}
+
+export async function recalibrateLoadedInspirationsPage(
+  bridge: Pick<BowerHostBridge, "inspirations">,
+  prevInspirations: readonly InspirationViewItem[],
+  limit: number,
+): Promise<ListInspirationsPageResult> {
+  const prevById = new Map(prevInspirations.map((item) => [item.id, item]));
+  return listInspirationsPage(
+    bridge,
+    {
+      includeDemo: true,
+      offset: 0,
+      limit: Math.max(1, Math.min(500, limit)),
+      compact: true,
+    },
+    prevById,
+  );
 }
 
 /**

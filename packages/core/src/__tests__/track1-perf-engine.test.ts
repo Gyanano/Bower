@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
+  BowerError,
   ImportImageInputSchema,
   type InspirationMeta,
   InspirationMetaSchema,
@@ -14,6 +17,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import {
   getThumbPath,
   getThumbWorkerPoolStats,
+  MAX_THUMB_WORKER_PENDING_JOBS,
   SqliteIndexManager,
   shutdownThumbWorkerPool,
   ThumbWorkerPool,
@@ -460,6 +464,276 @@ describe("Track 1 Core Performance Engine (P0-1 / P0-3 / P0-5 / P1-7 / P2-14)", 
           "board-alpha": 60,
         },
       });
+    } finally {
+      await vault.close();
+    }
+  });
+
+  it("[R1-B2] refuses incremental cold open when vault_meta.vault_instance_key is missing, rebuilds full snapshot, and then resumes incremental opens", async () => {
+    const workspaceA = await createTempWorkspace();
+    const workspaceB = await createTempWorkspace();
+
+    const vaultA = new VaultManager({ cacheRootOverride: workspaceA.cacheRoot });
+    const statusA = await vaultA.open(workspaceA.vaultDir, {
+      name: "Shared Vault ID",
+      createIfMissing: true,
+    });
+    if (!statusA.indexDbPath) {
+      throw new Error("Expected indexDbPath");
+    }
+
+    const png = await createSamplePng({ width: 160, height: 120, rgb: [55, 95, 195] });
+    const importedA = await vaultA.importImage({
+      bytes: new Uint8Array(png),
+      fileName: "b2-shot.png",
+      title: "Before",
+    });
+    await vaultA.close();
+
+    // Clone VaultA to VaultB keeping the exact same vaultId and relative file path,
+    // replacing 6-byte "Before" with 6-byte "VaultB" and restoring exact mtime/atime.
+    await fsp.cp(workspaceA.vaultDir, workspaceB.vaultDir, { recursive: true });
+    const metaPathA = path.join(
+      workspaceA.vaultDir,
+      "inspirations",
+      "meta",
+      `${importedA.inspiration.id}.json`,
+    );
+    const metaPathB = path.join(
+      workspaceB.vaultDir,
+      "inspirations",
+      "meta",
+      `${importedA.inspiration.id}.json`,
+    );
+    const statA = await fsp.stat(metaPathA);
+    const rawMetaA = await fsp.readFile(metaPathA, "utf8");
+    const rawMetaB = rawMetaA.replace('"title": "Before"', '"title": "VaultB"');
+    expect(Buffer.byteLength(rawMetaB, "utf8")).toBe(Buffer.byteLength(rawMetaA, "utf8"));
+    await fsp.writeFile(metaPathB, rawMetaB, "utf8");
+    await fsp.utimes(metaPathB, statA.atime, statA.mtime);
+
+    // Simulate legacy v2 cache missing index_meta.vault_instance_key
+    const db = new DatabaseSync(statusA.indexDbPath);
+    db.exec("DELETE FROM index_meta WHERE key = 'vault_instance_key'");
+    db.close();
+
+    const replaceSpy = vi.spyOn(SqliteIndexManager.prototype, "replaceAllFromSnapshot");
+    const incSpy = vi.spyOn(SqliteIndexManager.prototype, "applyIncrementalReconcile");
+
+    const vaultB = new VaultManager({ cacheRootOverride: workspaceA.cacheRoot });
+    try {
+      const statusB = await vaultB.open(workspaceB.vaultDir, { createIfMissing: false });
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      expect(incSpy).not.toHaveBeenCalled();
+      expect(vaultB.listInspirations()[0]?.title).toBe("VaultB");
+      expect(vaultB.listInspirationsPage({ compact: true }).items[0]?.title).toBe("VaultB");
+      await vaultB.close();
+
+      // Reopen VaultB after vault_instance_key was persisted -> must hit incremental path
+      replaceSpy.mockClear();
+      incSpy.mockClear();
+      const statusB2 = await vaultB.open(workspaceB.vaultDir, { createIfMissing: false });
+      expect(statusB2.vaultInstanceKey).toBe(statusB.vaultInstanceKey);
+      expect(incSpy).toHaveBeenCalledTimes(1);
+      expect(replaceSpy).not.toHaveBeenCalled();
+      expect(vaultB.listInspirations()[0]?.title).toBe("VaultB");
+    } finally {
+      await vaultB.close();
+    }
+  });
+
+  it("[R1-Core-NB1] persists index_dirty = '1' prior to SSOT writes and forces full rebuild recovery after mid-commit crash", async () => {
+    const workspace = await createTempWorkspace();
+    let indexDbPath = "";
+    let dirtySeenInCommitHook = false;
+
+    const vault = new VaultManager({
+      cacheRootOverride: workspace.cacheRoot,
+      testHooks: {
+        beforeImportMetaCommit: () => {
+          const roDb = new DatabaseSync(indexDbPath, { readOnly: true });
+          try {
+            const row = roDb
+              .prepare("SELECT value FROM index_meta WHERE key = 'index_dirty'")
+              .get() as { value?: string } | undefined;
+            dirtySeenInCommitHook = row?.value === "1";
+          } finally {
+            roDb.close();
+          }
+        },
+      },
+    });
+
+    try {
+      const status = await vault.open(workspace.vaultDir, {
+        name: "Crash Recovery Vault",
+        createIfMissing: true,
+      });
+      if (!status.indexDbPath) {
+        throw new Error("Expected indexDbPath");
+      }
+      indexDbPath = status.indexDbPath;
+
+      const syncSpy = vi
+        .spyOn(SqliteIndexManager.prototype, "syncInspirationFile")
+        .mockRejectedValueOnce(new BowerError("INDEX_ERROR", "Simulated crash after meta commit"));
+
+      const png = await createSamplePng({ width: 120, height: 90, rgb: [190, 80, 40] });
+      await expect(
+        vault.importImage({
+          bytes: new Uint8Array(png),
+          fileName: "crash-test.png",
+          title: "Recovered After Crash",
+        }),
+      ).rejects.toMatchObject({ code: "INDEX_ERROR" });
+      syncSpy.mockRestore();
+
+      expect(dirtySeenInCommitHook).toBe(true);
+      await vault.close();
+
+      // Confirm index_dirty = '1' persisted on disk before reopen
+      const checkDb = new DatabaseSync(indexDbPath, { readOnly: true });
+      const persistedRow = checkDb
+        .prepare("SELECT value FROM index_meta WHERE key = 'index_dirty'")
+        .get() as { value?: string } | undefined;
+      checkDb.close();
+      expect(persistedRow?.value).toBe("1");
+
+      // Fresh open MUST detect index_dirty and run full replaceAllFromSnapshot recovery
+      const replaceSpy = vi.spyOn(SqliteIndexManager.prototype, "replaceAllFromSnapshot");
+      const recoveredVault = new VaultManager({ cacheRootOverride: workspace.cacheRoot });
+      try {
+        await recoveredVault.open(workspace.vaultDir, { createIfMissing: false });
+        expect(replaceSpy).toHaveBeenCalledTimes(1);
+        const items = recoveredVault.listInspirations();
+        expect(items).toHaveLength(1);
+        expect(items[0]?.title).toBe("Recovered After Crash");
+      } finally {
+        await recoveredVault.close();
+      }
+    } finally {
+      await vault.close();
+    }
+  });
+
+  it("[R1-Core-NB2] caches sharp module path in ThumbWorkerPool constructor and caps pending queue capacity", async () => {
+    const workspace = await createTempWorkspace();
+    expect(MAX_THUMB_WORKER_PENDING_JOBS).toBe(128);
+
+    const pool = new ThumbWorkerPool({ maxPendingJobs: 2 });
+    const existsSpy = vi.spyOn(fs, "existsSync");
+    const sourcePath = path.join(workspace.vaultDir, "nb2-source.png");
+    await fsp.mkdir(path.dirname(sourcePath), { recursive: true });
+    await fsp.writeFile(sourcePath, await createSamplePng({ width: 200, height: 150 }));
+
+    try {
+      const p1 = pool.transcode({
+        sourcePath,
+        destPath: path.join(workspace.cacheRoot, "nb2-1.webp"),
+        size: 96,
+        quality: 80,
+      });
+      const p2 = pool.transcode({
+        sourcePath,
+        destPath: path.join(workspace.cacheRoot, "nb2-2.webp"),
+        size: 240,
+        quality: 80,
+      });
+      const p3 = pool.transcode({
+        sourcePath,
+        destPath: path.join(workspace.cacheRoot, "nb2-3.webp"),
+        size: 480,
+        quality: 80,
+      });
+
+      await expect(p3).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1.sizeBytes).toBeGreaterThan(0);
+      expect(r2.sizeBytes).toBeGreaterThan(0);
+      expect(existsSpy).not.toHaveBeenCalled();
+    } finally {
+      await pool.shutdown({ permanent: true });
+    }
+  });
+
+  it("[R1-UI-NB2] filters unassigned inbox items at SQL level before LIMIT/OFFSET pagination", async () => {
+    const workspace = await createTempWorkspace();
+    const vault = new VaultManager({ cacheRootOverride: workspace.cacheRoot });
+
+    try {
+      await vault.open(workspace.vaultDir, { name: "Inbox SQL Filter", createIfMissing: true });
+      await vault.upsertBoard({ slug: "ref-board", name: "Reference Board" });
+
+      for (let i = 0; i < 200; i += 1) {
+        const id = `insp_board_${String(i).padStart(3, "0")}`;
+        const meta: InspirationMeta = InspirationMetaSchema.parse({
+          id,
+          instanceUid: crypto.randomUUID(),
+          blobSha256: crypto.createHash("sha256").update(`board-item-${i}`).digest("hex"),
+          mimeType: "image/webp",
+          ext: "webp",
+          sizeBytes: 1024,
+          title: `Board Item ${i}`,
+          notes: "",
+          captureSource: "manual",
+          boardSlugs: ["ref-board"],
+          tags: [],
+          paletteOklch: ["oklch(0.55 0.2 255)"],
+          status: "active",
+          createdAt: "2026-12-14T10:00:00.000Z",
+          updatedAt: "2026-12-14T10:00:00.000Z",
+        });
+        await fsp.writeFile(
+          path.join(workspace.vaultDir, "inspirations", "meta", `${id}.json`),
+          JSON.stringify(meta),
+          "utf8",
+        );
+      }
+
+      const inboxMeta: InspirationMeta = InspirationMetaSchema.parse({
+        id: "insp_inbox_201",
+        instanceUid: crypto.randomUUID(),
+        blobSha256: crypto.createHash("sha256").update("inbox-item-201").digest("hex"),
+        mimeType: "image/webp",
+        ext: "webp",
+        sizeBytes: 1024,
+        title: "Lonely Inbox Item 201",
+        notes: "",
+        captureSource: "manual",
+        boardSlugs: [],
+        tags: [],
+        paletteOklch: ["oklch(0.55 0.2 255)"],
+        status: "active",
+        createdAt: "2026-12-14T01:00:00.000Z",
+        updatedAt: "2026-12-14T01:00:00.000Z",
+      });
+      await fsp.writeFile(
+        path.join(workspace.vaultDir, "inspirations", "meta", `${inboxMeta.id}.json`),
+        JSON.stringify(inboxMeta),
+        "utf8",
+      );
+
+      await vault.rebuildIndex();
+
+      const unfiltered200 = vault.listInspirationsPage({
+        includeDemo: false,
+        offset: 0,
+        limit: 200,
+        compact: true,
+      });
+      expect(unfiltered200.items.some((item) => item.id === inboxMeta.id)).toBe(false);
+
+      const inboxPage = vault.listInspirationsPage({
+        unassignedOnly: true,
+        includeDemo: false,
+        offset: 0,
+        limit: 60,
+        compact: true,
+      });
+      expect(inboxPage.total).toBe(1);
+      expect(inboxPage.hasMore).toBe(false);
+      expect(inboxPage.nextOffset).toBeNull();
+      expect(inboxPage.items.map((item) => item.id)).toEqual([inboxMeta.id]);
     } finally {
       await vault.close();
     }

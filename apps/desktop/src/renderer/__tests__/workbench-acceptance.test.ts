@@ -13,17 +13,21 @@ import {
   type BowerHostBridge,
   createMockBowerHostBridge,
   deriveTasteTokens,
+  formatMediaSessionKey,
   GEMINI_API_ORIGIN,
   type InspirationMeta,
+  InspirationMetaSchema,
   RADIUS_TABLE,
   renderTasteCssVariables,
   type TasteDetail,
+  type UpdateInspirationInput,
   type VaultEvent,
   type VaultSessionRef,
   type VaultStatus,
 } from "@bower/shared";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import sharp from "sharp";
 import { describe, expect, it, vi } from "vitest";
 import { AiStatusRing } from "@/components/kokonutui/ai-status-ring";
 import {
@@ -48,6 +52,12 @@ import {
 import { AiKeyDrawer } from "@/components/workbench/ai-key-drawer";
 import { GallerySearchInput } from "@/components/workbench/gallery-search-input";
 import { InspirationCard } from "@/components/workbench/inspiration-card";
+import {
+  buildDirtyNotesPatch,
+  buildDirtyTitlePatch,
+  createInspectorDetailLoader,
+  InspirationInspectorDrawer,
+} from "@/components/workbench/inspiration-inspector-drawer";
 import {
   computeColumnCount,
   estimateGalleryRowHeight,
@@ -86,7 +96,11 @@ import {
   importImageBinary,
   listInspirationsPage,
   mergeInspirationsForDisplay,
+  recalibrateLoadedInspirationsPage,
+  removeLoadedInspiration,
+  getBlobUrl as resolveAdapterBlobUrl,
   getThumbUrl as resolveAdapterThumbUrl,
+  runSessionBoundImageImportBatch,
   syncHostTheme,
 } from "@/lib/host-bridge-adapter";
 import {
@@ -2124,7 +2138,7 @@ describe("Stage 2c Renderer Acceptance", () => {
     expect(typeof perfSnap?.media.hitP95Ms).toBe("number");
   });
 
-  it("17. Static guards: 0 transition-all, 0 backdrop-blur, 0 setInterval, memo card, sourcemap off & clean main copy", () => {
+  it("17. Static guards: 0 transition-all, 0 backdrop-blur, 0 <100ms setInterval timers, memo card, sourcemap off & clean main copy", () => {
     const files = collectSourceFiles(RENDERER_ROOT);
     const cssFiles = [path.join(RENDERER_ROOT, "styles/globals.css")];
 
@@ -2133,7 +2147,8 @@ describe("Stage 2c Renderer Acceptance", () => {
       const rel = path.relative(RENDERER_ROOT, file).replaceAll("\\", "/");
       expect(content, `${rel} transition-all`).not.toMatch(/transition-all|transition:\s*all/);
       expect(content, `${rel} backdrop-blur`).not.toMatch(/backdrop-blur|backdrop-filter/);
-      expect(content, `${rel} setInterval`).not.toMatch(/\bsetInterval\b/);
+      // [R1-UI-NB3] Ensure 0 <100ms setInterval timers (search debounce uses one-shot 90ms setTimeout)
+      expect(content, `${rel} <100ms setInterval`).not.toMatch(/\bsetInterval\b/);
       if (
         rel.startsWith("components/") &&
         rel !== "components/workbench/advanced-diagnostics-section.tsx"
@@ -2572,5 +2587,448 @@ describe("Stage 2c Renderer Acceptance", () => {
     expect(indexHtml).toContain("script-src 'self'");
     expect(indexHtml).toContain("img-src 'self' bower-media: data: blob:");
     expect(indexHtml).not.toContain("frame-ancestors");
+  });
+
+  it("21. [R1-B3] InspirationInspectorDrawer loads full authoritative record via inspirations.get and sends dirty-field-only title updates without truncating long notes or AI details", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-r1-b3-drawer-"));
+    const vault = new VaultManager({ cacheRootOverride: path.join(root, "cache") });
+
+    try {
+      const status = await vault.open(path.join(root, "vault"), {
+        name: "R1-B3 Vault",
+        createIfMissing: true,
+      });
+      const png = await sharp({
+        create: { width: 120, height: 90, channels: 3, background: { r: 30, g: 110, b: 190 } },
+      })
+        .png()
+        .toBuffer();
+
+      const longNotes = `${"A".repeat(220)}--TAIL-243-CHARS-PRESERVED-EXACTLY`;
+      expect(longNotes.length).toBeGreaterThanOrEqual(243);
+
+      const imported = await vault.importImage({
+        bytes: new Uint8Array(png),
+        fileName: "long-notes.png",
+        title: "Original Long Notes Title",
+        notes: longNotes,
+      });
+      const withAi = await vault.applyInspirationAiAnalysis({
+        session: { vaultInstanceKey: status.vaultInstanceKey, vaultEpoch: status.vaultEpoch },
+        inspirationId: imported.inspiration.id,
+        expectedInstanceUid: imported.inspiration.instanceUid ?? "",
+        aiAnalysis: {
+          summary: "Crisp Swiss grid hierarchy with warm neutral grounding",
+          suggestedTags: ["swiss-grid", "editorial"],
+          suggestedDimensions: ["layout", "color"],
+          notes: "Full AI visual analysis detail",
+          provider: "gemini",
+          model: "gemini-2.5-flash",
+          analyzedAt: "2026-12-14T12:00:00.000Z",
+        },
+        mergeSuggestedTags: false,
+        mergeSuggestedDimensions: false,
+      });
+
+      const page = vault.listInspirationsPage({ limit: 60, offset: 0, compact: true });
+      const compactItem = page.items[0];
+      if (!compactItem) throw new Error("Expected compact item");
+      expect(compactItem.notes).toHaveLength(200);
+      expect(compactItem.aiAnalysis).toBeUndefined();
+
+      // Pre-load drawer render locks edit inputs and never seeds 200-char truncated notes into textarea
+      const preLoadHtml = renderToStaticMarkup(
+        React.createElement(InspirationInspectorDrawer, {
+          item: compactItem,
+          session: { vaultInstanceKey: status.vaultInstanceKey, vaultEpoch: status.vaultEpoch },
+          boards: [],
+          activeJob: null,
+          getThumbUrl: (sha, size) =>
+            `bower-media://thumb/${sha}${size && size !== 480 ? `/${size}` : ""}`,
+          loadDetail: () => new Promise<InspirationMeta | null>(() => undefined),
+          onClose: () => undefined,
+          onOpenQuickLook: () => undefined,
+          onUpdate: async () => undefined,
+          onDelete: async () => undefined,
+          onSelectColorFilter: () => undefined,
+          onTriggerImageAnalysis: async () => undefined,
+          onExternalError: () => undefined,
+        }),
+      );
+      expect(preLoadHtml).not.toContain(compactItem.notes);
+      expect(preLoadHtml).toContain("readOnly");
+
+      // Loader discards stale response when item/session switches mid-flight, then loads full 243+ char record
+      const loader = createInspectorDetailLoader();
+      let resolveStale!: (value: InspirationMeta | null) => void;
+      const stalePromise = loader.load({
+        itemId: compactItem.id,
+        session: { vaultInstanceKey: status.vaultInstanceKey, vaultEpoch: status.vaultEpoch },
+        fetcher: () =>
+          new Promise<InspirationMeta | null>((res) => {
+            resolveStale = res;
+          }),
+      });
+      const freshPromise = loader.load({
+        itemId: compactItem.id,
+        session: { vaultInstanceKey: status.vaultInstanceKey, vaultEpoch: status.vaultEpoch + 1 },
+        fetcher: (id) => vault.getInspiration(id),
+      });
+      resolveStale({ ...withAi, title: "Stale Should Drop" });
+      expect((await stalePromise).accepted).toBe(false);
+      const freshLoaded = await freshPromise;
+      expect(freshLoaded.accepted).toBe(true);
+      expect(freshLoaded.item?.notes).toBe(longNotes);
+      expect(freshLoaded.item?.aiAnalysis?.summary).toBe(
+        "Crisp Swiss grid hierarchy with warm neutral grounding",
+      );
+
+      // Title-only edit sends ONLY { id, title } (zero notes payload)
+      const authoritative = freshLoaded.item;
+      if (!authoritative) throw new Error("Expected authoritative item");
+      const titleOnlyPatch = buildDirtyTitlePatch(
+        authoritative,
+        "Renamed Without Truncation",
+        true,
+      );
+      expect(titleOnlyPatch).toEqual({
+        id: authoritative.id,
+        title: "Renamed Without Truncation",
+      });
+      expect("notes" in (titleOnlyPatch ?? {})).toBe(false);
+      expect(buildDirtyNotesPatch(authoritative, authoritative.notes, false)).toBeNull();
+
+      const updatePayloads: UpdateInspirationInput[] = [];
+      if (titleOnlyPatch) {
+        updatePayloads.push(titleOnlyPatch);
+        await vault.updateInspiration(titleOnlyPatch);
+      }
+      expect(updatePayloads).toEqual([
+        { id: authoritative.id, title: "Renamed Without Truncation" },
+      ]);
+
+      const reloaded = await vault.getInspiration(authoritative.id);
+      expect(reloaded?.title).toBe("Renamed Without Truncation");
+      expect(reloaded?.notes).toBe(longNotes);
+      expect(reloaded?.notes.length).toBeGreaterThanOrEqual(243);
+      expect(reloaded?.aiAnalysis).toEqual(withAi.aiAnalysis);
+
+      const diskMeta = InspirationMetaSchema.parse(
+        JSON.parse(
+          await fsp.readFile(
+            path.join(root, "vault", "inspirations", "meta", `${authoritative.id}.json`),
+            "utf8",
+          ),
+        ),
+      );
+      expect(diskMeta.notes).toBe(longNotes);
+      expect(diskMeta.aiAnalysis).toEqual(withAi.aiAnalysis);
+    } finally {
+      await vault.close();
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("22. [R1-B4] runSessionBoundImageImportBatch aborts on mid-read switch A->B, multi-file switch, and same-path epoch bump with 0 writes", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-r1-b4-renderer-"));
+    const vaultADir = path.join(root, "vault-a");
+    const vaultBDir = path.join(root, "vault-b");
+    const vault = new VaultManager({ cacheRootOverride: path.join(root, "cache") });
+
+    try {
+      const statusA = await vault.open(vaultADir, { name: "Vault A", createIfMissing: true });
+      await vault.upsertBoard({ slug: "a-board", name: "A Board" });
+      await vault.open(vaultBDir, { name: "Vault B", createIfMissing: true });
+      await vault.open(vaultADir, { createIfMissing: false });
+
+      const statusA1 = vault.getStatus();
+      let liveSession: VaultSessionRef | null = {
+        vaultInstanceKey: statusA1.vaultInstanceKey,
+        vaultEpoch: statusA1.vaultEpoch,
+      };
+      const syncLiveSession = () => {
+        const s = vault.getStatus();
+        liveSession = s.isOpen
+          ? { vaultInstanceKey: s.vaultInstanceKey, vaultEpoch: s.vaultEpoch }
+          : null;
+      };
+
+      const png = await sharp({
+        create: { width: 96, height: 72, channels: 3, background: { r: 220, g: 130, b: 40 } },
+      })
+        .png()
+        .toBuffer();
+
+      const importSpy = vi.fn((input: Parameters<VaultManager["importImage"]>[0]) =>
+        vault.importImage(input),
+      );
+      const bridgeShim = {
+        inspirations: {
+          importImage: importSpy,
+        } as unknown as BowerHostBridge["inspirations"],
+      };
+
+      // Case 1: Single file pauses inside file.arrayBuffer() while Vault switches A -> B
+      let releaseRead1!: () => void;
+      let markRead1Entered!: () => void;
+      const read1Entered = new Promise<void>((res) => {
+        markRead1Entered = res;
+      });
+      const pausedFile = {
+        name: "paused-a.png",
+        arrayBuffer: async () => {
+          markRead1Entered();
+          await new Promise<void>((gateRes) => {
+            releaseRead1 = gateRes;
+          });
+          return png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength);
+        },
+      } as unknown as File;
+
+      const batch1Promise = runSessionBoundImageImportBatch({
+        bridge: bridgeShim,
+        files: [pausedFile],
+        captureSource: "drop",
+        boardSlugs: ["a-board"],
+        getCurrentSession: () => liveSession,
+      });
+
+      await read1Entered;
+      await vault.open(vaultBDir, { createIfMissing: false });
+      syncLiveSession();
+      releaseRead1();
+
+      const batch1Res = await batch1Promise;
+      expect(batch1Res.abortedBySessionChange).toBe(true);
+      expect(batch1Res.importedItems).toHaveLength(0);
+      expect(batch1Res.failedFiles).toHaveLength(0);
+      expect(importSpy).not.toHaveBeenCalled();
+      expect(vault.listInspirations()).toHaveLength(0);
+      expect(vault.listBoards()).toHaveLength(0);
+
+      // Also verify direct importImageBinary enforces expectedSession against real VaultManager
+      await expect(
+        importImageBinary(
+          bridgeShim,
+          {
+            name: "direct.png",
+            arrayBuffer: async () =>
+              png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength),
+          } as unknown as File,
+          {
+            fileName: "direct.png",
+            boardSlugs: ["a-board"],
+            expectedSession: {
+              vaultInstanceKey: statusA.vaultInstanceKey,
+              vaultEpoch: statusA.vaultEpoch,
+            },
+          },
+        ),
+      ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+      expect(vault.listInspirations()).toHaveLength(0);
+      expect(vault.listBoards()).toHaveLength(0);
+
+      // Case 2: Multi-file batch switches A -> B after file 1 completes -> file 2 aborted before read/send
+      await vault.open(vaultADir, { createIfMissing: false });
+      syncLiveSession();
+      importSpy.mockClear();
+
+      const file2ArrayBufferSpy = vi.fn(async () =>
+        png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength),
+      );
+      const file1 = {
+        name: "batch-1.png",
+        arrayBuffer: async () => {
+          const buf = png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength);
+          return buf;
+        },
+      } as unknown as File;
+      const file2 = {
+        name: "batch-2.png",
+        arrayBuffer: file2ArrayBufferSpy,
+      } as unknown as File;
+
+      importSpy.mockImplementationOnce(async (input) => {
+        const res = await vault.importImage(input);
+        await vault.open(vaultBDir, { createIfMissing: false });
+        syncLiveSession();
+        return res;
+      });
+
+      const batch2 = await runSessionBoundImageImportBatch({
+        bridge: bridgeShim,
+        files: [file1, file2],
+        captureSource: "manual",
+        boardSlugs: ["a-board"],
+        getCurrentSession: () => liveSession,
+      });
+      expect(batch2.abortedBySessionChange).toBe(true);
+      expect(batch2.importedItems).toHaveLength(0);
+      expect(batch2.failedFiles).toHaveLength(0);
+      expect(file2ArrayBufferSpy).not.toHaveBeenCalled();
+      expect(importSpy).toHaveBeenCalledTimes(1);
+      expect(vault.listInspirations()).toHaveLength(0);
+      expect(vault.listBoards()).toHaveLength(0);
+
+      // Case 3: Mid-arrayBuffer close + same-path reopen of Vault A (epoch increment) rejects stale epoch
+      await vault.open(vaultADir, { createIfMissing: false });
+      syncLiveSession();
+      const countBeforeCase3 = vault.listInspirations().length;
+      importSpy.mockClear();
+
+      let releaseRead3!: () => void;
+      let read3Started!: () => void;
+      const read3Entered = new Promise<void>((res) => {
+        read3Started = res;
+      });
+      const pausedEpochFile = {
+        name: "reopen-same-path.png",
+        arrayBuffer: async () => {
+          read3Started();
+          await new Promise<void>((gateRes) => {
+            releaseRead3 = gateRes;
+          });
+          return png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength);
+        },
+      } as unknown as File;
+
+      const batch3Promise = runSessionBoundImageImportBatch({
+        bridge: bridgeShim,
+        files: [pausedEpochFile],
+        captureSource: "paste",
+        boardSlugs: ["a-board"],
+        getCurrentSession: () => liveSession,
+      });
+      await read3Entered;
+      await vault.close();
+      await vault.open(vaultADir, { createIfMissing: false });
+      syncLiveSession();
+      releaseRead3();
+
+      const batch3 = await batch3Promise;
+      expect(batch3.abortedBySessionChange).toBe(true);
+      expect(batch3.importedItems).toHaveLength(0);
+      expect(vault.listInspirations()).toHaveLength(countBeforeCase3);
+    } finally {
+      await vault.close();
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("23. [R1-UI-NB1, NB2 & XiaoTa-NB1/NB2] unifies delete offset decrement, recalibrates cleared search, builds ?v= URLs, and wires theme/destructive tokens", async () => {
+    const sha = "e".repeat(64);
+    const sessionKey = formatMediaSessionKey({ vaultEpoch: 2, vaultInstanceKey: sha });
+    const { bridge } = createMockBowerHostBridge({ seedStarterDemo: false });
+
+    expect(resolveAdapterThumbUrl(bridge, sha, 240, sessionKey)).toBe(
+      `bower-media://thumb/${sha}/240?v=${sessionKey}`,
+    );
+    expect(resolveAdapterBlobUrl(bridge, sha, sessionKey)).toBe(
+      `bower-media://blob/${sha}?v=${sessionKey}`,
+    );
+
+    // [R1-UI-NB1] Idempotent delete offset in both orderings (IPC-first and event-first) -> -1 once, never -2
+    const makeItem = (id: string): InspirationViewItem => ({
+      id,
+      blobSha256: sha,
+      mimeType: "image/png",
+      ext: "png",
+      sizeBytes: 512,
+      title: `Item ${id}`,
+      notes: "",
+      boardSlugs: [],
+      tags: [],
+      captureSource: "manual",
+      paletteOklch: ["oklch(0.55 0.2 255)"],
+      paletteHex: ["#3366cc"],
+      status: "active",
+      createdAt: "2026-12-14T00:00:00.000Z",
+      updatedAt: "2026-12-14T00:00:00.000Z",
+    });
+
+    const initial60 = Array.from({ length: 60 }, (_, idx) => makeItem(`insp_${idx}`));
+    // Order A: IPC removeLoadedInspiration first -> offset 60 -> 59; then event sees item already absent -> delta 0
+    const afterIpcDelete = removeLoadedInspiration(initial60, 60, "insp_10");
+    expect(afterIpcDelete.removed).toBe(true);
+    expect(afterIpcDelete.nextOffset).toBe(59);
+    const lateEventPatch = applyIncrementalVaultEvent(
+      { inspirations: afterIpcDelete.nextInspirations, boards: [], tastes: [], components: [] },
+      {
+        type: "inspiration:deleted",
+        vaultInstanceKey: sha,
+        vaultEpoch: 1,
+        ts: "2026-12-14T00:00:00.000Z",
+        entity: "inspiration",
+        action: "deleted",
+        id: "insp_10",
+        counts: { inspirations: 59, boards: 0, tastes: 0, components: 0 },
+        requiresFullRefresh: false,
+      },
+    );
+    expect(lateEventPatch.offsetDelta).toBe(0);
+
+    // Order B: Event first -> 60 -> 59; then IPC removeLoadedInspiration sees item already absent -> removed: false
+    const eventFirstPatch = applyIncrementalVaultEvent(
+      { inspirations: initial60, boards: [], tastes: [], components: [] },
+      {
+        type: "inspiration:deleted",
+        vaultInstanceKey: sha,
+        vaultEpoch: 1,
+        ts: "2026-12-14T00:00:00.000Z",
+        entity: "inspiration",
+        action: "deleted",
+        id: "insp_10",
+        counts: { inspirations: 59, boards: 0, tastes: 0, components: 0 },
+        requiresFullRefresh: false,
+      },
+    );
+    expect(eventFirstPatch.offsetDelta).toBe(-1);
+    const offsetAfterEvent = advancePaginationOffset(60, eventFirstPatch.offsetDelta ?? 0);
+    const afterLateIpc = removeLoadedInspiration(
+      eventFirstPatch.nextInspirations ?? initial60,
+      offsetAfterEvent,
+      "insp_10",
+    );
+    expect(afterLateIpc.removed).toBe(false);
+    expect(afterLateIpc.nextOffset).toBe(59);
+
+    // [R1-UI-NB1] Search-clear recalibration refreshes page 1 so newly promoted item is included without skipping boundary items
+    await bridge.boards.upsert({ slug: "work", name: "Work" });
+    for (let i = 0; i < 80; i += 1) {
+      await bridge.inspirations.importImage({
+        bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, i]),
+        title: `Entry ${i}`,
+        boardSlugs: i < 79 ? ["work"] : [],
+      });
+    }
+    const page1 = await listInspirationsPage(bridge, { limit: 60, offset: 0 });
+    const targetToEdit = (await bridge.inspirations.search({ query: "Entry 75", limit: 10 }))[0];
+    if (!targetToEdit) throw new Error("Expected Entry 75");
+    await bridge.inspirations.update({ id: targetToEdit.id, title: "Entry 75 Promoted" });
+
+    const recalibrated = await recalibrateLoadedInspirationsPage(bridge, page1.items, 60);
+    expect(recalibrated.items).toHaveLength(60);
+    const page2 = await listInspirationsPage(bridge, {
+      limit: 60,
+      offset: recalibrated.nextOffset ?? 60,
+    });
+    const combinedIds = new Set([...recalibrated.items, ...page2.items].map((i) => i.id));
+    expect(combinedIds.size).toBe(80);
+
+    // [R1-UI-NB2] Mock bridge unassignedOnly filters inbox before paging
+    const inboxOnly = await listInspirationsPage(bridge, {
+      unassignedOnly: true,
+      includeDemo: false,
+      limit: 60,
+      offset: 0,
+    });
+    expect(inboxOnly.total).toBe(1);
+    expect(inboxOnly.items[0]?.title).toBe("Entry 79");
+
+    // [XiaoTa-NB1 & NB2] CommandPalette wires handleToggleTheme and globals.css binds --bower-host-danger-fg
+    const appSrc = fs.readFileSync(path.join(RENDERER_ROOT, "App.tsx"), "utf8");
+    expect(appSrc).toContain("onToggleTheme={handleToggleTheme}");
+    const globalsCss = fs.readFileSync(path.join(RENDERER_ROOT, "styles/globals.css"), "utf8");
+    expect(globalsCss).toContain("--color-destructive-foreground: var(--bower-host-danger-fg);");
   });
 });

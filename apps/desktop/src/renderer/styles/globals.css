@@ -155,7 +155,7 @@
   --color-input: var(--bower-host-border-strong);
   --color-ring: var(--bower-host-ring);
   --color-destructive: var(--bower-host-danger);
-  --color-destructive-foreground: #ffffff;
+  --color-destructive-foreground: var(--bower-host-danger-fg);
   --color-success: var(--bower-host-success);
   --color-warning: var(--bower-host-warning);
 

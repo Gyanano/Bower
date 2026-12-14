@@ -130,7 +130,7 @@ export interface BowerHostBridge {
     rotatePairingToken(): Promise<ExtensionBridgePairingCode>;
   };
   media: {
-    getBlobUrl(sha256: string): string;
-    getThumbUrl(sha256: string, size?: ThumbSize): string;
+    getBlobUrl(sha256: string, sessionKey?: string): string;
+    getThumbUrl(sha256: string, size?: ThumbSize, sessionKey?: string): string;
   };
 }

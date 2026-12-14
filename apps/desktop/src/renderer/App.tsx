@@ -13,6 +13,7 @@ import {
   type ComponentMeta,
   type DimensionTag,
   type ExtensionBridgeStatus,
+  formatMediaSessionKey,
   GEMINI_API_ORIGIN,
   normalizeHttpOrigin,
   type TasteDetail,
@@ -78,10 +79,13 @@ import {
   hydrateCrossPageMatches,
   hydrateInspiration,
   type InspirationViewItem,
-  importImageBinary,
   listInspirationsPage,
   mergeInspirationsForDisplay,
+  recalibrateLoadedInspirationsPage,
+  removeLoadedInspiration,
+  getBlobUrl as resolveBlobUrl,
   getThumbUrl as resolveThumbUrl,
+  runSessionBoundImageImportBatch,
   syncHostTheme,
   type ThumbSize,
 } from "@/lib/host-bridge-adapter";
@@ -244,6 +248,7 @@ export function App() {
   const vaultCountsRef = useRef<VaultStatus["counts"] | undefined>(undefined);
   const scopeCountsRef = useRef<VaultStatus["scopeCounts"] | undefined>(undefined);
   const nextPageOffsetRef = useRef<number | null>(null);
+  const needsLoadedPageRecalibrationRef = useRef(false);
   const displayedInspirationsRef = useRef<readonly InspirationViewItem[]>([]);
   const personalCorpusRef = useRef<readonly InspirationViewItem[]>([]);
   const hasMoreInspirationsRef = useRef(false);
@@ -265,7 +270,7 @@ export function App() {
       vaultInstanceKey: vaultStatus.vaultInstanceKey,
       vaultEpoch: vaultStatus.vaultEpoch,
     };
-  }, [vaultStatus]);
+  }, [vaultStatus?.isOpen, vaultStatus?.vaultInstanceKey, vaultStatus?.vaultEpoch]);
 
   useEffect(() => {
     sessionRef.current = currentSession;
@@ -430,6 +435,7 @@ export function App() {
     refreshTrackerRef.current.beginTransition();
     activeTasteSlugRef.current = "";
     nextPageOffsetRef.current = null;
+    needsLoadedPageRecalibrationRef.current = false;
     setWorkspaceReady(false);
     setBoards([]);
     setAllInspirations([]);
@@ -539,6 +545,7 @@ export function App() {
         setBoards(boardList);
         inspirationsRef.current = inspPage.items;
         nextPageOffsetRef.current = inspPage.nextOffset ?? inspPage.items.length;
+        needsLoadedPageRecalibrationRef.current = false;
         setAllInspirations(inspPage.items);
         setHasMoreInspirations(inspPage.hasMore);
         setSupplementalItemsById(new Map());
@@ -776,15 +783,41 @@ export function App() {
     if (!trimmedQuery && !activeColorOklch) {
       setFilteredIdsBySearch(null);
       setColorMatches(new Map());
+      let cancelled = false;
+      const requestSession = sessionRef.current;
+      const shouldRecalibrateLoadedPage = needsLoadedPageRecalibrationRef.current;
+
+      if (shouldRecalibrateLoadedPage) {
+        const recalibrateLimit = Math.min(
+          500,
+          Math.max(INITIAL_PAGE_LIMIT, inspirationsRef.current.length),
+        );
+        void recalibrateLoadedInspirationsPage(bridge, inspirationsRef.current, recalibrateLimit)
+          .then((page) => {
+            if (cancelled || !isSameVaultSession(sessionRef.current, requestSession)) {
+              return;
+            }
+            needsLoadedPageRecalibrationRef.current = false;
+            inspirationsRef.current = page.items;
+            nextPageOffsetRef.current =
+              page.nextOffset ?? (page.hasMore ? page.items.length : null);
+            setAllInspirations(page.items);
+            setHasMoreInspirations(page.hasMore);
+          })
+          .catch(() => undefined);
+      }
+
       if (!needsCrossPageScope) {
         setSupplementalItemsById(new Map());
         setLoadingFilterResults(false);
-        return;
+        return () => {
+          cancelled = true;
+        };
       }
-      let cancelled = false;
       setLoadingFilterResults(true);
       void listInspirationsPage(bridge, {
         ...(boardSlug ? { boardSlug } : {}),
+        ...(scopeKind === "inbox" ? { unassignedOnly: true } : {}),
         ...(dimensionFilter ? { dimension: dimensionFilter } : {}),
         includeDemo: scopeKind !== "inbox",
         limit: 200,
@@ -1040,6 +1073,9 @@ export function App() {
 
         if (job.kind === "image-analysis") {
           if (job.status === "succeeded") {
+            if (!inspirationsRef.current.some((p) => p.id === job.targetIdOrSlug)) {
+              needsLoadedPageRecalibrationRef.current = true;
+            }
             void bridge.inspirations
               .get(job.targetIdOrSlug)
               .then((updated) => {
@@ -1128,6 +1164,9 @@ export function App() {
       }
       if (patch.updatedInspiration) {
         const updatedItem = patch.updatedInspiration;
+        if (!patch.nextInspirations) {
+          needsLoadedPageRecalibrationRef.current = true;
+        }
         setSupplementalItemsById((prev) => {
           if (!prev.has(updatedItem.id)) return prev;
           const next = new Map(prev);
@@ -1296,38 +1335,41 @@ export function App() {
     return ribbonPaletteDots[0]?.hex ?? null;
   }, [activeTasteDetail, ribbonPaletteDots]);
 
-  // Context-Aware Binary Import Pipeline (P1-7: Uint8Array direct + fallback)
+  // Context-Aware Binary Import Pipeline (session-locked across async reads and multi-file batches)
   const importFiles = useCallback(
     async (files: File[], captureSource: "manual" | "paste" | "drop") => {
-      if (!hasHostBridge() || !vaultStatus?.isOpen || files.length === 0) {
+      if (!hasHostBridge() || !vaultStatus?.isOpen || !sessionRef.current || files.length === 0) {
         return;
       }
       const bridge = getHostBridge();
       const target = resolveImportTarget(scope, boards);
+      const batch = await runSessionBoundImageImportBatch({
+        bridge,
+        files,
+        captureSource,
+        boardSlugs: target.boardSlugs,
+        getCurrentSession: () => sessionRef.current,
+      });
 
-      const importedItems: InspirationViewItem[] = [];
-      for (const file of files) {
-        try {
-          const cleanName = file.name?.trim() || `clipboard-${Date.now()}.png`;
-          const baseTitle = cleanName.replace(/\.[^.]+$/, "").trim() || "灵感截图";
-          const res = await importImageBinary(bridge, file, {
-            fileName: cleanName,
-            title: baseTitle,
-            captureSource,
-            boardSlugs: target.boardSlugs,
-          });
-          importedItems.push(hydrateInspiration(res.inspiration));
-        } catch (error) {
-          pushStatusToast("error", `导入失败: ${file.name || "截图"}`, describeError(error));
-        }
+      if (
+        batch.abortedBySessionChange ||
+        !isSameVaultSession(sessionRef.current, batch.captureSession)
+      ) {
+        return;
       }
 
+      for (const failure of batch.failedFiles) {
+        pushStatusToast("error", `导入失败: ${failure.fileName}`, describeError(failure.error));
+      }
+
+      const importedItems = batch.importedItems;
       if (importedItems.length === 0) {
         return;
       }
 
       // Immediately patch local state & pulse Living Taste Ribbon (zero full-vault reload)
-      const existingIds = new Set(inspirationsRef.current.map((item) => item.id));
+      const currentLoaded = inspirationsRef.current;
+      const existingIds = new Set(currentLoaded.map((item) => item.id));
       const newlyAddedCount = importedItems.filter((item) => !existingIds.has(item.id)).length;
       if (newlyAddedCount > 0) {
         nextPageOffsetRef.current = advancePaginationOffset(
@@ -1335,16 +1377,13 @@ export function App() {
           newlyAddedCount,
         );
       }
-      setAllInspirations((prev) => {
-        const byId = new Map(prev.map((item) => [item.id, item]));
-        for (const item of importedItems) {
-          byId.set(item.id, item);
-        }
-        const importedIds = new Set(importedItems.map((i) => i.id));
-        const next = [...importedItems, ...prev.filter((item) => !importedIds.has(item.id))];
-        inspirationsRef.current = next;
-        return next;
-      });
+      const importedIds = new Set(importedItems.map((i) => i.id));
+      const nextLoaded = [
+        ...importedItems,
+        ...currentLoaded.filter((item) => !importedIds.has(item.id)),
+      ];
+      inspirationsRef.current = nextLoaded;
+      setAllInspirations(nextLoaded);
       triggerRibbonPulse();
 
       const message =
@@ -1629,8 +1668,11 @@ export function App() {
 
   // Inspiration mutations (incremental local patch, zero full refresh)
   const handleUpdateInspiration = useCallback(async (input: UpdateInspirationInput) => {
-    if (!hasHostBridge()) return;
+    if (!hasHostBridge()) return undefined;
     const updated = await getHostBridge().inspirations.update(input);
+    if (!inspirationsRef.current.some((item) => item.id === updated.id)) {
+      needsLoadedPageRecalibrationRef.current = true;
+    }
     setAllInspirations((prev) =>
       prev.map((item) => (item.id === updated.id ? hydrateInspiration(updated, item) : item)),
     );
@@ -1641,22 +1683,24 @@ export function App() {
       next.set(updated.id, hydrateInspiration(updated, existing));
       return next;
     });
+    return updated;
   }, []);
 
   const handleDeleteInspiration = useCallback(
     async (id: string) => {
       if (!hasHostBridge()) return;
-      const wasLoaded = inspirationsRef.current.some((item) => item.id === id);
       try {
         await getHostBridge().inspirations.delete({ id });
-        if (wasLoaded) {
-          nextPageOffsetRef.current = advancePaginationOffset(nextPageOffsetRef.current, -1);
+        const removedState = removeLoadedInspiration(
+          inspirationsRef.current,
+          nextPageOffsetRef.current,
+          id,
+        );
+        if (removedState.removed) {
+          inspirationsRef.current = removedState.nextInspirations;
+          nextPageOffsetRef.current = removedState.nextOffset;
+          setAllInspirations(removedState.nextInspirations);
         }
-        setAllInspirations((prev) => {
-          const next = prev.filter((item) => item.id !== id);
-          inspirationsRef.current = next;
-          return next;
-        });
         setSupplementalItemsById((prev) => {
           if (!prev.has(id)) return prev;
           const next = new Map(prev);
@@ -2010,11 +2054,16 @@ export function App() {
     }
   }, [pushStatusToast]);
 
-  // Multi-size thumb URL helpers
+  const mediaSessionKey = useMemo(
+    () => (currentSession ? formatMediaSessionKey(currentSession) : undefined),
+    [currentSession],
+  );
+
+  // Multi-size thumb URL helpers (session-scoped to prevent cross-vault cache leakage)
   const getThumbForSize = useCallback(
     (sha256: string, size?: ThumbSize) =>
-      hasHostBridge() ? resolveThumbUrl(getHostBridge(), sha256, size) : "",
-    [],
+      hasHostBridge() ? resolveThumbUrl(getHostBridge(), sha256, size, mediaSessionKey) : "",
+    [mediaSessionKey],
   );
   const getThumb240Url = useCallback(
     (sha256: string) => getThumbForSize(sha256, 240),
@@ -2025,7 +2074,12 @@ export function App() {
     [getThumbForSize],
   );
   const getBlobUrl = useCallback(
-    (sha256: string) => (hasHostBridge() ? getHostBridge().media.getBlobUrl(sha256) : ""),
+    (sha256: string) =>
+      hasHostBridge() ? resolveBlobUrl(getHostBridge(), sha256, mediaSessionKey) : "",
+    [mediaSessionKey],
+  );
+  const loadInspirationDetail = useCallback(
+    async (id: string) => (hasHostBridge() ? getHostBridge().inspirations.get(id) : null),
     [],
   );
 
@@ -2455,9 +2509,11 @@ export function App() {
       {/* Slide-out Drawer: 灵感详情 */}
       <InspirationInspectorDrawer
         item={inspectorItem}
+        session={currentSession}
         boards={boards}
         activeJob={activeImageAnalysisJob}
         getThumbUrl={getThumbForSize}
+        loadDetail={loadInspirationDetail}
         onClose={() => setInspectorId(null)}
         onOpenQuickLook={handleOpenQuickLookByItem}
         onUpdate={handleUpdateInspiration}
@@ -2725,7 +2781,7 @@ export function App() {
             }}
             onFilterBoard={(slug) => setScope({ kind: "board", slug })}
             onSelectInspiration={(item) => setInspectorId(item.id)}
-            onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+            onToggleTheme={handleToggleTheme}
             onRebuildIndex={() => void handleRebuildIndex()}
             onOpenExtensionInstaller={() => setPairingModalOpen(true)}
           />

@@ -1,4 +1,4 @@
-import { createReadStream } from "node:fs";
+import { createReadStream, type ReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import type { VaultManager } from "@bower/core";
 import {
@@ -51,6 +51,7 @@ function errorToHttpStatus(err: unknown): number {
       return 403;
     case "BLOB_NOT_FOUND":
     case "NOT_FOUND":
+    case "VAULT_TARGET_MISMATCH":
       return 404;
     case "VAULT_NOT_OPEN":
       return 503;
@@ -91,20 +92,26 @@ function matchesIfNoneMatch(headerValue: string | null | undefined, etag: string
 function createSafeFileWebStream(
   absPath: string,
   signal?: AbortSignal,
+  activeStreams?: Set<ReadStream>,
 ): ReadableStream<Uint8Array> {
   const nodeStream = createReadStream(absPath);
+  if (signal?.aborted) {
+    nodeStream.destroy();
+    return Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>;
+  }
+  activeStreams?.add(nodeStream);
+  const cleanupActive = () => {
+    activeStreams?.delete(nodeStream);
+  };
+  nodeStream.once("close", cleanupActive);
   if (signal) {
-    if (signal.aborted) {
+    const onAbort = () => {
       nodeStream.destroy();
-    } else {
-      const onAbort = () => {
-        nodeStream.destroy();
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      nodeStream.once("close", () => {
-        signal.removeEventListener("abort", onAbort);
-      });
-    }
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    nodeStream.once("close", () => {
+      signal.removeEventListener("abort", onAbort);
+    });
   }
   return Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>;
 }
@@ -117,6 +124,16 @@ export function registerMediaProtocolHandler(
   vaultManager: VaultManager,
   options?: MediaProtocolOptions,
 ): void {
+  const activeStreams = new Set<ReadStream>();
+  vaultManager.onVaultEvent((event) => {
+    if (event.type === "vault:switched" || event.type === "vault:closed") {
+      for (const stream of activeStreams) {
+        stream.destroy();
+      }
+      activeStreams.clear();
+    }
+  });
+
   protocol.handle(BOWER_MEDIA_SCHEME, async (request) => {
     let url: URL;
     try {
@@ -139,6 +156,36 @@ export function registerMediaProtocolHandler(
         await options.waitForBootstrap();
       }
 
+      const activeRoots = vaultManager.getActiveMediaRoots();
+      if (!activeRoots) {
+        return new Response(statusToSanitizedMessage(503), {
+          status: 503,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+
+      const requestedVersion = url.searchParams.get("v");
+      if (requestedVersion !== null && requestedVersion !== activeRoots.mediaSessionKey) {
+        return new Response(statusToSanitizedMessage(404), {
+          status: 404,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+
+      const expectedSession = {
+        vaultInstanceKey: activeRoots.vaultInstanceKey,
+        vaultEpoch: activeRoots.vaultEpoch,
+      };
+      const isSessionStillValid = (): boolean => {
+        const latest = vaultManager.getActiveMediaRoots();
+        return (
+          latest !== null &&
+          latest.vaultInstanceKey === activeRoots.vaultInstanceKey &&
+          latest.vaultEpoch === activeRoots.vaultEpoch &&
+          (requestedVersion === null || requestedVersion === latest.mediaSessionKey)
+        );
+      };
+
       const ifNoneMatch = request.headers?.get?.("if-none-match");
       const method = request.method ?? "GET";
 
@@ -149,7 +196,13 @@ export function registerMediaProtocolHandler(
           return new Response("Invalid media resource path", { status: 400 });
         }
 
-        const resolved = await vaultManager.resolveBlobFileAsync(sha256);
+        const resolved = await vaultManager.resolveBlobFileAsync(sha256, expectedSession);
+        if (!isSessionStillValid()) {
+          return new Response(statusToSanitizedMessage(404), {
+            status: 404,
+            headers: { "Content-Type": "text/plain; charset=utf-8" },
+          });
+        }
         if (matchesIfNoneMatch(ifNoneMatch, resolved.etag)) {
           return new Response(null, {
             status: 304,
@@ -170,10 +223,13 @@ export function registerMediaProtocolHandler(
         if (method === "HEAD") {
           return new Response(null, { status: 200, headers });
         }
-        return new Response(createSafeFileWebStream(resolved.absPath, request.signal), {
-          status: 200,
-          headers,
-        });
+        return new Response(
+          createSafeFileWebStream(resolved.absPath, request.signal, activeStreams),
+          {
+            status: 200,
+            headers,
+          },
+        );
       }
 
       const match = THUMB_PATH_REGEX.exec(url.pathname);
@@ -184,7 +240,17 @@ export function registerMediaProtocolHandler(
       const size = (match[2] ? Number(match[2]) : DEFAULT_THUMB_SIZE) as ThumbSize;
 
       const t0 = performance.now();
-      const thumbEntry = await vaultManager.resolveOrGenerateThumbEntry(sha256, size);
+      const thumbEntry = await vaultManager.resolveOrGenerateThumbEntry(
+        sha256,
+        size,
+        expectedSession,
+      );
+      if (!isSessionStillValid()) {
+        return new Response(statusToSanitizedMessage(404), {
+          status: 404,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
 
       if (matchesIfNoneMatch(ifNoneMatch, thumbEntry.etag)) {
         const elapsedMs = performance.now() - t0;
@@ -206,7 +272,9 @@ export function registerMediaProtocolHandler(
       });
 
       const body =
-        method === "HEAD" ? null : createSafeFileWebStream(thumbEntry.thumbAbsPath, request.signal);
+        method === "HEAD"
+          ? null
+          : createSafeFileWebStream(thumbEntry.thumbAbsPath, request.signal, activeStreams);
       const response = new Response(body, { status: 200, headers });
       const elapsedMs = performance.now() - t0;
       if (thumbEntry.cacheHit) {

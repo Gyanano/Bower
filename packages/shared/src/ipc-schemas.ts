@@ -258,6 +258,7 @@ export type RestoreDemoBoardResult =
 
 export const ListInspirationsQuerySchema = z.strictObject({
   boardSlug: SafeSlugSchema.optional(),
+  unassignedOnly: z.boolean().optional(),
   status: InspirationStatusSchema.optional(),
   tag: z.string().trim().min(1).max(64).optional(),
   dimension: DimensionTagSchema.optional(),
@@ -296,6 +297,7 @@ export function toInspirationListItem(meta: InspirationMeta, compact = true): In
 
 export const InspirationListPageInputSchema = z.strictObject({
   boardSlug: SafeSlugSchema.optional(),
+  unassignedOnly: z.boolean().optional(),
   status: InspirationStatusSchema.optional(),
   tag: z.string().trim().min(1).max(64).optional(),
   dimension: DimensionTagSchema.optional(),
@@ -365,6 +367,7 @@ export const ImportImageInputSchema = z
     excludedFromTaste: z.boolean().optional(),
     paletteOklch: z.array(z.string().trim().min(1).max(64)).default([]),
     isDemo: z.boolean().optional(),
+    expectedSession: VaultSessionRefSchema.optional(),
   })
   .refine((value) => Boolean(value.bytes || value.filePath || value.bytesBase64), {
     message: "One of bytes, filePath, or bytesBase64 must be provided",

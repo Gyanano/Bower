@@ -37,6 +37,7 @@ import {
   type DimensionTag,
   deriveTasteTokens,
   type FilterInspirationsByColorInput,
+  formatMediaSessionKey,
   type ImageExt,
   type ImageMimeType,
   type ImportImageInput,
@@ -124,6 +125,7 @@ import {
 } from "./starter-demo.js";
 import {
   BoundedThumbLruCache,
+  buildBlobEtag,
   buildThumbEtag,
   ensureThumbInCanonicalCache,
   inspectAndGenerateThumb,
@@ -136,6 +138,16 @@ export interface VaultManagerTestHooks {
     vaultDir: string;
     id: string;
     sha256: string;
+  }) => Promise<void> | void;
+  beforeThumbResolve?: (info: {
+    vaultDir: string;
+    sha256: string;
+    size: ThumbSize;
+  }) => Promise<void> | void;
+  beforeThumbTranscode?: (info: {
+    vaultDir: string;
+    sha256: string;
+    size: ThumbSize;
   }) => Promise<void> | void;
   beforeClipReceiptWrite?: (info: {
     vaultDir: string;
@@ -227,6 +239,7 @@ interface VaultContext {
   indexDirtyPersisted: boolean;
   readonly casStore: CasStore;
   readonly indexManager: SqliteIndexManager;
+  readonly ownedBlobShas: Set<string>;
   readonly mutex: AsyncMutex;
   closed: boolean;
 }
@@ -568,9 +581,52 @@ export class VaultManager {
     this.blobLru.clear();
   }
 
-  private invalidateMediaCachesForSha(vaultInstanceKey: string, sha256: string): void {
-    this.thumbLru.deleteBySha(vaultInstanceKey, sha256);
-    this.blobLru.delete(`${vaultInstanceKey}:${sha256}`);
+  private invalidateMediaCachesForSha(
+    vaultInstanceKey: string,
+    sha256: string,
+    vaultEpoch?: number,
+  ): void {
+    this.thumbLru.deleteBySha(vaultInstanceKey, sha256, vaultEpoch);
+    if (vaultEpoch !== undefined) {
+      this.blobLru.delete(`${vaultInstanceKey}:${vaultEpoch}:${sha256}`);
+      return;
+    }
+    const prefix = `${vaultInstanceKey}:`;
+    const suffix = `:${sha256}`;
+    for (const key of this.blobLru.keys()) {
+      if (key.startsWith(prefix) && key.endsWith(suffix)) {
+        this.blobLru.delete(key);
+      }
+    }
+  }
+
+  private refreshOwnedBlobShas(ctx: VaultContext): void {
+    const nextShas = ctx.indexManager.listOwnedBlobShas();
+    ctx.ownedBlobShas.clear();
+    for (const sha of nextShas) {
+      ctx.ownedBlobShas.add(sha);
+    }
+  }
+
+  private assertMediaContextActive(
+    ctx: VaultContext,
+    capturedEpoch: number,
+    capturedInstanceKey: string,
+    safeSha: string,
+  ): void {
+    if (
+      this.activeContext !== ctx ||
+      ctx.closed ||
+      ctx.vaultEpoch !== capturedEpoch ||
+      ctx.vaultInstanceKey !== capturedInstanceKey ||
+      !ctx.ownedBlobShas.has(safeSha)
+    ) {
+      throw new BowerError(
+        "BLOB_NOT_FOUND",
+        `Media resource unavailable in active Vault session: ${safeSha}`,
+        { sha256: safeSha },
+      );
+    }
   }
 
   private warmThumbLruFromGeneration(
@@ -584,12 +640,13 @@ export class VaultManager {
     for (const entry of result.entries) {
       this.thumbLru.set({
         vaultInstanceKey: ctx.vaultInstanceKey,
+        vaultEpoch: ctx.vaultEpoch,
         sha256,
         size: entry.size,
         thumbAbsPath: entry.thumbPath,
         sizeBytes: entry.sizeBytes,
         mtimeMs: entry.mtimeMs,
-        etag: buildThumbEtag(sha256, entry.size, entry.sizeBytes),
+        etag: buildThumbEtag(ctx.vaultInstanceKey, ctx.vaultEpoch, sha256, entry.size),
       });
     }
   }
@@ -956,6 +1013,8 @@ export class VaultManager {
       }
 
       const { counts } = await ctx.indexManager.rebuildFromVault();
+      this.refreshOwnedBlobShas(ctx);
+      this.clearMediaCaches();
       this.setContextDirtyState(ctx, false);
       this.emitVaultEvent(ctx, {
         type: "vault:reconciled",
@@ -1252,7 +1311,6 @@ export class VaultManager {
         cacheDir: ctx.cacheDir,
         extraSizes: [96, 240],
       });
-      this.warmThumbLruFromGeneration(ctx, stored.sha256, thumb);
       if (thumb.paletteOklch[0]) {
         collectedPalette.push(thumb.paletteOklch[0]);
       }
@@ -1286,6 +1344,8 @@ export class VaultManager {
       );
       await writeJsonAtomic(metaPath, meta, { rootDir: ctx.vaultDir });
       await ctx.indexManager.syncInspirationFile(meta, metaPath);
+      ctx.ownedBlobShas.add(meta.blobSha256);
+      this.warmThumbLruFromGeneration(ctx, stored.sha256, thumb);
       restoredInspirationIds.push(meta.id);
     }
 
@@ -1544,7 +1604,8 @@ export class VaultManager {
               isSameVaultDir &&
               !previousCtx.needsReconcile &&
               !previousCtx.indexManager.isIndexDirty() &&
-              previousCtx.indexManager.didSchemaMatchOnOpen();
+              previousCtx.indexManager.didSchemaMatchOnOpen() &&
+              previousCtx.indexManager.getStoredVaultInstanceKey() === vaultInstanceKey;
 
             if (canUseIncrementalSwitch) {
               const candidateCasStore = new CasStore(resolvedVault);
@@ -1670,6 +1731,7 @@ export class VaultManager {
                 indexDirtyPersisted: repairedNeedsReconcile,
                 casStore: candidateCasStore,
                 indexManager: candidateIndex,
+                ownedBlobShas: candidateIndex.listOwnedBlobShas(),
                 mutex: new AsyncMutex(),
                 closed: false,
               };
@@ -1681,6 +1743,7 @@ export class VaultManager {
 
               this.vaultEpochCounter = candidateEpoch;
               previousCtx.closed = true;
+              previousCtx.ownedBlobShas.clear();
               this.activeContext = candidateCtx;
               this.clearMediaCaches();
               if (typeof applyBeforeCommit === "function") {
@@ -1802,6 +1865,7 @@ export class VaultManager {
               indexDirtyPersisted: repairedNeedsReconcile,
               casStore: candidateCasStore,
               indexManager: candidateIndex,
+              ownedBlobShas: candidateIndex.listOwnedBlobShas(),
               mutex: new AsyncMutex(),
               closed: false,
             };
@@ -1813,6 +1877,7 @@ export class VaultManager {
 
             this.vaultEpochCounter = candidateEpoch;
             previousCtx.closed = true;
+            previousCtx.ownedBlobShas.clear();
             this.activeContext = candidateCtx;
             this.clearMediaCaches();
             if (typeof applyBeforeCommit === "function") {
@@ -1899,7 +1964,8 @@ export class VaultManager {
           const canIncrementalColdOpen =
             indexManager.didSchemaMatchOnOpen() &&
             !indexManager.isIndexDirty() &&
-            (storedKey === null || storedKey === vaultInstanceKey);
+            storedKey !== null &&
+            storedKey === vaultInstanceKey;
 
           if (canIncrementalColdOpen) {
             const plan = await indexManager.prepareIncrementalReconcile();
@@ -2066,6 +2132,7 @@ export class VaultManager {
         indexDirtyPersisted: candidateNeedsReconcile,
         casStore,
         indexManager,
+        ownedBlobShas: indexManager.listOwnedBlobShas(),
         mutex: new AsyncMutex(),
         closed: false,
       };
@@ -2105,6 +2172,7 @@ export class VaultManager {
             }
             this.vaultEpochCounter = candidateEpoch;
             previousCtx.closed = true;
+            previousCtx.ownedBlobShas.clear();
             this.activeContext = candidateCtx;
             this.clearMediaCaches();
             if (applyBeforeCommit) {
@@ -2306,6 +2374,7 @@ export class VaultManager {
           return Promise.resolve();
         }
         currentCtx.closed = true;
+        currentCtx.ownedBlobShas.clear();
         this.activeContext = null;
         this.notifyVaultEventListeners({
           type: "vault:closed",
@@ -2328,6 +2397,7 @@ export class VaultManager {
 
     if (currentCtx && !currentCtx.closed) {
       currentCtx.closed = true;
+      currentCtx.ownedBlobShas.clear();
       this.activeContext = null;
       this.notifyVaultEventListeners({
         type: "vault:closed",
@@ -2354,6 +2424,7 @@ export class VaultManager {
           const lateCtx = this.activeContext;
           if (lateCtx && lateCtx !== currentCtx) {
             lateCtx.closed = true;
+            lateCtx.ownedBlobShas.clear();
             this.activeContext = null;
             this.notifyVaultEventListeners({
               type: "vault:closed",
@@ -2405,6 +2476,8 @@ export class VaultManager {
         emittedReconciled = true;
       }
       const { rebuiltAt, counts } = await ctx.indexManager.rebuildFromVault();
+      this.refreshOwnedBlobShas(ctx);
+      this.clearMediaCaches();
       const durationMs = Math.round((performance.now() - start) * 100) / 100;
       if (!emittedReconciled) {
         this.emitVaultEvent(ctx, {
@@ -2429,8 +2502,10 @@ export class VaultManager {
   async collectGarbage(): Promise<GarbageCollectionResult> {
     return this.runWriteWithContextLock(async (ctx) => {
       const gc = await ctx.casStore.collectGarbage({ cacheDir: ctx.cacheDir });
+      this.refreshOwnedBlobShas(ctx);
       for (const sha of gc.removedBlobs) {
-        this.invalidateMediaCachesForSha(ctx.vaultInstanceKey, sha);
+        ctx.ownedBlobShas.delete(sha);
+        this.invalidateMediaCachesForSha(ctx.vaultInstanceKey, sha, ctx.vaultEpoch);
       }
       return gc;
     });
@@ -2521,7 +2596,7 @@ export class VaultManager {
         if (existing.instanceUid) {
           return { entity: existing, backfilled: false };
         }
-        ctx.needsReconcile = true;
+        this.setContextDirtyState(ctx, true);
         const next = InspirationMetaSchema.parse({
           ...existing,
           instanceUid: crypto.randomUUID(),
@@ -2565,7 +2640,7 @@ export class VaultManager {
       if (existing.manifest.instanceUid) {
         return { entity: existing, backfilled: false };
       }
-      ctx.needsReconcile = true;
+      this.setContextDirtyState(ctx, true);
       const nextManifest = TasteManifestSchema.parse({
         ...existing.manifest,
         instanceUid: crypto.randomUUID(),
@@ -2601,8 +2676,19 @@ export class VaultManager {
   async importImage(rawInput: ImportImageInput): Promise<ImportImageResult> {
     const input = ImportImageInputSchema.parse(rawInput);
 
-    // [B2a] Synchronously capture and lock active VaultContext BEFORE any async file I/O.
-    return this.runWriteWithContextLock(async (ctx) => {
+    // [B2a / R1-B4] Synchronously capture and lock active VaultContext, verify expectedSession,
+    // and reconcile before any file I/O or SSOT write.
+    return this.runWithContextLock(async (ctx) => {
+      if (input.expectedSession) {
+        this.assertSessionMatches(ctx, input.expectedSession);
+      }
+      if (ctx.needsReconcile) {
+        await this.reconcileAuthoritativeState(ctx);
+      }
+      if (input.expectedSession) {
+        this.assertSessionMatches(ctx, input.expectedSession);
+      }
+
       let bytes: Uint8Array;
       let derivedName = input.fileName;
       if (input.bytes) {
@@ -2616,10 +2702,22 @@ export class VaultManager {
             "Vault was closed or switched before file read completed",
           );
         }
+        if (input.expectedSession) {
+          this.assertSessionMatches(ctx, input.expectedSession);
+        }
         if (!fs.existsSync(resolvedFile)) {
           throw new BowerError("NOT_FOUND", `Source image file not found: ${resolvedFile}`);
         }
         bytes = await fsp.readFile(resolvedFile);
+        if (ctx.closed || this.activeContext !== ctx) {
+          throw new BowerError(
+            "VAULT_NOT_OPEN",
+            "Vault was closed or switched before file read completed",
+          );
+        }
+        if (input.expectedSession) {
+          this.assertSessionMatches(ctx, input.expectedSession);
+        }
         if (!derivedName) {
           derivedName = path.basename(resolvedFile, path.extname(resolvedFile));
         }
@@ -2640,7 +2738,7 @@ export class VaultManager {
       }
       detectImageFormat(bytes);
 
-      ctx.needsReconcile = true;
+      this.setContextDirtyState(ctx, true);
       try {
         const stored = await ctx.casStore.putBlob(bytes);
         const thumbResult = await inspectAndGenerateThumb({
@@ -2650,7 +2748,6 @@ export class VaultManager {
           cacheDir: ctx.cacheDir,
           extraSizes: [96, 240],
         });
-        this.warmThumbLruFromGeneration(ctx, stored.sha256, thumbResult);
 
         const id = `insp_${crypto.randomBytes(8).toString("hex")}`;
         const now = new Date().toISOString();
@@ -2696,6 +2793,8 @@ export class VaultManager {
         );
         await writeJsonAtomic(metaPath, meta, { rootDir: ctx.vaultDir });
         await ctx.indexManager.syncInspirationFile(meta, metaPath);
+        ctx.ownedBlobShas.add(meta.blobSha256);
+        this.warmThumbLruFromGeneration(ctx, stored.sha256, thumbResult);
 
         const createdPersonalTaste = await this.maybeAutoCreatePersonalTasteOnContext(ctx, meta);
         this.setContextDirtyState(ctx, false);
@@ -2849,7 +2948,7 @@ export class VaultManager {
               beforeRenameAttempt: rawInput.assertBeforeCommit,
               onBeforeAtomicWrite: () => {
                 rawInput.assertBeforeCommit?.();
-                ctx.needsReconcile = true;
+                this.setContextDirtyState(ctx, true);
               },
             });
           } catch (err) {
@@ -2858,11 +2957,11 @@ export class VaultManager {
               err.code === "BRIDGE_AUTH_FAILED" &&
               !fs.existsSync(expectedDedupReceiptPath)
             ) {
-              ctx.needsReconcile = prevNeedsReconcile;
+              this.setContextDirtyState(ctx, prevNeedsReconcile);
             }
             throw err;
           }
-          ctx.needsReconcile = false;
+          this.setContextDirtyState(ctx, false);
           return {
             inspiration: verifiedExisting,
             inspirationId: verifiedExisting.id,
@@ -2951,7 +3050,7 @@ export class VaultManager {
         });
         rawInput.assertBeforeCommit?.();
 
-        ctx.needsReconcile = true;
+        this.setContextDirtyState(ctx, true);
         await writeJsonAtomic(metaPath, meta, {
           rootDir: ctx.vaultDir,
           beforeRenameAttempt: rawInput.assertBeforeCommit,
@@ -2968,6 +3067,7 @@ export class VaultManager {
         });
         await this.writeClipReceiptOnContext(ctx, receipt);
         await ctx.indexManager.syncInspirationFile(meta, metaPath);
+        ctx.ownedBlobShas.add(meta.blobSha256);
 
         const createdPersonalTaste = await this.maybeAutoCreatePersonalTasteOnContext(ctx, meta);
         this.setContextDirtyState(ctx, false);
@@ -3021,7 +3121,7 @@ export class VaultManager {
             err.code === "BRIDGE_AUTH_FAILED" &&
             (!targetMetaPath || !fs.existsSync(targetMetaPath))
           ) {
-            ctx.needsReconcile = prevNeedsReconcile;
+            this.setContextDirtyState(ctx, prevNeedsReconcile);
           }
           if (createdFreshBlobPath) {
             await removeFileIfExists(createdFreshBlobPath).catch(() => undefined);
@@ -3050,7 +3150,7 @@ export class VaultManager {
       });
     }
 
-    ctx.needsReconcile = true;
+    this.setContextDirtyState(ctx, true);
     const next = InspirationMetaSchema.parse({
       ...existing,
       instanceUid: existing.instanceUid ?? crypto.randomUUID(),
@@ -3119,7 +3219,7 @@ export class VaultManager {
         existingItems.push(item);
       }
 
-      ctx.needsReconcile = true;
+      this.setContextDirtyState(ctx, true);
       const targetDims = [...new Set(input.dimensions)];
       const targetSet = new Set(targetDims);
       const updatedItems: InspirationMeta[] = [];
@@ -3229,7 +3329,7 @@ export class VaultManager {
         );
       }
 
-      ctx.needsReconcile = true;
+      this.setContextDirtyState(ctx, true);
       const mergedTags = input.mergeSuggestedTags
         ? [...new Set([...existing.tags, ...input.aiAnalysis.suggestedTags])]
         : existing.tags;
@@ -3281,23 +3381,29 @@ export class VaultManager {
         ["inspirations", "meta"],
         `${safeId}.json`,
       );
-      ctx.needsReconcile = true;
+      const removedBlobSha = ctx.indexManager.getInspirationBlobSha256(safeId);
+      this.setContextDirtyState(ctx, true);
       const removed = await removeFileIfExists(metaPath);
       if (!removed) {
-        ctx.needsReconcile = false;
+        this.setContextDirtyState(ctx, false);
         throw new BowerError("INSPIRATION_NOT_FOUND", `Inspiration not found: ${safeId}`, {
           id: safeId,
         });
       }
 
       ctx.indexManager.removeInspiration(safeId);
+      if (removedBlobSha && !ctx.indexManager.hasInspirationWithBlobSha256(removedBlobSha)) {
+        ctx.ownedBlobShas.delete(removedBlobSha);
+        this.invalidateMediaCachesForSha(ctx.vaultInstanceKey, removedBlobSha, ctx.vaultEpoch);
+      }
 
       let removedBlobCount = 0;
       if (options.collectGarbage ?? true) {
         const gc = await ctx.casStore.collectGarbage({ cacheDir: ctx.cacheDir });
         removedBlobCount = gc.removedBlobCount;
         for (const sha of gc.removedBlobs) {
-          this.invalidateMediaCachesForSha(ctx.vaultInstanceKey, sha);
+          ctx.ownedBlobShas.delete(sha);
+          this.invalidateMediaCachesForSha(ctx.vaultInstanceKey, sha, ctx.vaultEpoch);
         }
       }
 
@@ -3342,7 +3448,7 @@ export class VaultManager {
   async upsertBoard(rawInput: UpsertBoardInput): Promise<BoardEntity> {
     const input = UpsertBoardInputSchema.parse(rawInput);
     return this.runWriteWithContextLock(async (ctx) => {
-      ctx.needsReconcile = true;
+      this.setContextDirtyState(ctx, true);
       const existing = await this.getBoardOnContext(ctx, input.slug);
       const now = new Date().toISOString();
 
@@ -3391,7 +3497,7 @@ export class VaultManager {
 
       await this.readAllBoardsFromSsot(ctx.vaultDir);
       const allInspirations = await this.readAllInspirationsFromSsot(ctx.vaultDir);
-      ctx.needsReconcile = true;
+      this.setContextDirtyState(ctx, true);
 
       let refIndex = 0;
       for (const insp of allInspirations) {
@@ -3540,7 +3646,7 @@ export class VaultManager {
         });
       }
 
-      ctx.needsReconcile = true;
+      this.setContextDirtyState(ctx, true);
       const now = new Date().toISOString();
       const tasteDir = assertSafeDirectChildEntry(ctx.vaultDir, "tastes", input.slug);
 
@@ -3641,7 +3747,7 @@ export class VaultManager {
         });
       }
 
-      ctx.needsReconcile = true;
+      this.setContextDirtyState(ctx, true);
       const now = new Date().toISOString();
       const tasteDir = assertSafeDirectChildEntry(ctx.vaultDir, "tastes", input.slug);
       const snapshotPath = assertNoSymlinkAlongSegments(tasteDir, [
@@ -3721,7 +3827,7 @@ export class VaultManager {
         });
       }
       assertNotSymlinkDirectory(tasteDir);
-      ctx.needsReconcile = true;
+      this.setContextDirtyState(ctx, true);
       await fsp.rm(tasteDir, { recursive: true, force: false });
       ctx.indexManager.removeTaste(safeSlug);
       this.setContextDirtyState(ctx, false);
@@ -3769,7 +3875,7 @@ export class VaultManager {
   async upsertComponent(rawInput: UpsertComponentInput): Promise<ComponentDetail> {
     const input = UpsertComponentInputSchema.parse(rawInput);
     return this.runWriteWithContextLock(async (ctx) => {
-      ctx.needsReconcile = true;
+      this.setContextDirtyState(ctx, true);
       const existing = await this.getComponentOnContext(ctx, input.slug);
       const now = new Date().toISOString();
 
@@ -3823,7 +3929,7 @@ export class VaultManager {
         });
       }
       assertNotSymlinkDirectory(componentDir);
-      ctx.needsReconcile = true;
+      this.setContextDirtyState(ctx, true);
       await fsp.rm(componentDir, { recursive: true, force: false });
       ctx.indexManager.removeComponent(safeSlug);
       this.setContextDirtyState(ctx, false);
@@ -3868,7 +3974,7 @@ export class VaultManager {
       const demoTastes = allTastes.filter((taste) => taste.isDemo === true);
       const demoComponents = allComponents.filter((comp) => comp.isDemo === true);
 
-      ctx.needsReconcile = true;
+      this.setContextDirtyState(ctx, true);
 
       if (ctx.manifest.starterDemoSeeded !== true) {
         await this.persistVaultManifestOnContext(ctx, {
@@ -3959,7 +4065,8 @@ export class VaultManager {
       // 4. Recompute CAS refcounts and GC only unreferenced blobs (shared blobs preserved).
       const gc = await ctx.casStore.collectGarbage({ cacheDir: ctx.cacheDir });
       for (const sha of gc.removedBlobs) {
-        this.invalidateMediaCachesForSha(ctx.vaultInstanceKey, sha);
+        ctx.ownedBlobShas.delete(sha);
+        this.invalidateMediaCachesForSha(ctx.vaultInstanceKey, sha, ctx.vaultEpoch);
       }
 
       // 5. Reconcile if any deleted demo inspiration or stale demo board ref remained in index.
@@ -3981,6 +4088,12 @@ export class VaultManager {
       }
       if (needsRebuild) {
         await ctx.indexManager.rebuildFromVault();
+      }
+      this.refreshOwnedBlobShas(ctx);
+      for (const insp of demoInspirations) {
+        if (!ctx.ownedBlobShas.has(insp.blobSha256)) {
+          this.invalidateMediaCachesForSha(ctx.vaultInstanceKey, insp.blobSha256, ctx.vaultEpoch);
+        }
       }
 
       // 6. Finally remove verified `isDemo === true` board files and index rows.
@@ -4065,7 +4178,7 @@ export class VaultManager {
         };
       }
 
-      ctx.needsReconcile = true;
+      this.setContextDirtyState(ctx, true);
       await this.persistVaultManifestOnContext(ctx, {
         ...ctx.manifest,
         starterDemoSeeded: true,
@@ -4097,6 +4210,8 @@ export class VaultManager {
 
   getActiveMediaRoots(): {
     vaultInstanceKey: string;
+    vaultEpoch: number;
+    mediaSessionKey: string;
     canonicalBlobsRoot: string;
     canonicalThumbsRoot: string;
   } | null {
@@ -4106,6 +4221,11 @@ export class VaultManager {
     }
     return {
       vaultInstanceKey: ctx.vaultInstanceKey,
+      vaultEpoch: ctx.vaultEpoch,
+      mediaSessionKey: formatMediaSessionKey({
+        vaultEpoch: ctx.vaultEpoch,
+        vaultInstanceKey: ctx.vaultInstanceKey,
+      }),
       canonicalBlobsRoot: ctx.canonicalBlobsRoot,
       canonicalThumbsRoot: ctx.canonicalThumbsRoot,
     };
@@ -4143,17 +4263,25 @@ export class VaultManager {
     expectedSession?: VaultSessionRef,
   ): Promise<ResolvedBlobMediaEntry> {
     const ctx = this.requireActiveContext();
+    const capturedEpoch = ctx.vaultEpoch;
+    const capturedInstanceKey = ctx.vaultInstanceKey;
     if (expectedSession) {
       this.assertSessionMatches(ctx, expectedSession);
     }
     const safeSha = assertSha256Hex(sha256, "blobSha256");
-    const cacheKey = `${ctx.vaultInstanceKey}:${safeSha}`;
+    if (!ctx.ownedBlobShas.has(safeSha)) {
+      throw new BowerError("BLOB_NOT_FOUND", `Blob not owned by active Vault: ${safeSha}`, {
+        sha256: safeSha,
+      });
+    }
+    const cacheKey = `${capturedInstanceKey}:${capturedEpoch}:${safeSha}`;
     const cached = this.blobLru.get(cacheKey);
     if (cached) {
       const verified = await verifyExistingFileInsideCanonicalRootAsync(
         ctx.canonicalBlobsRoot,
         cached.absPath,
       );
+      this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha);
       if (verified && verified.sizeBytes === cached.sizeBytes) {
         this.blobLru.delete(cacheKey);
         this.blobLru.set(cacheKey, cached);
@@ -4163,6 +4291,7 @@ export class VaultManager {
     }
 
     const found = await ctx.casStore.findBlobBySha256Async(safeSha, ctx.canonicalBlobsRoot);
+    this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha);
     if (!found) {
       throw new BowerError("BLOB_NOT_FOUND", `Blob not found: ${safeSha}`, { sha256: safeSha });
     }
@@ -4172,17 +4301,15 @@ export class VaultManager {
       ext: found.ext,
       sizeBytes: found.sizeBytes,
       mtimeMs: found.mtimeMs,
-      etag: `"${safeSha}-${found.sizeBytes}"`,
+      etag: buildBlobEtag(capturedInstanceKey, capturedEpoch, safeSha),
     };
-    if (!ctx.closed && this.activeContext === ctx) {
-      this.blobLru.set(cacheKey, entry);
-      while (this.blobLru.size > DEFAULT_BLOB_LRU_CAPACITY) {
-        const oldestKey = this.blobLru.keys().next().value;
-        if (oldestKey === undefined) {
-          break;
-        }
-        this.blobLru.delete(oldestKey);
+    this.blobLru.set(cacheKey, entry);
+    while (this.blobLru.size > DEFAULT_BLOB_LRU_CAPACITY) {
+      const oldestKey = this.blobLru.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
       }
+      this.blobLru.delete(oldestKey);
     }
     return entry;
   }
@@ -4190,22 +4317,45 @@ export class VaultManager {
   async resolveOrGenerateThumbEntry(
     sha256: string,
     size: ThumbSize = DEFAULT_THUMB_SIZE,
+    expectedSession?: VaultSessionRef,
   ): Promise<ResolvedThumbMediaEntry> {
     const ctx = this.requireActiveContext();
+    const capturedEpoch = ctx.vaultEpoch;
+    const capturedInstanceKey = ctx.vaultInstanceKey;
+    const capturedSession: VaultSessionRef = {
+      vaultInstanceKey: capturedInstanceKey,
+      vaultEpoch: capturedEpoch,
+    };
+    if (expectedSession) {
+      this.assertSessionMatches(ctx, expectedSession);
+    }
     const safeSha = assertSha256Hex(sha256, "thumbSha256");
     if (!isThumbSize(size)) {
       throw new BowerError("VALIDATION_ERROR", `Unsupported thumbnail size: ${String(size)}`, {
         size,
       });
     }
+    if (!ctx.ownedBlobShas.has(safeSha)) {
+      throw new BowerError("BLOB_NOT_FOUND", `Blob not owned by active Vault: ${safeSha}`, {
+        sha256: safeSha,
+      });
+    }
 
-    const cached = this.thumbLru.get(ctx.vaultInstanceKey, safeSha, size);
+    await this.options.testHooks?.beforeThumbResolve?.({
+      vaultDir: ctx.vaultDir,
+      sha256: safeSha,
+      size,
+    });
+    this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha);
+
+    const cached = this.thumbLru.get(capturedInstanceKey, safeSha, size, capturedEpoch);
     if (cached) {
       const valid = await verifyCachedThumbNoSymlinkAsync(
         ctx.canonicalThumbsRoot,
         cached.thumbAbsPath,
         cached.sizeBytes,
       );
+      this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha);
       if (valid) {
         return {
           thumbAbsPath: cached.thumbAbsPath,
@@ -4216,29 +4366,41 @@ export class VaultManager {
           workerThreadId: null,
         };
       }
-      this.thumbLru.deleteBySha(ctx.vaultInstanceKey, safeSha);
+      this.thumbLru.deleteBySha(capturedInstanceKey, safeSha, capturedEpoch);
     }
 
     const ensured = await ensureThumbInCanonicalCache({
-      vaultInstanceKey: ctx.vaultInstanceKey,
+      vaultInstanceKey: capturedInstanceKey,
+      vaultEpoch: capturedEpoch,
       canonicalBlobsRoot: ctx.canonicalBlobsRoot,
       canonicalThumbsRoot: ctx.canonicalThumbsRoot,
       sha256: safeSha,
       size,
-      resolveBlobPathAsync: async () => (await this.resolveBlobFileAsync(safeSha)).absPath,
+      beforeWorkerTranscode: async () => {
+        await this.options.testHooks?.beforeThumbTranscode?.({
+          vaultDir: ctx.vaultDir,
+          sha256: safeSha,
+          size,
+        });
+        this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha);
+      },
+      resolveBlobPathAsync: async () => {
+        this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha);
+        return (await this.resolveBlobFileAsync(safeSha, capturedSession)).absPath;
+      },
     });
 
-    if (!ctx.closed && this.activeContext === ctx) {
-      this.thumbLru.set({
-        vaultInstanceKey: ctx.vaultInstanceKey,
-        sha256: safeSha,
-        size,
-        thumbAbsPath: ensured.thumbAbsPath,
-        sizeBytes: ensured.sizeBytes,
-        mtimeMs: ensured.mtimeMs,
-        etag: ensured.etag,
-      });
-    }
+    this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha);
+    this.thumbLru.set({
+      vaultInstanceKey: capturedInstanceKey,
+      vaultEpoch: capturedEpoch,
+      sha256: safeSha,
+      size,
+      thumbAbsPath: ensured.thumbAbsPath,
+      sizeBytes: ensured.sizeBytes,
+      mtimeMs: ensured.mtimeMs,
+      etag: ensured.etag,
+    });
 
     return {
       thumbAbsPath: ensured.thumbAbsPath,
@@ -4253,8 +4415,9 @@ export class VaultManager {
   async resolveOrGenerateThumbFile(
     sha256: string,
     size: ThumbSize = DEFAULT_THUMB_SIZE,
+    expectedSession?: VaultSessionRef,
   ): Promise<string> {
-    const resolved = await this.resolveOrGenerateThumbEntry(sha256, size);
+    const resolved = await this.resolveOrGenerateThumbEntry(sha256, size, expectedSession);
     return resolved.thumbAbsPath;
   }
 }

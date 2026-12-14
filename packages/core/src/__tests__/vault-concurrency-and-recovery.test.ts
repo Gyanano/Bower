@@ -1105,4 +1105,53 @@ describe("[A-N5] VaultManager.close() active-write drain and vault:closed emissi
     await fsp.rm(tempRoot, { recursive: true, force: true });
     expect(fs.existsSync(tempRoot)).toBe(false);
   });
+
+  it("[R1-B4] importImage rejects cross-vault switch and same-path epoch increment with zero writes", async () => {
+    const workspaceA = await createTempWorkspace();
+    const workspaceB = await createTempWorkspace();
+    const sourceImagePath = path.join(workspaceA.root, "source-import.png");
+    const pngBytes = await createSamplePng({ width: 120, height: 90, rgb: [90, 160, 230] });
+    await fsp.writeFile(sourceImagePath, pngBytes);
+
+    const vault = new VaultManager({ cacheRootOverride: workspaceA.cacheRoot });
+    const statusA1 = await vault.open(workspaceA.vaultDir, {
+      name: "Vault A",
+      createIfMissing: true,
+    });
+    const sessionA1 = {
+      vaultInstanceKey: statusA1.vaultInstanceKey,
+      vaultEpoch: statusA1.vaultEpoch,
+    };
+
+    // 1) Cross-vault switch A -> B before importImage runs (with A's boardSlugs) -> zero writes to A or B
+    await vault.open(workspaceB.vaultDir, { name: "Vault B", createIfMissing: true });
+    await expect(
+      vault.importImage({
+        bytes: new Uint8Array(pngBytes),
+        fileName: "stale-a.png",
+        title: "Stale A",
+        boardSlugs: ["a-board"],
+        expectedSession: sessionA1,
+      }),
+    ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+    expect(vault.listInspirations()).toHaveLength(0);
+    expect(vault.listBoards()).toHaveLength(0);
+
+    // 2) Same-path close + reopen (same vaultInstanceKey, vaultEpoch incremented) -> rejects stale epoch
+    await vault.close();
+    const statusA2 = await vault.open(workspaceA.vaultDir, { createIfMissing: false });
+    expect(statusA2.vaultInstanceKey).toBe(sessionA1.vaultInstanceKey);
+    expect(statusA2.vaultEpoch).toBeGreaterThan(sessionA1.vaultEpoch);
+    await expect(
+      vault.importImage({
+        filePath: sourceImagePath,
+        fileName: "stale-epoch.png",
+        title: "Stale Epoch",
+        boardSlugs: ["a-board"],
+        expectedSession: sessionA1,
+      }),
+    ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+    expect(vault.listInspirations()).toHaveLength(0);
+    await vault.close();
+  });
 });

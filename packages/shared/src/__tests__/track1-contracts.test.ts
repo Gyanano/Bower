@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   APP_THEME_BACKGROUND_COLORS,
+  buildBlobUrl,
   buildMediaThumbUrl,
   buildThumbUrl,
   createMockBowerHostBridge,
+  formatMediaSessionKey,
   ImportImageInputSchema,
   InspirationListPageInputSchema,
   MAX_IMAGE_BASE64_CHARS,
@@ -27,6 +29,23 @@ describe("Track 1 frozen contracts C1-C5", () => {
     expect(buildThumbUrl(VALID_SHA256, 960)).toBe(`bower-media://thumb/${VALID_SHA256}/960`);
     expect(buildMediaThumbUrl(VALID_SHA256, 240)).toBe(`bower-media://thumb/${VALID_SHA256}/240`);
 
+    const sessionKey = formatMediaSessionKey({
+      vaultEpoch: 3,
+      vaultInstanceKey: VALID_SHA256,
+    });
+    expect(sessionKey).toBe(`3-${VALID_SHA256.slice(0, 12)}`);
+    expect(buildBlobUrl(VALID_SHA256)).toBe(`bower-media://blob/${VALID_SHA256}`);
+    expect(buildBlobUrl(VALID_SHA256, sessionKey)).toBe(
+      `bower-media://blob/${VALID_SHA256}?v=${sessionKey}`,
+    );
+    expect(buildThumbUrl(VALID_SHA256, 480, sessionKey)).toBe(
+      `bower-media://thumb/${VALID_SHA256}?v=${sessionKey}`,
+    );
+    expect(buildThumbUrl(VALID_SHA256, 240, sessionKey)).toBe(
+      `bower-media://thumb/${VALID_SHA256}/240?v=${sessionKey}`,
+    );
+    expect(() => buildThumbUrl(VALID_SHA256, 240, "bad-key")).toThrow();
+
     expect(() => buildThumbUrl(VALID_SHA256, 128 as never)).toThrow();
     expect(() => buildThumbUrl("not-a-sha", 240)).toThrow();
   });
@@ -41,6 +60,9 @@ describe("Track 1 frozen contracts C1-C5", () => {
     });
     expect(InspirationListPageInputSchema.safeParse({ limit: 501 }).success).toBe(false);
     expect(InspirationListPageInputSchema.safeParse({ extraField: true }).success).toBe(false);
+    expect(
+      InspirationListPageInputSchema.parse({ unassignedOnly: true, includeDemo: false }),
+    ).toMatchObject({ unassignedOnly: true, includeDemo: false });
 
     const longNotes = "a".repeat(320);
     const meta = makeInspirationMeta({
@@ -115,6 +137,12 @@ describe("Track 1 frozen contracts C1-C5", () => {
 
     expect(ImportImageInputSchema.safeParse({ bytes: new Uint8Array(0) }).success).toBe(false);
     expect(ImportImageInputSchema.safeParse({}).success).toBe(false);
+    expect(
+      ImportImageInputSchema.safeParse({
+        bytes: raw,
+        expectedSession: { vaultInstanceKey: VALID_SHA256, vaultEpoch: 2 },
+      }).success,
+    ).toBe(true);
     expect(
       ImportImageInputSchema.safeParse({
         bytes: raw,

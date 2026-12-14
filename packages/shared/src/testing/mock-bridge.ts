@@ -7,6 +7,7 @@ import {
   tryParseColorToOklch,
 } from "../color-oklch.js";
 import {
+  buildBlobUrl,
   buildThumbUrl,
   DESIGN_MD_DERIVED_END,
   DESIGN_MD_DERIVED_START,
@@ -577,6 +578,7 @@ export function createMockBowerHostBridge(options?: {
         const items = [...inspirations.values()].filter((item) => {
           if (query?.includeDemo === false && item.isDemo) return false;
           if (query?.boardSlug && !item.boardSlugs.includes(query.boardSlug)) return false;
+          if (query?.unassignedOnly && item.boardSlugs.length > 0) return false;
           if (query?.status && item.status !== query.status) return false;
           if (query?.tag && !item.tags.includes(query.tag)) return false;
           if (query?.dimension && !(item.dimensions ?? []).includes(query.dimension)) return false;
@@ -595,6 +597,7 @@ export function createMockBowerHostBridge(options?: {
         const filtered = [...inspirations.values()].filter((item) => {
           if (!query.includeDemo && item.isDemo) return false;
           if (query.boardSlug && !item.boardSlugs.includes(query.boardSlug)) return false;
+          if (query.unassignedOnly && item.boardSlugs.length > 0) return false;
           if (query.status && item.status !== query.status) return false;
           if (query.tag && !item.tags.includes(query.tag)) return false;
           if (query.dimension && !(item.dimensions ?? []).includes(query.dimension)) return false;
@@ -619,6 +622,9 @@ export function createMockBowerHostBridge(options?: {
       get: async (id) => inspirations.get(id) ?? null,
       importImage: async (rawInput: ImportImageInput) => {
         const input = ImportImageInputSchema.parse(rawInput);
+        if (input.expectedSession) {
+          assertSession(input.expectedSession);
+        }
         seq += 1;
         const id = `insp_mock_${seq}`;
         const sha = `${String(seq).padStart(8, "0")}${"a".repeat(56)}`;
@@ -1119,8 +1125,8 @@ export function createMockBowerHostBridge(options?: {
       },
     },
     media: {
-      getBlobUrl: (sha256) => `bower-media://blob/${sha256}`,
-      getThumbUrl: (sha256, size) => buildThumbUrl(sha256, size),
+      getBlobUrl: (sha256, sessionKey) => buildBlobUrl(sha256, sessionKey),
+      getThumbUrl: (sha256, size, sessionKey) => buildThumbUrl(sha256, size, sessionKey),
     },
   };
 

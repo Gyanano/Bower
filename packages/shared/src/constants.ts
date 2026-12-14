@@ -122,12 +122,56 @@ export const IPC_CHANNELS = {
   },
 } as const;
 
-export function buildMediaBlobUrl(sha256: string): string {
-  const safeHex = assertSha256Hex(sha256, "blobSha256");
-  return `${BOWER_MEDIA_SCHEME}://blob/${safeHex}`;
+const MEDIA_SESSION_KEY_REGEX = /^[1-9][0-9]*-[0-9a-f]{12}$/;
+
+/**
+ * Formats the per-session cache-buster token (`<vaultEpoch>-<vaultInstanceKey[0..12]>`)
+ * used to isolate Chromium immutable media caches across Vault instances and epochs.
+ */
+export function formatMediaSessionKey(session: {
+  vaultEpoch: number;
+  vaultInstanceKey: string;
+}): string {
+  if (!Number.isInteger(session.vaultEpoch) || session.vaultEpoch < 1) {
+    throw new BowerError(
+      "VALIDATION_ERROR",
+      `Invalid media session epoch: ${String(session.vaultEpoch)}`,
+    );
+  }
+  const normalizedKey = session.vaultInstanceKey.trim();
+  if (!/^[0-9a-f]{12,}$/.test(normalizedKey)) {
+    throw new BowerError(
+      "VALIDATION_ERROR",
+      "Invalid media session vaultInstanceKey: expected lowercase hex digest",
+    );
+  }
+  return `${session.vaultEpoch}-${normalizedKey.slice(0, 12)}`;
 }
 
-export function buildThumbUrl(sha256: string, size?: ThumbSize): string {
+function appendMediaSessionQuery(baseUrl: string, sessionKey?: string): string {
+  if (sessionKey === undefined) {
+    return baseUrl;
+  }
+  const trimmed = sessionKey.trim();
+  if (!trimmed) {
+    return baseUrl;
+  }
+  if (!MEDIA_SESSION_KEY_REGEX.test(trimmed)) {
+    throw new BowerError("VALIDATION_ERROR", `Invalid media session key: ${trimmed}`);
+  }
+  return `${baseUrl}?v=${trimmed}`;
+}
+
+export function buildBlobUrl(sha256: string, sessionKey?: string): string {
+  const safeHex = assertSha256Hex(sha256, "blobSha256");
+  return appendMediaSessionQuery(`${BOWER_MEDIA_SCHEME}://blob/${safeHex}`, sessionKey);
+}
+
+export function buildMediaBlobUrl(sha256: string, sessionKey?: string): string {
+  return buildBlobUrl(sha256, sessionKey);
+}
+
+export function buildThumbUrl(sha256: string, size?: ThumbSize, sessionKey?: string): string {
   const safeHex = assertSha256Hex(sha256, "thumbSha256");
   if (size !== undefined && !isThumbSize(size)) {
     throw new BowerError("VALIDATION_ERROR", `Unsupported thumbnail size: ${String(size)}`, {
@@ -135,12 +179,13 @@ export function buildThumbUrl(sha256: string, size?: ThumbSize): string {
       supportedSizes: THUMB_SIZES,
     });
   }
-  if (size === undefined || size === DEFAULT_THUMB_SIZE) {
-    return `${BOWER_MEDIA_SCHEME}://thumb/${safeHex}`;
-  }
-  return `${BOWER_MEDIA_SCHEME}://thumb/${safeHex}/${size}`;
+  const baseUrl =
+    size === undefined || size === DEFAULT_THUMB_SIZE
+      ? `${BOWER_MEDIA_SCHEME}://thumb/${safeHex}`
+      : `${BOWER_MEDIA_SCHEME}://thumb/${safeHex}/${size}`;
+  return appendMediaSessionQuery(baseUrl, sessionKey);
 }
 
-export function buildMediaThumbUrl(sha256: string, size?: ThumbSize): string {
-  return buildThumbUrl(sha256, size);
+export function buildMediaThumbUrl(sha256: string, size?: ThumbSize, sessionKey?: string): string {
+  return buildThumbUrl(sha256, size, sessionKey);
 }

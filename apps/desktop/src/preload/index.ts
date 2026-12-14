@@ -111,8 +111,9 @@ const bowerBridge: BowerHostBridge = {
     rotatePairingToken: () => invokeIpc(IPC_CHANNELS.extensionBridge.rotatePairingToken),
   },
   media: {
-    getBlobUrl: (sha256: string) => buildMediaBlobUrl(sha256),
-    getThumbUrl: (sha256: string, size?: ThumbSize) => buildThumbUrl(sha256, size),
+    getBlobUrl: (sha256: string, sessionKey?: string) => buildMediaBlobUrl(sha256, sessionKey),
+    getThumbUrl: (sha256: string, size?: ThumbSize, sessionKey?: string) =>
+      buildThumbUrl(sha256, size, sessionKey),
   },
 };
 
