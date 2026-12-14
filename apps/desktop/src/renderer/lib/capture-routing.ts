@@ -45,7 +45,7 @@ export function resolveImportTarget(
         boardSlugs: [],
         redirectedFromDemo: true,
         landedIn: "inbox",
-        toastMessage: "已存入 Inbox（演练板为示范模板）",
+        toastMessage: "已存入收件箱（演练板为示范模板）",
         actionKind: "go-inbox-taste",
       };
     }
@@ -65,7 +65,7 @@ export function resolveImportTarget(
     boardSlugs: [],
     redirectedFromDemo: false,
     landedIn: "inbox",
-    toastMessage: "已存入 Inbox",
+    toastMessage: "已存入收件箱",
     actionKind: "none",
   };
 }

@@ -10,6 +10,7 @@ import {
   type AiTasteDistillationProposal,
   type BoardEntity,
   type BowerDeepLink,
+  type BowerHostBridge,
   createMockBowerHostBridge,
   deriveTasteTokens,
   GEMINI_API_ORIGIN,
@@ -24,12 +25,14 @@ import {
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import { AiStatusRing } from "@/components/kokonutui/ai-status-ring";
 import {
   CopyPromptButton,
   copyPayloadToClipboard,
   formatPromptForVariant,
 } from "@/components/smoothui/copy-prompt-button";
 import { openQuickLookExternalUrl, QuickLookModal } from "@/components/smoothui/quick-look-modal";
+import { Switch } from "@/components/ui";
 import {
   AiDiffDrawer,
   buildApplyProposalInput,
@@ -37,6 +40,11 @@ import {
   type PendingDistillationProposal,
 } from "@/components/workbench/ai-diff-drawer";
 import { AiKeyDrawer } from "@/components/workbench/ai-key-drawer";
+import { GallerySearchInput } from "@/components/workbench/gallery-search-input";
+import { InspirationCard } from "@/components/workbench/inspiration-card";
+import { InspirationWorkspace } from "@/components/workbench/inspiration-workspace";
+import { LiveSpecimenSuite } from "@/components/workbench/live-specimens";
+import { LivingTasteRibbon } from "@/components/workbench/living-taste-ribbon";
 import { PairingCardModal } from "@/components/workbench/pairing-card-modal";
 import { SettingsView } from "@/components/workbench/settings-view";
 import {
@@ -45,6 +53,7 @@ import {
   TasteWorkbench,
   type TasteWorkbenchProps,
 } from "@/components/workbench/taste-workbench";
+import { ToastCenter } from "@/components/workbench/toast-center";
 import {
   isDemoBoard,
   resolveImportTarget,
@@ -57,19 +66,31 @@ import {
   resolveDeepLinkNavigation,
 } from "@/lib/deep-link-controller";
 import {
+  applyIncrementalVaultEvent,
+  hydrateInspiration,
+  type InspirationViewItem,
+  importImageBinary,
+  listInspirationsPage,
+  getThumbUrl as resolveAdapterThumbUrl,
+  syncHostTheme,
+} from "@/lib/host-bridge-adapter";
+import {
   type BoundTasteDetail,
   buildTasteExportPayload,
   cleanDesignMdForExport,
   commitTasteSaveWithRollback,
   computeConfirmedEndpointOrigin,
   createWorkspaceRefreshTracker,
+  deriveTasteTokensCached,
   evaluateOpenAiKeySaveGuard,
   extractPersonalRulesForEditor,
   formatTasteSaveError,
   resolveActiveTasteForSession,
   resolveBoundAiKeyDraft,
   summarizeContrastAudit,
+  tokensToTasteSpecimenVars,
 } from "@/lib/taste-helpers";
+import * as rendererUtils from "@/lib/utils";
 import { classifyVaultEvent } from "@/lib/vault-events";
 
 const RENDERER_ROOT = path.resolve(import.meta.dirname, "..");
@@ -234,7 +255,7 @@ describe("Stage 2c Renderer Acceptance", () => {
       boardSlugs: [],
       redirectedFromDemo: true,
       landedIn: "inbox",
-      toastMessage: "已存入 Inbox（演练板为示范模板）",
+      toastMessage: "已存入收件箱（演练板为示范模板）",
       actionKind: "go-inbox-taste",
     });
 
@@ -1550,5 +1571,555 @@ describe("Stage 2c Renderer Acceptance", () => {
       urlInput?.props as { onChange?: (e: { target: { value: string } }) => void } | undefined
     )?.onChange?.({ target: { value: "https://origin-c.example.com/v1" } });
     expect(drawerDraftSpy).toHaveBeenLastCalledWith(null);
+  });
+
+  it("11. Layout 2 primitives: LivingTasteRibbon, GallerySearchInput, InspirationCard, InspirationWorkspace & CSS ToastCenter", () => {
+    const derivedTaste = deriveTasteTokensCached({
+      paletteOklch: ["oklch(0.32 0.14 258)", "oklch(0.62 0.12 35)"],
+      spacingScale: "balanced",
+      radiusScale: "restrained",
+      elevationScale: "flat",
+      neutralWarmth: "warm",
+    });
+    const sampleTaste: TasteDetail = {
+      manifest: {
+        slug: "personal-default",
+        name: "我的审美名片",
+        summary: "",
+        sourceInspirationIds: ["insp_1", "insp_2"],
+        tags: [],
+        version: 1,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+      tokens: derivedTaste.tokens,
+      designMd: "# 设计基线\n\n- Accent: `#002B6B`",
+    };
+
+    const ribbonHtml = renderToStaticMarkup(
+      React.createElement(LivingTasteRibbon, {
+        activeTaste: sampleTaste,
+        paletteDots: [
+          { colorValue: "oklch(0.32 0.14 258)", hex: "#002B6B" },
+          { colorValue: "oklch(0.62 0.12 35)", hex: "#A85D3B" },
+        ],
+        activeAccentHex: "#002B6B",
+        evidenceCount: 12,
+        isViewingDemo: false,
+        onSelectAccentColor: () => undefined,
+        onOpenTuneDrawer: () => undefined,
+        onCopiedAi: () => undefined,
+        onCopyError: () => undefined,
+      }),
+    );
+    expect(ribbonHtml).toContain("我的审美名片");
+    expect(ribbonHtml).toContain("12 张灵感自动提炼");
+    expect(ribbonHtml).toContain("微调风格");
+    expect(ribbonHtml).toContain("复制给 AI");
+
+    const demoRibbonHtml = renderToStaticMarkup(
+      React.createElement(LivingTasteRibbon, {
+        activeTaste: sampleTaste,
+        paletteDots: [],
+        activeAccentHex: "#002B6B",
+        evidenceCount: 5,
+        isViewingDemo: true,
+        onSelectAccentColor: () => undefined,
+        onOpenTuneDrawer: () => undefined,
+        onGoToPersonal: () => undefined,
+        onCopiedAi: () => undefined,
+        onCopyError: () => undefined,
+      }),
+    );
+    expect(demoRibbonHtml).toContain("当前为新手示范画板");
+    expect(demoRibbonHtml).toContain("去我的灵感");
+
+    const rawItem: InspirationMeta = {
+      id: "insp_layout2_1",
+      blobSha256: "a".repeat(64),
+      mimeType: "image/webp",
+      ext: "webp",
+      sizeBytes: 4200,
+      width: 960,
+      height: 720,
+      title: "  ",
+      notes: "Should not appear in card footer",
+      boardSlugs: [],
+      tags: ["hidden-tag-on-grid"],
+      dimensions: ["color", "layout"],
+      captureSource: "manual",
+      paletteOklch: ["oklch(0.32 0.14 258)"],
+      status: "active",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const viewItem = hydrateInspiration(rawItem);
+    const cardHtml = renderToStaticMarkup(
+      React.createElement(InspirationCard, {
+        item: viewItem,
+        thumbUrl: `bower-media://thumb/${rawItem.blobSha256}/240`,
+        fallbackThumbUrl: `bower-media://thumb/${rawItem.blobSha256}`,
+        isSelected: false,
+        onOpenInspector: () => undefined,
+        onOpenQuickLook: () => undefined,
+        onQuickSetAccent: () => undefined,
+      }),
+    );
+    expect(cardHtml).toContain("aspect-[4/3]");
+    expect(cardHtml).toContain("object-contain");
+    expect(cardHtml).toContain('loading="lazy"');
+    expect(cardHtml).toContain('decoding="async"');
+    expect(cardHtml).toContain("h-[34px]");
+    expect(cardHtml).toContain("size-[9px]");
+    expect(cardHtml).toContain("未命名灵感");
+    expect(cardHtml).not.toContain("Should not appear in card footer");
+    expect(cardHtml).not.toContain("hidden-tag-on-grid");
+
+    const emptyWorkspaceHtml = renderToStaticMarkup(
+      React.createElement(InspirationWorkspace, {
+        scope: { kind: "all" },
+        boards: [],
+        items: [],
+        loading: false,
+        searchQuery: "",
+        dimensionFilter: null,
+        activeColorFilter: null,
+        onClearAllFilters: () => undefined,
+        getThumb240Url: (sha) => `bower-media://thumb/${sha}/240`,
+        getThumb480Url: (sha) => `bower-media://thumb/${sha}`,
+        onOpenQuickLook: () => undefined,
+        onOpenInspector: () => undefined,
+        onQuickSetAccent: () => undefined,
+        onImportFiles: () => undefined,
+        onClearDemoBoard: () => undefined,
+        onRestoreDemoBoard: () => undefined,
+        hasDemoBoard: false,
+        hasAnyPersonalItems: false,
+      }),
+    );
+    expect(emptyWorkspaceHtml).toContain("暂无灵感作品");
+    expect(emptyWorkspaceHtml).toContain("载入新手演练板");
+
+    const searchClosedHtml = renderToStaticMarkup(
+      React.createElement(GallerySearchInput, {
+        committedQuery: "",
+        onCommitQuery: () => undefined,
+        dimensionFilter: null,
+        onDimensionFilterChange: () => undefined,
+        activeColorFilter: null,
+        onSelectColorFilter: () => undefined,
+        onClearAllFilters: () => undefined,
+      }),
+    );
+    expect(searchClosedHtml).toContain('aria-label="搜索灵感"');
+    expect(searchClosedHtml).toContain('aria-label="按颜色与维度筛选"');
+
+    const toastHtml = renderToStaticMarkup(
+      React.createElement(ToastCenter, {
+        dimensionToast: {
+          id: "toast_1",
+          inspirationIds: ["insp_1"],
+          selectedDimensions: ["color"],
+          message: "已收录 1 张灵感",
+          actionKind: "none",
+          resetNonce: 1,
+        },
+        onToggleDimension: () => undefined,
+        onDismissDimensionToast: () => undefined,
+        undoDemoToast: null,
+        onUndoClearDemo: () => undefined,
+        onDismissUndoDemoToast: () => undefined,
+        statusToasts: [],
+        onDismissStatusToast: () => undefined,
+      }),
+    );
+    expect(toastHtml).toContain("bower-toast-bar");
+    expect(toastHtml).toContain("已收录 1 张灵感");
+  });
+
+  it("12. Dual theme tokens (Dir A #F8F5EF & Dir B #111112), light default bootstrap, and --taste-* namespace isolation", () => {
+    const globalsCss = fs.readFileSync(path.join(RENDERER_ROOT, "styles/globals.css"), "utf8");
+    const bootstrapJs = fs.readFileSync(
+      path.join(RENDERER_ROOT, "public/theme-bootstrap.js"),
+      "utf8",
+    );
+
+    expect(globalsCss).toContain("#F8F5EF");
+    expect(globalsCss).toContain("#002B6B");
+    expect(globalsCss).toContain("#111112");
+    expect(globalsCss).toContain("@keyframes bower-toast-shrink");
+    expect(globalsCss).toContain("prefers-reduced-motion");
+    expect(globalsCss).toContain("text-rendering: auto");
+    expect(bootstrapJs).toContain('"light"');
+    expect(bootstrapJs).toContain("bower:theme");
+    expect(bootstrapJs).not.toContain("prefers-color-scheme");
+
+    const derived = deriveTasteTokensCached({
+      paletteOklch: ["#002B6B"],
+      radiusScale: "restrained",
+      elevationScale: "flat",
+      spacingScale: "balanced",
+      neutralWarmth: "warm",
+    });
+
+    const lightVars = tokensToTasteSpecimenVars(derived.tokens, "light");
+    const darkVars = tokensToTasteSpecimenVars(derived.tokens, "dark");
+
+    expect(Object.keys(lightVars).every((k) => k.startsWith("--taste-"))).toBe(true);
+    expect(Object.keys(darkVars).every((k) => k.startsWith("--taste-"))).toBe(true);
+    expect(lightVars["--taste-bg"]).toBe("#F8F5EF");
+    expect(lightVars["--taste-surface"]).toBe("#FDFCFA");
+    expect(darkVars["--taste-bg"]).toBe("#191714");
+    expect(darkVars["--taste-surface"]).toBe("#23201C");
+
+    const lightSpecimenHtml = renderToStaticMarkup(
+      React.createElement(LiveSpecimenSuite, { tokens: derived.tokens, reviewBg: "light" }),
+    );
+    const darkSpecimenHtml = renderToStaticMarkup(
+      React.createElement(LiveSpecimenSuite, { tokens: derived.tokens, reviewBg: "dark" }),
+    );
+    expect(lightSpecimenHtml).toContain("--taste-bg:#F8F5EF");
+    expect(darkSpecimenHtml).toContain("--taste-bg:#191714");
+    expect(darkSpecimenHtml).not.toContain("backdrop-blur");
+  });
+
+  it("13. Destructive actions require ConfirmDialog and AdvancedDiagnosticsSection defaults to collapsed", () => {
+    const emptyKeyStatus: Record<"openai-compatible" | "gemini", AiKeyStatus> = {
+      "openai-compatible": {
+        configured: false,
+        provider: "openai-compatible",
+        keyHint: null,
+        updatedAt: null,
+      },
+      gemini: { configured: false, provider: "gemini", keyHint: null, updatedAt: null },
+    };
+    const settingsHtml = renderToStaticMarkup(
+      React.createElement(SettingsView, {
+        bridgeAvailable: true,
+        appInfo: {
+          name: "Bower",
+          version: "3.0.0",
+          electronVersion: "35.0.0",
+          nodeVersion: "22.0.0",
+          platform: "win32",
+          arch: "x64",
+          isPackaged: false,
+        },
+        vaultStatus: {
+          isOpen: true,
+          vaultDir: "C:\\Vault\\Test",
+          cacheDir: "C:\\Vault\\Test\\.cache",
+          indexDbPath: "C:\\Vault\\Test\\.cache\\index.sqlite",
+          manifest: null,
+          counts: { inspirations: 0, boards: 0, tastes: 0, components: 0 },
+          lastReconciledAt: null,
+          vaultInstanceKey: "a".repeat(64),
+          vaultEpoch: 1,
+          demoClearGeneration: 0,
+        },
+        hasDemoBoard: true,
+        aiSettings: AiSettingsSchema.parse({}),
+        keyStatuses: emptyKeyStatus,
+        keyDrafts: { "openai-compatible": null, gemini: null },
+        keyBusyProviders: {},
+        onKeyDraftChange: () => undefined,
+        onSaveKey: async () => undefined,
+        onClearKey: async () => undefined,
+        onUpdateAiSettings: async () => undefined,
+        initialEndpointSaveStatus: "idle",
+        extensionStatus: null,
+        onSaveBridgePort: async () => undefined,
+        onCopyPairingCode: async () => undefined,
+        onRotatePairingToken: async () => undefined,
+        onOpenPairingModal: () => undefined,
+        onOpenVault: async () => undefined,
+        onRebuildIndex: async () => undefined,
+        onRestoreDemoBoard: async () => undefined,
+        busyAction: null,
+      }),
+    );
+
+    expect(settingsHtml).toContain('aria-expanded="false"');
+    expect(settingsHtml).toContain("高级与诊断");
+    expect(settingsHtml).not.toContain("FTS5");
+    expect(settingsHtml).not.toContain("Localhost Encrypted Bridge");
+    expect(settingsHtml).not.toContain("Server ID");
+    expect(settingsHtml).not.toContain("C:\\Vault\\Test");
+
+    const inspectorSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/workbench/inspiration-inspector-drawer.tsx"),
+      "utf8",
+    );
+    const boardPickerSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/workbench/board-picker-popover.tsx"),
+      "utf8",
+    );
+    const settingsSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/workbench/settings-view.tsx"),
+      "utf8",
+    );
+    expect(inspectorSrc).toContain("<ConfirmDialog");
+    expect(inspectorSrc).toContain("确认移除这条灵感？");
+    expect(boardPickerSrc).toContain("<ConfirmDialog");
+    expect(boardPickerSrc).toContain("确认删除画板");
+    expect(settingsSrc).toContain("<ConfirmDialog");
+    expect(settingsSrc).toContain("确认重置扩展配对密钥？");
+  });
+
+  it("14. AiStatusRing idle renders static 0% and pure CSS Switch renders compact & md sizes", () => {
+    const ringSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/kokonutui/ai-status-ring.tsx"),
+      "utf8",
+    );
+    expect(ringSrc).not.toContain("return 72");
+    expect(ringSrc).toContain('case "idle":\n        return 0;');
+
+    const idleHtml = renderToStaticMarkup(
+      React.createElement(AiStatusRing, { status: "idle", size: "sm" }),
+    );
+    expect(idleHtml).toContain("等待按需分析");
+    expect(idleHtml).not.toContain("animate-spin");
+    expect(idleHtml).not.toContain("stroke-dasharray");
+
+    const processingHtml = renderToStaticMarkup(
+      React.createElement(AiStatusRing, { status: "processing", size: "md" }),
+    );
+    expect(processingHtml).toContain("正在解析视觉特征…");
+    expect(processingHtml).toContain("stroke-dasharray");
+
+    const smSwitchHtml = renderToStaticMarkup(
+      React.createElement(Switch, {
+        checked: true,
+        size: "sm",
+        ariaLabel: "降噪测试开关",
+        onCheckedChange: () => undefined,
+      }),
+    );
+    expect(smSwitchHtml).toContain('role="switch"');
+    expect(smSwitchHtml).toContain('aria-checked="true"');
+  });
+
+  it("15. Card render runs 0 oklchToDisplayHex calls and applyIncrementalVaultEvent preserves object refs", () => {
+    const rawItem: InspirationMeta = {
+      id: "insp_perf_1",
+      blobSha256: "b".repeat(64),
+      mimeType: "image/webp",
+      ext: "webp",
+      sizeBytes: 1024,
+      title: "Zero Math Card",
+      notes: "",
+      boardSlugs: [],
+      tags: [],
+      dimensions: ["color"],
+      captureSource: "manual",
+      paletteOklch: ["oklch(0.55 0.16 250)", "oklch(0.75 0.11 45)"],
+      status: "active",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    // Pre-hydrate once in data layer before render
+    const preHydrated = hydrateInspiration(rawItem);
+    const hexSpy = vi.spyOn(rendererUtils, "oklchToDisplayHex");
+    try {
+      const html = renderToStaticMarkup(
+        React.createElement(InspirationCard, {
+          item: preHydrated,
+          thumbUrl: `bower-media://thumb/${rawItem.blobSha256}/240`,
+          fallbackThumbUrl: `bower-media://thumb/${rawItem.blobSha256}`,
+          isSelected: false,
+          onOpenInspector: () => undefined,
+          onOpenQuickLook: () => undefined,
+          onQuickSetAccent: () => undefined,
+        }),
+      );
+      expect(html).toContain("Zero Math Card");
+      expect(hexSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      hexSpy.mockRestore();
+    }
+
+    const items500: InspirationViewItem[] = Array.from({ length: 500 }, (_, i) =>
+      hydrateInspiration({
+        ...rawItem,
+        id: `insp_${i}`,
+        title: `Card ${i}`,
+      }),
+    );
+
+    const updateEvent = {
+      type: "inspiration:updated",
+      inspiration: { ...rawItem, id: "insp_42", title: "Card 42 Updated" },
+    } as unknown as VaultEvent;
+
+    const patch = applyIncrementalVaultEvent(
+      { inspirations: items500, boards: [], tastes: [], components: [] },
+      updateEvent,
+    );
+    expect(patch.handled).toBe(true);
+    expect(patch.needsFullRefresh).toBe(false);
+    expect(patch.nextInspirations).toHaveLength(500);
+    let preserved = 0;
+    for (let i = 0; i < items500.length; i++) {
+      if (patch.nextInspirations?.[i] === items500[i]) {
+        preserved += 1;
+      }
+    }
+    expect(preserved).toBe(499);
+    expect(patch.nextInspirations?.[42]?.title).toBe("Card 42 Updated");
+
+    const reconcilePatch = applyIncrementalVaultEvent(
+      { inspirations: items500, boards: [], tastes: [], components: [] },
+      {
+        type: "vault:reconciled",
+        vaultInstanceKey: "b".repeat(64),
+        vaultEpoch: 1,
+        ts: "2026-01-01T00:00:00.000Z",
+        backfilledReceipts: 0,
+        counts: { inspirations: 500, boards: 0, tastes: 1, components: 0 },
+      },
+    );
+    expect(reconcilePatch.handled).toBe(false);
+    expect(reconcilePatch.needsFullRefresh).toBe(true);
+  });
+
+  it("16. Cross-track host-bridge-adapter probes Track 1 capabilities and falls back cleanly", async () => {
+    const sha = "c".repeat(64);
+    const oneArgBridge = {
+      media: {
+        getBlobUrl: (hash: string) => `bower-media://blob/${hash}`,
+        getThumbUrl: (hash: string) => `bower-media://thumb/${hash}`,
+      },
+    };
+    expect(resolveAdapterThumbUrl(oneArgBridge, sha, 96)).toBe(`bower-media://thumb/${sha}/96`);
+    expect(resolveAdapterThumbUrl(oneArgBridge, sha, 240)).toBe(`bower-media://thumb/${sha}/240`);
+    expect(resolveAdapterThumbUrl(oneArgBridge, sha, 480)).toBe(`bower-media://thumb/${sha}`);
+    expect(resolveAdapterThumbUrl(oneArgBridge, sha, 960)).toBe(`bower-media://thumb/${sha}/960`);
+
+    const twoArgSpy = vi.fn((hash: string, size?: number) => `bower-media://thumb/${hash}/${size}`);
+    expect(
+      resolveAdapterThumbUrl(
+        {
+          media: {
+            getBlobUrl: (hash: string) => `bower-media://blob/${hash}`,
+            getThumbUrl: twoArgSpy,
+          },
+        },
+        sha,
+        240,
+      ),
+    ).toBe(`bower-media://thumb/${sha}/240`);
+    expect(twoArgSpy).toHaveBeenCalledWith(sha, 240);
+
+    const mockItem: InspirationMeta = {
+      id: "insp_page_1",
+      blobSha256: sha,
+      mimeType: "image/png",
+      ext: "png",
+      sizeBytes: 100,
+      title: "Paged",
+      notes: "",
+      boardSlugs: [],
+      tags: [],
+      dimensions: ["layout"],
+      captureSource: "manual",
+      paletteOklch: ["oklch(0.4 0.1 240)"],
+      status: "active",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    const listPageSpy = vi.fn(async () => ({ items: [mockItem], total: 120, hasMore: true }));
+    const pagedRes = await listInspirationsPage(
+      {
+        inspirations: {
+          list: vi.fn(async () => []),
+          listPage: listPageSpy,
+        } as unknown as BowerHostBridge["inspirations"],
+      },
+      { limit: 60, offset: 0 },
+    );
+    expect(listPageSpy).toHaveBeenCalledWith(expect.objectContaining({ limit: 60, compact: true }));
+    expect(pagedRes.hasMore).toBe(true);
+    expect(pagedRes.items[0]?.paletteHex).toHaveLength(1);
+
+    const legacyListSpy = vi.fn(async () => [mockItem]);
+    const legacyRes = await listInspirationsPage(
+      {
+        inspirations: {
+          list: legacyListSpy,
+        } as unknown as BowerHostBridge["inspirations"],
+      },
+      { limit: 60, offset: 0 },
+    );
+    expect(legacyListSpy).toHaveBeenCalledTimes(1);
+    expect(legacyRes.items[0]?.id).toBe("insp_page_1");
+
+    // importImageBinary: sends Uint8Array first, falls back on validation error
+    const file = new File([new Uint8Array([137, 80, 78, 71])], "clip.png", { type: "image/png" });
+    const importSpy = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("VALIDATION_ERROR: Unrecognized key bytes"))
+      .mockResolvedValueOnce({ inspiration: mockItem, deduplicated: false });
+    const imported = await importImageBinary(
+      {
+        inspirations: {
+          importImage: importSpy,
+        } as unknown as BowerHostBridge["inspirations"],
+      },
+      file,
+      { fileName: "clip.png" },
+    );
+    expect(imported.inspiration.id).toBe("insp_page_1");
+    expect(importSpy).toHaveBeenCalledTimes(2);
+    expect((importSpy.mock.calls[0]?.[0] as { bytes?: unknown } | undefined)?.bytes).toBeInstanceOf(
+      Uint8Array,
+    );
+    expect(
+      typeof (importSpy.mock.calls[1]?.[0] as { bytesBase64?: unknown } | undefined)?.bytesBase64,
+    ).toBe("string");
+
+    const setThemeSpy = vi.fn(async () => undefined);
+    await syncHostTheme(
+      {
+        app: {
+          getInfo: vi.fn(),
+          openExternal: vi.fn(),
+          setTheme: setThemeSpy,
+        } as unknown as BowerHostBridge["app"],
+      },
+      "dark",
+    );
+    expect(setThemeSpy).toHaveBeenCalledWith("dark");
+  });
+
+  it("17. Static guards: 0 transition-all, 0 backdrop-blur, 0 setInterval, memo card, sourcemap off & clean main copy", () => {
+    const files = collectSourceFiles(RENDERER_ROOT);
+    const cssFiles = [path.join(RENDERER_ROOT, "styles/globals.css")];
+
+    for (const file of [...files, ...cssFiles]) {
+      const content = fs.readFileSync(file, "utf8");
+      const rel = path.relative(RENDERER_ROOT, file).replaceAll("\\", "/");
+      expect(content, `${rel} transition-all`).not.toMatch(/transition-all|transition:\s*all/);
+      expect(content, `${rel} backdrop-blur`).not.toMatch(/backdrop-blur|backdrop-filter/);
+      expect(content, `${rel} setInterval`).not.toMatch(/\bsetInterval\b/);
+      if (
+        rel.startsWith("components/") &&
+        rel !== "components/workbench/advanced-diagnostics-section.tsx"
+      ) {
+        expect(content, `${rel} jargon check`).not.toMatch(
+          /FTS5|OKLCH|SSOT|AEAD|Scoped CSS Vars|Auto-Synced|Localhost Encrypted Bridge|乐观锁|Live Mini-Specimens|Server ID/,
+        );
+      }
+    }
+
+    const cardSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/workbench/inspiration-card.tsx"),
+      "utf8",
+    );
+    expect(cardSrc).toMatch(/React\.memo|memo\(/);
+
+    const viteCfg = fs.readFileSync(path.resolve(RENDERER_ROOT, "../../vite.config.ts"), "utf8");
+    expect(viteCfg).toContain("sourcemap: false");
   });
 });

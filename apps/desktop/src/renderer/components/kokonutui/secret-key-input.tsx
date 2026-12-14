@@ -1,5 +1,4 @@
 import { Check, Cpu, Eye, EyeOff, KeyRound, X } from "lucide-react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import * as React from "react";
 import { cn } from "@/lib/utils";
 
@@ -10,6 +9,7 @@ export interface SecretKeyInputProps {
   onBlur?: () => void;
   placeholder?: string;
   disabled?: boolean;
+  invalid?: boolean;
   hasStoredKey?: boolean;
   storedBadgeLabel?: string;
   showLabel?: string;
@@ -37,12 +37,6 @@ export interface ModelPresetInputProps {
   className?: string;
 }
 
-const PRESET_SPRING = {
-  type: "spring",
-  stiffness: 520,
-  damping: 36,
-} as const;
-
 export function SecretKeyInput({
   value,
   onChange,
@@ -50,28 +44,30 @@ export function SecretKeyInput({
   onBlur,
   placeholder,
   disabled = false,
+  invalid = false,
   hasStoredKey = false,
-  storedBadgeLabel = "Stored",
-  showLabel = "Show key",
-  hideLabel = "Hide key",
-  clearLabel = "Clear",
+  storedBadgeLabel = "已保存",
+  showLabel = "显示密钥",
+  hideLabel = "隐藏密钥",
+  clearLabel = "清除",
   onClear,
   ariaLabel,
   className,
 }: SecretKeyInputProps) {
-  const prefersReducedMotion = useReducedMotion();
   const [visible, setVisible] = React.useState(false);
 
   return (
     <div
       className={cn(
-        "smooth-well flex h-9.5 w-full min-w-0 items-center gap-2 rounded-lg border border-input px-3 transition-[border-color,box-shadow] duration-150",
-        "focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/45",
+        "flex h-9 w-full min-w-0 items-center gap-2 rounded-[var(--bower-host-control-radius)] border bg-[var(--bower-host-surface)] px-3 transition-[border-color,box-shadow] duration-150",
+        invalid
+          ? "border-[var(--bower-host-danger)] focus-within:ring-[3px] focus-within:ring-[var(--bower-host-danger)]/25"
+          : "border-[var(--bower-host-border-strong)] focus-within:border-[var(--bower-host-accent)] focus-within:ring-[3px] focus-within:ring-[var(--bower-host-ring)]",
         disabled && "pointer-events-none opacity-50",
         className,
       )}
     >
-      <KeyRound className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.8} />
+      <KeyRound className="size-4 shrink-0 text-[var(--bower-host-ink-3)]" strokeWidth={1.8} />
 
       <input
         type={visible ? "text" : "password"}
@@ -82,14 +78,15 @@ export function SecretKeyInput({
         placeholder={placeholder}
         disabled={disabled}
         aria-label={ariaLabel}
+        aria-invalid={invalid || undefined}
         autoComplete="off"
         spellCheck={false}
-        className="min-w-0 flex-1 bg-transparent font-mono text-[13px] text-foreground outline-none placeholder:font-sans placeholder:text-muted-foreground"
+        className="min-w-0 flex-1 bg-transparent font-mono text-[12.5px] text-[var(--bower-host-ink)] outline-none placeholder:font-sans placeholder:text-[var(--bower-host-ink-3)]"
       />
 
       <div className="flex shrink-0 items-center gap-1.5">
         {hasStoredKey && (
-          <span className="inline-flex items-center gap-1 rounded-md border border-[#34C759]/30 bg-[#34C759]/12 px-1.5 py-0.5 text-[11px] font-medium text-[#1B8A3B] dark:border-[#30D158]/35 dark:bg-[#30D158]/16 dark:text-[#30D158]">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-[5px] bg-[var(--bower-host-success-soft)] px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-[var(--bower-host-success)]">
             <Check className="size-3" strokeWidth={2.4} />
             <span>{storedBadgeLabel}</span>
           </span>
@@ -102,7 +99,7 @@ export function SecretKeyInput({
             onClick={onClear}
             aria-label={clearLabel}
             title={clearLabel}
-            className="flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
+            className="flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bower-host-ink-3)] transition-colors duration-150 hover:bg-[var(--bower-host-well)] hover:text-[var(--bower-host-ink)] focus-visible:outline-none focus-visible:ring-[2px] focus-visible:ring-[var(--bower-host-ring)]"
           >
             <X className="size-3.5" />
           </button>
@@ -114,33 +111,9 @@ export function SecretKeyInput({
           onClick={() => setVisible((prev) => !prev)}
           aria-label={visible ? hideLabel : showLabel}
           title={visible ? hideLabel : showLabel}
-          className="flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground"
+          className="flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bower-host-ink-3)] transition-colors duration-150 hover:bg-[var(--bower-host-well)] hover:text-[var(--bower-host-ink)] focus-visible:outline-none focus-visible:ring-[2px] focus-visible:ring-[var(--bower-host-ring)]"
         >
-          <AnimatePresence mode="popLayout" initial={false}>
-            {visible ? (
-              <motion.span
-                key="hide"
-                initial={{ opacity: 0, scale: 0.85 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.85 }}
-                transition={prefersReducedMotion ? { duration: 0.01 } : { duration: 0.12 }}
-                className="flex items-center justify-center"
-              >
-                <EyeOff className="size-3.5" />
-              </motion.span>
-            ) : (
-              <motion.span
-                key="show"
-                initial={{ opacity: 0, scale: 0.85 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.85 }}
-                transition={prefersReducedMotion ? { duration: 0.01 } : { duration: 0.12 }}
-                className="flex items-center justify-center"
-              >
-                <Eye className="size-3.5" />
-              </motion.span>
-            )}
-          </AnimatePresence>
+          {visible ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
         </button>
       </div>
     </div>
@@ -153,24 +126,19 @@ export function ModelPresetInput({
   presets = [],
   placeholder,
   disabled = false,
-  layoutId,
   ariaLabel,
   className,
 }: ModelPresetInputProps) {
-  const prefersReducedMotion = useReducedMotion();
-  const autoId = React.useId();
-  const activeLayoutId = layoutId ?? `model-preset-pill-${autoId}`;
-
   return (
     <div className={cn("min-w-0 space-y-2", className)}>
       <div
         className={cn(
-          "smooth-well flex h-9.5 w-full min-w-0 items-center gap-2 rounded-lg border border-input px-3 transition-[border-color,box-shadow] duration-150",
-          "focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/45",
+          "flex h-9 w-full min-w-0 items-center gap-2 rounded-[var(--bower-host-control-radius)] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-3 transition-[border-color,box-shadow] duration-150",
+          "focus-within:border-[var(--bower-host-accent)] focus-within:ring-[3px] focus-within:ring-[var(--bower-host-ring)]",
           disabled && "pointer-events-none opacity-50",
         )}
       >
-        <Cpu className="size-4 shrink-0 text-primary" strokeWidth={1.8} />
+        <Cpu className="size-4 shrink-0 text-[var(--bower-host-accent)]" strokeWidth={1.8} />
         <input
           type="text"
           value={value}
@@ -179,7 +147,7 @@ export function ModelPresetInput({
           disabled={disabled}
           aria-label={ariaLabel}
           spellCheck={false}
-          className="min-w-0 flex-1 bg-transparent font-mono text-[13px] text-foreground outline-none placeholder:font-sans placeholder:text-muted-foreground"
+          className="min-w-0 flex-1 bg-transparent font-mono text-[12.5px] text-[var(--bower-host-ink)] outline-none placeholder:font-sans placeholder:text-[var(--bower-host-ink-3)]"
         />
       </div>
 
@@ -194,23 +162,17 @@ export function ModelPresetInput({
                 disabled={disabled}
                 onClick={() => onChange(preset.id)}
                 className={cn(
-                  "relative z-10 inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors duration-150 outline-none select-none",
-                  "focus-visible:apple-ring disabled:pointer-events-none disabled:opacity-45",
+                  "inline-flex h-7 min-w-0 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] border px-2.5 text-[11.5px] font-medium whitespace-nowrap select-none",
+                  "transition-[background-color,color,border-color,box-shadow] duration-150 outline-none",
+                  "focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)] disabled:pointer-events-none disabled:opacity-45",
                   isActive
-                    ? "border-transparent text-foreground"
-                    : "border-border/70 bg-surface/80 text-muted-foreground hover:border-border-strong hover:text-foreground",
+                    ? "border-transparent bg-[var(--bower-host-selected-bg)] text-[var(--bower-host-selected-ink)] shadow-[var(--bower-host-selected-ring)]"
+                    : "border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] text-[var(--bower-host-ink-2)] hover:border-[var(--bower-host-border-strong)] hover:text-[var(--bower-host-ink)]",
                 )}
               >
-                {isActive && (
-                  <motion.span
-                    layoutId={activeLayoutId}
-                    transition={prefersReducedMotion ? { duration: 0.01 } : PRESET_SPRING}
-                    className="absolute inset-0 -z-10 rounded-lg border border-border bg-card shadow-xs"
-                  />
-                )}
                 <span className="truncate font-mono">{preset.label}</span>
                 {preset.tag && (
-                  <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.2 text-[10px] font-medium text-muted-foreground">
+                  <span className="shrink-0 rounded-[4px] bg-[var(--bower-host-recess)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--bower-host-ink-3)]">
                     {preset.tag}
                   </span>
                 )}

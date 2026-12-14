@@ -1,5 +1,4 @@
 import { AlertCircle, Check, Copy, FileJson, Sparkles, Terminal } from "lucide-react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import * as React from "react";
 import { cn } from "@/lib/utils";
 
@@ -25,18 +24,13 @@ export interface CopyPromptButtonProps {
   copiedLabel?: string;
   errorLabel?: string;
   size?: "xs" | "sm" | "md";
-  tone?: "default" | "glass" | "dark" | "outline";
+  tone?: "primary" | "default" | "glass" | "dark" | "outline";
   className?: string;
   onCopied?: (formattedText: string, variant: CopyPromptVariant) => void;
   onCopyError?: (message: string) => void;
   disabled?: boolean;
   stopPropagation?: boolean;
 }
-
-const ICON_TRANSITION = {
-  duration: 0.15,
-  ease: [0.22, 1, 0.36, 1],
-} as const;
 
 export async function copyPayloadToClipboard(
   payload: string,
@@ -161,17 +155,21 @@ function defaultLabelForVariant(variant: CopyPromptVariant): string {
 }
 
 const SIZE_STYLES: Record<NonNullable<CopyPromptButtonProps["size"]>, string> = {
-  xs: "h-7 px-2.5 text-[11.5px] gap-1.5 rounded-lg",
-  sm: "h-8 px-3 text-[12.5px] gap-1.5 rounded-lg",
-  md: "h-9 px-3.5 text-[13px] gap-2 rounded-xl",
+  xs: "h-7 px-2.5 text-[12px] gap-1.5 rounded-[7px]",
+  sm: "h-8 px-3 text-[12.5px] gap-1.5 rounded-[8px]",
+  md: "h-9 px-3.5 text-[13px] gap-2 rounded-[8px]",
 };
 
 const TONE_STYLES: Record<NonNullable<CopyPromptButtonProps["tone"]>, string> = {
-  default: "bg-secondary text-secondary-foreground border border-border hover:bg-accent",
-  glass: "bg-card/95 text-foreground border border-border shadow-xs hover:bg-accent",
-  dark: "bg-[#1D1D1F] text-[#F5F5F7] border border-white/15 hover:bg-[#2C2C30]",
+  primary:
+    "bg-[var(--bower-host-accent)] text-[var(--bower-host-accent-fg)] border-transparent shadow-[var(--bower-host-card-shadow)] hover:bg-[var(--bower-host-accent-hover)] active:bg-[var(--bower-host-accent-active)]",
+  default:
+    "bg-[var(--bower-host-surface)] text-[var(--bower-host-ink)] border-[var(--bower-host-border-strong)] shadow-[var(--bower-host-inner-highlight)] hover:bg-[var(--bower-host-surface-hover)]",
+  glass:
+    "bg-[var(--bower-host-surface)] text-[var(--bower-host-ink)] border-[var(--bower-host-border-strong)] hover:bg-[var(--bower-host-surface-hover)]",
+  dark: "bg-[#1D1D20] text-[#F4F4F5] border-white/15 hover:bg-[#2A2A2F]",
   outline:
-    "bg-card text-foreground border border-border hover:border-border-strong hover:bg-accent/60",
+    "bg-[var(--bower-host-surface)] text-[var(--bower-host-ink)] border-[var(--bower-host-border-strong)] hover:bg-[var(--bower-host-surface-hover)]",
 };
 
 export function CopyPromptButton({
@@ -189,7 +187,6 @@ export function CopyPromptButton({
   disabled = false,
   stopPropagation = false,
 }: CopyPromptButtonProps) {
-  const prefersReducedMotion = useReducedMotion();
   const [copied, setCopied] = React.useState(false);
   const [copyError, setCopyError] = React.useState<string | null>(null);
   const resetTimerRef = React.useRef<number | null>(null);
@@ -250,6 +247,7 @@ export function CopyPromptButton({
           : Copy;
 
   const activeText = copyError ? errorLabel : copied ? copiedLabel : resolvedLabel;
+  const showText = variant !== "compact" || Boolean(label || copyError);
 
   return (
     <button
@@ -262,59 +260,52 @@ export function CopyPromptButton({
       aria-label={activeText}
       aria-live="polite"
       className={cn(
-        "inline-flex min-w-0 shrink-0 cursor-pointer items-center justify-center font-medium tracking-[-0.01em] whitespace-nowrap transition-colors duration-150 active:scale-[0.99] outline-none select-none",
-        "focus-visible:apple-ring disabled:pointer-events-none disabled:opacity-40",
+        "relative inline-flex shrink-0 cursor-pointer items-center justify-center border font-medium whitespace-nowrap outline-none select-none",
+        "transition-[background-color,color,border-color,transform] duration-150 active:scale-[0.985]",
+        "focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)] disabled:pointer-events-none disabled:opacity-45",
         SIZE_STYLES[size],
         variant === "compact" && !label && "px-2",
         TONE_STYLES[tone],
-        copied && "border-[#34C759]/35 text-[#1B8A3B] dark:border-[#30D158]/40 dark:text-[#30D158]",
-        copyError && "border-destructive/45 bg-destructive/10 text-destructive",
+        copied &&
+          tone !== "primary" &&
+          tone !== "dark" &&
+          "border-[var(--bower-host-success)] text-[var(--bower-host-success)]",
+        copyError &&
+          "border-[var(--bower-host-danger)] bg-[var(--bower-host-danger-soft)] text-[var(--bower-host-danger)]",
         className,
       )}
     >
-      <span className="relative flex size-3.5 items-center justify-center">
-        <AnimatePresence mode="popLayout" initial={false}>
-          {copyError ? (
-            <motion.span
-              key="error"
-              initial={{ opacity: 0, scale: 0.9 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.9 }}
-              transition={prefersReducedMotion ? { duration: 0.01 } : ICON_TRANSITION}
-              className="flex items-center justify-center text-destructive"
-            >
-              <AlertCircle className="size-3.5" strokeWidth={2.2} />
-            </motion.span>
-          ) : copied ? (
-            <motion.span
-              key="check"
-              initial={{ opacity: 0, scale: 0.9 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.9 }}
-              transition={prefersReducedMotion ? { duration: 0.01 } : ICON_TRANSITION}
-              className="flex items-center justify-center text-[#34C759] dark:text-[#30D158]"
-            >
-              <Check className="size-3.5" strokeWidth={2.5} />
-            </motion.span>
-          ) : (
-            <motion.span
-              key="idle"
-              initial={{ opacity: 0, scale: 0.9 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.9 }}
-              transition={prefersReducedMotion ? { duration: 0.01 } : ICON_TRANSITION}
-              className="flex items-center justify-center"
-            >
-              <IdleIcon className="size-3.5" strokeWidth={1.9} />
-            </motion.span>
-          )}
-        </AnimatePresence>
-      </span>
-
-      {variant !== "compact" ? (
-        <span>{activeText}</span>
+      {/* Reserve steady width across idle/copied/error labels for 0.0px layout shift */}
+      {showText ? (
+        <span className="inline-grid items-center justify-items-center">
+          <span
+            aria-hidden="true"
+            className="invisible col-start-1 row-start-1 inline-flex items-center gap-1.5"
+          >
+            <IdleIcon className="size-3.5 shrink-0" strokeWidth={1.9} />
+            <span>{resolvedLabel}</span>
+          </span>
+          <span className="col-start-1 row-start-1 inline-flex items-center gap-1.5">
+            {copyError ? (
+              <AlertCircle className="size-3.5 shrink-0" strokeWidth={2.2} />
+            ) : copied ? (
+              <Check className="size-3.5 shrink-0" strokeWidth={2.5} />
+            ) : (
+              <IdleIcon className="size-3.5 shrink-0" strokeWidth={1.9} />
+            )}
+            <span>{activeText}</span>
+          </span>
+        </span>
       ) : (
-        (label || copyError) && <span>{activeText}</span>
+        <span className="inline-flex items-center justify-center">
+          {copyError ? (
+            <AlertCircle className="size-3.5" strokeWidth={2.2} />
+          ) : copied ? (
+            <Check className="size-3.5" strokeWidth={2.5} />
+          ) : (
+            <IdleIcon className="size-3.5" strokeWidth={1.9} />
+          )}
+        </span>
       )}
     </button>
   );

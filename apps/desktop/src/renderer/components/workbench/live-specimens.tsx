@@ -1,57 +1,50 @@
 import type { DesignTokensDtcg } from "@bower/shared";
 import { ArrowUpRight, Search, Sparkles, TrendingUp } from "lucide-react";
 import * as React from "react";
-import { tokensToScopedCssVars } from "@/lib/taste-helpers";
+import { tokensToTasteSpecimenVars } from "@/lib/taste-helpers";
 import { cn } from "@/lib/utils";
 
 export interface LiveSpecimenSuiteProps {
   tokens: DesignTokensDtcg;
+  reviewBg?: "light" | "dark";
   layout?: "compact" | "showcase";
   className?: string;
 }
 
-function getSurfaceStyle(tokens: DesignTokensDtcg): React.CSSProperties {
-  const isGlass = tokens.elevationScale === "glass";
-  return {
-    backgroundColor: "var(--bower-color-bg-surface)",
-    color: "var(--bower-color-text-primary)",
-    borderRadius: "var(--bower-radius-lg)",
-    border: isGlass
-      ? "var(--bower-elevation-surface, 1px solid var(--bower-color-border-subtle))"
-      : "1px solid var(--bower-color-border-subtle)",
-    boxShadow: tokens.elevationScale === "flat" ? "none" : "var(--bower-elevation-card)",
-    backdropFilter: isGlass ? "var(--bower-elevation-backdrop)" : undefined,
-    WebkitBackdropFilter: isGlass ? "var(--bower-elevation-backdrop)" : undefined,
-    padding: "var(--bower-spacing-md)",
-    transition: "all var(--bower-motion-base, 160ms) var(--bower-motion-ease, ease)",
-  };
-}
+const SPECIMEN_CARD_STYLE: React.CSSProperties = {
+  backgroundColor: "var(--taste-card-bg)",
+  color: "var(--taste-ink)",
+  border: "1px solid var(--taste-border)",
+  borderRadius: "var(--taste-r-lg)",
+  padding: "var(--taste-pad)",
+  boxShadow: "var(--taste-shadow)",
+  transition:
+    "background-color 160ms ease, color 160ms ease, border-color 160ms ease, border-radius 160ms ease",
+};
 
-export function ActionBarSpecimen({ tokens }: { tokens: DesignTokensDtcg }) {
+const ActionBarSpecimen = React.memo(function ActionBarSpecimen() {
   const [query, setQuery] = React.useState("");
-  const surfaceStyle = getSurfaceStyle(tokens);
 
   return (
-    <div style={surfaceStyle} className="space-y-3">
+    <div style={SPECIMEN_CARD_STYLE} className="space-y-3">
       <div className="flex items-center justify-between gap-2">
         <span
-          className="text-[11px] font-semibold uppercase tracking-wider"
-          style={{ color: "var(--bower-color-text-secondary)" }}
+          className="text-[11px] font-semibold tracking-wider uppercase"
+          style={{ color: "var(--taste-ink-2)" }}
         >
-          01 · Action Bar
+          01 · 操作栏
         </span>
         <div className="flex items-center gap-1.5">
-          {["OKLCH", "AA Guard"].map((badge) => (
+          {["克制层级", "高可读"].map((badge) => (
             <span
               key={badge}
               style={{
-                borderRadius: "var(--bower-radius-pill)",
-                border: "1px solid var(--bower-color-border-subtle)",
-                backgroundColor: "var(--bower-color-bg-elevated)",
-                color: "var(--bower-color-text-secondary)",
+                borderRadius: "var(--taste-r-sm)",
+                border: "1px solid var(--taste-border)",
+                color: "var(--taste-accent-text)",
                 padding: "2px 8px",
               }}
-              className="font-mono text-[10.5px] font-medium"
+              className="text-[11px] font-semibold whitespace-nowrap"
             >
               {badge}
             </span>
@@ -62,24 +55,21 @@ export function ActionBarSpecimen({ tokens }: { tokens: DesignTokensDtcg }) {
       <div className="flex flex-wrap items-center gap-2">
         <div
           style={{
-            borderRadius: "var(--bower-radius-md)",
-            border: "1px solid var(--bower-color-border-strong)",
-            backgroundColor: "var(--bower-color-bg-canvas)",
-            padding: "0 var(--bower-spacing-sm)",
+            borderRadius: "var(--taste-r-md)",
+            border: "1px solid var(--taste-border-strong)",
+            backgroundColor: "var(--taste-bg)",
+            padding: "0 10px",
           }}
-          className="flex h-9 min-w-[160px] flex-1 items-center gap-2"
+          className="flex h-8 min-w-[150px] flex-1 items-center gap-2"
         >
-          <Search
-            className="size-3.5 shrink-0"
-            style={{ color: "var(--bower-color-text-secondary)" }}
-          />
+          <Search className="size-3.5 shrink-0" style={{ color: "var(--taste-ink-2)" }} />
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="过滤令牌或灵感…"
-            aria-label="Specimen filter input"
-            style={{ color: "var(--bower-color-text-primary)" }}
+            placeholder="搜索组件或样式…"
+            aria-label="示例输入过滤"
+            style={{ color: "var(--taste-ink)" }}
             className="w-full bg-transparent text-[12.5px] outline-none placeholder:opacity-60"
           />
         </div>
@@ -87,126 +77,135 @@ export function ActionBarSpecimen({ tokens }: { tokens: DesignTokensDtcg }) {
         <button
           type="button"
           style={{
-            borderRadius: "var(--bower-radius-md)",
-            backgroundColor: "var(--bower-color-accent-primary)",
-            color: "var(--bower-color-accent-fg)",
-            padding: "0 var(--bower-spacing-md)",
+            borderRadius: "var(--taste-r-md)",
+            backgroundColor: "var(--taste-accent)",
+            color: "var(--taste-accent-fg)",
+            padding: "0 14px",
           }}
-          className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 text-[12.5px] font-semibold transition-opacity hover:opacity-90"
+          className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 text-[12.5px] font-semibold whitespace-nowrap transition-opacity duration-150 hover:opacity-90"
         >
           <Sparkles className="size-3.5" />
-          <span>Primary CTA</span>
+          <span>立即采用</span>
         </button>
       </div>
     </div>
   );
-}
+});
 
-export function EditorialFeatureCardSpecimen({ tokens }: { tokens: DesignTokensDtcg }) {
-  const surfaceStyle = getSurfaceStyle(tokens);
+const EditorialFeatureCardSpecimen = React.memo(function EditorialFeatureCardSpecimen({
+  tokens,
+}: {
+  tokens: DesignTokensDtcg;
+}) {
+  const radiusLabel =
+    tokens.radiusScale === "sharp"
+      ? "锐利"
+      : tokens.radiusScale === "restrained"
+        ? "克制"
+        : tokens.radiusScale === "soft"
+          ? "柔和"
+          : "圆润";
+  const spacingLabel =
+    tokens.spacingScale === "compact" ? "紧凑" : tokens.spacingScale === "airy" ? "呼吸" : "均衡";
 
   return (
-    <article style={surfaceStyle} className="space-y-3">
+    <article style={SPECIMEN_CARD_STYLE} className="space-y-3">
       <div className="flex items-center justify-between gap-2">
         <span
-          className="font-mono text-[10.5px] font-semibold uppercase tracking-wider"
-          style={{ color: "var(--bower-color-accent-text)" }}
+          className="text-[11px] font-semibold tracking-wider uppercase"
+          style={{ color: "var(--taste-accent-text)" }}
         >
-          02 · Editorial Feature Card
+          02 · 编辑特性卡
         </span>
         <span
           style={{
-            borderRadius: "var(--bower-radius-pill)",
-            backgroundColor: "var(--bower-color-bg-canvas)",
-            border: "1px solid var(--bower-color-border-subtle)",
-            color: "var(--bower-color-text-secondary)",
+            borderRadius: "var(--taste-r-sm)",
+            backgroundColor: "var(--taste-bg)",
+            border: "1px solid var(--taste-border)",
+            color: "var(--taste-ink-2)",
           }}
-          className="px-2 py-0.5 font-mono text-[10px]"
+          className="px-2 py-0.5 text-[11px] font-medium"
         >
-          {tokens.radiusScale} · {tokens.spacingScale}
+          {radiusLabel} · {spacingLabel}
         </span>
       </div>
 
       <div>
         <h4
-          style={{ color: "var(--bower-color-text-primary)" }}
-          className="text-[16px] font-semibold tracking-tight"
+          style={{ color: "var(--taste-ink)" }}
+          className="text-[16px] font-semibold leading-snug"
         >
-          克制秩序与可验证的对比度护栏
+          安静留白与清晰主次节奏
         </h4>
-        <p
-          style={{ color: "var(--bower-color-text-secondary)" }}
-          className="mt-1.5 text-[12.5px] leading-relaxed"
-        >
-          主色按钮保持提取或钦定色值不失真，正文与链接色自动对齐 WCAG AA 4.5:1 可读性基线。
+        <p style={{ color: "var(--taste-ink-2)" }} className="mt-1.5 text-[12.5px] leading-relaxed">
+          主色按钮保持提取原色不失真，正文与链接文字自动保障高可读对比度。
         </p>
       </div>
 
       <div
         className="flex items-center justify-between border-t pt-2.5"
-        style={{ borderColor: "var(--bower-color-border-subtle)" }}
+        style={{ borderColor: "var(--taste-border)" }}
       >
         <span
-          style={{ color: "var(--bower-color-accent-text)" }}
+          style={{ color: "var(--taste-accent-text)" }}
           className="inline-flex items-center gap-1 text-[12px] font-medium"
         >
-          <span>阅读 DESIGN.md 规范</span>
+          <span>阅读设计规范</span>
           <ArrowUpRight className="size-3.5" />
         </span>
         <span
           style={{
-            borderRadius: "var(--bower-radius-sm)",
-            backgroundColor: "var(--bower-color-bg-canvas)",
-            color: "var(--bower-color-text-secondary)",
+            borderRadius: "var(--taste-r-sm)",
+            backgroundColor: "var(--taste-bg)",
+            color: "var(--taste-ink-2)",
           }}
-          className="px-2 py-0.5 font-mono text-[10.5px]"
+          className="px-2 py-0.5 text-[11px]"
         >
-          {tokens.neutralWarmth}
+          {tokens.neutralWarmth === "warm"
+            ? "暖纸底"
+            : tokens.neutralWarmth === "cool"
+              ? "冷灰底"
+              : "纯白底"}
         </span>
       </div>
     </article>
   );
-}
+});
 
-export function MetricSurfaceCardSpecimen({ tokens }: { tokens: DesignTokensDtcg }) {
-  const surfaceStyle = getSurfaceStyle(tokens);
-
+const MetricSurfaceCardSpecimen = React.memo(function MetricSurfaceCardSpecimen() {
   return (
-    <div style={surfaceStyle} className="space-y-3">
+    <div style={SPECIMEN_CARD_STYLE} className="space-y-3">
       <div className="flex items-center justify-between gap-2">
         <span
-          className="text-[11px] font-semibold uppercase tracking-wider"
-          style={{ color: "var(--bower-color-text-secondary)" }}
+          className="text-[11px] font-semibold tracking-wider uppercase"
+          style={{ color: "var(--taste-ink-2)" }}
         >
-          03 · Stat / Metric Surface Card
+          03 · 指标概览卡
         </span>
         <span
           style={{
-            borderRadius: "var(--bower-radius-pill)",
-            backgroundColor: "var(--bower-color-bg-canvas)",
-            border: "1px solid var(--bower-color-border-subtle)",
-            color: "var(--bower-color-accent-text)",
+            borderRadius: "var(--taste-r-pill)",
+            backgroundColor: "var(--taste-bg)",
+            border: "1px solid var(--taste-border)",
+            color: "var(--taste-accent-text)",
           }}
-          className="inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[10.5px] font-semibold"
+          className="inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums"
         >
           <TrendingUp className="size-3" />
-          +18.4%
+          +4 本周
         </span>
       </div>
 
       <div className="flex items-end justify-between gap-4">
         <div>
           <div
-            style={{ color: "var(--bower-color-text-primary)" }}
-            className="text-[26px] font-semibold leading-none tracking-tight tabular-nums"
+            style={{ color: "var(--taste-ink)" }}
+            className="text-[24px] font-semibold leading-none tracking-tight tabular-nums"
           >
             99.4%
           </div>
-          <div
-            style={{ color: "var(--bower-color-text-secondary)" }}
-            className="mt-1.5 text-[11.5px]"
-          >
-            OKLCH Token Contrast Pass Rate
+          <div style={{ color: "var(--taste-ink-2)" }} className="mt-1.5 text-[12px]">
+            界面元素对比度达标率
           </div>
         </div>
 
@@ -214,46 +213,52 @@ export function MetricSurfaceCardSpecimen({ tokens }: { tokens: DesignTokensDtcg
           <path
             d="M 2 28 L 22 22 L 42 25 L 62 14 L 82 16 L 108 5"
             fill="none"
-            stroke="var(--bower-color-accent-primary)"
+            stroke="var(--taste-accent)"
             strokeWidth="2.4"
             strokeLinecap="round"
             strokeLinejoin="round"
           />
-          <circle cx="108" cy="5" r="3.5" fill="var(--bower-color-accent-primary)" />
+          <circle cx="108" cy="5" r="3.5" fill="var(--taste-accent)" />
         </svg>
       </div>
     </div>
   );
-}
+});
 
-export function LiveSpecimenSuite({
+export const LiveSpecimenSuite = React.memo(function LiveSpecimenSuite({
   tokens,
+  reviewBg = "light",
   layout = "compact",
   className,
 }: LiveSpecimenSuiteProps) {
-  const scopedVars = React.useMemo(
-    () => tokensToScopedCssVars(tokens) as React.CSSProperties,
-    [tokens],
+  const tasteVars = React.useMemo(
+    () => tokensToTasteSpecimenVars(tokens, reviewBg) as React.CSSProperties,
+    [reviewBg, tokens],
   );
 
   return (
     <div
       style={{
-        ...scopedVars,
-        backgroundColor: "var(--bower-color-bg-canvas)",
-        borderRadius: "var(--bower-radius-lg)",
-        border: "1px solid var(--bower-color-border-subtle)",
-        padding: "var(--bower-spacing-md)",
+        ...tasteVars,
+        backgroundColor: "var(--taste-bg)",
+        backgroundImage: "var(--bower-host-specimen-dots)",
+        backgroundSize: "14px 14px",
+        borderRadius: "var(--bower-host-card-radius)",
+        border: "1px solid var(--bower-host-border-strong)",
+        padding: "var(--taste-pad)",
       }}
-      className={cn("transition-colors duration-200", className)}
+      className={cn("transition-[background-color] duration-150", className)}
     >
-      <div className={cn("grid gap-3", layout === "showcase" ? "lg:grid-cols-2" : "grid-cols-1")}>
+      <div
+        className={cn("grid", layout === "showcase" ? "lg:grid-cols-2" : "grid-cols-1")}
+        style={{ gap: "var(--taste-gap)" }}
+      >
         <div className={layout === "showcase" ? "lg:col-span-2" : undefined}>
-          <ActionBarSpecimen tokens={tokens} />
+          <ActionBarSpecimen />
         </div>
         <EditorialFeatureCardSpecimen tokens={tokens} />
-        <MetricSurfaceCardSpecimen tokens={tokens} />
+        <MetricSurfaceCardSpecimen />
       </div>
     </div>
   );
-}
+});

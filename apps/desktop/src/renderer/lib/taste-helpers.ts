@@ -1,11 +1,16 @@
 import {
   type AiProviderId,
   type AiSettings,
+  adjustLightnessForContrast,
+  contrastRatioOklch,
   type DerivedTasteResult,
+  type DeriveTasteTokensInput,
   type DesignTokensDtcg,
+  deriveTasteTokens,
   GEMINI_API_ORIGIN,
   type InspirationMeta,
   normalizeHttpOrigin,
+  oklchToHex,
   parsePersonalRulesFromDesignMd,
   renderTasteCssVariables,
   splitDesignMdSections,
@@ -273,8 +278,8 @@ export function summarizeContrastAudit(derived: DerivedTasteResult): ContrastGua
   const headline = !allPassed
     ? `对比度护栏告警：${failedPairs.length} 项未达标（${failedPairs.join(" / ")}）`
     : linkLightnessAdjusted
-      ? `按钮主色保持原样 · 链接文字明度已微调至 ${ratioLabel}:1 AA ✓`
-      : `按钮主色保持原样 · 链接对比度 ${ratioLabel}:1 AA ✓`;
+      ? `主色保持原样 · 文字对比度已自动对齐 ${ratioLabel}:1 AA ✓`
+      : `主色保持原样 · 文字对比度 ${ratioLabel}:1 AA ✓`;
 
   return {
     headline,
@@ -313,6 +318,141 @@ export function tokensToScopedCssVars(tokens: DesignTokensDtcg): Record<string, 
     }
   }
   return vars;
+}
+
+const DERIVED_TASTE_CACHE_MAX = 128;
+const derivedTasteCache = new Map<string, DerivedTasteResult>();
+
+/**
+ * Memoized wrapper around `deriveTasteTokens` keyed by input signature (palette + 4 discrete scales).
+ */
+export function deriveTasteTokensCached(input: DeriveTasteTokensInput): DerivedTasteResult {
+  const cacheKey = JSON.stringify([
+    input.paletteOklch ?? [],
+    input.swatchOverrides?.primary ?? "",
+    input.swatchOverrides?.background ?? "",
+    input.spacingScale ?? "balanced",
+    input.radiusScale ?? "restrained",
+    input.elevationScale ?? "glass",
+    input.neutralWarmth ?? "neutral",
+    input.minContrastRatio ?? 4.5,
+  ]);
+  const cached = derivedTasteCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+  const computed = deriveTasteTokens(input);
+  if (derivedTasteCache.size >= DERIVED_TASTE_CACHE_MAX) {
+    const oldest = derivedTasteCache.keys().next().value;
+    if (oldest !== undefined) {
+      derivedTasteCache.delete(oldest);
+    }
+  }
+  derivedTasteCache.set(cacheKey, computed);
+  return computed;
+}
+
+function toDisplayHex(raw: string | undefined, fallback: string): string {
+  if (!raw) return fallback;
+  const parsed = tryParseColorToOklch(raw);
+  if (!parsed) {
+    return /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(raw.trim()) ? raw.trim() : fallback;
+  }
+  return oklchToHex(parsed);
+}
+
+/**
+ * Maps DTCG tokens into the isolated `--taste-*` CSS custom property namespace for the
+ * live specimen stage, supporting independent light/dark review surfaces with WCAG contrast guardrails.
+ */
+export function tokensToTasteSpecimenVars(
+  tokens: DesignTokensDtcg,
+  reviewBg: "light" | "dark" = "light",
+): Record<string, string> {
+  const isDark = reviewBg === "dark";
+  const warmth = tokens.neutralWarmth;
+
+  const bgByWarmth = isDark
+    ? { cool: "#13151A", neutral: "#151517", warm: "#191714" }
+    : { cool: "#F3F5F8", neutral: "#F7F7F8", warm: "#F8F5EF" };
+  const surfaceByWarmth = isDark
+    ? { cool: "#1B1E25", neutral: "#1E1E21", warm: "#23201C" }
+    : { cool: "#FFFFFF", neutral: "#FFFFFF", warm: "#FDFCFA" };
+
+  const bg = bgByWarmth[warmth];
+  const surface = surfaceByWarmth[warmth];
+  const ink = isDark ? "#F4F4F5" : "#18181B";
+  const ink2 = isDark ? "#A1A1AA" : "#52525B";
+  const border = isDark ? "rgba(255, 255, 255, 0.12)" : "rgba(24, 24, 27, 0.12)";
+  const borderStrong = isDark ? "rgba(255, 255, 255, 0.22)" : "rgba(24, 24, 27, 0.22)";
+
+  const rawPrimary = String(tokens.color["accent.primary"]?.$value ?? "#002B6B");
+  const primaryHex = toDisplayHex(rawPrimary, "#002B6B");
+  const primaryOklch = tryParseColorToOklch(rawPrimary) ?? tryParseColorToOklch(primaryHex);
+  const darkInkOklch = { L: 0.14, C: 0.005, H: 250 };
+  const lightInkOklch = { L: 0.99, C: 0.002, H: 250 };
+  const surfaceOklch = tryParseColorToOklch(surface) ?? {
+    L: isDark ? 0.22 : 0.99,
+    C: 0.004,
+    H: 80,
+  };
+
+  let accentFg = "#FFFFFF";
+  let accentText = primaryHex;
+  if (primaryOklch) {
+    const darkRatio = contrastRatioOklch(darkInkOklch, primaryOklch);
+    const lightRatio = contrastRatioOklch(lightInkOklch, primaryOklch);
+    accentFg = darkRatio >= lightRatio ? "#141416" : "#FFFFFF";
+
+    const textRatio = contrastRatioOklch(primaryOklch, surfaceOklch);
+    if (textRatio >= 4.5) {
+      accentText = primaryHex;
+    } else {
+      const adjusted = adjustLightnessForContrast(primaryOklch, surfaceOklch, 4.5);
+      accentText = oklchToHex(adjusted);
+    }
+  }
+
+  const cardBg =
+    tokens.elevationScale === "glass"
+      ? isDark
+        ? "rgba(30, 30, 36, 0.86)"
+        : "rgba(255, 255, 255, 0.90)"
+      : surface;
+
+  const shadow =
+    tokens.elevationScale === "flat"
+      ? "none"
+      : tokens.elevationScale === "glass"
+        ? isDark
+          ? "inset 0 1px 0 rgba(255, 255, 255, 0.12)"
+          : "inset 0 1px 0 rgba(255, 255, 255, 0.88)"
+        : isDark
+          ? "0 8px 20px rgba(0, 0, 0, 0.45)"
+          : "0 6px 18px rgba(24, 24, 27, 0.08)";
+
+  const spacingGap = String(tokens.spacing.sm?.$value ?? "10px");
+  const spacingPad = String(tokens.spacing.md?.$value ?? "14px");
+
+  return {
+    "--taste-bg": bg,
+    "--taste-surface": surface,
+    "--taste-card-bg": cardBg,
+    "--taste-border": border,
+    "--taste-border-strong": borderStrong,
+    "--taste-ink": ink,
+    "--taste-ink-2": ink2,
+    "--taste-accent": primaryHex,
+    "--taste-accent-fg": accentFg,
+    "--taste-accent-text": accentText,
+    "--taste-pad": spacingPad,
+    "--taste-gap": spacingGap,
+    "--taste-r-sm": String(tokens.radius.sm?.$value ?? "4px"),
+    "--taste-r-md": String(tokens.radius.md?.$value ?? "8px"),
+    "--taste-r-lg": String(tokens.radius.lg?.$value ?? "12px"),
+    "--taste-r-pill": String(tokens.radius.pill?.$value ?? "9999px"),
+    "--taste-shadow": shadow,
+  };
 }
 
 export function extractPersonalRulesForEditor(designMd: string): {
