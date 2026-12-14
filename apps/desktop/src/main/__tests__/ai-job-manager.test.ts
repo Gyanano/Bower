@@ -1242,4 +1242,88 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     }
     expect(seenRequests.every((r) => r.url.startsWith("https://origin-a.example.com"))).toBe(true);
   });
+
+  it("[SPEC-R3-2] keeps Origin A credentials clean and never leaks B key to A after failed B switch and cross-page Settings reload", async () => {
+    const sentRequests: Array<{ url: string; auth: string | null }> = [];
+    const h = await createAiHarness({
+      fetchImpl: async (url, init) => {
+        const headers = new Headers(init?.headers ?? {});
+        sentRequests.push({ url: String(url), auth: headers.get("authorization") });
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: "Clean Origin A response",
+                    suggestedTags: ["a"],
+                    suggestedDimensions: ["color"],
+                    notes: "ok",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    await h.invoke(IPC_CHANNELS.ai.updateSettings, {
+      activeProvider: "openai-compatible",
+      openaiCompatible: {
+        baseUrl: "https://origin-a.example.com/v1",
+        model: "gpt-4.1-mini",
+        allowLocalLoopback: false,
+      },
+    });
+    const saveCanonicalA = await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "openai-compatible",
+      apiKey: "sk-canonical-origin-a-0001",
+      expectedOrigin: "https://origin-a.example.com",
+    });
+    expect(saveCanonicalA.ok).toBe(true);
+
+    // User blurs disallowed Origin B -> rejected; settings stay on Origin A
+    const failedB = await h.invoke(IPC_CHANNELS.ai.updateSettings, {
+      openaiCompatible: { baseUrl: "http://127.0.0.1:11434/v1" },
+    });
+    expect(failedB.ok).toBe(false);
+
+    // Even if a stale B-bound draft attempted IPC save after returning to Settings (showing A), IPC rejects origin mismatch
+    const staleBRes = await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "openai-compatible",
+      apiKey: "sk-secret-for-b-leak-test",
+      expectedOrigin: "http://127.0.0.1:11434",
+    });
+    expect(staleBRes.ok).toBe(false);
+    if (!staleBRes.ok) {
+      expect(staleBRes.error.code).toBe("AI_ENDPOINT_ORIGIN_CHANGED");
+    }
+
+    const png = await createSamplePng([85, 135, 225]);
+    const insp = await h.vaultManager.importImage({
+      bytesBase64: png.toString("base64"),
+      title: "R3-2 Origin A Leak Guard",
+    });
+    const jobRes = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startImageAnalysis, {
+      session: h.vaultManager.getSessionRef(),
+      inspirationId: insp.inspiration.id,
+    });
+    expect(jobRes.ok).toBe(true);
+    if (!jobRes.ok) throw new Error("Expected AI job");
+    await waitForCondition(
+      () =>
+        h.aiJobManager.listJobs().find((j) => j.jobId === jobRes.data.jobId)?.status ===
+        "succeeded",
+    );
+
+    expect(sentRequests).toEqual([
+      {
+        url: "https://origin-a.example.com/v1/chat/completions",
+        auth: "Bearer sk-canonical-origin-a-0001",
+      },
+    ]);
+    expect(sentRequests.some((r) => r.auth?.includes("sk-secret-for-b-leak-test"))).toBe(false);
+  });
 });

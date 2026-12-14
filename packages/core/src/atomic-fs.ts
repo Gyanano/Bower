@@ -74,11 +74,21 @@ function getErrnoCode(err: unknown): string | undefined {
   return undefined;
 }
 
-export async function withWindowsFsRetry<T>(work: () => Promise<T>): Promise<T> {
+export interface AtomicWriteOptions {
+  rootDir?: string;
+  sync?: boolean;
+  beforeRenameAttempt?: () => void;
+}
+
+export async function withWindowsFsRetry<T>(
+  work: () => Promise<T>,
+  options?: { beforeAttempt?: () => void },
+): Promise<T> {
   const maxAttempts = 6;
   let delayMs = 15;
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    options?.beforeAttempt?.();
     try {
       return await work();
     } catch (err) {
@@ -102,7 +112,7 @@ export async function withWindowsFsRetry<T>(work: () => Promise<T>): Promise<T> 
 export async function writeFileAtomic(
   filePath: string,
   data: string | Uint8Array,
-  options?: { rootDir?: string; sync?: boolean },
+  options?: AtomicWriteOptions,
 ): Promise<void> {
   if (filePath.includes("\0")) {
     throw new BowerError("PATH_TRAVERSAL", "File path contains null byte", { filePath });
@@ -137,7 +147,9 @@ export async function writeFileAtomic(
       await handle.close();
     }
 
-    await withWindowsFsRetry(() => fsp.rename(tempPath, resolvedPath));
+    await withWindowsFsRetry(() => fsp.rename(tempPath, resolvedPath), {
+      beforeAttempt: options?.beforeRenameAttempt,
+    });
   } catch (err) {
     try {
       await removeFileIfExists(tempPath);
@@ -157,7 +169,7 @@ export async function writeFileAtomic(
 export async function writeJsonAtomic(
   filePath: string,
   value: unknown,
-  options?: { rootDir?: string },
+  options?: AtomicWriteOptions,
 ): Promise<void> {
   const json = `${JSON.stringify(value, null, 2)}\n`;
   await writeFileAtomic(filePath, json, options);

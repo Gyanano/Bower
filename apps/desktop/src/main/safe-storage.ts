@@ -89,12 +89,18 @@ export class AiKeyOriginBindingStore {
     }
   }
 
-  setVaultDirGuard(vaultDir: string | null): void {
+  prepareVaultDirGuard(vaultDir: string | null): () => void {
     const nextGuard = vaultDir ? resolveCanonicalPath(vaultDir) : null;
     if (nextGuard) {
       assertCredentialsOutsideVault(nextGuard, this.credentialsDir);
     }
-    this.guardVaultDir = nextGuard;
+    return () => {
+      this.guardVaultDir = nextGuard;
+    };
+  }
+
+  setVaultDirGuard(vaultDir: string | null): void {
+    this.prepareVaultDirGuard(vaultDir)();
   }
 
   getVaultDirGuard(): string | null {

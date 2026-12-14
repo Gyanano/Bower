@@ -1,6 +1,9 @@
 import {
+  type AiProviderId,
+  type AiSettings,
   type DerivedTasteResult,
   type DesignTokensDtcg,
+  GEMINI_API_ORIGIN,
   type InspirationMeta,
   normalizeHttpOrigin,
   parsePersonalRulesFromDesignMd,
@@ -17,6 +20,45 @@ export interface BoundTasteDetail {
   slug: string;
   instanceUid: string | null;
   detail: TasteDetail;
+}
+
+export interface BoundAiKeyDraft {
+  value: string;
+  provider: AiProviderId;
+  confirmedOrigin: string;
+}
+
+export type BoundAiKeyDraftMap = Partial<Record<AiProviderId, BoundAiKeyDraft | null>>;
+
+export function computeConfirmedEndpointOrigin(
+  provider: AiProviderId,
+  aiSettings: Pick<AiSettings, "openaiCompatible">,
+): string | null {
+  if (provider === "gemini") {
+    return GEMINI_API_ORIGIN;
+  }
+  try {
+    return normalizeHttpOrigin(aiSettings.openaiCompatible.baseUrl);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveBoundAiKeyDraft(
+  draft: BoundAiKeyDraft | null | undefined,
+  provider: AiProviderId,
+  confirmedOrigin: string | null | undefined,
+): BoundAiKeyDraft | null {
+  if (!draft || !confirmedOrigin) {
+    return null;
+  }
+  if (draft.provider !== provider || draft.confirmedOrigin !== confirmedOrigin) {
+    return null;
+  }
+  if (!draft.value) {
+    return null;
+  }
+  return draft;
 }
 
 export function isSameVaultSession(

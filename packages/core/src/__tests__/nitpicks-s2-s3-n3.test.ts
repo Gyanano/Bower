@@ -2,6 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import {
+  BowerError,
   DESIGN_MD_DERIVED_END,
   DESIGN_MD_DERIVED_START,
   type DesignTokensDtcgInput,
@@ -260,5 +261,68 @@ describe("[S2] unified SQLite upsertEntityRecord / deleteEntityRecord full-field
     await index.reconcileFromVault();
     checkQueries(index);
     index.close();
+  });
+
+  it("[SPEC-R3-1] beforeRenameAttempt runs before every rename attempt, aborts without retrying on throw, and never runs after rename succeeds", async () => {
+    const workspace = await createTempWorkspace();
+    await fsp.mkdir(workspace.root, { recursive: true });
+    const target = path.join(workspace.root, "retry-attempt.json");
+    const realRename = fsp.rename.bind(fsp);
+
+    // Case 1: EBUSY on 1st rename -> beforeRenameAttempt runs twice (initial + retry), zero calls post-rename
+    let renameCalls = 0;
+    let attemptHookCalls = 0;
+    const renameSpy = vi.spyOn(fsp, "rename").mockImplementation(async (src, dest) => {
+      if (String(dest) === path.resolve(target)) {
+        renameCalls += 1;
+        if (renameCalls === 1) {
+          throw Object.assign(new Error("EBUSY: temp file busy"), { code: "EBUSY" });
+        }
+      }
+      return realRename(src, dest);
+    });
+
+    await writeFileAtomic(target, '{"ok":1}', {
+      beforeRenameAttempt: () => {
+        attemptHookCalls += 1;
+      },
+    });
+    renameSpy.mockRestore();
+    expect(renameCalls).toBe(2);
+    expect(attemptHookCalls).toBe(2);
+    expect(await fsp.readFile(target, "utf8")).toBe('{"ok":1}');
+
+    // Case 2: throw on 2nd attempt's beforeRenameAttempt -> aborts immediately without 2nd rename & cleans .tmp
+    const abortTarget = path.join(workspace.root, "retry-abort.json");
+    let abortRenameCalls = 0;
+    let abortAttemptHookCalls = 0;
+    const abortSpy = vi.spyOn(fsp, "rename").mockImplementation(async (src, dest) => {
+      if (String(dest) === path.resolve(abortTarget)) {
+        abortRenameCalls += 1;
+        if (abortRenameCalls === 1) {
+          throw Object.assign(new Error("EBUSY: transient lock"), { code: "EBUSY" });
+        }
+      }
+      return realRename(src, dest);
+    });
+
+    await expect(
+      writeFileAtomic(abortTarget, '{"should":"abort"}', {
+        beforeRenameAttempt: () => {
+          abortAttemptHookCalls += 1;
+          if (abortAttemptHookCalls === 2) {
+            throw new BowerError("BRIDGE_AUTH_FAILED", "Revoked during retry");
+          }
+        },
+      }),
+    ).rejects.toMatchObject({ code: "BRIDGE_AUTH_FAILED" });
+    abortSpy.mockRestore();
+
+    expect(abortRenameCalls).toBe(1);
+    expect(abortAttemptHookCalls).toBe(2);
+    expect(fs.existsSync(abortTarget)).toBe(false);
+    expect(
+      (await fsp.readdir(workspace.root)).filter((f) => f.includes("retry-abort.json.tmp.")),
+    ).toEqual([]);
   });
 });

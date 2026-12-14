@@ -150,6 +150,7 @@ export interface OpenVaultOptions {
   credentialsDir?: string;
   forbiddenDirs?: readonly string[];
   validateVaultDir?: (canonicalVaultDir: string) => void;
+  onBeforeCommit?: (vaultDir: string) => (() => void) | undefined;
   onCommit?: (vaultDir: string) => void;
   seedStarterDemo?: boolean;
   demoImages?: StarterDemoImagesMap;
@@ -617,7 +618,7 @@ export class VaultManager {
   private async writeClipReceiptOnDir(
     vaultDir: string,
     receipt: ClipReceipt,
-    options?: { onBeforeAtomicWrite?: () => void },
+    options?: { onBeforeAtomicWrite?: () => void; beforeRenameAttempt?: () => void },
   ): Promise<string> {
     const receiptPath = assertSafeDirectChildEntry(
       vaultDir,
@@ -631,14 +632,17 @@ export class VaultManager {
       sha256: receipt.contentSha256,
     });
     options?.onBeforeAtomicWrite?.();
-    await writeJsonAtomic(receiptPath, receipt, { rootDir: vaultDir });
+    await writeJsonAtomic(receiptPath, receipt, {
+      rootDir: vaultDir,
+      beforeRenameAttempt: options?.beforeRenameAttempt,
+    });
     return receiptPath;
   }
 
   private async writeClipReceiptOnContext(
     ctx: VaultContext,
     receipt: ClipReceipt,
-    options?: { onBeforeAtomicWrite?: () => void },
+    options?: { onBeforeAtomicWrite?: () => void; beforeRenameAttempt?: () => void },
   ): Promise<string> {
     const receiptPath = await this.writeClipReceiptOnDir(ctx.vaultDir, receipt, options);
     await ctx.indexManager.syncClipReceiptFile(receipt, receiptPath);
@@ -795,17 +799,29 @@ export class VaultManager {
       };
     }
 
-    return {
-      isOpen: true,
-      vaultDir: ctx.vaultDir,
-      cacheDir: ctx.cacheDir,
-      indexDbPath: ctx.indexManager.dbPath,
-      manifest: ctx.manifest,
+    return this.buildCommittedStatus({
+      ctx,
       counts: ctx.indexManager.getCounts(),
       lastReconciledAt: ctx.indexManager.getLastReconciledAt(),
-      vaultInstanceKey: ctx.vaultInstanceKey,
-      vaultEpoch: ctx.vaultEpoch,
-      demoClearGeneration: ctx.demoOpGen,
+    });
+  }
+
+  private buildCommittedStatus(params: {
+    ctx: VaultContext;
+    counts: VaultStatus["counts"];
+    lastReconciledAt: string | null;
+  }): VaultStatus {
+    return {
+      isOpen: true,
+      vaultDir: params.ctx.vaultDir,
+      cacheDir: params.ctx.cacheDir,
+      indexDbPath: params.ctx.indexManager.dbPath,
+      manifest: params.ctx.manifest,
+      counts: params.counts,
+      lastReconciledAt: params.lastReconciledAt,
+      vaultInstanceKey: params.ctx.vaultInstanceKey,
+      vaultEpoch: params.ctx.vaultEpoch,
+      demoClearGeneration: params.ctx.demoOpGen,
     };
   }
 
@@ -1350,20 +1366,34 @@ export class VaultManager {
             });
             this.validateVaultLayoutPaths(resolvedVault);
 
+            const applyBeforeCommit = openOptions?.onBeforeCommit?.(resolvedVault);
+            let legacyGuardUpdated = false;
+            if (!openOptions?.onBeforeCommit && openOptions?.onCommit) {
+              openOptions.onCommit(resolvedVault);
+              legacyGuardUpdated = true;
+            }
+
             const candidateCasStore = new CasStore(resolvedVault);
             const candidateIndex = new SqliteIndexManager(resolvedVault, cacheDir, {
               busyTimeoutMs: this.options.busyTimeoutMs,
             });
 
+            let replaced: { rebuiltAt: string; counts: VaultStatus["counts"] };
             try {
               candidateIndex.open();
-              candidateIndex.replaceAllFromSnapshot(finalSnapshot);
-              openOptions?.onCommit?.(resolvedVault);
+              replaced = candidateIndex.replaceAllFromSnapshot(finalSnapshot);
             } catch (err) {
               try {
                 candidateIndex.close();
               } catch {
                 // Best-effort close on failed switch candidate.
+              }
+              if (legacyGuardUpdated) {
+                try {
+                  openOptions?.onCommit?.(previousCtx.vaultDir);
+                } catch {
+                  // Best-effort restore of superseded vault guard after SQL failure.
+                }
               }
               throw BowerError.isBowerError(err) ? err : BowerError.fromUnknown(err, "INDEX_ERROR");
             }
@@ -1382,10 +1412,22 @@ export class VaultManager {
               mutex: new AsyncMutex(),
               closed: false,
             };
+            const prebuiltStatus = this.buildCommittedStatus({
+              ctx: candidateCtx,
+              counts: replaced.counts,
+              lastReconciledAt: replaced.rebuiltAt,
+            });
 
             this.vaultEpochCounter = candidateEpoch;
             previousCtx.closed = true;
             this.activeContext = candidateCtx;
+            if (typeof applyBeforeCommit === "function") {
+              try {
+                applyBeforeCommit();
+              } catch {
+                // Auxiliary post-commit guard update must not abort an already committed switch.
+              }
+            }
             try {
               previousCtx.indexManager.close();
             } catch {
@@ -1398,7 +1440,7 @@ export class VaultManager {
               vaultId: candidateCtx.manifest.vaultId,
               demoClearGeneration: candidateCtx.demoOpGen,
             });
-            return { status: this.buildStatus(candidateCtx), switchedCtx: candidateCtx };
+            return { status: prebuiltStatus, switchedCtx: candidateCtx };
           },
           {
             onWait: () => {
@@ -1412,9 +1454,23 @@ export class VaultManager {
         if (this.closingCount > 0 || this.activeContext !== switchedCtx) {
           throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
         }
-        if (openOptions?.seedStarterDemo && !switchedCtx.needsReconcile) {
-          await this.seedStarterDemoIfNeeded({ demoImages: openOptions.demoImages });
-          return this.getStatus();
+        if (
+          openOptions?.seedStarterDemo &&
+          !switchedCtx.needsReconcile &&
+          switchedCtx.manifest.starterDemoSeeded !== true &&
+          status.counts.inspirations === 0 &&
+          status.counts.boards === 0 &&
+          status.counts.tastes === 0 &&
+          status.counts.components === 0
+        ) {
+          const seeded = await this.seedStarterDemoIfNeeded({ demoImages: openOptions.demoImages });
+          if (seeded) {
+            try {
+              return this.buildStatus(switchedCtx);
+            } catch {
+              return status;
+            }
+          }
         }
         return status;
       }
@@ -1449,9 +1505,15 @@ export class VaultManager {
       const indexManager = new SqliteIndexManager(resolvedVault, cacheDir, {
         busyTimeoutMs: this.options.busyTimeoutMs,
       });
+      let reconciled: {
+        updated: number;
+        removed: number;
+        reconciledAt: string;
+        counts: VaultStatus["counts"];
+      };
       try {
         indexManager.open();
-        await indexManager.reconcileFromVault();
+        reconciled = await indexManager.reconcileFromVault();
       } catch (err) {
         try {
           indexManager.close();
@@ -1485,6 +1547,12 @@ export class VaultManager {
         closed: false,
       };
 
+      const prebuiltStatus = this.buildCommittedStatus({
+        ctx: candidateCtx,
+        counts: reconciled.counts,
+        lastReconciledAt: reconciled.reconciledAt,
+      });
+
       if (previousCtx && !previousCtx.closed) {
         await previousCtx.mutex.runExclusive(
           async () => {
@@ -1496,8 +1564,14 @@ export class VaultManager {
               }
               throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
             }
+            let applyBeforeCommit: (() => void) | undefined;
             try {
-              openOptions?.onCommit?.(candidateCtx.vaultDir);
+              const maybeApply = openOptions?.onBeforeCommit?.(candidateCtx.vaultDir);
+              if (typeof maybeApply === "function") {
+                applyBeforeCommit = maybeApply;
+              } else if (!openOptions?.onBeforeCommit) {
+                openOptions?.onCommit?.(candidateCtx.vaultDir);
+              }
             } catch (err) {
               try {
                 candidateCtx.indexManager.close();
@@ -1509,6 +1583,13 @@ export class VaultManager {
             this.vaultEpochCounter = candidateEpoch;
             previousCtx.closed = true;
             this.activeContext = candidateCtx;
+            if (applyBeforeCommit) {
+              try {
+                applyBeforeCommit();
+              } catch {
+                // Auxiliary post-commit guard update must not abort an already committed switch.
+              }
+            }
             try {
               previousCtx.indexManager.close();
             } catch {
@@ -1540,8 +1621,14 @@ export class VaultManager {
           }
           throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
         }
+        let applyBeforeCommit: (() => void) | undefined;
         try {
-          openOptions?.onCommit?.(candidateCtx.vaultDir);
+          const maybeApply = openOptions?.onBeforeCommit?.(candidateCtx.vaultDir);
+          if (typeof maybeApply === "function") {
+            applyBeforeCommit = maybeApply;
+          } else if (!openOptions?.onBeforeCommit) {
+            openOptions?.onCommit?.(candidateCtx.vaultDir);
+          }
         } catch (err) {
           try {
             candidateCtx.indexManager.close();
@@ -1552,6 +1639,13 @@ export class VaultManager {
         }
         this.vaultEpochCounter = candidateEpoch;
         this.activeContext = candidateCtx;
+        if (applyBeforeCommit) {
+          try {
+            applyBeforeCommit();
+          } catch {
+            // Auxiliary post-commit guard update must not abort an already committed open.
+          }
+        }
         this.emitVaultEvent(candidateCtx, {
           type: "vault:switched",
           ...this.createEventBase(candidateCtx),
@@ -1565,11 +1659,26 @@ export class VaultManager {
         throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
       }
 
-      if (openOptions?.seedStarterDemo && !candidateCtx.needsReconcile) {
-        await this.seedStarterDemoIfNeeded({ demoImages: openOptions.demoImages });
+      if (
+        openOptions?.seedStarterDemo &&
+        !candidateCtx.needsReconcile &&
+        candidateCtx.manifest.starterDemoSeeded !== true &&
+        prebuiltStatus.counts.inspirations === 0 &&
+        prebuiltStatus.counts.boards === 0 &&
+        prebuiltStatus.counts.tastes === 0 &&
+        prebuiltStatus.counts.components === 0
+      ) {
+        const seeded = await this.seedStarterDemoIfNeeded({ demoImages: openOptions.demoImages });
+        if (seeded) {
+          try {
+            return this.buildStatus(candidateCtx);
+          } catch {
+            return prebuiltStatus;
+          }
+        }
       }
 
-      return this.buildStatus(candidateCtx);
+      return prebuiltStatus;
     });
   }
 
@@ -2056,6 +2165,7 @@ export class VaultManager {
           verifiedExisting.status !== "archived"
         ) {
           rawInput.assertBeforeCommit?.();
+          const prevNeedsReconcile = ctx.needsReconcile;
           const now = new Date().toISOString();
           const receipt = ClipReceiptSchema.parse({
             schemaVersion: 1,
@@ -2065,12 +2175,29 @@ export class VaultManager {
             inspirationId: verifiedExisting.id,
             createdAt: now,
           });
-          await this.writeClipReceiptOnContext(ctx, receipt, {
-            onBeforeAtomicWrite: () => {
-              rawInput.assertBeforeCommit?.();
-              ctx.needsReconcile = true;
-            },
-          });
+          const expectedDedupReceiptPath = assertSafeDirectChildEntry(
+            ctx.vaultDir,
+            ["inspirations", "clip-receipts"],
+            `${receipt.clientClipId}.json`,
+          );
+          try {
+            await this.writeClipReceiptOnContext(ctx, receipt, {
+              beforeRenameAttempt: rawInput.assertBeforeCommit,
+              onBeforeAtomicWrite: () => {
+                rawInput.assertBeforeCommit?.();
+                ctx.needsReconcile = true;
+              },
+            });
+          } catch (err) {
+            if (
+              BowerError.isBowerError(err) &&
+              err.code === "BRIDGE_AUTH_FAILED" &&
+              !fs.existsSync(expectedDedupReceiptPath)
+            ) {
+              ctx.needsReconcile = prevNeedsReconcile;
+            }
+            throw err;
+          }
           ctx.needsReconcile = false;
           return {
             inspiration: verifiedExisting,
@@ -2088,8 +2215,10 @@ export class VaultManager {
       }
 
       rawInput.assertBeforeCommit?.();
+      const prevNeedsReconcile = ctx.needsReconcile;
       let createdFreshBlobPath: string | null = null;
       let createdFreshThumbPath: string | null = null;
+      let targetMetaPath: string | null = null;
       let metaCommitted = false;
 
       try {
@@ -2151,6 +2280,7 @@ export class VaultManager {
           ["inspirations", "meta"],
           `${id}.json`,
         );
+        targetMetaPath = metaPath;
         await this.options.testHooks?.beforeImportMetaCommit?.({
           vaultDir: ctx.vaultDir,
           id,
@@ -2159,7 +2289,10 @@ export class VaultManager {
         rawInput.assertBeforeCommit?.();
 
         ctx.needsReconcile = true;
-        await writeJsonAtomic(metaPath, meta, { rootDir: ctx.vaultDir });
+        await writeJsonAtomic(metaPath, meta, {
+          rootDir: ctx.vaultDir,
+          beforeRenameAttempt: rawInput.assertBeforeCommit,
+        });
         metaCommitted = true;
 
         const receipt = ClipReceiptSchema.parse({
@@ -2204,6 +2337,13 @@ export class VaultManager {
         };
       } catch (err) {
         if (!metaCommitted) {
+          if (
+            BowerError.isBowerError(err) &&
+            err.code === "BRIDGE_AUTH_FAILED" &&
+            (!targetMetaPath || !fs.existsSync(targetMetaPath))
+          ) {
+            ctx.needsReconcile = prevNeedsReconcile;
+          }
           if (createdFreshBlobPath) {
             await removeFileIfExists(createdFreshBlobPath).catch(() => undefined);
           }

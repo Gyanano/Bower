@@ -821,4 +821,117 @@ describe("[Blocker 1] cold-start conflict vault recovery without weakening secre
       vaultManager.close();
     }
   });
+
+  it("[SPEC-R3-3] openVault IPC succeeds and returns prebuilt VaultStatus even if post-switch getStatus() throws after vault:switched", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-spec-r3-3-ipc-"));
+    tempRoots.push(root);
+
+    const cacheRoot = path.join(root, "cache");
+    const vaultADir = path.join(root, "vault-a");
+    const vaultBDir = path.join(root, "vault-b");
+    const userDataDir = path.join(root, "user-data");
+    const credentialsDir = path.join(userDataDir, "credentials");
+    const bridgeCredsDir = path.join(userDataDir, "bridge-credentials");
+    const rendererIndexPath = path.join(root, "dist", "renderer", "index.html");
+    await fsp.mkdir(path.dirname(rendererIndexPath), { recursive: true });
+    await fsp.writeFile(rendererIndexPath, "<html><body></body></html>", "utf8");
+
+    const cipher = createMockCipher();
+    const forbiddenDirs = [userDataDir, credentialsDir, bridgeCredsDir];
+
+    // Seed Vault B externally with 1 personal item
+    const seedMgr = new VaultManager({ cacheRootOverride: cacheRoot });
+    await seedMgr.open(vaultBDir, { name: "Vault B Prebuilt", createIfMissing: true });
+    const pngB = await sharp({
+      create: { width: 100, height: 80, channels: 3, background: { r: 220, g: 85, b: 60 } },
+    })
+      .png()
+      .toBuffer();
+    await seedMgr.importImage({
+      bytesBase64: pngB.toString("base64"),
+      title: "Vault B Prebuilt Item",
+    });
+    await seedMgr.close();
+
+    const vaultManager = new VaultManager({
+      cacheRootOverride: cacheRoot,
+      credentialsDir,
+      forbiddenDirs,
+    });
+    const secretStore = new EncryptedFileSecretStore({
+      credentialsDir,
+      cipher,
+      guardVaultDir: vaultADir,
+    });
+    const settingsStore = new AppSettingsStore(userDataDir, vaultADir);
+    const bridgeCredentialsStore = new BridgeCredentialsStore({
+      credentialsDir: bridgeCredsDir,
+      cipher,
+      guardVaultDir: vaultADir,
+    });
+    const startupState = new DesktopStartupState();
+    const { allowedEntry, mainWindow, invoke } = createIpcInvoker(rendererIndexPath);
+
+    const switchedVaultDirs: string[] = [];
+    vaultManager.onVaultEvent((ev) => {
+      if (ev.type === "vault:switched") {
+        switchedVaultDirs.push(ev.vaultDir);
+      }
+    });
+
+    try {
+      await bootstrapDesktopVault({
+        vaultManager,
+        secretStore,
+        startupState,
+        defaultVaultDir: vaultADir,
+        name: "Vault A Primary",
+        forbiddenDirs,
+        seedStarterDemo: false,
+        onVaultCommitted: (committed) => {
+          secretStore.setVaultDirGuard(committed);
+          settingsStore.setVaultDirGuard(committed);
+          bridgeCredentialsStore.setVaultDirGuard(committed);
+        },
+      });
+      registerIpcHandlers({
+        vaultManager,
+        secretStore,
+        startupState,
+        getMainWindow: () => mainWindow as never,
+        allowedEntry,
+        settingsStore,
+        bridgeCredentialsStore,
+      });
+
+      const canonicalB = resolveCanonicalPath(vaultBDir);
+      switchedVaultDirs.length = 0;
+
+      const origGetStatus = vaultManager.getStatus.bind(vaultManager);
+      const getStatusSpy = vi.spyOn(vaultManager, "getStatus").mockImplementation(() => {
+        if (switchedVaultDirs.includes(canonicalB)) {
+          throw new Error("Simulated post-switch getStatus SQL failure");
+        }
+        return origGetStatus();
+      });
+
+      const res = await invoke<VaultStatus>(IPC_CHANNELS.vault.openVault, {
+        vaultDir: vaultBDir,
+        createIfMissing: false,
+      });
+      getStatusSpy.mockRestore();
+
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.data.vaultDir).toBe(canonicalB);
+        expect(res.data.counts.inspirations).toBe(1);
+      }
+      expect(switchedVaultDirs).toEqual([canonicalB]);
+      expect(secretStore.getVaultDirGuard()).toBe(canonicalB);
+      expect(settingsStore.getVaultDirGuard()).toBe(canonicalB);
+      expect(bridgeCredentialsStore.getVaultDirGuard()).toBe(canonicalB);
+    } finally {
+      await vaultManager.close();
+    }
+  });
 });

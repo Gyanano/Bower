@@ -2,6 +2,7 @@ import {
   type AiKeyStatus,
   type AiProviderId,
   type AiSettings,
+  GEMINI_API_ORIGIN,
   normalizeHttpOrigin,
   type UpdateAiSettingsInput,
 } from "@bower/shared";
@@ -10,6 +11,7 @@ import * as React from "react";
 import { ModelPresetInput, SecretKeyInput } from "@/components/kokonutui/secret-key-input";
 import { SegmentedControl } from "@/components/smoothui/segmented-control";
 import { SmoothSwitch } from "@/components/smoothui/smooth-switch";
+import { type BoundAiKeyDraft, resolveBoundAiKeyDraft } from "@/lib/taste-helpers";
 
 export interface AiKeyDrawerProps {
   open: boolean;
@@ -18,6 +20,8 @@ export interface AiKeyDrawerProps {
   keyStatuses: Partial<Record<AiProviderId, AiKeyStatus>>;
   vaultOpen: boolean;
   reasonHint?: string | null;
+  initialKeyDraft?: BoundAiKeyDraft | null;
+  onKeyDraftChange?: (draft: BoundAiKeyDraft | null) => void;
   onSaveConfig: (input: {
     settings: UpdateAiSettingsInput;
     provider: AiProviderId;
@@ -43,6 +47,8 @@ export function AiKeyDrawer({
   keyStatuses,
   vaultOpen,
   reasonHint,
+  initialKeyDraft = null,
+  onKeyDraftChange,
   onSaveConfig,
   onDeleteKey,
 }: AiKeyDrawerProps) {
@@ -53,18 +59,36 @@ export function AiKeyDrawer({
   const [allowLoopback, setAllowLoopback] = React.useState(
     aiSettings.openaiCompatible.allowLocalLoopback,
   );
-  const [apiKeyDraft, setApiKeyDraft] = React.useState("");
+  const [apiKeyDraft, setApiKeyDraft] = React.useState<BoundAiKeyDraft | null>(initialKeyDraft);
   const [saving, setSaving] = React.useState(false);
   const [submitError, setSubmitError] = React.useState<string | null>(null);
+  const onKeyDraftChangeRef = React.useRef(onKeyDraftChange);
+  onKeyDraftChangeRef.current = onKeyDraftChange;
+
+  const updateKeyDraft = React.useCallback((next: BoundAiKeyDraft | null) => {
+    setApiKeyDraft(next);
+    onKeyDraftChangeRef.current?.(next);
+  }, []);
 
   React.useEffect(() => {
-    if (!open) return;
+    return () => {
+      onKeyDraftChangeRef.current?.(null);
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!open) {
+      setApiKeyDraft(null);
+      onKeyDraftChangeRef.current?.(null);
+      return;
+    }
     setProvider(aiSettings.activeProvider);
     setGeminiModel(aiSettings.gemini.model);
     setBaseUrl(aiSettings.openaiCompatible.baseUrl);
     setOpenaiModel(aiSettings.openaiCompatible.model);
     setAllowLoopback(aiSettings.openaiCompatible.allowLocalLoopback);
-    setApiKeyDraft("");
+    setApiKeyDraft(null);
+    onKeyDraftChangeRef.current?.(null);
     setSubmitError(null);
   }, [aiSettings, open]);
 
@@ -73,21 +97,25 @@ export function AiKeyDrawer({
   }
 
   let endpointValidationError: string | null = null;
+  let currentConfirmedOrigin: string | null = GEMINI_API_ORIGIN;
   if (provider === "openai-compatible") {
     try {
-      normalizeHttpOrigin(baseUrl.trim() || "https://api.openai.com/v1");
+      currentConfirmedOrigin = normalizeHttpOrigin(baseUrl.trim() || "https://api.openai.com/v1");
     } catch {
+      currentConfirmedOrigin = null;
       endpointValidationError = "Endpoint Base URL 格式无效，请输入合法的 HTTP(S) URL。";
     }
   }
 
+  const activeKeyDraft = resolveBoundAiKeyDraft(apiKeyDraft, provider, currentConfirmedOrigin);
   const currentStatus = keyStatuses[provider];
   const visibleError = submitError ?? endpointValidationError;
   const canSubmit =
     vaultOpen &&
     !saving &&
     endpointValidationError === null &&
-    (apiKeyDraft.trim().length > 0 || Boolean(currentStatus?.configured));
+    currentConfirmedOrigin !== null &&
+    ((activeKeyDraft?.value.trim().length ?? 0) > 0 || Boolean(currentStatus?.configured));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -97,7 +125,7 @@ export function AiKeyDrawer({
     try {
       await onSaveConfig({
         provider,
-        apiKeyDraft: apiKeyDraft.trim() || undefined,
+        apiKeyDraft: activeKeyDraft?.value.trim() || undefined,
         settings: {
           activeProvider: provider,
           gemini: { model: geminiModel.trim() || "gemini-2.5-flash" },
@@ -108,7 +136,7 @@ export function AiKeyDrawer({
           },
         },
       });
-      setApiKeyDraft("");
+      updateKeyDraft(null);
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -175,7 +203,11 @@ export function AiKeyDrawer({
                   { value: "openai-compatible" as const, label: "OpenAI-Compatible" },
                 ]}
                 value={provider}
-                onValueChange={setProvider}
+                onValueChange={(nextProvider) => {
+                  setProvider(nextProvider);
+                  setSubmitError(null);
+                  updateKeyDraft(null);
+                }}
                 fullWidth
                 size="sm"
                 ariaLabel="AI Provider"
@@ -200,7 +232,10 @@ export function AiKeyDrawer({
                   <input
                     type="url"
                     value={baseUrl}
-                    onChange={(e) => setBaseUrl(e.target.value)}
+                    onChange={(e) => {
+                      setBaseUrl(e.target.value);
+                      updateKeyDraft(null);
+                    }}
                     placeholder="https://api.openai.com/v1"
                     className="smooth-well h-9 w-full rounded-lg px-3 font-mono text-[12.5px] text-foreground outline-none"
                   />
@@ -226,7 +261,10 @@ export function AiKeyDrawer({
                   </div>
                   <SmoothSwitch
                     checked={allowLoopback}
-                    onCheckedChange={setAllowLoopback}
+                    onCheckedChange={(checked) => {
+                      setAllowLoopback(checked);
+                      updateKeyDraft(null);
+                    }}
                     ariaLabel="允许本地回环端点"
                   />
                 </div>
@@ -243,8 +281,23 @@ export function AiKeyDrawer({
                 )}
               </div>
               <SecretKeyInput
-                value={apiKeyDraft}
-                onChange={setApiKeyDraft}
+                value={activeKeyDraft?.value ?? ""}
+                disabled={!vaultOpen || saving || currentConfirmedOrigin === null}
+                onChange={(nextVal) => {
+                  if (!currentConfirmedOrigin) {
+                    updateKeyDraft(null);
+                    return;
+                  }
+                  updateKeyDraft(
+                    nextVal
+                      ? {
+                          value: nextVal,
+                          provider,
+                          confirmedOrigin: currentConfirmedOrigin,
+                        }
+                      : null,
+                  );
+                }}
                 placeholder={
                   currentStatus?.configured
                     ? "已存储系统钥匙串；如需更换请粘贴新 Key"

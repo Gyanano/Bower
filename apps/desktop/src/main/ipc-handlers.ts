@@ -160,11 +160,18 @@ export function registerIpcHandlers(deps: {
     ...(aiKeyOriginStore ? [aiKeyOriginStore.credentialsDir] : []),
   ];
 
-  const updateVaultGuards = (committedVaultDir: string): void => {
-    secretStore.setVaultDirGuard(committedVaultDir);
-    settingsStore?.setVaultDirGuard(committedVaultDir);
-    aiKeyOriginStore?.setVaultDirGuard(committedVaultDir);
-    bridgeCredentialsStore?.setVaultDirGuard(committedVaultDir);
+  const prepareVaultGuards = (candidateVaultDir: string): (() => void) => {
+    const applyFns = [
+      secretStore.prepareVaultDirGuard(candidateVaultDir),
+      settingsStore?.prepareVaultDirGuard(candidateVaultDir),
+      aiKeyOriginStore?.prepareVaultDirGuard(candidateVaultDir),
+      bridgeCredentialsStore?.prepareVaultDirGuard(candidateVaultDir),
+    ];
+    return () => {
+      for (const apply of applyFns) {
+        apply?.();
+      }
+    };
   };
 
   registerIpc(IPC_CHANNELS.app.getInfo, getMainWindow, allowedEntry, () => ({
@@ -214,13 +221,19 @@ export function registerIpcHandlers(deps: {
           forbiddenDirs: collectProtectedDirs(),
           seedStarterDemo: true,
           demoImages,
-          onCommit: updateVaultGuards,
+          onBeforeCommit: prepareVaultGuards,
         });
         startupState.clearError();
         return status;
       } catch (err) {
+        let isVaultOpen = false;
+        try {
+          isVaultOpen = vaultManager.getStatus().isOpen;
+        } catch {
+          isVaultOpen = false;
+        }
         const currentErr = startupState.getError();
-        if (!vaultManager.getStatus().isOpen && currentErr) {
+        if (!isVaultOpen && currentErr) {
           const sameVault =
             normalizeVaultDirForCompare(input.vaultDir) ===
             normalizeVaultDirForCompare(currentErr.vaultDir);

@@ -22,7 +22,12 @@ import * as React from "react";
 import { ModelPresetInput, SecretKeyInput } from "@/components/kokonutui/secret-key-input";
 import { SegmentedControl } from "@/components/smoothui/segmented-control";
 import { SmoothSwitch } from "@/components/smoothui/smooth-switch";
-import { evaluateOpenAiKeySaveGuard } from "@/lib/taste-helpers";
+import {
+  type BoundAiKeyDraft,
+  type BoundAiKeyDraftMap,
+  evaluateOpenAiKeySaveGuard,
+  resolveBoundAiKeyDraft,
+} from "@/lib/taste-helpers";
 import { cn, formatShortDate } from "@/lib/utils";
 
 export interface SettingsViewProps {
@@ -32,9 +37,9 @@ export interface SettingsViewProps {
   hasDemoBoard: boolean;
   aiSettings: AiSettings;
   keyStatuses: Partial<Record<AiProviderId, AiKeyStatus>>;
-  keyDrafts: Record<AiProviderId, string>;
+  keyDrafts: BoundAiKeyDraftMap;
   keyBusyProviders: Partial<Record<AiProviderId, boolean>>;
-  onKeyDraftChange: (provider: AiProviderId, value: string) => void;
+  onKeyDraftChange: (provider: AiProviderId, draft: BoundAiKeyDraft | null) => void;
   onSaveKey: (provider: AiProviderId, expectedOrigin: string) => Promise<void>;
   onClearKey: (provider: AiProviderId) => Promise<void>;
   onUpdateAiSettings: (input: UpdateAiSettingsInput) => Promise<void>;
@@ -99,6 +104,19 @@ export function SettingsView({
   const [endpointSaveError, setEndpointSaveError] = React.useState<string | null>(
     initialEndpointSaveError,
   );
+  const onKeyDraftChangeRef = React.useRef(onKeyDraftChange);
+  onKeyDraftChangeRef.current = onKeyDraftChange;
+
+  const clearOpenAiKeyDraft = React.useCallback(() => {
+    onKeyDraftChangeRef.current("openai-compatible", null);
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      onKeyDraftChangeRef.current("openai-compatible", null);
+      onKeyDraftChangeRef.current("gemini", null);
+    };
+  }, []);
 
   React.useEffect(() => {
     if (extensionStatus?.port) {
@@ -123,6 +141,29 @@ export function SettingsView({
     endpointSaveStatus,
     endpointSaveError,
   });
+  const isOpenAiEndpointConfirmed =
+    openaiKeyGuard.blockedReason === null && openaiKeyGuard.confirmedOrigin !== null;
+  const openAiConfirmedOrigin = isOpenAiEndpointConfirmed ? openaiKeyGuard.confirmedOrigin : null;
+  const rawOpenAiDraft = keyDrafts["openai-compatible"];
+  const validOpenAiDraft = resolveBoundAiKeyDraft(
+    rawOpenAiDraft,
+    "openai-compatible",
+    openAiConfirmedOrigin,
+  );
+  const rawGeminiDraft = keyDrafts.gemini;
+  const validGeminiDraft = resolveBoundAiKeyDraft(rawGeminiDraft, "gemini", GEMINI_API_ORIGIN);
+
+  React.useEffect(() => {
+    if (rawOpenAiDraft && !validOpenAiDraft) {
+      onKeyDraftChangeRef.current("openai-compatible", null);
+    }
+  }, [rawOpenAiDraft, validOpenAiDraft]);
+
+  React.useEffect(() => {
+    if (rawGeminiDraft && !validGeminiDraft) {
+      onKeyDraftChangeRef.current("gemini", null);
+    }
+  }, [rawGeminiDraft, validGeminiDraft]);
 
   const commitOpenAiEndpoint = async (overrides?: {
     baseUrl?: string;
@@ -132,6 +173,7 @@ export function SettingsView({
     const nextBaseUrl = (overrides?.baseUrl ?? baseUrlDraft).trim() || "https://api.openai.com/v1";
     const nextModel = (overrides?.model ?? openaiModelDraft).trim() || "gpt-4.1-mini";
     const nextLoopback = overrides?.allowLocalLoopback ?? allowLoopbackDraft;
+    clearOpenAiKeyDraft();
     setEndpointSaveStatus("saving");
     setEndpointSaveError(null);
     try {
@@ -145,6 +187,7 @@ export function SettingsView({
       setEndpointSaveStatus("idle");
       setEndpointSaveError(null);
     } catch (error) {
+      clearOpenAiKeyDraft();
       setEndpointSaveStatus("error");
       setEndpointSaveError(error instanceof Error ? error.message : String(error));
     }
@@ -323,6 +366,7 @@ export function SettingsView({
                 type="url"
                 value={baseUrlDraft}
                 onChange={(e) => {
+                  clearOpenAiKeyDraft();
                   setBaseUrlDraft(e.target.value);
                   if (endpointSaveStatus === "error") {
                     setEndpointSaveStatus("idle");
@@ -358,6 +402,7 @@ export function SettingsView({
                 <SmoothSwitch
                   checked={allowLoopbackDraft}
                   onCheckedChange={(checked) => {
+                    clearOpenAiKeyDraft();
                     setAllowLoopbackDraft(checked);
                     void commitOpenAiEndpoint({ allowLocalLoopback: checked });
                   }}
@@ -387,13 +432,33 @@ export function SettingsView({
 
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <SecretKeyInput
-                value={keyDrafts["openai-compatible"]}
-                onChange={(v) => onKeyDraftChange("openai-compatible", v)}
-                placeholder="粘贴 OpenAI-Compatible API Key"
+                value={validOpenAiDraft?.value ?? ""}
+                onChange={(v) => {
+                  if (!isOpenAiEndpointConfirmed || !openAiConfirmedOrigin) {
+                    clearOpenAiKeyDraft();
+                    return;
+                  }
+                  onKeyDraftChange(
+                    "openai-compatible",
+                    v
+                      ? {
+                          value: v,
+                          provider: "openai-compatible",
+                          confirmedOrigin: openAiConfirmedOrigin,
+                        }
+                      : null,
+                  );
+                }}
+                placeholder={
+                  isOpenAiEndpointConfirmed
+                    ? "粘贴 OpenAI-Compatible API Key"
+                    : "请先确认并保存有效端点后再录入 Key"
+                }
                 disabled={
                   !bridgeAvailable ||
                   !vaultStatus?.isOpen ||
-                  Boolean(keyBusyProviders["openai-compatible"])
+                  Boolean(keyBusyProviders["openai-compatible"]) ||
+                  !isOpenAiEndpointConfirmed
                 }
                 hasStoredKey={keyStatuses["openai-compatible"]?.configured ?? false}
                 onClear={() => void onClearKey("openai-compatible")}
@@ -406,15 +471,20 @@ export function SettingsView({
                   !bridgeAvailable ||
                   !vaultStatus?.isOpen ||
                   Boolean(keyBusyProviders["openai-compatible"]) ||
-                  !keyDrafts["openai-compatible"].trim() ||
-                  Boolean(openaiKeyGuard.blockedReason) ||
-                  !openaiKeyGuard.confirmedOrigin
+                  !isOpenAiEndpointConfirmed ||
+                  !validOpenAiDraft?.value.trim()
                 }
                 onClick={() => {
-                  if (openaiKeyGuard.blockedReason || !openaiKeyGuard.confirmedOrigin) {
+                  const matched = resolveBoundAiKeyDraft(
+                    keyDrafts["openai-compatible"],
+                    "openai-compatible",
+                    openAiConfirmedOrigin,
+                  );
+                  if (!isOpenAiEndpointConfirmed || !matched?.value.trim()) {
+                    clearOpenAiKeyDraft();
                     return;
                   }
-                  void onSaveKey("openai-compatible", openaiKeyGuard.confirmedOrigin);
+                  void onSaveKey("openai-compatible", matched.confirmedOrigin);
                 }}
                 className="smooth-button-primary cursor-pointer rounded-lg px-3 py-2 text-[12px] font-medium disabled:opacity-45"
               >
@@ -465,8 +535,13 @@ export function SettingsView({
 
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <SecretKeyInput
-                value={keyDrafts.gemini}
-                onChange={(v) => onKeyDraftChange("gemini", v)}
+                value={validGeminiDraft?.value ?? ""}
+                onChange={(v) =>
+                  onKeyDraftChange(
+                    "gemini",
+                    v ? { value: v, provider: "gemini", confirmedOrigin: GEMINI_API_ORIGIN } : null,
+                  )
+                }
                 placeholder="粘贴 Gemini API Key"
                 disabled={
                   !bridgeAvailable || !vaultStatus?.isOpen || Boolean(keyBusyProviders.gemini)
@@ -482,9 +557,20 @@ export function SettingsView({
                   !bridgeAvailable ||
                   !vaultStatus?.isOpen ||
                   Boolean(keyBusyProviders.gemini) ||
-                  !keyDrafts.gemini.trim()
+                  !validGeminiDraft?.value.trim()
                 }
-                onClick={() => void onSaveKey("gemini", GEMINI_API_ORIGIN)}
+                onClick={() => {
+                  const matched = resolveBoundAiKeyDraft(
+                    keyDrafts.gemini,
+                    "gemini",
+                    GEMINI_API_ORIGIN,
+                  );
+                  if (!matched?.value.trim()) {
+                    onKeyDraftChangeRef.current("gemini", null);
+                    return;
+                  }
+                  void onSaveKey("gemini", GEMINI_API_ORIGIN);
+                }}
                 className="smooth-button-primary cursor-pointer rounded-lg px-3 py-2 text-[12px] font-medium disabled:opacity-45"
               >
                 保存 Key

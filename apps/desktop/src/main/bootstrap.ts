@@ -96,9 +96,16 @@ export async function bootstrapDesktopVault(deps: {
       validateVaultDir: deps.validateVaultDir,
       seedStarterDemo: deps.seedStarterDemo ?? true,
       demoImages: deps.demoImages,
-      onCommit: (committedVaultDir) => {
-        secretStore.setVaultDirGuard(committedVaultDir);
-        deps.onVaultCommitted?.(committedVaultDir);
+      onBeforeCommit: (candidateVaultDir) => {
+        const applySecretGuard = secretStore.prepareVaultDirGuard(candidateVaultDir);
+        return () => {
+          applySecretGuard();
+          try {
+            deps.onVaultCommitted?.(candidateVaultDir);
+          } catch {
+            // Auxiliary guard callbacks must not fail an already committed Vault open.
+          }
+        };
       },
     });
     startupState.clearError();

@@ -61,11 +61,13 @@ import {
   buildTasteExportPayload,
   cleanDesignMdForExport,
   commitTasteSaveWithRollback,
+  computeConfirmedEndpointOrigin,
   createWorkspaceRefreshTracker,
   evaluateOpenAiKeySaveGuard,
   extractPersonalRulesForEditor,
   formatTasteSaveError,
   resolveActiveTasteForSession,
+  resolveBoundAiKeyDraft,
   summarizeContrastAudit,
 } from "@/lib/taste-helpers";
 import { classifyVaultEvent } from "@/lib/vault-events";
@@ -1258,7 +1260,18 @@ describe("Stage 2c Renderer Acceptance", () => {
             hasDemoBoard: false,
             aiSettings: baseAiSettings,
             keyStatuses,
-            keyDrafts: { "openai-compatible": "sk-test-secret", gemini: "AIza-gemini" },
+            keyDrafts: {
+              "openai-compatible": {
+                value: "sk-test-secret",
+                provider: "openai-compatible",
+                confirmedOrigin: "https://origin-a.example.com",
+              },
+              gemini: {
+                value: "AIza-gemini",
+                provider: "gemini",
+                confirmedOrigin: GEMINI_API_ORIGIN,
+              },
+            },
             keyBusyProviders: {},
             onKeyDraftChange: () => undefined,
             onSaveKey: saveKeySpy,
@@ -1326,5 +1339,216 @@ describe("Stage 2c Renderer Acceptance", () => {
       preventDefault: () => undefined,
     });
     expect(drawerSaveSpy).not.toHaveBeenCalled();
+  });
+
+  it("10. [SPEC-R3-2] disables key input on failed endpoint, purges mismatched cross-page BoundAiKeyDraft on remount back to A, and clears AiKeyDrawer draft on provider/URL switch", () => {
+    const baseAiSettings = AiSettingsSchema.parse({
+      activeProvider: "openai-compatible",
+      openaiCompatible: { baseUrl: "https://origin-a.example.com/v1", model: "gpt-4.1-mini" },
+    });
+    expect(computeConfirmedEndpointOrigin("openai-compatible", baseAiSettings)).toBe(
+      "https://origin-a.example.com",
+    );
+    expect(computeConfirmedEndpointOrigin("gemini", baseAiSettings)).toBe(GEMINI_API_ORIGIN);
+    expect(
+      resolveBoundAiKeyDraft(
+        {
+          value: "sk-for-b-secret",
+          provider: "openai-compatible",
+          confirmedOrigin: "https://origin-b.example.com",
+        },
+        "openai-compatible",
+        "https://origin-a.example.com",
+      ),
+    ).toBeNull();
+    expect(
+      resolveBoundAiKeyDraft(
+        {
+          value: "sk-for-a-secret",
+          provider: "openai-compatible",
+          confirmedOrigin: "https://origin-a.example.com",
+        },
+        "gemini",
+        GEMINI_API_ORIGIN,
+      ),
+    ).toBeNull();
+
+    const keyStatuses: Record<"openai-compatible" | "gemini", AiKeyStatus> = {
+      "openai-compatible": {
+        provider: "openai-compatible",
+        configured: true,
+        updatedAt: "2026-12-14T00:00:00.000Z",
+        keyHint: "sk-••••a111",
+      },
+      gemini: { provider: "gemini", configured: false, updatedAt: null, keyHint: null },
+    };
+    const openStatus: VaultStatus = {
+      isOpen: true,
+      vaultDir: "C:/vault",
+      cacheDir: "C:/cache",
+      indexDbPath: "C:/cache/index.sqlite",
+      lastReconciledAt: null,
+      vaultInstanceKey: "a".repeat(64),
+      vaultEpoch: 1,
+      demoClearGeneration: 0,
+      manifest: {
+        schemaVersion: 1,
+        vaultId: "11111111-1111-4111-8111-111111111111",
+        name: "V",
+        createdAt: "2026-12-14T00:00:00.000Z",
+        updatedAt: "2026-12-14T00:00:00.000Z",
+      },
+      counts: { inspirations: 0, boards: 0, tastes: 0, components: 0 },
+    };
+
+    const collectEls = (node: React.ReactNode): React.ReactElement[] => {
+      const out: React.ReactElement[] = [];
+      const walk = (n: React.ReactNode) => {
+        if (Array.isArray(n)) {
+          for (const c of n) walk(c);
+        } else if (React.isValidElement(n)) {
+          out.push(n);
+          const ch = (n.props as { children?: React.ReactNode }).children;
+          if (ch !== undefined) walk(ch);
+        }
+      };
+      walk(node);
+      return out;
+    };
+
+    // 1. Endpoint B save failure disables OpenAI key input and rejects onChange("sk-key-for-b")
+    const failedDraftSpy = vi.fn();
+    const { html: failedHtml, tree: failedTree } = renderWithElementTree(
+      () =>
+        SettingsView({
+          bridgeAvailable: true,
+          appInfo: null,
+          vaultStatus: openStatus,
+          hasDemoBoard: false,
+          aiSettings: baseAiSettings,
+          keyStatuses,
+          keyDrafts: { "openai-compatible": null, gemini: null },
+          keyBusyProviders: {},
+          onKeyDraftChange: failedDraftSpy,
+          onSaveKey: async () => undefined,
+          onClearKey: async () => undefined,
+          onUpdateAiSettings: async () => undefined,
+          initialEndpointSaveStatus: "error",
+          initialEndpointSaveError: "Disallowed B endpoint",
+          extensionStatus: null,
+          onSaveBridgePort: async () => undefined,
+          onCopyPairingCode: async () => undefined,
+          onRotatePairingToken: async () => undefined,
+          onOpenPairingModal: () => undefined,
+          onOpenVault: async () => undefined,
+          onRebuildIndex: async () => undefined,
+          onRestoreDemoBoard: async () => undefined,
+          busyAction: null,
+        }) as React.ReactElement,
+    );
+    expect(failedHtml).toMatch(
+      /<input\b[^>]*disabled=""[^>]*aria-label="OpenAI-Compatible API key"/s,
+    );
+    const openaiInputEl = collectEls(failedTree).find(
+      (el) => (el.props as { ariaLabel?: string }).ariaLabel === "OpenAI-Compatible API key",
+    );
+    if (!openaiInputEl) {
+      throw new Error("Expected OpenAI-Compatible API key input");
+    }
+    expect((openaiInputEl.props as { disabled?: boolean }).disabled).toBe(true);
+    (openaiInputEl.props as { onChange?: (v: string) => void }).onChange?.("sk-key-for-b");
+    expect(failedDraftSpy).toHaveBeenCalledWith("openai-compatible", null);
+    expect(failedDraftSpy).not.toHaveBeenCalledWith(
+      "openai-compatible",
+      expect.objectContaining({ value: "sk-key-for-b" }),
+    );
+
+    // 2. Cross-page remount returning to A with stale B-bound parent draft hides draft, disables save, and clears it on click
+    const staleClearSpy = vi.fn();
+    const remountSaveSpy = vi.fn(async () => undefined);
+    const { html: remountHtml, tree: remountTree } = renderWithElementTree(
+      () =>
+        SettingsView({
+          bridgeAvailable: true,
+          appInfo: null,
+          vaultStatus: openStatus,
+          hasDemoBoard: false,
+          aiSettings: baseAiSettings,
+          keyStatuses,
+          keyDrafts: {
+            "openai-compatible": {
+              value: "sk-key-for-b",
+              provider: "openai-compatible",
+              confirmedOrigin: "https://origin-b.example.com",
+            },
+            gemini: null,
+          },
+          keyBusyProviders: {},
+          onKeyDraftChange: staleClearSpy,
+          onSaveKey: remountSaveSpy,
+          onClearKey: async () => undefined,
+          onUpdateAiSettings: async () => undefined,
+          initialEndpointSaveStatus: "idle",
+          extensionStatus: null,
+          onSaveBridgePort: async () => undefined,
+          onCopyPairingCode: async () => undefined,
+          onRotatePairingToken: async () => undefined,
+          onOpenPairingModal: () => undefined,
+          onOpenVault: async () => undefined,
+          onRebuildIndex: async () => undefined,
+          onRestoreDemoBoard: async () => undefined,
+          busyAction: null,
+        }) as React.ReactElement,
+    );
+    expect(remountHtml).not.toContain("sk-key-for-b");
+    const remountOpenAiSaveBtn = collectEls(remountTree).find(
+      (el) =>
+        el.type === "button" &&
+        String((el.props as { children?: unknown }).children).includes("保存 Key"),
+    );
+    if (!remountOpenAiSaveBtn) throw new Error("Expected OpenAI save button");
+    expect((remountOpenAiSaveBtn.props as { disabled?: boolean }).disabled).toBe(true);
+    (remountOpenAiSaveBtn.props as { onClick?: () => void }).onClick?.();
+    expect(staleClearSpy).toHaveBeenCalledWith("openai-compatible", null);
+    expect(remountSaveSpy).not.toHaveBeenCalled();
+
+    // 3. [Non-Blocker] AiKeyDrawer immediately clears key draft on provider switch and baseUrl edit
+    const drawerDraftSpy = vi.fn();
+    const { html: drawerInitHtml, tree: drawerInitTree } = renderWithElementTree(
+      () =>
+        AiKeyDrawer({
+          open: true,
+          onClose: () => undefined,
+          aiSettings: baseAiSettings,
+          keyStatuses,
+          vaultOpen: true,
+          initialKeyDraft: {
+            value: "sk-drawer-temp-openai",
+            provider: "openai-compatible",
+            confirmedOrigin: "https://origin-a.example.com",
+          },
+          onKeyDraftChange: drawerDraftSpy,
+          onSaveConfig: async () => undefined,
+          onDeleteKey: async () => undefined,
+        }) as React.ReactElement,
+    );
+    expect(drawerInitHtml).toContain("sk-drawer-temp-openai");
+
+    const providerSwitch = collectEls(drawerInitTree).find(
+      (el) => (el.props as { ariaLabel?: string }).ariaLabel === "AI Provider",
+    );
+    (providerSwitch?.props as { onValueChange?: (v: string) => void } | undefined)?.onValueChange?.(
+      "gemini",
+    );
+    expect(drawerDraftSpy).toHaveBeenLastCalledWith(null);
+
+    drawerDraftSpy.mockClear();
+    const urlInput = collectEls(drawerInitTree).find(
+      (el) => el.type === "input" && (el.props as { type?: string }).type === "url",
+    );
+    (
+      urlInput?.props as { onChange?: (e: { target: { value: string } }) => void } | undefined
+    )?.onChange?.({ target: { value: "https://origin-c.example.com/v1" } });
+    expect(drawerDraftSpy).toHaveBeenLastCalledWith(null);
   });
 });

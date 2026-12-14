@@ -77,11 +77,15 @@ import {
 } from "@/lib/deep-link-controller";
 import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
 import {
+  type BoundAiKeyDraft,
+  type BoundAiKeyDraftMap,
   type BoundTasteDetail,
+  computeConfirmedEndpointOrigin,
   createWorkspaceRefreshTracker,
   isInboxInspiration,
   isSameVaultSession,
   resolveActiveTasteForSession,
+  resolveBoundAiKeyDraft,
 } from "@/lib/taste-helpers";
 import { fileToBase64, oklchToDisplayHex, slugifyBoardName } from "@/lib/utils";
 import { classifyVaultEvent } from "@/lib/vault-events";
@@ -162,9 +166,9 @@ export function App() {
   // AI & Extension settings
   const [aiSettings, setAiSettings] = useState<AiSettings>(() => AiSettingsSchema.parse({}));
   const [keyStatuses, setKeyStatuses] = useState<Partial<Record<AiProviderId, AiKeyStatus>>>({});
-  const [keyDrafts, setKeyDrafts] = useState<Record<AiProviderId, string>>({
-    "openai-compatible": "",
-    gemini: "",
+  const [keyDrafts, setKeyDrafts] = useState<BoundAiKeyDraftMap>({
+    "openai-compatible": null,
+    gemini: null,
   });
   const [keyBusyProviders, setKeyBusyProviders] = useState<Partial<Record<AiProviderId, boolean>>>(
     {},
@@ -262,6 +266,32 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
+    if (route.view !== "settings") {
+      setKeyDrafts({ "openai-compatible": null, gemini: null });
+    }
+  }, [route.view]);
+
+  const handleKeyDraftChange = useCallback(
+    (provider: AiProviderId, draft: BoundAiKeyDraft | null) => {
+      if (!draft?.value) {
+        setKeyDrafts((prev) => (prev[provider] === null ? prev : { ...prev, [provider]: null }));
+        return;
+      }
+      const expectedOrigin = computeConfirmedEndpointOrigin(provider, aiSettings);
+      if (
+        !expectedOrigin ||
+        draft.provider !== provider ||
+        draft.confirmedOrigin !== expectedOrigin
+      ) {
+        setKeyDrafts((prev) => (prev[provider] === null ? prev : { ...prev, [provider]: null }));
+        return;
+      }
+      setKeyDrafts((prev) => ({ ...prev, [provider]: draft }));
+    },
+    [aiSettings],
+  );
+
+  useEffect(() => {
     const handleThemeChange = (event: Event) => {
       const detail = (event as CustomEvent<Theme>).detail;
       if (detail === "light" || detail === "dark") {
@@ -303,6 +333,7 @@ export function App() {
     setInspectorId(null);
     setFilteredIdsBySearch(null);
     setColorMatches(new Map());
+    setKeyDrafts({ "openai-compatible": null, gemini: null });
   }, []);
 
   const refreshWorkspaceData = useCallback(async () => {
@@ -1278,13 +1309,24 @@ export function App() {
 
   // Settings Key & Bridge handlers
   const handleSaveKey = async (provider: AiProviderId, expectedOrigin: string) => {
-    const apiKey = keyDrafts[provider].trim();
-    if (!apiKey || !hasHostBridge()) return;
+    const currentConfirmedOrigin = computeConfirmedEndpointOrigin(provider, aiSettings);
+    const boundDraft =
+      currentConfirmedOrigin && currentConfirmedOrigin === expectedOrigin
+        ? resolveBoundAiKeyDraft(keyDrafts[provider], provider, expectedOrigin)
+        : null;
+    if (!boundDraft?.value.trim() || !hasHostBridge()) {
+      setKeyDrafts((prev) => ({ ...prev, [provider]: null }));
+      return;
+    }
     setKeyBusyProviders((prev) => ({ ...prev, [provider]: true }));
     try {
-      const status = await getHostBridge().secrets.setAiApiKey(provider, apiKey, expectedOrigin);
+      const status = await getHostBridge().secrets.setAiApiKey(
+        provider,
+        boundDraft.value.trim(),
+        boundDraft.confirmedOrigin,
+      );
       setKeyStatuses((prev) => ({ ...prev, [provider]: status }));
-      setKeyDrafts((prev) => ({ ...prev, [provider]: "" }));
+      setKeyDrafts((prev) => ({ ...prev, [provider]: null }));
       pushStatusToast("success", `${provider} API Key 已写入系统钥匙串`);
     } catch (error) {
       pushStatusToast("error", "保存 API Key 失败", describeError(error));
@@ -1299,7 +1341,7 @@ export function App() {
     try {
       const status = await getHostBridge().secrets.deleteAiApiKey(provider);
       setKeyStatuses((prev) => ({ ...prev, [provider]: status }));
-      setKeyDrafts((prev) => ({ ...prev, [provider]: "" }));
+      setKeyDrafts((prev) => ({ ...prev, [provider]: null }));
       pushStatusToast("info", `已清除 ${provider} API Key`);
     } catch (error) {
       pushStatusToast("error", "清除 API Key 失败", describeError(error));
@@ -1761,18 +1803,22 @@ export function App() {
               keyStatuses={keyStatuses}
               keyDrafts={keyDrafts}
               keyBusyProviders={keyBusyProviders}
-              onKeyDraftChange={(provider, value) =>
-                setKeyDrafts((prev) => ({ ...prev, [provider]: value }))
-              }
+              onKeyDraftChange={handleKeyDraftChange}
               onSaveKey={handleSaveKey}
               onClearKey={handleClearKey}
               onUpdateAiSettings={async (input) => {
                 if (!hasHostBridge()) return;
+                if (input.openaiCompatible !== undefined) {
+                  setKeyDrafts((prev) => ({ ...prev, "openai-compatible": null }));
+                }
                 try {
                   const updated = await getHostBridge().ai.updateSettings(input);
                   setAiSettings(updated);
                   pushStatusToast("success", "已更新 AI 模型设置");
                 } catch (error) {
+                  if (input.openaiCompatible !== undefined) {
+                    setKeyDrafts((prev) => ({ ...prev, "openai-compatible": null }));
+                  }
                   pushStatusToast("error", "更新 AI 模型设置失败", describeError(error));
                   throw error;
                 }

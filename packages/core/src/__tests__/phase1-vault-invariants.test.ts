@@ -14,11 +14,14 @@ import {
   type VaultEvent,
   type VaultManifest,
 } from "@bower/shared";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   computeSha256,
   DEFAULT_PERSONAL_TASTE_NAME,
   DEFAULT_PERSONAL_TASTE_SLUG,
+  EncryptedFileSecretStore,
+  resolveCanonicalPath,
+  SqliteIndexManager,
   STARTER_DEMO_BOARD_SLUG,
   STARTER_DEMO_COMPONENT_SLUGS,
   STARTER_DEMO_INSPIRATION_IDS,
@@ -29,11 +32,13 @@ import {
   cleanupTestEnvironment,
   createSamplePng,
   createTempWorkspace,
+  createTestCipher,
   openTestVault,
   readJson,
 } from "./test-fixtures.js";
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await cleanupTestEnvironment();
 });
 
@@ -960,6 +965,141 @@ describe("[STD-R2-2] & [SPEC-R2-3] Core createOnly taste guard and paused receip
       ).toBe(true);
     } finally {
       releaseRepair?.();
+      await vault.close();
+    }
+  });
+});
+
+describe("[SPEC-R3-3] Same-vaultId switch transactional rollback and pre-commit guard isolation", () => {
+  it("preserves Vault A session, guard, SQLite rows, and zero vault:switched when SQL write, transactional COUNT(*), or pre-commit guard fails during A->B switch", async () => {
+    const workspaceA = await createTempWorkspace();
+    const workspaceB = await createTempWorkspace();
+
+    const secretStore = new EncryptedFileSecretStore({
+      credentialsDir: workspaceA.credentialsDir,
+      cipher: createTestCipher(),
+    });
+    const vault = new VaultManager({
+      cacheRootOverride: workspaceA.cacheRoot,
+      credentialsDir: workspaceA.credentialsDir,
+    });
+    const events: VaultEvent[] = [];
+    vault.onVaultEvent((ev) => events.push(ev));
+
+    try {
+      await vault.open(workspaceA.vaultDir, {
+        name: "Vault A Primary",
+        createIfMissing: true,
+        credentialsDir: workspaceA.credentialsDir,
+        onBeforeCommit: (dir) => secretStore.prepareVaultDirGuard(dir),
+      });
+      const pngA = await createSamplePng({ width: 120, height: 90, rgb: [20, 95, 220] });
+      await vault.importImage({
+        bytesBase64: pngA.toString("base64"),
+        fileName: "a-only.png",
+        title: "A only",
+      });
+
+      // Seed separate Vault B with "B private", then give it Vault A's vaultId so they share cacheDir
+      const seedB = new VaultManager({ cacheRootOverride: workspaceB.cacheRoot });
+      await seedB.open(workspaceB.vaultDir, { name: "Vault B Private", createIfMissing: true });
+      const pngB = await createSamplePng({ width: 120, height: 90, rgb: [220, 50, 60] });
+      await seedB.importImage({
+        bytesBase64: pngB.toString("base64"),
+        fileName: "b-private.png",
+        title: "B private",
+      });
+      await seedB.close();
+      await fsp.copyFile(
+        path.join(workspaceA.vaultDir, "vault.json"),
+        path.join(workspaceB.vaultDir, "vault.json"),
+      );
+
+      const sessionA = vault.getSessionRef();
+      const canonicalVaultA = resolveCanonicalPath(workspaceA.vaultDir);
+      const canonicalVaultB = resolveCanonicalPath(workspaceB.vaultDir);
+
+      const assertVaultAIntact = () => {
+        expect(vault.getSessionRef()).toEqual(sessionA);
+        expect(secretStore.getVaultDirGuard()).toBe(canonicalVaultA);
+        expect(vault.listInspirations({ includeDemo: true }).map((i) => i.title)).toEqual([
+          "A only",
+        ]);
+        expect(vault.searchInspirations({ query: "only" }).map((i) => i.title)).toEqual(["A only"]);
+        expect(vault.searchInspirations({ query: "private" })).toEqual([]);
+        expect(events.some((ev) => ev.type === "vault:switched")).toBe(false);
+      };
+
+      // 1. Fail SQL write inside replaceAllFromSnapshot transaction
+      events.length = 0;
+      const indexProto = SqliteIndexManager.prototype as unknown as {
+        upsertEntityRecord: (...args: unknown[]) => void;
+      };
+      const origUpsert = indexProto.upsertEntityRecord;
+      const writeSpy = vi.spyOn(indexProto, "upsertEntityRecord").mockImplementation(function (
+        this: { vaultDir: string },
+        ...args: unknown[]
+      ) {
+        if (resolveCanonicalPath(this.vaultDir) === canonicalVaultB) {
+          throw new BowerError("INDEX_ERROR", "Injected SQL write failure in snapshot");
+        }
+        return origUpsert.apply(this, args);
+      });
+      await expect(
+        vault.open(workspaceB.vaultDir, {
+          createIfMissing: false,
+          credentialsDir: workspaceA.credentialsDir,
+          onBeforeCommit: (dir) => secretStore.prepareVaultDirGuard(dir),
+        }),
+      ).rejects.toMatchObject({ code: "INDEX_ERROR" });
+      writeSpy.mockRestore();
+      assertVaultAIntact();
+
+      // 2. Fail transactional getCounts() inside replaceAllFromSnapshot (MUST rollback B writes cleanly)
+      events.length = 0;
+      const origGetCounts = SqliteIndexManager.prototype.getCounts;
+      const countsSpy = vi
+        .spyOn(SqliteIndexManager.prototype, "getCounts")
+        .mockImplementation(function (this: SqliteIndexManager) {
+          if (resolveCanonicalPath(this.vaultDir) === canonicalVaultB) {
+            throw new BowerError("INDEX_ERROR", "Injected COUNT(*) failure inside tx");
+          }
+          return origGetCounts.call(this);
+        });
+      await expect(
+        vault.open(workspaceB.vaultDir, {
+          createIfMissing: false,
+          credentialsDir: workspaceA.credentialsDir,
+          onBeforeCommit: (dir) => secretStore.prepareVaultDirGuard(dir),
+        }),
+      ).rejects.toMatchObject({ code: "INDEX_ERROR" });
+      countsSpy.mockRestore();
+      assertVaultAIntact();
+
+      // 3. Fail guard validation (both onBeforeCommit and legacy onCommit) -> rejected before touching shared SQLite
+      events.length = 0;
+      await expect(
+        vault.open(workspaceB.vaultDir, {
+          createIfMissing: false,
+          credentialsDir: workspaceA.credentialsDir,
+          onBeforeCommit: () => {
+            throw new BowerError("CACHE_INSIDE_VAULT", "Injected pre-commit guard failure");
+          },
+        }),
+      ).rejects.toMatchObject({ code: "CACHE_INSIDE_VAULT" });
+      assertVaultAIntact();
+
+      await expect(
+        vault.open(workspaceB.vaultDir, {
+          createIfMissing: false,
+          credentialsDir: workspaceA.credentialsDir,
+          onCommit: () => {
+            throw new BowerError("CACHE_INSIDE_VAULT", "Injected legacy onCommit guard failure");
+          },
+        }),
+      ).rejects.toMatchObject({ code: "CACHE_INSIDE_VAULT" });
+      assertVaultAIntact();
+    } finally {
       await vault.close();
     }
   });

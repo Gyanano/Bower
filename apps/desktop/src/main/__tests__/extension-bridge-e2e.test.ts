@@ -13,7 +13,7 @@ import {
 } from "@bower/core";
 import { BowerError, BridgeSseEventSchema, type VaultEvent } from "@bower/shared";
 import sharp from "sharp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMockChrome } from "../../../../../browser-extension/tests/helpers/mock-chrome.js";
 import { MockIndexedDBFactory } from "../../../../../browser-extension/tests/helpers/mock-idb.js";
 import { BridgeCredentialsStore } from "../bridge-credentials.js";
@@ -200,6 +200,7 @@ async function createSampleWebp(rgb: [number, number, number]): Promise<Buffer> 
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const fn of cleanups.splice(0).reverse()) {
     await fn();
   }
@@ -1132,5 +1133,181 @@ describe("[Stage 3] Real Loopback ExtensionBridgeServer <-> extension/lib/bridge
     ).toBe(false);
     expect(hasClipActivityOrCreate(stack.vaultEvents)).toBe(false);
     expect(stack.vaultManager.listInspirations({ includeDemo: true })).toHaveLength(2);
+  });
+
+  it("[SPEC-R3-1] aborts with 401 on rename EBUSY retry after token rotation (new clip + deduped_existing) while finishing receipt/SQLite if meta rename committed first", async () => {
+    const { BridgeClient } = await loadRealExtensionModules();
+    const stack = await createRealBridgeStack();
+
+    const recordedStatuses: number[] = [];
+    const baseFetch = createExtensionFetch();
+    const recordingFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const res = await baseFetch(input, init);
+      if (url.endsWith("/v1/clips")) {
+        recordedStatuses.push(res.status);
+      }
+      return res;
+    };
+    const client = new BridgeClient({ fetchImpl: recordingFetch });
+
+    const realRename = fsp.rename.bind(fsp);
+    let mode: "none" | "new-ebusy-rotate" | "dedup-ebusy-rotate" | "meta-commit-then-rotate" =
+      "none";
+    let interceptFired = false;
+
+    vi.spyOn(fsp, "rename").mockImplementation(async (src, dest) => {
+      const destStr = String(dest);
+      if (
+        mode === "new-ebusy-rotate" &&
+        !interceptFired &&
+        /[\\/]inspirations[\\/]meta[\\/]insp_[^\\/]+\.json$/.test(destStr)
+      ) {
+        interceptFired = true;
+        await stack.server.rotatePairingToken();
+        throw Object.assign(new Error("EBUSY: simulated lock before meta publish"), {
+          code: "EBUSY",
+        });
+      }
+      if (
+        mode === "dedup-ebusy-rotate" &&
+        !interceptFired &&
+        destStr.endsWith("clip_r3_1_dedup_abort.json")
+      ) {
+        interceptFired = true;
+        await stack.server.rotatePairingToken();
+        throw Object.assign(new Error("EBUSY: simulated lock before dedup receipt"), {
+          code: "EBUSY",
+        });
+      }
+      if (
+        mode === "meta-commit-then-rotate" &&
+        !interceptFired &&
+        /[\\/]inspirations[\\/]meta[\\/]insp_[^\\/]+\.json$/.test(destStr)
+      ) {
+        interceptFired = true;
+        await realRename(src, dest);
+        await stack.server.rotatePairingToken();
+        return;
+      }
+      return realRename(src, dest);
+    });
+
+    const hasClipEvent = (events: VaultEvent[]) =>
+      events.some(
+        (ev) =>
+          ev.type === "inspiration:created" ||
+          (ev.type === "extension:activity" &&
+            (ev.kind === "clip:created" || ev.kind === "clip:deduped")),
+      );
+
+    // 1. New clip: EBUSY on 1st meta rename + token rotation -> 2nd attempt aborts -> 401, cleans .tmp/blob/thumb, needsReconcile intact
+    let paired = await client.pairWithCode(stack.pairingCodeInfo.pairingCode);
+    const webp1 = new Uint8Array(await createSampleWebp([25, 165, 220]));
+    const sha1 = await computeSha256(webp1);
+    if (!stack.statusA.cacheDir) throw new Error("Expected statusA cacheDir");
+    const blob1Path = path.join(
+      stack.vaultDir,
+      "inspirations",
+      "blobs",
+      sha1.slice(0, 2),
+      `${sha1}.webp`,
+    );
+    const thumb1Path = path.join(stack.statusA.cacheDir, "thumbs", `${sha1}.webp`);
+
+    mode = "new-ebusy-rotate";
+    interceptFired = false;
+    stack.vaultEvents.length = 0;
+    await expect(
+      client.uploadClip(paired.pairing, {
+        targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+        meta: { clientClipId: "clip_r3_1_new_abort", contentSha256: sha1, title: "R3-1 New Abort" },
+        rawBytes: webp1,
+      }),
+    ).rejects.toMatchObject({ name: "BridgeError", code: "BRIDGE_AUTH_FAILED" });
+    mode = "none";
+
+    expect(interceptFired).toBe(true);
+    expect(recordedStatuses.at(-1)).toBe(401);
+    expect(fs.existsSync(blob1Path)).toBe(false);
+    expect(fs.existsSync(thumb1Path)).toBe(false);
+    expect(await fsp.readdir(path.join(stack.vaultDir, "inspirations", "meta"))).toEqual([]);
+    expect(await fsp.readdir(path.join(stack.vaultDir, "inspirations", "clip-receipts"))).toEqual(
+      [],
+    );
+    expect(hasClipEvent(stack.vaultEvents)).toBe(false);
+
+    // Seed clean base record & assert needsReconcile stayed false (write succeeds without recovery error)
+    paired = await client.pairWithCode((await stack.server.getPairingCode()).pairingCode);
+    const webpSeed = new Uint8Array(await createSampleWebp([220, 80, 40]));
+    const shaSeed = await computeSha256(webpSeed);
+    const seedRes = await client.uploadClip(paired.pairing, {
+      targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+      meta: { clientClipId: "clip_r3_1_seed", contentSha256: shaSeed, title: "R3-1 Seed" },
+      rawBytes: webpSeed,
+    });
+    expect(seedRes.outcome).toBe("created");
+
+    // 2. deduped_existing: EBUSY on 1st receipt rename + token rotation -> 401, cleans .tmp, zero receipt/activity
+    mode = "dedup-ebusy-rotate";
+    interceptFired = false;
+    stack.vaultEvents.length = 0;
+    await expect(
+      client.uploadClip(paired.pairing, {
+        targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+        meta: {
+          clientClipId: "clip_r3_1_dedup_abort",
+          contentSha256: shaSeed,
+          title: "Dedup Abort",
+        },
+        rawBytes: webpSeed,
+      }),
+    ).rejects.toMatchObject({ name: "BridgeError", code: "BRIDGE_AUTH_FAILED" });
+    mode = "none";
+
+    expect(interceptFired).toBe(true);
+    expect(recordedStatuses.at(-1)).toBe(401);
+    const receiptsAfterDedupAbort = await fsp.readdir(
+      path.join(stack.vaultDir, "inspirations", "clip-receipts"),
+    );
+    expect(receiptsAfterDedupAbort).toEqual(["clip_r3_1_seed.json"]);
+    expect(hasClipEvent(stack.vaultEvents)).toBe(false);
+
+    // 3. Control group: metaPath rename succeeds BEFORE token rotates -> still completes receipt + SQLite + clears needsReconcile
+    paired = await client.pairWithCode((await stack.server.getPairingCode()).pairingCode);
+    const webpControl = new Uint8Array(await createSampleWebp([70, 200, 95]));
+    const shaControl = await computeSha256(webpControl);
+    mode = "meta-commit-then-rotate";
+    interceptFired = false;
+    const ctrlRes = await client.uploadClip(paired.pairing, {
+      targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+      meta: {
+        clientClipId: "clip_r3_1_committed_then_rotate",
+        contentSha256: shaControl,
+        title: "Committed Before Rotate",
+      },
+      rawBytes: webpControl,
+    });
+    mode = "none";
+
+    expect(interceptFired).toBe(true);
+    expect(ctrlRes.outcome).toBe("created");
+    expect(
+      fs.existsSync(
+        path.join(
+          stack.vaultDir,
+          "inspirations",
+          "clip-receipts",
+          "clip_r3_1_committed_then_rotate.json",
+        ),
+      ),
+    ).toBe(true);
+    expect(stack.vaultManager.listInspirations({ includeDemo: true })).toHaveLength(2);
+    const followUpBoard = await stack.vaultManager.upsertBoard({
+      slug: "post-r3-1-healthy",
+      name: "Healthy",
+    });
+    expect(followUpBoard.slug).toBe("post-r3-1-healthy");
   });
 });

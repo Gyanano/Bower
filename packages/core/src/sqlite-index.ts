@@ -388,12 +388,13 @@ export class SqliteIndexManager {
     };
   }
 
-  private runInTransaction(work: (db: DatabaseSync) => void): void {
+  private runInTransaction<T>(work: (db: DatabaseSync) => T): T {
     const db = this.requireDb();
     try {
       db.exec("BEGIN IMMEDIATE");
-      work(db);
+      const result = work(db);
       db.exec("COMMIT");
+      return result;
     } catch (err) {
       try {
         db.exec("ROLLBACK");
@@ -1051,6 +1052,7 @@ export class SqliteIndexManager {
     updated: number;
     removed: number;
     reconciledAt: string;
+    counts: VaultCounts;
   }> {
     const db = this.requireDb();
     const scanned = await this.scanVaultEntities();
@@ -1080,7 +1082,7 @@ export class SqliteIndexManager {
     }
 
     const reconciledAt = new Date().toISOString();
-    this.runInTransaction((txDb) => {
+    const counts = this.runInTransaction((txDb) => {
       for (const row of toRemove) {
         this.deleteEntityRecord(txDb, row.entity_type, row.entity_id, row.rel_path);
       }
@@ -1097,12 +1099,14 @@ export class SqliteIndexManager {
           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
         )
         .run(reconciledAt);
+      return this.getCounts();
     });
 
     return {
       updated: toUpsert.length,
       removed: toRemove.length,
       reconciledAt,
+      counts,
     };
   }
 
@@ -1112,7 +1116,7 @@ export class SqliteIndexManager {
   } {
     const rebuiltAt = new Date().toISOString();
 
-    this.runInTransaction((db) => {
+    const counts = this.runInTransaction((db) => {
       db.exec(`
         DELETE FROM indexed_files;
         DELETE FROM inspiration_colors;
@@ -1136,11 +1140,13 @@ export class SqliteIndexManager {
         `INSERT INTO index_meta (key, value) VALUES ('last_reconciled_at', ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       ).run(rebuiltAt);
+
+      return this.getCounts();
     });
 
     return {
       rebuiltAt,
-      counts: this.getCounts(),
+      counts,
     };
   }
 
