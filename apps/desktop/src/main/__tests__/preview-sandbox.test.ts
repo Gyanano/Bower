@@ -124,7 +124,7 @@ describe("preview compiler and sandbox protocol", () => {
   let cacheKey = "";
 
   beforeAll(async () => {
-    root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-preview-sandbox-"));
+    root = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "bower-preview-sandbox-")));
     vault = new VaultManager({ cacheRootOverride: path.join(root, "cache") });
     await vault.open(path.join(root, "vault"), {
       name: "Preview Vault",
@@ -343,7 +343,9 @@ describe("preview compiler and sandbox protocol", () => {
   });
 
   it("prunes oldest preview cache entries with LRU cleanup", async () => {
-    const lruRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-preview-lru-"));
+    const lruRoot = await fsp.realpath(
+      await fsp.mkdtemp(path.join(os.tmpdir(), "bower-preview-lru-")),
+    );
     tempRoots.push(lruRoot);
     const lruVault = new VaultManager({ cacheRootOverride: path.join(lruRoot, "cache") });
     await lruVault.open(path.join(lruRoot, "vault"), {
@@ -613,7 +615,9 @@ describe("preview compiler and sandbox protocol", () => {
   });
 
   it("[R1-B5] partitions preview cache by Vault session so same-vaultId Vault A old URL returns 404 after switch", async () => {
-    const isolatedRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-preview-session-"));
+    const isolatedRoot = await fsp.realpath(
+      await fsp.mkdtemp(path.join(os.tmpdir(), "bower-preview-session-")),
+    );
     tempRoots.push(isolatedRoot);
     const cacheRoot = path.join(isolatedRoot, "cache");
     const vaultADir = path.join(isolatedRoot, "vault-a");
@@ -635,7 +639,7 @@ describe("preview compiler and sandbox protocol", () => {
         name: "Vault B",
         createIfMissing: false,
       });
-      expect(switched.vaultDir).not.toBe(vaultADir);
+      expect(switched.vaultDir).toBe(vaultBDir);
       registerSandboxProtocolHandler({
         resolvePreviewRoot: () => sessionCompiler.getPreviewRoot(),
         allowedEntry: {
@@ -667,7 +671,9 @@ describe("preview compiler and sandbox protocol", () => {
   });
 
   it("[R1-B7] rejects symlinked preview cache directories without touching sentinel files", async () => {
-    const isolatedRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-preview-symlink-"));
+    const isolatedRoot = await fsp.realpath(
+      await fsp.mkdtemp(path.join(os.tmpdir(), "bower-preview-symlink-")),
+    );
     tempRoots.push(isolatedRoot);
     const sessionVault = new VaultManager({ cacheRootOverride: path.join(isolatedRoot, "cache") });
     const sessionCompiler = new PreviewCompiler({

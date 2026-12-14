@@ -334,7 +334,9 @@ describe("Track D studio optics and packaging guards", () => {
   });
 
   it("exports a self-contained offline static preview bundle without local paths or secrets", async () => {
-    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-trackd-export-"));
+    const root = await fsp.realpath(
+      await fsp.mkdtemp(path.join(os.tmpdir(), "bower-trackd-export-")),
+    );
     const vaultDir = path.join(root, "vault");
     const cacheDir = path.join(root, "cache");
     const vault = new VaultManager({ cacheRootOverride: cacheDir });
@@ -451,6 +453,28 @@ describe("Track D studio optics and packaging guards", () => {
       });
       expect(exportedViaDialog.exportDir).toBe(path.join(dialogTargetDir, "prism-button"));
       expect(await fsp.stat(path.join(exportedViaDialog.exportDir, "index.html"))).toBeTruthy();
+
+      const aliasParent = await fsp.realpath(
+        await fsp.mkdtemp(path.join(os.tmpdir(), "bower-trackd-alias-")),
+      );
+      const aliasRoot = path.join(aliasParent, "root-alias");
+      await fsp.symlink(root, aliasRoot, process.platform === "win32" ? "junction" : "dir");
+      try {
+        const aliasedDialogTargetDir = path.join(aliasRoot, "exports-dialog-alias");
+        const exportedViaAlias = await exportComponentBundle({
+          vaultManager: vault,
+          previewCompiler: compiler,
+          request: { session, slug: "prism-button" },
+          selectDirectory: async () => aliasedDialogTargetDir,
+        });
+        expect(exportedViaAlias.exportDir).toBe(
+          path.join(root, "exports-dialog-alias", "prism-button"),
+        );
+        expect(await fsp.stat(path.join(exportedViaAlias.exportDir, "index.html"))).toBeTruthy();
+      } finally {
+        await fsp.unlink(aliasRoot).catch(() => undefined);
+        await fsp.rm(aliasParent, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      }
 
       await expectBowerErrorCode(
         () =>

@@ -1040,7 +1040,9 @@ describe("[A-N5] VaultManager.close() active-write drain and vault:closed emissi
   });
 
   it("[SPEC-R2-3] closing while same-vaultId open() is paused in clip-receipt repair rejects VAULT_NOT_OPEN, emits exactly one vault:closed, zero vault:switched, and releases all SQLite handles for Windows cleanup", async () => {
-    const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-spec-r2-3-close-"));
+    const tempRoot = await fsp.realpath(
+      await fsp.mkdtemp(path.join(os.tmpdir(), "bower-spec-r2-3-close-")),
+    );
     const cacheRoot = path.join(tempRoot, "cache");
     const vaultADir = path.join(tempRoot, "vault-a");
     const vaultBDir = path.join(tempRoot, "vault-b");
