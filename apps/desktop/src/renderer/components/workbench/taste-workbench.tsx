@@ -57,6 +57,7 @@ export interface TasteWorkbenchProps {
   activeTaste: TasteDetail | null;
   activeTasteSession?: VaultSessionRef | null;
   isLoadingTaste?: boolean;
+  workspaceReady?: boolean;
   activeTasteSlug: string;
   onSelectTasteSlug: (slug: string) => void;
   boards: readonly BoardEntity[];
@@ -80,6 +81,7 @@ export interface TasteWorkbenchProps {
     customNotes?: string;
     expectedInstanceUid?: string;
     expectedVersion?: number;
+    createOnly?: boolean;
   }) => Promise<void>;
   onToggleInspirationNoise: (id: string, excluded: boolean) => Promise<void>;
   onTriggerDistillation: (taste: TasteDetail, inspirationIds: string[]) => Promise<void>;
@@ -119,6 +121,7 @@ export function TasteWorkbench({
   activeTaste,
   activeTasteSession,
   isLoadingTaste = false,
+  workspaceReady = true,
   activeTasteSlug,
   onSelectTasteSlug,
   boards,
@@ -179,11 +182,11 @@ export function TasteWorkbench({
         ? activeTasteSession
         : session;
   const canPersistTaste = React.useMemo(() => {
-    if (!session || isLoadingTaste) {
+    if (!workspaceReady || !session || isLoadingTaste) {
       return false;
     }
     if (!activeTasteSlug) {
-      return tastes.length === 0;
+      return tastes.length === 0 && !activeTaste;
     }
     if (!activeTaste || !resolvedSaveSession) {
       return false;
@@ -192,7 +195,15 @@ export function TasteWorkbench({
       isSameVaultSession(resolvedSaveSession, session) &&
       activeTaste.manifest.slug === activeTasteSlug
     );
-  }, [activeTaste, activeTasteSlug, isLoadingTaste, resolvedSaveSession, session, tastes.length]);
+  }, [
+    activeTaste,
+    activeTasteSlug,
+    isLoadingTaste,
+    resolvedSaveSession,
+    session,
+    tastes.length,
+    workspaceReady,
+  ]);
 
   React.useEffect(() => {
     setOptimisticPatch((prev) =>
@@ -288,7 +299,7 @@ export function TasteWorkbench({
     swatchOverrides?: TasteSwatchOverrides;
     customNotes?: string;
   }): Promise<boolean> => {
-    if (!canPersistTaste || !resolvedSaveSession) {
+    if (!workspaceReady || !canPersistTaste || !resolvedSaveSession) {
       return false;
     }
     const saveSeq = ++saveSeqRef.current;
@@ -340,6 +351,7 @@ export function TasteWorkbench({
           customNotes: patch.customNotes,
           expectedInstanceUid: activeTaste?.manifest.instanceUid,
           expectedVersion: activeTaste?.manifest.version,
+          ...(activeTaste === null ? { createOnly: true } : {}),
         }),
       rollback: () => {
         if (saveSeq !== saveSeqRef.current) {
@@ -355,7 +367,7 @@ export function TasteWorkbench({
 
   const handleConfirmRule = async (kind: "do" | "dont") => {
     const raw = (kind === "do" ? doDraft : dontDraft).trim();
-    if (!canPersistTaste || !raw || !activeTaste) return;
+    if (!workspaceReady || !canPersistTaste || !raw || !activeTaste) return;
     const nextDo =
       kind === "do" && !personalRules.doRules.includes(raw)
         ? [...personalRules.doRules, raw]
@@ -376,7 +388,7 @@ export function TasteWorkbench({
   };
 
   const handleRemoveRule = async (kind: "do" | "dont", index: number) => {
-    if (!canPersistTaste || !activeTaste) return;
+    if (!workspaceReady || !canPersistTaste || !activeTaste) return;
     const nextDo =
       kind === "do"
         ? personalRules.doRules.filter((_, idx) => idx !== index)
@@ -411,8 +423,28 @@ export function TasteWorkbench({
     customBoards.find((b) => b.slug === resolvedBoardSlug)?.name ?? "当前 Board";
   const hasAnyOverride = Boolean(swatchOverrides?.primary || swatchOverrides?.background);
 
+  if (!workspaceReady && !activeTaste && tastes.length === 0 && personalInspirations.length === 0) {
+    return (
+      <section className="smooth-card mx-auto max-w-2xl rounded-2xl p-8 text-center">
+        <div className="mx-auto flex size-12 items-center justify-center rounded-2xl border border-border bg-surface text-muted-foreground">
+          <Sparkles className="size-5" />
+        </div>
+        <h2 className="mt-4 text-[16px] font-semibold">正在同步当前 Vault 的 Taste 工作台…</h2>
+        <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
+          待当前会话数据对齐完成后将启用创建与编辑控件。
+        </p>
+      </section>
+    );
+  }
+
   // Clean empty state when neither tastes nor personal inspirations exist (never flash during load)
-  if (!activeTaste && !isLoadingTaste && tastes.length === 0 && personalInspirations.length === 0) {
+  if (
+    workspaceReady &&
+    !activeTaste &&
+    !isLoadingTaste &&
+    tastes.length === 0 &&
+    personalInspirations.length === 0
+  ) {
     return (
       <section className="smooth-card mx-auto max-w-2xl rounded-2xl p-8 text-center">
         <div className="mx-auto flex size-12 items-center justify-center rounded-2xl border border-border bg-surface text-primary">
@@ -523,7 +555,7 @@ export function TasteWorkbench({
                 distillingBusy || activeEvidenceCount === 0 || !activeTaste || !canPersistTaste
               }
               onClick={() => {
-                if (activeTaste) {
+                if (workspaceReady && canPersistTaste && activeTaste) {
                   void onTriggerDistillation(
                     activeTaste,
                     corpusInspirations.filter((i) => !i.excludedFromTaste).map((i) => i.id),
@@ -625,9 +657,13 @@ export function TasteWorkbench({
                         <div className="mt-1 flex items-center gap-1.5">
                           <SmoothSwitch
                             checked={Boolean(insp.excludedFromTaste)}
-                            onCheckedChange={(checked) =>
-                              void onToggleInspirationNoise(insp.id, checked)
-                            }
+                            disabled={!canPersistTaste}
+                            onCheckedChange={(checked) => {
+                              if (!workspaceReady || !canPersistTaste) {
+                                return;
+                              }
+                              void onToggleInspirationNoise(insp.id, checked);
+                            }}
                             ariaLabel={`降噪开关 ${insp.title}`}
                             className="h-5 w-9"
                           />

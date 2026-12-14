@@ -98,7 +98,11 @@ export interface BowerHostBridge {
   };
   secrets: {
     getAiKeyStatus(provider: AiProviderId): Promise<AiKeyStatus>;
-    setAiApiKey(provider: AiProviderId, apiKey: string): Promise<AiKeyStatus>;
+    setAiApiKey(
+      provider: AiProviderId,
+      apiKey: string,
+      expectedOrigin: string,
+    ): Promise<AiKeyStatus>;
     deleteAiApiKey(provider: AiProviderId): Promise<AiKeyStatus>;
   };
   ai: {

@@ -13,7 +13,9 @@ import {
   type ComponentMeta,
   type DimensionTag,
   type ExtensionBridgeStatus,
+  GEMINI_API_ORIGIN,
   type InspirationMeta,
+  normalizeHttpOrigin,
   type TasteDetail,
   type TasteManifest,
   type TasteSwatchOverrides,
@@ -76,6 +78,7 @@ import {
 import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
 import {
   type BoundTasteDetail,
+  createWorkspaceRefreshTracker,
   isInboxInspiration,
   isSameVaultSession,
   resolveActiveTasteForSession,
@@ -177,9 +180,12 @@ export function App() {
   const [statusToasts, setStatusToasts] = useState<StatusToastItem[]>([]);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [globalDragOver, setGlobalDragOver] = useState(false);
+  const [workspaceReady, setWorkspaceReady] = useState(false);
 
   const pendingAiRetryRef = useRef<(() => Promise<void>) | null>(null);
   const sessionRef = useRef<VaultSessionRef | null>(null);
+  const activeTasteSlugRef = useRef<string>("");
+  const refreshTrackerRef = useRef(createWorkspaceRefreshTracker());
   const toastSeqRef = useRef(0);
 
   const currentSession: VaultSessionRef | null = useMemo(() => {
@@ -195,6 +201,10 @@ export function App() {
   useEffect(() => {
     sessionRef.current = currentSession;
   }, [currentSession]);
+
+  useEffect(() => {
+    activeTasteSlugRef.current = activeTasteSlug;
+  }, [activeTasteSlug]);
 
   const activeTasteManifest = useMemo(
     () => tastes.find((t) => t.slug === activeTasteSlug) ?? null,
@@ -275,9 +285,31 @@ export function App() {
     setKeyStatuses(next);
   }, []);
 
+  const resetWorkspaceForTransition = useCallback(() => {
+    refreshTrackerRef.current.beginTransition();
+    activeTasteSlugRef.current = "";
+    setWorkspaceReady(false);
+    setBoards([]);
+    setAllInspirations([]);
+    setTastes([]);
+    setComponents([]);
+    setActiveTasteSlug("");
+    setActiveTasteRecord(null);
+    setLoadingActiveTaste(false);
+    setSelectedComponentSlug("");
+    setSelectedComponentDetail(null);
+    setPendingDistillation(null);
+    setDiffDrawerOpen(false);
+    setInspectorId(null);
+    setFilteredIdsBySearch(null);
+    setColorMatches(new Map());
+  }, []);
+
   const refreshWorkspaceData = useCallback(async () => {
     if (!hasHostBridge()) return;
     const bridge = getHostBridge();
+    const batchId = refreshTrackerRef.current.beginBatch();
+    setWorkspaceReady(false);
     setLoadingGallery(true);
     try {
       const [status, boardList, inspList, tasteList, compList, settings, extStatus, jobs] =
@@ -292,6 +324,62 @@ export function App() {
           bridge.ai.listJobs({ limit: 50 }),
         ]);
 
+      const batchSession: VaultSessionRef | null =
+        status.isOpen && status.vaultInstanceKey
+          ? { vaultInstanceKey: status.vaultInstanceKey, vaultEpoch: status.vaultEpoch }
+          : null;
+
+      let nextTasteSlug = activeTasteSlugRef.current;
+      if (!nextTasteSlug || !tasteList.some((t) => t.slug === nextTasteSlug)) {
+        const personal =
+          tasteList.find((t) => t.slug === DEFAULT_PERSONAL_TASTE_SLUG) ??
+          tasteList.find((t) => !t.isDemo);
+        nextTasteSlug = personal?.slug ?? tasteList[0]?.slug ?? "";
+      }
+
+      let nextTasteRecord: BoundTasteDetail | null = null;
+      if (batchSession && nextTasteSlug) {
+        try {
+          const detail = await bridge.tastes.get(nextTasteSlug);
+          const manifestMatch = tasteList.find((t) => t.slug === nextTasteSlug);
+          if (
+            detail &&
+            detail.manifest.slug === nextTasteSlug &&
+            (!manifestMatch?.instanceUid ||
+              !detail.manifest.instanceUid ||
+              detail.manifest.instanceUid === manifestMatch.instanceUid)
+          ) {
+            nextTasteRecord = {
+              session: batchSession,
+              slug: detail.manifest.slug,
+              instanceUid: detail.manifest.instanceUid ?? null,
+              detail,
+            };
+          }
+        } catch {
+          nextTasteRecord = null;
+        }
+      }
+
+      if (status.isOpen) {
+        await refreshKeyStatuses();
+      }
+
+      const latestStatus = await bridge.vault.getStatus();
+      const liveSession: VaultSessionRef | null =
+        latestStatus.isOpen && latestStatus.vaultInstanceKey
+          ? {
+              vaultInstanceKey: latestStatus.vaultInstanceKey,
+              vaultEpoch: latestStatus.vaultEpoch,
+            }
+          : null;
+
+      if (!refreshTrackerRef.current.commitBatch(batchId, batchSession, liveSession)) {
+        return;
+      }
+
+      sessionRef.current = batchSession;
+      activeTasteSlugRef.current = nextTasteSlug;
       setVaultStatus(status);
       setStartupState((prev) => (status.isOpen ? { status: "ready", vault: status } : prev));
       setBoards(boardList);
@@ -307,15 +395,8 @@ export function App() {
       }
       setAiJobsById(jobMap);
 
-      setActiveTasteSlug((prev) => {
-        if (prev && tasteList.some((t) => t.slug === prev)) {
-          return prev;
-        }
-        const personal =
-          tasteList.find((t) => t.slug === DEFAULT_PERSONAL_TASTE_SLUG) ??
-          tasteList.find((t) => !t.isDemo);
-        return personal?.slug ?? tasteList[0]?.slug ?? "";
-      });
+      setActiveTasteSlug(nextTasteSlug);
+      setActiveTasteRecord(nextTasteRecord);
 
       setSelectedComponentSlug((prev) => {
         if (prev && compList.some((c) => c.slug === prev)) {
@@ -323,14 +404,16 @@ export function App() {
         }
         return compList[0]?.slug ?? "";
       });
-
-      if (status.isOpen) {
-        await refreshKeyStatuses();
-      }
+      setWorkspaceReady(true);
     } catch (error) {
+      if (refreshTrackerRef.current.getSnapshot().batchId === batchId) {
+        setWorkspaceReady(false);
+      }
       pushStatusToast("error", "同步 Vault 数据失败", describeError(error));
     } finally {
-      setLoadingGallery(false);
+      if (refreshTrackerRef.current.getSnapshot().batchId === batchId) {
+        setLoadingGallery(false);
+      }
     }
   }, [pushStatusToast, refreshKeyStatuses]);
 
@@ -346,14 +429,22 @@ export function App() {
       setStartupState(startup);
       if (startup.status === "ready") {
         setVaultStatus(startup.vault);
+        sessionRef.current = startup.vault.vaultInstanceKey
+          ? {
+              vaultInstanceKey: startup.vault.vaultInstanceKey,
+              vaultEpoch: startup.vault.vaultEpoch,
+            }
+          : null;
         await refreshWorkspaceData();
       } else {
+        resetWorkspaceForTransition();
+        sessionRef.current = null;
         setVaultStatus(null);
       }
     } catch (error) {
       pushStatusToast("error", "初始化桌面桥接失败", describeError(error));
     }
-  }, [pushStatusToast, refreshWorkspaceData]);
+  }, [pushStatusToast, refreshWorkspaceData, resetWorkspaceForTransition]);
 
   useEffect(() => {
     void loadVaultSnapshot();
@@ -564,19 +655,19 @@ export function App() {
       }
 
       if (classified.category === "vault-switched") {
-        setActiveTasteRecord(null);
-        setPendingDistillation(null);
-        setDiffDrawerOpen(false);
-        setInspectorId(null);
+        resetWorkspaceForTransition();
+        sessionRef.current = {
+          vaultInstanceKey: classified.event.vaultInstanceKey,
+          vaultEpoch: classified.event.vaultEpoch,
+        };
         void refreshWorkspaceData();
         return;
       }
 
       if (classified.category === "vault-closed") {
-        setActiveTasteRecord(null);
-        setPendingDistillation(null);
-        setDiffDrawerOpen(false);
-        setInspectorId(null);
+        resetWorkspaceForTransition();
+        sessionRef.current = null;
+        setVaultStatus(null);
         void loadVaultSnapshot();
         return;
       }
@@ -648,7 +739,7 @@ export function App() {
       // Generic entity mutation events -> silent refresh
       void refreshWorkspaceData();
     });
-  }, [loadVaultSnapshot, pushStatusToast, refreshWorkspaceData]);
+  }, [loadVaultSnapshot, pushStatusToast, refreshWorkspaceData, resetWorkspaceForTransition]);
 
   // Derived scope items & counts
   const activeCaptureScope: CaptureScope = useMemo(() => {
@@ -1034,8 +1125,13 @@ export function App() {
       customNotes?: string;
       expectedInstanceUid?: string;
       expectedVersion?: number;
+      createOnly?: boolean;
     }) => {
-      if (!hasHostBridge() || !isSameVaultSession(input.session, sessionRef.current)) {
+      if (
+        !hasHostBridge() ||
+        !isSameVaultSession(input.session, sessionRef.current) ||
+        !refreshTrackerRef.current.isReadyFor(input.session)
+      ) {
         return;
       }
       try {
@@ -1149,7 +1245,18 @@ export function App() {
       const updatedSettings = await bridge.ai.updateSettings(input.settings);
       setAiSettings(updatedSettings);
       if (input.apiKeyDraft) {
-        const status = await bridge.secrets.setAiApiKey(input.provider, input.apiKeyDraft);
+        const expectedOrigin =
+          input.provider === "gemini"
+            ? GEMINI_API_ORIGIN
+            : normalizeHttpOrigin(
+                input.settings.openaiCompatible?.baseUrl ??
+                  updatedSettings.openaiCompatible.baseUrl,
+              );
+        const status = await bridge.secrets.setAiApiKey(
+          input.provider,
+          input.apiKeyDraft,
+          expectedOrigin,
+        );
         setKeyStatuses((prev) => ({ ...prev, [input.provider]: status }));
       }
       setKeyDrawerOpen(false);
@@ -1170,12 +1277,12 @@ export function App() {
   );
 
   // Settings Key & Bridge handlers
-  const handleSaveKey = async (provider: AiProviderId) => {
+  const handleSaveKey = async (provider: AiProviderId, expectedOrigin: string) => {
     const apiKey = keyDrafts[provider].trim();
     if (!apiKey || !hasHostBridge()) return;
     setKeyBusyProviders((prev) => ({ ...prev, [provider]: true }));
     try {
-      const status = await getHostBridge().secrets.setAiApiKey(provider, apiKey);
+      const status = await getHostBridge().secrets.setAiApiKey(provider, apiKey, expectedOrigin);
       setKeyStatuses((prev) => ({ ...prev, [provider]: status }));
       setKeyDrafts((prev) => ({ ...prev, [provider]: "" }));
       pushStatusToast("success", `${provider} API Key 已写入系统钥匙串`);
@@ -1209,9 +1316,11 @@ export function App() {
         vaultDir: startupState.vaultDir,
         createIfMissing: true,
       });
-      setActiveTasteRecord(null);
-      setPendingDistillation(null);
-      setDiffDrawerOpen(false);
+      resetWorkspaceForTransition();
+      sessionRef.current = {
+        vaultInstanceKey: next.vaultInstanceKey,
+        vaultEpoch: next.vaultEpoch,
+      };
       setVaultStatus(next);
       setStartupState({ status: "ready", vault: next });
       await refreshWorkspaceData();
@@ -1233,9 +1342,11 @@ export function App() {
           vaultDir: picked.vaultDir,
           createIfMissing: true,
         });
-        setActiveTasteRecord(null);
-        setPendingDistillation(null);
-        setDiffDrawerOpen(false);
+        resetWorkspaceForTransition();
+        sessionRef.current = {
+          vaultInstanceKey: next.vaultInstanceKey,
+          vaultEpoch: next.vaultEpoch,
+        };
         setVaultStatus(next);
         setStartupState({ status: "ready", vault: next });
         await refreshWorkspaceData();
@@ -1595,6 +1706,9 @@ export function App() {
               activeTaste={activeTasteDetail}
               activeTasteSession={resolvedTasteRecord?.session ?? null}
               isLoadingTaste={loadingActiveTaste}
+              workspaceReady={
+                workspaceReady && refreshTrackerRef.current.isReadyFor(currentSession)
+              }
               activeTasteSlug={activeTasteSlug}
               onSelectTasteSlug={setActiveTasteSlug}
               boards={boards}
@@ -1654,9 +1768,14 @@ export function App() {
               onClearKey={handleClearKey}
               onUpdateAiSettings={async (input) => {
                 if (!hasHostBridge()) return;
-                const updated = await getHostBridge().ai.updateSettings(input);
-                setAiSettings(updated);
-                pushStatusToast("success", "已更新 AI 模型设置");
+                try {
+                  const updated = await getHostBridge().ai.updateSettings(input);
+                  setAiSettings(updated);
+                  pushStatusToast("success", "已更新 AI 模型设置");
+                } catch (error) {
+                  pushStatusToast("error", "更新 AI 模型设置失败", describeError(error));
+                  throw error;
+                }
               }}
               extensionStatus={extensionStatus}
               onSaveBridgePort={async (port) => {

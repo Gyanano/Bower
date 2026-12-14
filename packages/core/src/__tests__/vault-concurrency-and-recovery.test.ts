@@ -1038,4 +1038,71 @@ describe("[A-N5] VaultManager.close() active-write drain and vault:closed emissi
     await hookVault.close();
     await vault.close();
   });
+
+  it("[SPEC-R2-3] closing while same-vaultId open() is paused in clip-receipt repair rejects VAULT_NOT_OPEN, emits exactly one vault:closed, zero vault:switched, and releases all SQLite handles for Windows cleanup", async () => {
+    const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-spec-r2-3-close-"));
+    const cacheRoot = path.join(tempRoot, "cache");
+    const vaultADir = path.join(tempRoot, "vault-a");
+    const vaultBDir = path.join(tempRoot, "vault-b");
+
+    const repairEntered = createDeferred();
+    const repairRelease = createDeferred();
+    let pauseBRepair = false;
+
+    const vault = new VaultManager({
+      cacheRootOverride: cacheRoot,
+      testHooks: {
+        beforeClipReceiptWrite: async ({ vaultDir }) => {
+          if (pauseBRepair && path.resolve(vaultDir) === path.resolve(vaultBDir)) {
+            repairEntered.resolve();
+            await repairRelease.promise;
+          }
+        },
+      },
+    });
+    const events: string[] = [];
+    vault.onVaultEvent((ev) => events.push(ev.type));
+
+    await vault.open(vaultADir, { name: "Vault A", createIfMissing: true });
+    const pngBytes = await createSamplePng({ width: 128, height: 96, rgb: [40, 130, 210] });
+    await vault.importImage({
+      bytesBase64: pngBytes.toString("base64"),
+      fileName: "a.png",
+      title: "Vault A Item",
+    });
+
+    // Seed same-vaultId Vault B sharing cacheRoot with missing clip receipt
+    const helper = new VaultManager({ cacheRootOverride: cacheRoot });
+    await helper.open(vaultBDir, { name: "Vault B", createIfMissing: true });
+    await helper.importExtensionClip({
+      clientClipId: "clip_close_during_repair",
+      bytes: new Uint8Array(pngBytes),
+      expectedSha256: computeSha256(new Uint8Array(pngBytes)),
+      title: "Vault B Missing Receipt",
+    });
+    await helper.close();
+    await fsp.unlink(
+      path.join(vaultBDir, "inspirations", "clip-receipts", "clip_close_during_repair.json"),
+    );
+    await fsp.copyFile(path.join(vaultADir, "vault.json"), path.join(vaultBDir, "vault.json"));
+
+    events.length = 0;
+    pauseBRepair = true;
+    const openBPromise = vault.open(vaultBDir, { createIfMissing: false });
+    await repairEntered.promise;
+
+    const closePromise = vault.close();
+    repairRelease.resolve();
+
+    await expect(openBPromise).rejects.toMatchObject({ code: "VAULT_NOT_OPEN" });
+    await closePromise;
+
+    expect(events.filter((e) => e === "vault:closed")).toHaveLength(1);
+    expect(events.filter((e) => e === "vault:switched")).toHaveLength(0);
+    expect(vault.getStatus().isOpen).toBe(false);
+
+    // Zero leaked SQLite handles on Windows: plain recursive rm without retries succeeds immediately
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+    expect(fs.existsSync(tempRoot)).toBe(false);
+  });
 });

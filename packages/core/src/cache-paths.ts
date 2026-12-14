@@ -43,19 +43,25 @@ export function resolveOsCacheBaseDir(
 }
 
 /**
- * Resolves `<cacheBase>/<vaultId>` for SQLite index and generated thumbnails.
+ * Resolves the active OS-level cache root directory (or explicit test override) outside any Vault.
  */
-export function resolveVaultCacheDir(vaultId: string, options?: ResolveCacheOptions): string {
-  const safeVaultId = assertSafeId(vaultId, "vaultId");
+export function resolveBowerCacheRoot(options?: ResolveCacheOptions): string {
   if (options?.cacheRootOverride) {
-    return path.resolve(options.cacheRootOverride, safeVaultId);
+    return path.resolve(options.cacheRootOverride);
   }
-  const baseDir = resolveOsCacheBaseDir(
+  return resolveOsCacheBaseDir(
     options?.platform ?? process.platform,
     options?.env ?? process.env,
     options?.homeDir ?? os.homedir(),
   );
-  return path.join(baseDir, safeVaultId);
+}
+
+/**
+ * Resolves `<cacheBase>/<vaultId>` for SQLite index and generated thumbnails.
+ */
+export function resolveVaultCacheDir(vaultId: string, options?: ResolveCacheOptions): string {
+  const safeVaultId = assertSafeId(vaultId, "vaultId");
+  return path.join(resolveBowerCacheRoot(options), safeVaultId);
 }
 
 /**

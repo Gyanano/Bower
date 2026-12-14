@@ -72,6 +72,7 @@ import { readJsonFile, removeFileIfExists, writeFileAtomic, writeJsonAtomic } fr
 import {
   assertCacheOutsideVault,
   assertCredentialsOutsideVault,
+  resolveBowerCacheRoot,
   resolveVaultCacheDir,
 } from "./cache-paths.js";
 import {
@@ -448,6 +449,13 @@ export class VaultManager {
       cacheDir?: string;
     },
   ): void {
+    const appCacheRoot = resolveBowerCacheRoot({
+      cacheRootOverride: this.options.cacheRootOverride,
+    });
+    assertCacheOutsideVault(rawVaultDir, appCacheRoot);
+    if (this.activeContext && !this.activeContext.closed) {
+      assertCacheOutsideVault(rawVaultDir, this.activeContext.cacheDir);
+    }
     const credentialsDir = options?.credentialsDir ?? this.options.credentialsDir;
     if (credentialsDir) {
       assertCredentialsOutsideVault(rawVaultDir, credentialsDir);
@@ -606,22 +614,33 @@ export class VaultManager {
     return receipts;
   }
 
-  private async writeClipReceiptOnContext(
-    ctx: VaultContext,
+  private async writeClipReceiptOnDir(
+    vaultDir: string,
     receipt: ClipReceipt,
+    options?: { onBeforeAtomicWrite?: () => void },
   ): Promise<string> {
     const receiptPath = assertSafeDirectChildEntry(
-      ctx.vaultDir,
+      vaultDir,
       ["inspirations", "clip-receipts"],
       `${receipt.clientClipId}.json`,
     );
     await this.options.testHooks?.beforeClipReceiptWrite?.({
-      vaultDir: ctx.vaultDir,
+      vaultDir,
       clientClipId: receipt.clientClipId,
       inspirationId: receipt.inspirationId,
       sha256: receipt.contentSha256,
     });
-    await writeJsonAtomic(receiptPath, receipt, { rootDir: ctx.vaultDir });
+    options?.onBeforeAtomicWrite?.();
+    await writeJsonAtomic(receiptPath, receipt, { rootDir: vaultDir });
+    return receiptPath;
+  }
+
+  private async writeClipReceiptOnContext(
+    ctx: VaultContext,
+    receipt: ClipReceipt,
+    options?: { onBeforeAtomicWrite?: () => void },
+  ): Promise<string> {
+    const receiptPath = await this.writeClipReceiptOnDir(ctx.vaultDir, receipt, options);
     await ctx.indexManager.syncClipReceiptFile(receipt, receiptPath);
     return receiptPath;
   }
@@ -690,8 +709,8 @@ export class VaultManager {
     return missingReceipts;
   }
 
-  private async tryRepairMissingClipReceiptsOnOpen(
-    ctx: VaultContext,
+  private async tryRepairMissingClipReceiptsOnDisk(
+    vaultDir: string,
     missingReceipts: readonly ClipReceipt[],
   ): Promise<boolean> {
     if (missingReceipts.length === 0) {
@@ -699,7 +718,7 @@ export class VaultManager {
     }
     for (const receipt of missingReceipts) {
       try {
-        await this.writeClipReceiptOnContext(ctx, receipt);
+        await this.writeClipReceiptOnDir(vaultDir, receipt);
       } catch (err) {
         if (BowerError.isBowerError(err) && err.code === "VAULT_CONFLICT_DETECTED") {
           throw err;
@@ -1269,7 +1288,7 @@ export class VaultManager {
         normalizePathForComparison(previousCtx.cacheDir) === normalizePathForComparison(cacheDir);
 
       if (sharesCacheWithPrevious) {
-        const status = await previousCtx.mutex.runExclusive(
+        const { status, switchedCtx } = await previousCtx.mutex.runExclusive(
           async () => {
             if (previousCtx.closed || this.activeContext !== previousCtx || this.closingCount > 0) {
               throw new BowerError(
@@ -1287,15 +1306,40 @@ export class VaultManager {
             });
             this.validateVaultLayoutPaths(resolvedVault);
 
-            const snapshot = await SqliteIndexManager.readValidatedVaultSnapshot(resolvedVault);
+            let finalSnapshot = await SqliteIndexManager.readValidatedVaultSnapshot(resolvedVault);
             const verifiedMissing = await this.inspectClipReceiptConsistency(resolvedVault);
-            if (this.closingCount > 0) {
-              throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
+            if (this.closingCount > 0 || previousCtx.closed || this.activeContext !== previousCtx) {
+              throw new BowerError(
+                "VAULT_NOT_OPEN",
+                this.closingCount > 0
+                  ? "Vault is closing"
+                  : "Previous vault closed before switch completed",
+              );
             }
 
             await this.ensureVaultDirectories(resolvedVault);
             if (shouldWriteNewManifest) {
               await writeJsonAtomic(manifestPath, manifest, { rootDir: resolvedVault });
+            }
+
+            // [SPEC-R2-3] Complete ALL async SSOT receipt repairs BEFORE opening or replacing
+            // the shared SQLite index or touching previousCtx.
+            const repairedNeedsReconcile = await this.tryRepairMissingClipReceiptsOnDisk(
+              resolvedVault,
+              verifiedMissing,
+            );
+            if (verifiedMissing.length > 0 && !repairedNeedsReconcile) {
+              finalSnapshot = await SqliteIndexManager.readValidatedVaultSnapshot(resolvedVault);
+            }
+
+            // 100% SYNCHRONOUS critical section (zero awaits inside): verify state -> replace shared SQLite -> commit -> emit single vault:switched.
+            if (this.closingCount > 0 || previousCtx.closed || this.activeContext !== previousCtx) {
+              throw new BowerError(
+                "VAULT_NOT_OPEN",
+                this.closingCount > 0
+                  ? "Vault is closing"
+                  : "Previous vault closed before switch completed",
+              );
             }
 
             this.validateCandidateVaultBoundaries(vaultDir, resolvedVault, {
@@ -1305,9 +1349,6 @@ export class VaultManager {
               cacheDir,
             });
             this.validateVaultLayoutPaths(resolvedVault);
-            if (this.closingCount > 0) {
-              throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
-            }
 
             const candidateCasStore = new CasStore(resolvedVault);
             const candidateIndex = new SqliteIndexManager(resolvedVault, cacheDir, {
@@ -1316,15 +1357,15 @@ export class VaultManager {
 
             try {
               candidateIndex.open();
-              candidateIndex.replaceAllFromSnapshot(snapshot);
+              candidateIndex.replaceAllFromSnapshot(finalSnapshot);
+              openOptions?.onCommit?.(resolvedVault);
             } catch (err) {
-              candidateIndex.close();
+              try {
+                candidateIndex.close();
+              } catch {
+                // Best-effort close on failed switch candidate.
+              }
               throw BowerError.isBowerError(err) ? err : BowerError.fromUnknown(err, "INDEX_ERROR");
-            }
-
-            if (this.closingCount > 0) {
-              candidateIndex.close();
-              throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
             }
 
             const candidateEpoch = this.vaultEpochCounter + 1;
@@ -1335,23 +1376,12 @@ export class VaultManager {
               vaultInstanceKey,
               vaultEpoch: candidateEpoch,
               demoOpGen: 0,
-              needsReconcile: false,
+              needsReconcile: repairedNeedsReconcile,
               casStore: candidateCasStore,
               indexManager: candidateIndex,
               mutex: new AsyncMutex(),
               closed: false,
             };
-
-            try {
-              candidateCtx.needsReconcile = await this.tryRepairMissingClipReceiptsOnOpen(
-                candidateCtx,
-                verifiedMissing,
-              );
-              openOptions?.onCommit?.(resolvedVault);
-            } catch (err) {
-              candidateIndex.close();
-              throw err;
-            }
 
             this.vaultEpochCounter = candidateEpoch;
             previousCtx.closed = true;
@@ -1368,7 +1398,7 @@ export class VaultManager {
               vaultId: candidateCtx.manifest.vaultId,
               demoClearGeneration: candidateCtx.demoOpGen,
             });
-            return this.buildStatus(candidateCtx);
+            return { status: this.buildStatus(candidateCtx), switchedCtx: candidateCtx };
           },
           {
             onWait: () => {
@@ -1379,10 +1409,10 @@ export class VaultManager {
             },
           },
         );
-        if (this.closingCount > 0) {
+        if (this.closingCount > 0 || this.activeContext !== switchedCtx) {
           throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
         }
-        if (openOptions?.seedStarterDemo && !this.activeContext?.needsReconcile) {
+        if (openOptions?.seedStarterDemo && !switchedCtx.needsReconcile) {
           await this.seedStarterDemoIfNeeded({ demoImages: openOptions.demoImages });
           return this.getStatus();
         }
@@ -1407,6 +1437,14 @@ export class VaultManager {
       });
       this.validateVaultLayoutPaths(resolvedVault);
 
+      const candidateNeedsReconcile = await this.tryRepairMissingClipReceiptsOnDisk(
+        resolvedVault,
+        missingReceipts,
+      );
+      if (this.closingCount > 0) {
+        throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
+      }
+
       const casStore = new CasStore(resolvedVault);
       const indexManager = new SqliteIndexManager(resolvedVault, cacheDir, {
         busyTimeoutMs: this.options.busyTimeoutMs,
@@ -1415,12 +1453,20 @@ export class VaultManager {
         indexManager.open();
         await indexManager.reconcileFromVault();
       } catch (err) {
-        indexManager.close();
+        try {
+          indexManager.close();
+        } catch {
+          // Best-effort close on failed candidate index.
+        }
         throw err;
       }
 
       if (this.closingCount > 0) {
-        indexManager.close();
+        try {
+          indexManager.close();
+        } catch {
+          // Best-effort close when vault closed during index reconciliation.
+        }
         throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
       }
 
@@ -1432,34 +1478,32 @@ export class VaultManager {
         vaultInstanceKey,
         vaultEpoch: candidateEpoch,
         demoOpGen: 0,
-        needsReconcile: false,
+        needsReconcile: candidateNeedsReconcile,
         casStore,
         indexManager,
         mutex: new AsyncMutex(),
         closed: false,
       };
 
-      try {
-        candidateCtx.needsReconcile = await this.tryRepairMissingClipReceiptsOnOpen(
-          candidateCtx,
-          missingReceipts,
-        );
-      } catch (err) {
-        candidateCtx.indexManager.close();
-        throw err;
-      }
-
       if (previousCtx && !previousCtx.closed) {
         await previousCtx.mutex.runExclusive(
           async () => {
-            if (this.closingCount > 0) {
-              candidateCtx.indexManager.close();
+            if (this.closingCount > 0 || previousCtx.closed || this.activeContext !== previousCtx) {
+              try {
+                candidateCtx.indexManager.close();
+              } catch {
+                // Best-effort close on aborted candidate.
+              }
               throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
             }
             try {
               openOptions?.onCommit?.(candidateCtx.vaultDir);
             } catch (err) {
-              candidateCtx.indexManager.close();
+              try {
+                candidateCtx.indexManager.close();
+              } catch {
+                // Best-effort close on aborted candidate.
+              }
               throw err;
             }
             this.vaultEpochCounter = candidateEpoch;
@@ -1488,14 +1532,22 @@ export class VaultManager {
           },
         );
       } else {
-        if (this.closingCount > 0) {
-          candidateCtx.indexManager.close();
+        if (this.closingCount > 0 || this.activeContext !== null || previousCtx?.closed === true) {
+          try {
+            candidateCtx.indexManager.close();
+          } catch {
+            // Best-effort close on aborted candidate.
+          }
           throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
         }
         try {
           openOptions?.onCommit?.(candidateCtx.vaultDir);
         } catch (err) {
-          candidateCtx.indexManager.close();
+          try {
+            candidateCtx.indexManager.close();
+          } catch {
+            // Best-effort close on aborted candidate.
+          }
           throw err;
         }
         this.vaultEpochCounter = candidateEpoch;
@@ -1509,7 +1561,7 @@ export class VaultManager {
         });
       }
 
-      if (this.closingCount > 0) {
+      if (this.closingCount > 0 || this.activeContext !== candidateCtx) {
         throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
       }
 
@@ -1956,6 +2008,7 @@ export class VaultManager {
       rawInput.assertBeforeCommit?.();
       if (ctx.needsReconcile) {
         await this.reconcileAuthoritativeState(ctx);
+        rawInput.assertBeforeCommit?.();
       }
       const receiptPath = assertSafeDirectChildEntry(
         ctx.vaultDir,
@@ -1977,6 +2030,7 @@ export class VaultManager {
           );
         }
         const existingInsp = await this.getInspirationOnContext(ctx, existingReceipt.inspirationId);
+        rawInput.assertBeforeCommit?.();
         await ctx.indexManager.syncClipReceiptFile(existingReceipt, receiptPath);
         return {
           inspiration: existingInsp,
@@ -2001,7 +2055,7 @@ export class VaultManager {
           verifiedExisting.isDemo !== true &&
           verifiedExisting.status !== "archived"
         ) {
-          ctx.needsReconcile = true;
+          rawInput.assertBeforeCommit?.();
           const now = new Date().toISOString();
           const receipt = ClipReceiptSchema.parse({
             schemaVersion: 1,
@@ -2011,7 +2065,12 @@ export class VaultManager {
             inspirationId: verifiedExisting.id,
             createdAt: now,
           });
-          await this.writeClipReceiptOnContext(ctx, receipt);
+          await this.writeClipReceiptOnContext(ctx, receipt, {
+            onBeforeAtomicWrite: () => {
+              rawInput.assertBeforeCommit?.();
+              ctx.needsReconcile = true;
+            },
+          });
           ctx.needsReconcile = false;
           return {
             inspiration: verifiedExisting,
@@ -2028,103 +2087,132 @@ export class VaultManager {
         }
       }
 
-      ctx.needsReconcile = true;
-      const stored = await ctx.casStore.putBlob(bytes);
-      const thumbResult = await inspectAndGenerateThumb({
-        source: stored.absPath,
-        sha256: stored.sha256,
-        vaultDir: ctx.vaultDir,
-        cacheDir: ctx.cacheDir,
-        sourceRootDir: resolveSafeSubdir(ctx.vaultDir, ["inspirations", "blobs"], [ctx.cacheDir]),
-      });
+      rawInput.assertBeforeCommit?.();
+      let createdFreshBlobPath: string | null = null;
+      let createdFreshThumbPath: string | null = null;
+      let metaCommitted = false;
 
-      const id = `insp_${crypto.randomBytes(8).toString("hex")}`;
-      const now = new Date().toISOString();
-      const derivedName = rawInput.fileName
-        ? path.basename(rawInput.fileName, path.extname(rawInput.fileName))
-        : undefined;
-      const fallbackTitle = derivedName?.trim() || `Web Clip ${stored.sha256.slice(0, 8)}`;
+      try {
+        const stored = await ctx.casStore.putBlob(bytes);
+        if (!stored.deduplicated) {
+          createdFreshBlobPath = stored.absPath;
+        }
+        rawInput.assertBeforeCommit?.();
 
-      const meta = InspirationMetaSchema.parse({
-        id,
-        instanceUid: crypto.randomUUID(),
-        blobSha256: stored.sha256,
-        mimeType: stored.mimeType,
-        ext: stored.ext,
-        sizeBytes: stored.sizeBytes,
-        width: thumbResult.width,
-        height: thumbResult.height,
-        title: rawInput.title?.trim() || fallbackTitle,
-        notes: rawInput.notes ?? "",
-        sourcePageUrl: rawInput.sourcePageUrl,
-        sourceImageUrl: rawInput.sourceImageUrl,
-        captureSource: "extension",
-        boardSlugs: [...new Set(rawInput.boardSlugs ?? [])],
-        tags: [...new Set(rawInput.tags ?? [])],
-        dimensions:
-          rawInput.dimensions && rawInput.dimensions.length > 0
-            ? [...new Set(rawInput.dimensions)]
-            : undefined,
-        clientClipId,
-        paletteOklch: thumbResult.paletteOklch,
-        isDemo: false,
-        status: "active",
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      const metaPath = assertSafeDirectChildEntry(
-        ctx.vaultDir,
-        ["inspirations", "meta"],
-        `${id}.json`,
-      );
-      await this.options.testHooks?.beforeImportMetaCommit?.({
-        vaultDir: ctx.vaultDir,
-        id,
-        sha256: stored.sha256,
-      });
-      await writeJsonAtomic(metaPath, meta, { rootDir: ctx.vaultDir });
-
-      const receipt = ClipReceiptSchema.parse({
-        schemaVersion: 1,
-        clientClipId,
-        contentSha256: actualSha256,
-        outcome: "created",
-        inspirationId: meta.id,
-        createdAt: now,
-      });
-      await this.writeClipReceiptOnContext(ctx, receipt);
-      await ctx.indexManager.syncInspirationFile(meta, metaPath);
-
-      const createdPersonalTaste = await this.maybeAutoCreatePersonalTasteOnContext(ctx, meta);
-      ctx.needsReconcile = false;
-
-      this.emitVaultEvent(ctx, {
-        type: "inspiration:created",
-        ...this.createEventBase(ctx),
-        inspiration: meta,
-      });
-      if (createdPersonalTaste) {
-        this.emitVaultEvent(ctx, {
-          type: "taste:upserted",
-          ...this.createEventBase(ctx),
-          taste: createdPersonalTaste.manifest,
+        const thumbResult = await inspectAndGenerateThumb({
+          source: stored.absPath,
+          sha256: stored.sha256,
+          vaultDir: ctx.vaultDir,
+          cacheDir: ctx.cacheDir,
+          sourceRootDir: resolveSafeSubdir(ctx.vaultDir, ["inspirations", "blobs"], [ctx.cacheDir]),
         });
-      }
+        if (thumbResult.generated) {
+          createdFreshThumbPath = thumbResult.thumbPath;
+        }
+        rawInput.assertBeforeCommit?.();
 
-      return {
-        inspiration: meta,
-        inspirationId: meta.id,
-        receipt,
-        idempotentHit: false,
-        alreadyExists: false,
-        outcome: "created",
-        contentSha256: actualSha256,
-        targetVaultInstanceKey: ctx.vaultInstanceKey,
-        deduplicated: stored.deduplicated,
-        thumbGenerated: thumbResult.generated,
-        createdPersonalTaste,
-      };
+        const id = `insp_${crypto.randomBytes(8).toString("hex")}`;
+        const now = new Date().toISOString();
+        const derivedName = rawInput.fileName
+          ? path.basename(rawInput.fileName, path.extname(rawInput.fileName))
+          : undefined;
+        const fallbackTitle = derivedName?.trim() || `Web Clip ${stored.sha256.slice(0, 8)}`;
+
+        const meta = InspirationMetaSchema.parse({
+          id,
+          instanceUid: crypto.randomUUID(),
+          blobSha256: stored.sha256,
+          mimeType: stored.mimeType,
+          ext: stored.ext,
+          sizeBytes: stored.sizeBytes,
+          width: thumbResult.width,
+          height: thumbResult.height,
+          title: rawInput.title?.trim() || fallbackTitle,
+          notes: rawInput.notes ?? "",
+          sourcePageUrl: rawInput.sourcePageUrl,
+          sourceImageUrl: rawInput.sourceImageUrl,
+          captureSource: "extension",
+          boardSlugs: [...new Set(rawInput.boardSlugs ?? [])],
+          tags: [...new Set(rawInput.tags ?? [])],
+          dimensions:
+            rawInput.dimensions && rawInput.dimensions.length > 0
+              ? [...new Set(rawInput.dimensions)]
+              : undefined,
+          clientClipId,
+          paletteOklch: thumbResult.paletteOklch,
+          isDemo: false,
+          status: "active",
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        const metaPath = assertSafeDirectChildEntry(
+          ctx.vaultDir,
+          ["inspirations", "meta"],
+          `${id}.json`,
+        );
+        await this.options.testHooks?.beforeImportMetaCommit?.({
+          vaultDir: ctx.vaultDir,
+          id,
+          sha256: stored.sha256,
+        });
+        rawInput.assertBeforeCommit?.();
+
+        ctx.needsReconcile = true;
+        await writeJsonAtomic(metaPath, meta, { rootDir: ctx.vaultDir });
+        metaCommitted = true;
+
+        const receipt = ClipReceiptSchema.parse({
+          schemaVersion: 1,
+          clientClipId,
+          contentSha256: actualSha256,
+          outcome: "created",
+          inspirationId: meta.id,
+          createdAt: now,
+        });
+        await this.writeClipReceiptOnContext(ctx, receipt);
+        await ctx.indexManager.syncInspirationFile(meta, metaPath);
+
+        const createdPersonalTaste = await this.maybeAutoCreatePersonalTasteOnContext(ctx, meta);
+        ctx.needsReconcile = false;
+
+        this.emitVaultEvent(ctx, {
+          type: "inspiration:created",
+          ...this.createEventBase(ctx),
+          inspiration: meta,
+        });
+        if (createdPersonalTaste) {
+          this.emitVaultEvent(ctx, {
+            type: "taste:upserted",
+            ...this.createEventBase(ctx),
+            taste: createdPersonalTaste.manifest,
+          });
+        }
+
+        return {
+          inspiration: meta,
+          inspirationId: meta.id,
+          receipt,
+          idempotentHit: false,
+          alreadyExists: false,
+          outcome: "created",
+          contentSha256: actualSha256,
+          targetVaultInstanceKey: ctx.vaultInstanceKey,
+          deduplicated: stored.deduplicated,
+          thumbGenerated: thumbResult.generated,
+          createdPersonalTaste,
+        };
+      } catch (err) {
+        if (!metaCommitted) {
+          if (createdFreshBlobPath) {
+            await removeFileIfExists(createdFreshBlobPath).catch(() => undefined);
+          }
+          if (createdFreshThumbPath) {
+            await removeFileIfExists(createdFreshThumbPath).catch(() => undefined);
+          }
+        }
+        throw err;
+      }
     });
   }
 
@@ -2540,6 +2628,17 @@ export class VaultManager {
       }
 
       const existing = await this.getTasteOnContext(ctx, input.slug);
+      if (input.createOnly && existing) {
+        throw new BowerError(
+          "VERSION_CONFLICT",
+          `Taste "${input.slug}" already exists; createOnly refused overwrite`,
+          {
+            slug: input.slug,
+            createOnly: true,
+            actualVersion: existing.manifest.version,
+          },
+        );
+      }
       if (
         existing &&
         input.expectedInstanceUid &&

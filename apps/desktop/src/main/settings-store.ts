@@ -132,6 +132,15 @@ export class AppSettingsStore {
     return getSettingsFileLock(this.filePath).runExclusive(() => this.loadUnlocked());
   }
 
+  async runWithAiConfigLock<T>(
+    work: (currentAiSettings: AiSettings) => Promise<T> | T,
+  ): Promise<T> {
+    return getSettingsFileLock(this.filePath).runExclusive(async () => {
+      const current = await this.loadUnlocked();
+      return work(current.ai);
+    });
+  }
+
   async getAiSettings(): Promise<AiSettings> {
     const settings = await this.load();
     return settings.ai;

@@ -6,7 +6,12 @@ import {
   parseOklchString,
   tryParseColorToOklch,
 } from "../color-oklch.js";
-import { DESIGN_MD_DERIVED_END, DESIGN_MD_DERIVED_START } from "../constants.js";
+import {
+  DESIGN_MD_DERIVED_END,
+  DESIGN_MD_DERIVED_START,
+  GEMINI_API_ORIGIN,
+  normalizeHttpOrigin,
+} from "../constants.js";
 import { updatePersonalRulesInDesignMd } from "../design-md.js";
 import { BowerError } from "../errors.js";
 import {
@@ -35,6 +40,7 @@ import {
   RestoreDemoBoardInputSchema,
   type RestoreDemoBoardResult,
   type SearchInspirationsInput,
+  SetAiApiKeyInputSchema,
   type StartImageAnalysisInput,
   type StartTasteDistillationInput,
   type TasteDetail,
@@ -644,6 +650,12 @@ export function createMockBowerHostBridge(options?: {
       upsert: async (input: UpsertTasteInput) => {
         if (input.session) assertSession(input.session);
         const existing = tastes.get(input.slug);
+        if (input.createOnly && existing) {
+          throw new BowerError(
+            "VERSION_CONFLICT",
+            `Taste "${input.slug}" already exists; createOnly refused overwrite`,
+          );
+        }
         if (
           existing &&
           input.expectedInstanceUid &&
@@ -791,14 +803,26 @@ export function createMockBowerHostBridge(options?: {
           updatedAt: null,
           keyHint: null,
         },
-      setAiApiKey: async (provider, apiKey) => {
+      setAiApiKey: async (provider, apiKey, expectedOrigin) => {
+        const parsed = SetAiApiKeyInputSchema.parse({ provider, apiKey, expectedOrigin });
+        const normalizedExpected = normalizeHttpOrigin(parsed.expectedOrigin);
+        const effectiveOrigin =
+          parsed.provider === "gemini"
+            ? GEMINI_API_ORIGIN
+            : normalizeHttpOrigin(aiSettings.openaiCompatible.baseUrl);
+        if (normalizedExpected !== effectiveOrigin) {
+          throw new BowerError(
+            "AI_ENDPOINT_ORIGIN_CHANGED",
+            `Expected origin ${normalizedExpected} does not match persisted endpoint origin ${effectiveOrigin}`,
+          );
+        }
         const next: AiKeyStatus = {
-          provider,
+          provider: parsed.provider,
           configured: true,
           updatedAt: nowIso(),
-          keyHint: `${apiKey.slice(0, 3)}••••${apiKey.slice(-4)}`,
+          keyHint: `${parsed.apiKey.slice(0, 3)}••••${parsed.apiKey.slice(-4)}`,
         };
-        keyStatusMap.set(provider, next);
+        keyStatusMap.set(parsed.provider, next);
         return next;
       },
       deleteAiApiKey: async (provider) => {

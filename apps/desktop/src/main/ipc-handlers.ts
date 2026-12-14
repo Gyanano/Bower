@@ -1,4 +1,5 @@
 import {
+  AsyncMutex,
   assertSafeOpenAiCompatibleEndpoint,
   type EncryptedFileSecretStore,
   GEMINI_ALLOWED_ORIGIN,
@@ -32,6 +33,7 @@ import {
   ListAiJobsInputSchema,
   ListInspirationsQuerySchema,
   normalizeBowerPlatform,
+  normalizeHttpOrigin,
   OpenExternalInputSchema,
   OpenVaultInputSchema,
   RestoreDemoBoardInputSchema,
@@ -137,6 +139,7 @@ export function registerIpcHandlers(deps: {
   } = deps;
 
   let fallbackAiSettings: AiSettings = AiSettingsSchema.parse({});
+  const fallbackAiConfigMutex = new AsyncMutex();
   let fallbackBridgePort = DEFAULT_BRIDGE_PORT;
 
   const getFallbackBridgeStatus = (): ExtensionBridgeStatus => ({
@@ -412,20 +415,38 @@ export function registerIpcHandlers(deps: {
     allowedEntry,
     async (_event, rawInput) => {
       assertVaultOpenForSecretMutation(vaultManager);
-      const { provider, apiKey } = SetAiApiKeyInputSchema.parse(rawInput);
-      if (provider === "openai-compatible") {
-        const aiSettings = settingsStore ? await settingsStore.getAiSettings() : fallbackAiSettings;
-        const safeEndpoint = assertSafeOpenAiCompatibleEndpoint(
-          aiSettings.openaiCompatible.baseUrl,
-          { allowLocalLoopback: aiSettings.openaiCompatible.allowLocalLoopback },
-        );
+      const { provider, apiKey, expectedOrigin } = SetAiApiKeyInputSchema.parse(rawInput);
+      const normalizedExpectedOrigin = normalizeHttpOrigin(expectedOrigin);
+
+      const bindWithActiveConfig = async (aiSettings: AiSettings) => {
+        const effectiveOrigin =
+          provider === "gemini"
+            ? GEMINI_ALLOWED_ORIGIN
+            : assertSafeOpenAiCompatibleEndpoint(aiSettings.openaiCompatible.baseUrl, {
+                allowLocalLoopback: aiSettings.openaiCompatible.allowLocalLoopback,
+              }).origin;
+
+        if (normalizedExpectedOrigin !== effectiveOrigin) {
+          throw new BowerError(
+            "AI_ENDPOINT_ORIGIN_CHANGED",
+            `Expected origin ${normalizedExpectedOrigin} does not match persisted endpoint origin ${effectiveOrigin}`,
+            {
+              provider,
+              expectedOrigin: normalizedExpectedOrigin,
+              effectiveOrigin,
+            },
+          );
+        }
+
         return secretStore.setAiApiKey(provider, apiKey, {
-          boundOrigin: safeEndpoint.origin,
+          boundOrigin: effectiveOrigin,
         });
+      };
+
+      if (settingsStore) {
+        return settingsStore.runWithAiConfigLock(bindWithActiveConfig);
       }
-      return secretStore.setAiApiKey(provider, apiKey, {
-        boundOrigin: GEMINI_ALLOWED_ORIGIN,
-      });
+      return fallbackAiConfigMutex.runExclusive(() => bindWithActiveConfig(fallbackAiSettings));
     },
   );
 
@@ -454,18 +475,24 @@ export function registerIpcHandlers(deps: {
     async (_event, rawInput) => {
       const input = UpdateAiSettingsInputSchema.parse(rawInput);
       if (!settingsStore) {
-        fallbackAiSettings = AiSettingsSchema.parse({
-          activeProvider: input.activeProvider ?? fallbackAiSettings.activeProvider,
-          openaiCompatible: {
-            ...fallbackAiSettings.openaiCompatible,
-            ...input.openaiCompatible,
-          },
-          gemini: {
-            ...fallbackAiSettings.gemini,
-            ...input.gemini,
-          },
+        return fallbackAiConfigMutex.runExclusive(() => {
+          const next = AiSettingsSchema.parse({
+            activeProvider: input.activeProvider ?? fallbackAiSettings.activeProvider,
+            openaiCompatible: {
+              ...fallbackAiSettings.openaiCompatible,
+              ...input.openaiCompatible,
+            },
+            gemini: {
+              ...fallbackAiSettings.gemini,
+              ...input.gemini,
+            },
+          });
+          assertSafeOpenAiCompatibleEndpoint(next.openaiCompatible.baseUrl, {
+            allowLocalLoopback: next.openaiCompatible.allowLocalLoopback,
+          });
+          fallbackAiSettings = next;
+          return fallbackAiSettings;
         });
-        return fallbackAiSettings;
       }
 
       return settingsStore.updateAiSettings(input);

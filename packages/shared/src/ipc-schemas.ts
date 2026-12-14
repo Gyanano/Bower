@@ -298,6 +298,7 @@ export const UpsertTasteInputSchema = z.strictObject({
   session: VaultSessionRefSchema.optional(),
   expectedInstanceUid: z.uuid().optional(),
   expectedVersion: z.number().int().min(1).optional(),
+  createOnly: z.boolean().optional(),
 });
 export type UpsertTasteInput = z.input<typeof UpsertTasteInputSchema>;
 
@@ -372,6 +373,7 @@ export const GetAiKeyStatusInputSchema = z.strictObject({
 export const SetAiApiKeyInputSchema = z.strictObject({
   provider: AiProviderIdSchema,
   apiKey: z.string().trim().min(1).max(512),
+  expectedOrigin: z.string().trim().min(1).max(512),
 });
 export type SetAiApiKeyInput = z.infer<typeof SetAiApiKeyInputSchema>;
 

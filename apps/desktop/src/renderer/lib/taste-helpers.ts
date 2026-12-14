@@ -2,6 +2,7 @@ import {
   type DerivedTasteResult,
   type DesignTokensDtcg,
   type InspirationMeta,
+  normalizeHttpOrigin,
   parsePersonalRulesFromDesignMd,
   renderTasteCssVariables,
   splitDesignMdSections,
@@ -54,6 +55,103 @@ export function resolveActiveTasteForSession(
     return null;
   }
   return record;
+}
+
+export function createWorkspaceRefreshTracker() {
+  let currentBatchId = 0;
+  let committedSession: VaultSessionRef | null = null;
+  let ready = false;
+
+  return {
+    beginTransition(): number {
+      currentBatchId += 1;
+      committedSession = null;
+      ready = false;
+      return currentBatchId;
+    },
+    beginBatch(): number {
+      currentBatchId += 1;
+      ready = false;
+      return currentBatchId;
+    },
+    canCommit(
+      batchId: number,
+      fetchedSession: VaultSessionRef | null,
+      liveSession: VaultSessionRef | null,
+    ): boolean {
+      if (batchId !== currentBatchId || !fetchedSession || !liveSession) {
+        return false;
+      }
+      return isSameVaultSession(fetchedSession, liveSession);
+    },
+    commitBatch(
+      batchId: number,
+      fetchedSession: VaultSessionRef | null,
+      liveSession: VaultSessionRef | null,
+    ): boolean {
+      if (!this.canCommit(batchId, fetchedSession, liveSession)) {
+        return false;
+      }
+      committedSession = fetchedSession;
+      ready = true;
+      return true;
+    },
+    isReadyFor(session: VaultSessionRef | null): boolean {
+      return ready && isSameVaultSession(committedSession, session);
+    },
+    getSnapshot() {
+      return {
+        batchId: currentBatchId,
+        committedSession,
+        ready,
+      };
+    },
+  };
+}
+
+export function evaluateOpenAiKeySaveGuard(params: {
+  persistedBaseUrl: string;
+  baseUrlDraft: string;
+  persistedAllowLoopback: boolean;
+  allowLoopbackDraft: boolean;
+  endpointSaveStatus: "idle" | "saving" | "error";
+  endpointSaveError: string | null;
+}): { blockedReason: string | null; confirmedOrigin: string | null } {
+  if (params.endpointSaveStatus === "saving") {
+    return {
+      blockedReason: "正在保存端点配置，请等待端点确认后再保存 API Key。",
+      confirmedOrigin: null,
+    };
+  }
+  if (params.endpointSaveStatus === "error") {
+    return {
+      blockedReason: params.endpointSaveError
+        ? `端点配置保存失败（${params.endpointSaveError}），已禁止保存 Key，请先修正并保存有效端点。`
+        : "端点配置保存失败，已禁止保存 Key，请先修正并保存有效端点。",
+      confirmedOrigin: null,
+    };
+  }
+  const normalizedDraftUrl = params.baseUrlDraft.trim() || "https://api.openai.com/v1";
+  if (
+    normalizedDraftUrl !== params.persistedBaseUrl ||
+    params.allowLoopbackDraft !== params.persistedAllowLoopback
+  ) {
+    return {
+      blockedReason: "检测到端点修改尚未保存，请先点击「保存端点配置」确认生效站点后再保存 Key。",
+      confirmedOrigin: null,
+    };
+  }
+  try {
+    return {
+      blockedReason: null,
+      confirmedOrigin: normalizeHttpOrigin(params.persistedBaseUrl),
+    };
+  } catch {
+    return {
+      blockedReason: "当前生效端点 URL 无效，请先保存合法的 HTTP(S) Base URL。",
+      confirmedOrigin: null,
+    };
+  }
 }
 
 export interface PresetHueCapsule {

@@ -6,7 +6,6 @@ import {
   type AiProviderId,
   AiProviderIdSchema,
   BowerError,
-  SetAiApiKeyInputSchema,
 } from "@bower/shared";
 import { z } from "zod";
 import { GEMINI_ALLOWED_ORIGIN } from "./ai/url-guard.js";
@@ -148,6 +147,11 @@ function assertSupportedProvider(provider: AiProviderId): AiProviderId {
   return AiProviderIdSchema.parse(provider);
 }
 
+const CoreSetAiApiKeySchema = z.strictObject({
+  provider: AiProviderIdSchema,
+  apiKey: z.string().trim().min(1).max(512),
+});
+
 /**
  * Ephemeral in-memory secret store intended for unit and integration tests.
  */
@@ -173,7 +177,7 @@ export class InMemorySecretStore implements SecretStore {
     apiKey: string,
     options?: SetAiApiKeyOptions,
   ): Promise<AiKeyStatus> {
-    const parsed = SetAiApiKeyInputSchema.parse({ provider, apiKey });
+    const parsed = CoreSetAiApiKeySchema.parse({ provider, apiKey });
     const boundOrigin = normalizeBoundOriginInput(parsed.provider, options?.boundOrigin);
     const updatedAt = new Date().toISOString();
     const keyHint = buildKeyHint(parsed.apiKey);
@@ -324,7 +328,7 @@ export class EncryptedFileSecretStore implements SecretStore {
     apiKey: string,
     options?: SetAiApiKeyOptions,
   ): Promise<AiKeyStatus> {
-    const parsed = SetAiApiKeyInputSchema.parse({ provider, apiKey });
+    const parsed = CoreSetAiApiKeySchema.parse({ provider, apiKey });
     const boundOrigin = normalizeBoundOriginInput(parsed.provider, options?.boundOrigin);
     return getSecretFileLock(this.filePath).runExclusive(async () => {
       this.assertOutsideGuard();

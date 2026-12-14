@@ -1,7 +1,30 @@
+import { BowerError } from "./errors.js";
 import { assertSha256Hex } from "./validation.js";
 
 export const BOWER_DEEP_LINK_SCHEME = "bower";
 export const BOWER_MEDIA_SCHEME = "bower-media";
+
+export const GEMINI_API_ORIGIN = "https://generativelanguage.googleapis.com" as const;
+
+export function normalizeHttpOrigin(rawUrlOrOrigin: string): string {
+  const trimmed = rawUrlOrOrigin.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new BowerError(
+      "VALIDATION_ERROR",
+      `Malformed HTTP(S) endpoint URL or origin: ${trimmed}`,
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new BowerError(
+      "VALIDATION_ERROR",
+      `Unsupported AI endpoint protocol: ${parsed.protocol}`,
+    );
+  }
+  return parsed.origin;
+}
 
 export const DESIGN_MD_DERIVED_START =
   "<!-- bower:derived:start (auto-generated from tokens.json — do not edit above end marker) -->";

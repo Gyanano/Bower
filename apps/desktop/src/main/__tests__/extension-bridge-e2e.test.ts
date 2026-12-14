@@ -905,4 +905,232 @@ describe("[Stage 3] Real Loopback ExtensionBridgeServer <-> extension/lib/bridge
     expect(stack.vaultEvents.filter((ev) => ev.type === "extension:activity")).toHaveLength(0);
     expect(stack.vaultManager.listInspirations({ includeDemo: false })).toHaveLength(2);
   });
+
+  it("[SPEC-R2-1] aborts with 401 and zero writes/leaks when rotatePairingToken() fires during reconcileAuthoritativeState, pre-meta commit, reused-blob pre-meta commit, or deduped_existing receipt write", async () => {
+    const { BridgeClient } = await loadRealExtensionModules();
+    let failClipIds = new Set<string>();
+    let pauseClipIds = new Set<string>();
+    let pauseMetaCommit = false;
+    let hookEnteredResolve: (() => void) | null = null;
+    let hookReleasePromise: Promise<void> | null = null;
+
+    const armHookPause = () => {
+      let resolveRelease!: () => void;
+      hookReleasePromise = new Promise<void>((resolve) => {
+        resolveRelease = resolve;
+      });
+      const enteredPromise = new Promise<void>((resolve) => {
+        hookEnteredResolve = resolve;
+      });
+      return { enteredPromise, release: resolveRelease };
+    };
+
+    const stack = await createRealBridgeStack({
+      vaultTestHooks: {
+        beforeClipReceiptWrite: async ({ clientClipId }) => {
+          if (failClipIds.has(clientClipId)) {
+            throw new BowerError("ATOMIC_WRITE_FAILED", `Injected fail for ${clientClipId}`);
+          }
+          if (pauseClipIds.has(clientClipId) && hookEnteredResolve && hookReleasePromise) {
+            const notify = hookEnteredResolve;
+            hookEnteredResolve = null;
+            notify();
+            await hookReleasePromise;
+          }
+        },
+        beforeImportMetaCommit: async () => {
+          if (pauseMetaCommit && hookEnteredResolve && hookReleasePromise) {
+            const notify = hookEnteredResolve;
+            hookEnteredResolve = null;
+            notify();
+            await hookReleasePromise;
+          }
+        },
+      },
+    });
+
+    const recordedClipStatuses: number[] = [];
+    const hasClipActivityOrCreate = (events: VaultEvent[]) =>
+      events.some(
+        (ev) =>
+          ev.type === "inspiration:created" ||
+          (ev.type === "extension:activity" &&
+            (ev.kind === "clip:created" || ev.kind === "clip:deduped")),
+      );
+    const baseFetch = createExtensionFetch();
+    const recordingFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const res = await baseFetch(input, init);
+      if (url.endsWith("/v1/clips")) {
+        recordedClipStatuses.push(res.status);
+      }
+      return res;
+    };
+    const client = new BridgeClient({ fetchImpl: recordingFetch });
+
+    // (a) Pause inside reconcileAuthoritativeState (repairing historical receipt):
+    // historical receipt MUST remain repaired while incoming clip MUST return 401 with zero write.
+    let paired = await client.pairWithCode(stack.pairingCodeInfo.pairingCode);
+    const webpHist = new Uint8Array(await createSampleWebp([40, 120, 210]));
+    const shaHist = await computeSha256(webpHist);
+    failClipIds = new Set(["clip_r2_hist_missing"]);
+    await expect(
+      client.uploadClip(paired.pairing, {
+        targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+        meta: { clientClipId: "clip_r2_hist_missing", contentSha256: shaHist, title: "Hist Meta" },
+        rawBytes: webpHist,
+      }),
+    ).rejects.toMatchObject({ name: "BridgeError", code: "BRIDGE_REQUEST_FAILED" });
+    failClipIds.clear();
+
+    const histReceiptPath = path.join(
+      stack.vaultDir,
+      "inspirations",
+      "clip-receipts",
+      "clip_r2_hist_missing.json",
+    );
+    expect(fs.existsSync(histReceiptPath)).toBe(false);
+
+    pauseClipIds = new Set(["clip_r2_hist_missing"]);
+    const reconcileGate = armHookPause();
+    stack.vaultEvents.length = 0;
+    const webpNext = new Uint8Array(await createSampleWebp([210, 60, 80]));
+    const shaNext = await computeSha256(webpNext);
+    const reconcileAbortReq = client.uploadClip(paired.pairing, {
+      targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+      meta: {
+        clientClipId: "clip_r2_blocked_after_reconcile",
+        contentSha256: shaNext,
+        title: "Blocked After Reconcile",
+      },
+      rawBytes: webpNext,
+    });
+    await reconcileGate.enteredPromise;
+    await stack.server.rotatePairingToken();
+    reconcileGate.release();
+    await expect(reconcileAbortReq).rejects.toMatchObject({
+      name: "BridgeError",
+      code: "BRIDGE_AUTH_FAILED",
+    });
+    pauseClipIds.clear();
+    expect(recordedClipStatuses.at(-1)).toBe(401);
+    expect(fs.existsSync(histReceiptPath)).toBe(true);
+    expect(stack.vaultManager.listInspirations({ includeDemo: true })).toHaveLength(1);
+    expect(
+      fs.existsSync(
+        path.join(
+          stack.vaultDir,
+          "inspirations",
+          "clip-receipts",
+          "clip_r2_blocked_after_reconcile.json",
+        ),
+      ),
+    ).toBe(false);
+    expect(hasClipActivityOrCreate(stack.vaultEvents)).toBe(false);
+
+    // (b1) Pause right before writeJsonAtomic(metaPath) for fresh bytes -> 401 + cleans fresh blob & thumb
+    const freshPairing = await stack.server.getPairingCode();
+    paired = await client.pairWithCode(freshPairing.pairingCode);
+    const webpFresh = new Uint8Array(await createSampleWebp([20, 190, 120]));
+    const shaFresh = await computeSha256(webpFresh);
+    const freshBlobPath = path.join(
+      stack.vaultDir,
+      "inspirations",
+      "blobs",
+      shaFresh.slice(0, 2),
+      `${shaFresh}.webp`,
+    );
+    if (!stack.statusA.cacheDir) {
+      throw new Error("Expected statusA.cacheDir");
+    }
+    const freshThumbPath = path.join(stack.statusA.cacheDir, "thumbs", `${shaFresh}.webp`);
+
+    pauseMetaCommit = true;
+    const metaGate = armHookPause();
+    stack.vaultEvents.length = 0;
+    const freshAbortReq = client.uploadClip(paired.pairing, {
+      targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+      meta: { clientClipId: "clip_r2_fresh_meta_abort", contentSha256: shaFresh, title: "Abort" },
+      rawBytes: webpFresh,
+    });
+    await metaGate.enteredPromise;
+    expect(fs.existsSync(freshBlobPath)).toBe(true);
+    await stack.server.rotatePairingToken();
+    metaGate.release();
+    await expect(freshAbortReq).rejects.toMatchObject({
+      name: "BridgeError",
+      code: "BRIDGE_AUTH_FAILED",
+    });
+    pauseMetaCommit = false;
+    expect(recordedClipStatuses.at(-1)).toBe(401);
+    expect(fs.existsSync(freshBlobPath)).toBe(false);
+    expect(fs.existsSync(freshThumbPath)).toBe(false);
+    expect(stack.vaultManager.listInspirations({ includeDemo: true })).toHaveLength(1);
+    expect(hasClipActivityOrCreate(stack.vaultEvents)).toBe(false);
+
+    // (b2) Reused pre-existing blob aborted at pre-meta commit -> 401 & MUST preserve existing blob
+    const pairingB2 = await stack.server.getPairingCode();
+    paired = await client.pairWithCode(pairingB2.pairingCode);
+    const archivedSeed = await stack.vaultManager.importImage({
+      bytesBase64: Buffer.from(webpNext).toString("base64"),
+      fileName: "archived-reused.webp",
+      title: "Archived Reused Seed",
+    });
+    await stack.vaultManager.updateInspiration({
+      id: archivedSeed.inspiration.id,
+      status: "archived",
+    });
+    const reusedBlobPath = stack.vaultManager.resolveBlobFile(
+      archivedSeed.inspiration.blobSha256,
+    ).absPath;
+    pauseMetaCommit = true;
+    const reusedGate = armHookPause();
+    const reusedAbortReq = client.uploadClip(paired.pairing, {
+      targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+      meta: { clientClipId: "clip_r2_reused_meta_abort", contentSha256: shaNext, title: "Reuse" },
+      rawBytes: webpNext,
+    });
+    await reusedGate.enteredPromise;
+    await stack.server.rotatePairingToken();
+    reusedGate.release();
+    await expect(reusedAbortReq).rejects.toMatchObject({
+      name: "BridgeError",
+      code: "BRIDGE_AUTH_FAILED",
+    });
+    pauseMetaCommit = false;
+    expect(fs.existsSync(reusedBlobPath)).toBe(true);
+
+    // (c) Pause right before deduped_existing receipt write -> 401, zero dedup receipt, zero activity
+    const pairingC = await stack.server.getPairingCode();
+    paired = await client.pairWithCode(pairingC.pairingCode);
+    pauseClipIds = new Set(["clip_r2_dedup_revoked"]);
+    const dedupGate = armHookPause();
+    stack.vaultEvents.length = 0;
+    const dedupAbortReq = client.uploadClip(paired.pairing, {
+      targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+      meta: {
+        clientClipId: "clip_r2_dedup_revoked",
+        contentSha256: shaHist,
+        title: "Dedup Revoke",
+      },
+      rawBytes: webpHist,
+    });
+    await dedupGate.enteredPromise;
+    await stack.server.rotatePairingToken();
+    dedupGate.release();
+    await expect(dedupAbortReq).rejects.toMatchObject({
+      name: "BridgeError",
+      code: "BRIDGE_AUTH_FAILED",
+    });
+    pauseClipIds.clear();
+    expect(recordedClipStatuses.at(-1)).toBe(401);
+    expect(
+      fs.existsSync(
+        path.join(stack.vaultDir, "inspirations", "clip-receipts", "clip_r2_dedup_revoked.json"),
+      ),
+    ).toBe(false);
+    expect(hasClipActivityOrCreate(stack.vaultEvents)).toBe(false);
+    expect(stack.vaultManager.listInspirations({ includeDemo: true })).toHaveLength(2);
+  });
 });

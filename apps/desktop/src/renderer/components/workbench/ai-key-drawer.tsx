@@ -1,5 +1,11 @@
-import type { AiKeyStatus, AiProviderId, AiSettings, UpdateAiSettingsInput } from "@bower/shared";
-import { KeyRound, ShieldCheck, Sparkles, X } from "lucide-react";
+import {
+  type AiKeyStatus,
+  type AiProviderId,
+  type AiSettings,
+  normalizeHttpOrigin,
+  type UpdateAiSettingsInput,
+} from "@bower/shared";
+import { AlertTriangle, KeyRound, ShieldCheck, Sparkles, X } from "lucide-react";
 import * as React from "react";
 import { ModelPresetInput, SecretKeyInput } from "@/components/kokonutui/secret-key-input";
 import { SegmentedControl } from "@/components/smoothui/segmented-control";
@@ -49,6 +55,7 @@ export function AiKeyDrawer({
   );
   const [apiKeyDraft, setApiKeyDraft] = React.useState("");
   const [saving, setSaving] = React.useState(false);
+  const [submitError, setSubmitError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     if (!open) return;
@@ -58,20 +65,35 @@ export function AiKeyDrawer({
     setOpenaiModel(aiSettings.openaiCompatible.model);
     setAllowLoopback(aiSettings.openaiCompatible.allowLocalLoopback);
     setApiKeyDraft("");
+    setSubmitError(null);
   }, [aiSettings, open]);
 
   if (!open) {
     return null;
   }
 
+  let endpointValidationError: string | null = null;
+  if (provider === "openai-compatible") {
+    try {
+      normalizeHttpOrigin(baseUrl.trim() || "https://api.openai.com/v1");
+    } catch {
+      endpointValidationError = "Endpoint Base URL 格式无效，请输入合法的 HTTP(S) URL。";
+    }
+  }
+
   const currentStatus = keyStatuses[provider];
+  const visibleError = submitError ?? endpointValidationError;
   const canSubmit =
-    vaultOpen && !saving && (apiKeyDraft.trim().length > 0 || Boolean(currentStatus?.configured));
+    vaultOpen &&
+    !saving &&
+    endpointValidationError === null &&
+    (apiKeyDraft.trim().length > 0 || Boolean(currentStatus?.configured));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canSubmit) return;
     setSaving(true);
+    setSubmitError(null);
     try {
       await onSaveConfig({
         provider,
@@ -87,6 +109,8 @@ export function AiKeyDrawer({
         },
       });
       setApiKeyDraft("");
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : String(error));
     } finally {
       setSaving(false);
     }
@@ -231,6 +255,16 @@ export function AiKeyDrawer({
                 ariaLabel="AI API Key"
               />
             </div>
+
+            {visibleError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-xl border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-800 dark:text-amber-300"
+              >
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span>{visibleError}</span>
+              </div>
+            )}
           </div>
 
           <div className="mt-6 flex items-center justify-end gap-2 border-t border-border pt-4">

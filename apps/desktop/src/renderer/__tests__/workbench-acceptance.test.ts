@@ -4,17 +4,22 @@ import os from "node:os";
 import path from "node:path";
 import { VaultManager } from "@bower/core";
 import {
+  type AiKeyStatus,
+  type AiSettings,
+  AiSettingsSchema,
   type AiTasteDistillationProposal,
   type BoardEntity,
   type BowerDeepLink,
   createMockBowerHostBridge,
   deriveTasteTokens,
+  GEMINI_API_ORIGIN,
   type InspirationMeta,
   RADIUS_TABLE,
   renderTasteCssVariables,
   type TasteDetail,
   type VaultEvent,
   type VaultSessionRef,
+  type VaultStatus,
 } from "@bower/shared";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -31,11 +36,14 @@ import {
   evaluateProposalStaleness,
   type PendingDistillationProposal,
 } from "@/components/workbench/ai-diff-drawer";
+import { AiKeyDrawer } from "@/components/workbench/ai-key-drawer";
 import { PairingCardModal } from "@/components/workbench/pairing-card-modal";
+import { SettingsView } from "@/components/workbench/settings-view";
 import {
   ContrastGuardBadge,
   RADIUS_OPTIONS,
   TasteWorkbench,
+  type TasteWorkbenchProps,
 } from "@/components/workbench/taste-workbench";
 import {
   isDemoBoard,
@@ -53,6 +61,8 @@ import {
   buildTasteExportPayload,
   cleanDesignMdForExport,
   commitTasteSaveWithRollback,
+  createWorkspaceRefreshTracker,
+  evaluateOpenAiKeySaveGuard,
   extractPersonalRulesForEditor,
   formatTasteSaveError,
   resolveActiveTasteForSession,
@@ -62,6 +72,37 @@ import { classifyVaultEvent } from "@/lib/vault-events";
 
 const RENDERER_ROOT = path.resolve(import.meta.dirname, "..");
 const STARTER_DEMO_DIR = path.resolve(import.meta.dirname, "../../../resources/starter-demo");
+
+function RenderTreeCapture({
+  render,
+  onTree,
+}: {
+  render: () => React.ReactElement;
+  onTree: (tree: React.ReactElement) => void;
+}) {
+  const tree = render();
+  onTree(tree);
+  return tree;
+}
+
+function renderWithElementTree(render: () => React.ReactElement): {
+  html: string;
+  tree: React.ReactElement;
+} {
+  let tree: React.ReactElement | null = null;
+  const html = renderToStaticMarkup(
+    React.createElement(RenderTreeCapture, {
+      render,
+      onTree: (captured) => {
+        tree = captured;
+      },
+    }),
+  );
+  if (!tree) {
+    throw new Error("Expected rendered element tree");
+  }
+  return { html, tree };
+}
 
 const EXPECTED_DEMO_FILES = [
   "demo-01-color-material.webp",
@@ -957,5 +998,333 @@ describe("Stage 2c Renderer Acceptance", () => {
       vault.close();
       await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
+  });
+
+  it("8. [STD-R2-2] blocks stale Vault A TasteWorkbench creation/saves while Vault B refresh is pending and sends createOnly: true when creating", async () => {
+    const collectReactElements = (node: React.ReactNode): React.ReactElement[] => {
+      const out: React.ReactElement[] = [];
+      const walk = (item: React.ReactNode) => {
+        if (Array.isArray(item)) {
+          for (const child of item) walk(child);
+          return;
+        }
+        if (React.isValidElement(item)) {
+          out.push(item);
+          const children = (item.props as { children?: React.ReactNode }).children;
+          if (children !== undefined) walk(children);
+        }
+      };
+      walk(node);
+      return out;
+    };
+
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-std-r2-2-wb-"));
+    const cacheRoot = path.join(root, "cache");
+    const vaultADir = path.join(root, "vault-a");
+    const vaultBDir = path.join(root, "vault-b");
+    const vault = new VaultManager({ cacheRootOverride: cacheRoot });
+
+    const png1x1 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    try {
+      // Vault A: 1 personal inspiration, 0 Tastes
+      await vault.open(vaultADir, { name: "Vault A Empty Taste", createIfMissing: true });
+      const impA = await vault.importImage({ bytesBase64: png1x1, title: "Vault A Style Image" });
+      await vault.deleteTaste("my-taste");
+      const sessionA = vault.getSessionRef();
+      const inspsA = vault.listInspirations({ includeDemo: true });
+      expect(vault.listTastes()).toHaveLength(0);
+
+      // Vault B: existing my-taste v1
+      await vault.open(vaultBDir, { name: "Vault B Canonical", createIfMissing: true });
+      const impB = await vault.importImage({ bytesBase64: png1x1, title: "Vault B Source" });
+      const tasteB = await vault.getTaste("my-taste");
+      expect(tasteB?.manifest.version).toBe(1);
+      const sessionB = vault.getSessionRef();
+      const bManifestPath = path.join(vaultBDir, "tastes", "my-taste", "manifest.json");
+      const bManifestBefore = await fsp.readFile(bManifestPath);
+
+      // Tracker discards late Vault A batch after transitioning to Vault B
+      const tracker = createWorkspaceRefreshTracker();
+      const batchA = tracker.beginBatch();
+      tracker.beginTransition();
+      const batchB = tracker.beginBatch();
+      expect(tracker.isReadyFor(sessionB)).toBe(false);
+      expect(tracker.commitBatch(batchA, sessionA, sessionB)).toBe(false);
+      expect(tracker.isReadyFor(sessionB)).toBe(false);
+
+      // Render TasteWorkbench with workspaceReady=false and directly invoke callbacks
+      const saveSpy = vi.fn<TasteWorkbenchProps["onSaveTaste"]>(async () => undefined);
+      const noiseSpy = vi.fn(async () => undefined);
+      const distillSpy = vi.fn(async () => undefined);
+      const { html: unreadyHtml, tree: unreadyTree } = renderWithElementTree(
+        () =>
+          TasteWorkbench({
+            tastes: [],
+            activeTaste: null,
+            activeTasteSession: null,
+            isLoadingTaste: false,
+            workspaceReady: tracker.isReadyFor(sessionB),
+            activeTasteSlug: "",
+            onSelectTasteSlug: () => undefined,
+            boards: [],
+            allInspirations: inspsA,
+            activeBoardSlug: null,
+            corpusScope: "all-personal",
+            onCorpusScopeChange: () => undefined,
+            onSelectCorpusBoardSlug: () => undefined,
+            session: sessionB,
+            getThumbUrl: (sha) => `bower-media://thumb/${sha}`,
+            onSaveTaste: saveSpy,
+            onToggleInspirationNoise: noiseSpy,
+            onTriggerDistillation: distillSpy,
+            onOpenProposalDiff: () => undefined,
+            onShowStatusToast: () => undefined,
+          }) as React.ReactElement,
+      );
+      expect(unreadyHtml).toMatch(
+        /<button\b[^>]*\bdisabled=""[^>]*>(?:(?!<\/button>).)*紧凑 0\.85x/s,
+      );
+      expect(unreadyHtml).toMatch(/<button\b[^>]*\bdisabled=""[^>]*aria-label="选择色块 [^"]+"/s);
+
+      let invokedCount = 0;
+      for (const el of collectReactElements(unreadyTree)) {
+        const props = el.props as {
+          onValueChange?: (v: string) => void;
+          onCheckedChange?: (c: boolean) => void;
+          onClick?: () => void;
+          ariaLabel?: string;
+          "aria-label"?: string;
+        };
+        const label = props.ariaLabel ?? props["aria-label"] ?? "";
+        if (label === "间距倍率" && props.onValueChange) {
+          props.onValueChange("compact");
+          invokedCount += 1;
+        }
+        if (label.startsWith("降噪开关") && props.onCheckedChange) {
+          props.onCheckedChange(true);
+          invokedCount += 1;
+        }
+        if (props.onClick && !label.includes("导出")) {
+          props.onClick();
+        }
+      }
+      expect(invokedCount).toBeGreaterThanOrEqual(2);
+      expect(saveSpy).not.toHaveBeenCalled();
+      expect(noiseSpy).not.toHaveBeenCalled();
+      expect(distillSpy).not.toHaveBeenCalled();
+
+      // When workspaceReady=true and activeTaste=null (create mode in Vault A), createOnly: true is required
+      const { tree: createTree } = renderWithElementTree(
+        () =>
+          TasteWorkbench({
+            tastes: [],
+            activeTaste: null,
+            activeTasteSession: null,
+            isLoadingTaste: false,
+            workspaceReady: true,
+            activeTasteSlug: "",
+            onSelectTasteSlug: () => undefined,
+            boards: [],
+            allInspirations: inspsA,
+            activeBoardSlug: null,
+            corpusScope: "all-personal",
+            onCorpusScopeChange: () => undefined,
+            onSelectCorpusBoardSlug: () => undefined,
+            session: sessionA,
+            getThumbUrl: (sha) => `bower-media://thumb/${sha}`,
+            onSaveTaste: saveSpy,
+            onToggleInspirationNoise: async () => undefined,
+            onTriggerDistillation: async () => undefined,
+            onOpenProposalDiff: () => undefined,
+            onShowStatusToast: () => undefined,
+          }) as React.ReactElement,
+      );
+      const spacingEl = collectReactElements(createTree).find(
+        (el) => (el.props as { ariaLabel?: string }).ariaLabel === "间距倍率",
+      );
+      (spacingEl?.props as { onValueChange?: (v: string) => void } | undefined)?.onValueChange?.(
+        "compact",
+      );
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      const createPayload = saveSpy.mock.calls[0]?.[0];
+      if (!createPayload) {
+        throw new Error("Expected createPayload from TasteWorkbench create action");
+      }
+      expect(createPayload.createOnly).toBe(true);
+      await expect(
+        vault.upsertTaste({
+          ...createPayload,
+          session: sessionB,
+        }),
+      ).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+
+      // Vault B stays at v1 with zero Vault A IDs
+      const reloadedB = await vault.getTaste("my-taste");
+      expect(reloadedB?.manifest.version).toBe(1);
+      expect(reloadedB?.manifest.sourceInspirationIds).toEqual([impB.inspiration.id]);
+      expect(reloadedB?.manifest.sourceInspirationIds).not.toContain(impA.inspiration.id);
+      expect((await fsp.readFile(bManifestPath)).equals(bManifestBefore)).toBe(true);
+      expect(tracker.commitBatch(batchB, sessionB, sessionB)).toBe(true);
+    } finally {
+      await vault.close();
+      await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+
+  it("9. [SPEC-R2-2] blocks OpenAI key save in SettingsView/AiKeyDrawer on dirty, saving, error, or malformed endpoint states", () => {
+    expect(
+      evaluateOpenAiKeySaveGuard({
+        persistedBaseUrl: "https://origin-a.example.com/v1",
+        baseUrlDraft: "https://origin-b.example.com/v1",
+        persistedAllowLoopback: false,
+        allowLoopbackDraft: false,
+        endpointSaveStatus: "idle",
+        endpointSaveError: null,
+      }).blockedReason,
+    ).toContain("尚未保存");
+
+    expect(
+      evaluateOpenAiKeySaveGuard({
+        persistedBaseUrl: "https://origin-a.example.com/v1",
+        baseUrlDraft: "https://origin-a.example.com/v1",
+        persistedAllowLoopback: false,
+        allowLoopbackDraft: false,
+        endpointSaveStatus: "idle",
+        endpointSaveError: null,
+      }),
+    ).toEqual({ blockedReason: null, confirmedOrigin: "https://origin-a.example.com" });
+
+    const baseAiSettings = AiSettingsSchema.parse({
+      activeProvider: "openai-compatible",
+      openaiCompatible: { baseUrl: "https://origin-a.example.com/v1", model: "gpt-4.1-mini" },
+    });
+    const keyStatuses: Record<"openai-compatible" | "gemini", AiKeyStatus> = {
+      "openai-compatible": {
+        provider: "openai-compatible",
+        configured: false,
+        updatedAt: null,
+        keyHint: null,
+      },
+      gemini: {
+        provider: "gemini",
+        configured: false,
+        updatedAt: null,
+        keyHint: null,
+      },
+    };
+    const openStatus: VaultStatus = {
+      isOpen: true,
+      vaultDir: "C:/vault",
+      cacheDir: "C:/cache",
+      indexDbPath: "C:/cache/index.sqlite",
+      lastReconciledAt: null,
+      vaultInstanceKey: "a".repeat(64),
+      vaultEpoch: 1,
+      demoClearGeneration: 0,
+      manifest: {
+        schemaVersion: 1,
+        vaultId: "11111111-1111-4111-8111-111111111111",
+        name: "V",
+        createdAt: "2026-12-14T00:00:00.000Z",
+        updatedAt: "2026-12-14T00:00:00.000Z",
+      },
+      counts: { inspirations: 0, boards: 0, tastes: 0, components: 0 },
+    };
+
+    const collectEls = (node: React.ReactNode): React.ReactElement[] => {
+      const out: React.ReactElement[] = [];
+      const walk = (n: React.ReactNode) => {
+        if (Array.isArray(n)) {
+          for (const c of n) walk(c);
+        } else if (React.isValidElement(n)) {
+          out.push(n);
+          const ch = (n.props as { children?: React.ReactNode }).children;
+          if (ch !== undefined) walk(ch);
+        }
+      };
+      walk(node);
+      return out;
+    };
+
+    for (const statusMode of ["error", "saving"] as const) {
+      const saveKeySpy = vi.fn(async () => undefined);
+      const { html, tree: settingsTree } = renderWithElementTree(
+        () =>
+          SettingsView({
+            bridgeAvailable: true,
+            appInfo: null,
+            vaultStatus: openStatus,
+            hasDemoBoard: false,
+            aiSettings: baseAiSettings,
+            keyStatuses,
+            keyDrafts: { "openai-compatible": "sk-test-secret", gemini: "AIza-gemini" },
+            keyBusyProviders: {},
+            onKeyDraftChange: () => undefined,
+            onSaveKey: saveKeySpy,
+            onClearKey: async () => undefined,
+            onUpdateAiSettings: async () => undefined,
+            initialEndpointSaveStatus: statusMode,
+            initialEndpointSaveError:
+              statusMode === "error" ? "Disallowed loopback endpoint" : null,
+            extensionStatus: null,
+            onSaveBridgePort: async () => undefined,
+            onCopyPairingCode: async () => undefined,
+            onRotatePairingToken: async () => undefined,
+            onOpenPairingModal: () => undefined,
+            onOpenVault: async () => undefined,
+            onRebuildIndex: async () => undefined,
+            onRestoreDemoBoard: async () => undefined,
+            busyAction: null,
+          }) as React.ReactElement,
+      );
+      expect(html).toContain('role="alert"');
+      const saveButtons = collectEls(settingsTree).filter(
+        (el) =>
+          el.type === "button" &&
+          String((el.props as { children?: unknown }).children).includes("保存 Key"),
+      );
+      expect(saveButtons).toHaveLength(2);
+      const [openaiSaveBtn, geminiSaveBtn] = saveButtons;
+      if (!openaiSaveBtn || !geminiSaveBtn) {
+        throw new Error("Expected both save buttons");
+      }
+      expect((openaiSaveBtn.props as { disabled?: boolean }).disabled).toBe(true);
+      (openaiSaveBtn.props as { onClick?: () => void }).onClick?.();
+      expect(saveKeySpy).not.toHaveBeenCalled();
+
+      // Gemini key save still passes fixed GEMINI_API_ORIGIN
+      (geminiSaveBtn.props as { onClick?: () => void }).onClick?.();
+      expect(saveKeySpy).toHaveBeenCalledWith("gemini", GEMINI_API_ORIGIN);
+    }
+
+    // AiKeyDrawer blocks submit & shows role="alert" on invalid URL
+    const drawerSaveSpy = vi.fn(async () => undefined);
+    const badSettings: AiSettings = {
+      ...baseAiSettings,
+      openaiCompatible: {
+        ...baseAiSettings.openaiCompatible,
+        baseUrl: "ftp://invalid-scheme.example.com/v1",
+      },
+    };
+    const { html: drawerHtml, tree: drawerTree } = renderWithElementTree(
+      () =>
+        AiKeyDrawer({
+          open: true,
+          onClose: () => undefined,
+          aiSettings: badSettings,
+          keyStatuses,
+          vaultOpen: true,
+          onSaveConfig: drawerSaveSpy,
+          onDeleteKey: async () => undefined,
+        }) as React.ReactElement,
+    );
+    expect(drawerHtml).toContain('role="alert"');
+    expect(drawerHtml).toContain("HTTP(S)");
+    const formEl = collectEls(drawerTree).find((el) => el.type === "form");
+    (formEl?.props as { onSubmit?: (e: { preventDefault: () => void }) => void })?.onSubmit?.({
+      preventDefault: () => undefined,
+    });
+    expect(drawerSaveSpy).not.toHaveBeenCalled();
   });
 });

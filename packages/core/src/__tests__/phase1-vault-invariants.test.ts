@@ -832,3 +832,135 @@ describe("[T-B1] first personal image auto-creates personal Taste and batchUpdat
     vault.close();
   });
 });
+
+describe("[STD-R2-2] & [SPEC-R2-3] Core createOnly taste guard and paused receipt-repair isolation", () => {
+  it("[STD-R2-2] refuses upsertTaste with createOnly: true when taste already exists (VERSION_CONFLICT, zero writes)", async () => {
+    const workspace = await createTempWorkspace();
+    const vault = await openTestVault(workspace, { name: "CreateOnly Vault" });
+    const events: VaultEvent[] = [];
+    vault.onVaultEvent((ev) => events.push(ev));
+
+    await vault.upsertTaste({
+      slug: DEFAULT_PERSONAL_TASTE_SLUG,
+      name: DEFAULT_PERSONAL_TASTE_NAME,
+      summary: "Existing v1 baseline",
+      tokens: makeBaseTokens(),
+    });
+    const manifestPath = path.join(
+      workspace.vaultDir,
+      "tastes",
+      DEFAULT_PERSONAL_TASTE_SLUG,
+      "manifest.json",
+    );
+    const designPath = path.join(
+      workspace.vaultDir,
+      "tastes",
+      DEFAULT_PERSONAL_TASTE_SLUG,
+      "DESIGN.md",
+    );
+    const baselineManifest = await fsp.readFile(manifestPath);
+    const baselineDesign = await fsp.readFile(designPath);
+    events.length = 0;
+
+    await expect(
+      vault.upsertTaste({
+        session: vault.getSessionRef(),
+        slug: DEFAULT_PERSONAL_TASTE_SLUG,
+        name: "Should Never Overwrite",
+        summary: "Leaked createOnly write",
+        tokens: makeBaseTokens({ spacingScale: "airy" }),
+        createOnly: true,
+      }),
+    ).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+
+    expect((await fsp.readFile(manifestPath)).equals(baselineManifest)).toBe(true);
+    expect((await fsp.readFile(designPath)).equals(baselineDesign)).toBe(true);
+    expect(events.some((ev) => ev.type === "taste:upserted")).toBe(false);
+    expect((await vault.getTaste(DEFAULT_PERSONAL_TASTE_SLUG))?.manifest.version).toBe(1);
+    await vault.close();
+  });
+
+  it("[SPEC-R2-3] keeps SQLite reads isolated to Vault A while same-vaultId Vault B repairs missing clip-receipt on open()", async () => {
+    const workspaceA = await createTempWorkspace();
+    const workspaceB = await createTempWorkspace();
+
+    let repairEntered!: () => void;
+    const repairEnteredPromise = new Promise<void>((resolve) => {
+      repairEntered = resolve;
+    });
+    let releaseRepair!: () => void;
+    const releaseRepairPromise = new Promise<void>((resolve) => {
+      releaseRepair = resolve;
+    });
+    let blockNextRepair = false;
+
+    const vault = new VaultManager({
+      cacheRootOverride: workspaceA.cacheRoot,
+      testHooks: {
+        beforeClipReceiptWrite: async ({ vaultDir }) => {
+          if (blockNextRepair && path.resolve(vaultDir) === path.resolve(workspaceB.vaultDir)) {
+            repairEntered();
+            await releaseRepairPromise;
+          }
+        },
+      },
+    });
+
+    try {
+      await vault.open(workspaceA.vaultDir, { name: "Vault A", createIfMissing: true });
+      const pngA = await createSamplePng({ width: 120, height: 90, rgb: [30, 90, 210] });
+      const inspA = await vault.importImage({
+        bytesBase64: pngA.toString("base64"),
+        title: "Vault A Sentinel Alpha",
+      });
+
+      // Prepare same-vaultId Vault B on disk with an orphaned extension meta (missing clip-receipt)
+      const helperB = new VaultManager({ cacheRootOverride: workspaceB.cacheRoot });
+      await helperB.open(workspaceB.vaultDir, { name: "Vault B", createIfMissing: true });
+      const pngB = new Uint8Array(
+        await createSamplePng({ width: 120, height: 90, rgb: [210, 70, 50] }),
+      );
+      const resB = await helperB.importExtensionClip({
+        clientClipId: "clip_spec_r2_3_b",
+        bytes: pngB,
+        expectedSha256: computeSha256(pngB),
+        title: "Vault B Secret Leak Check",
+      });
+      await helperB.close();
+      await fsp.unlink(
+        path.join(workspaceB.vaultDir, "inspirations", "clip-receipts", "clip_spec_r2_3_b.json"),
+      );
+      await fsp.copyFile(
+        path.join(workspaceA.vaultDir, "vault.json"),
+        path.join(workspaceB.vaultDir, "vault.json"),
+      );
+
+      blockNextRepair = true;
+      const openBPromise = vault.open(workspaceB.vaultDir, { createIfMissing: false });
+      await repairEnteredPromise;
+
+      // While open(B) is paused repairing receipts, Vault A SQLite reads MUST see ONLY Vault A
+      expect(vault.listInspirations({ includeDemo: true }).map((i) => i.id)).toEqual([
+        inspA.inspiration.id,
+      ]);
+      expect(vault.searchInspirations({ query: "Alpha" }).map((i) => i.id)).toEqual([
+        inspA.inspiration.id,
+      ]);
+      expect(vault.searchInspirations({ query: "Secret" })).toEqual([]);
+
+      releaseRepair();
+      await openBPromise;
+      expect(vault.listInspirations({ includeDemo: true }).map((i) => i.id)).toEqual([
+        resB.inspirationId,
+      ]);
+      expect(
+        fs.existsSync(
+          path.join(workspaceB.vaultDir, "inspirations", "clip-receipts", "clip_spec_r2_3_b.json"),
+        ),
+      ).toBe(true);
+    } finally {
+      releaseRepair?.();
+      await vault.close();
+    }
+  });
+});

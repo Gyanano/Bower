@@ -86,8 +86,8 @@ const bowerBridge: BowerHostBridge = {
   secrets: {
     getAiKeyStatus: (provider: AiProviderId) =>
       invokeIpc(IPC_CHANNELS.secrets.getAiKeyStatus, { provider }),
-    setAiApiKey: (provider: AiProviderId, apiKey: string) =>
-      invokeIpc(IPC_CHANNELS.secrets.setAiApiKey, { provider, apiKey }),
+    setAiApiKey: (provider: AiProviderId, apiKey: string, expectedOrigin: string) =>
+      invokeIpc(IPC_CHANNELS.secrets.setAiApiKey, { provider, apiKey, expectedOrigin }),
     deleteAiApiKey: (provider: AiProviderId) =>
       invokeIpc(IPC_CHANNELS.secrets.deleteAiApiKey, { provider }),
   },

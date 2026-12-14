@@ -1,17 +1,28 @@
-import type {
-  AiKeyStatus,
-  AiProviderId,
-  AiSettings,
-  AppInfo,
-  ExtensionBridgeStatus,
-  UpdateAiSettingsInput,
-  VaultStatus,
+import {
+  type AiKeyStatus,
+  type AiProviderId,
+  type AiSettings,
+  type AppInfo,
+  type ExtensionBridgeStatus,
+  GEMINI_API_ORIGIN,
+  type UpdateAiSettingsInput,
+  type VaultStatus,
 } from "@bower/shared";
-import { Copy, FolderOpen, Puzzle, RefreshCw, RotateCcw, Save, ShieldCheck } from "lucide-react";
+import {
+  AlertTriangle,
+  Copy,
+  FolderOpen,
+  Puzzle,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+} from "lucide-react";
 import * as React from "react";
 import { ModelPresetInput, SecretKeyInput } from "@/components/kokonutui/secret-key-input";
 import { SegmentedControl } from "@/components/smoothui/segmented-control";
 import { SmoothSwitch } from "@/components/smoothui/smooth-switch";
+import { evaluateOpenAiKeySaveGuard } from "@/lib/taste-helpers";
 import { cn, formatShortDate } from "@/lib/utils";
 
 export interface SettingsViewProps {
@@ -24,9 +35,11 @@ export interface SettingsViewProps {
   keyDrafts: Record<AiProviderId, string>;
   keyBusyProviders: Partial<Record<AiProviderId, boolean>>;
   onKeyDraftChange: (provider: AiProviderId, value: string) => void;
-  onSaveKey: (provider: AiProviderId) => Promise<void>;
+  onSaveKey: (provider: AiProviderId, expectedOrigin: string) => Promise<void>;
   onClearKey: (provider: AiProviderId) => Promise<void>;
   onUpdateAiSettings: (input: UpdateAiSettingsInput) => Promise<void>;
+  initialEndpointSaveStatus?: "idle" | "saving" | "error";
+  initialEndpointSaveError?: string | null;
   extensionStatus: ExtensionBridgeStatus | null;
   onSaveBridgePort: (port: number) => Promise<void>;
   onCopyPairingCode: () => Promise<void>;
@@ -61,6 +74,8 @@ export function SettingsView({
   onSaveKey,
   onClearKey,
   onUpdateAiSettings,
+  initialEndpointSaveStatus = "idle",
+  initialEndpointSaveError = null,
   extensionStatus,
   onSaveBridgePort,
   onCopyPairingCode,
@@ -74,7 +89,16 @@ export function SettingsView({
   const [portDraft, setPortDraft] = React.useState(String(extensionStatus?.port ?? 39482));
   const [baseUrlDraft, setBaseUrlDraft] = React.useState(aiSettings.openaiCompatible.baseUrl);
   const [openaiModelDraft, setOpenaiModelDraft] = React.useState(aiSettings.openaiCompatible.model);
+  const [allowLoopbackDraft, setAllowLoopbackDraft] = React.useState(
+    aiSettings.openaiCompatible.allowLocalLoopback,
+  );
   const [geminiModelDraft, setGeminiModelDraft] = React.useState(aiSettings.gemini.model);
+  const [endpointSaveStatus, setEndpointSaveStatus] = React.useState<"idle" | "saving" | "error">(
+    initialEndpointSaveStatus,
+  );
+  const [endpointSaveError, setEndpointSaveError] = React.useState<string | null>(
+    initialEndpointSaveError,
+  );
 
   React.useEffect(() => {
     if (extensionStatus?.port) {
@@ -85,11 +109,46 @@ export function SettingsView({
   React.useEffect(() => {
     setBaseUrlDraft(aiSettings.openaiCompatible.baseUrl);
     setOpenaiModelDraft(aiSettings.openaiCompatible.model);
+    setAllowLoopbackDraft(aiSettings.openaiCompatible.allowLocalLoopback);
     setGeminiModelDraft(aiSettings.gemini.model);
   }, [aiSettings]);
 
   const parsedPort = Number.parseInt(portDraft.trim(), 10);
   const validPort = Number.isInteger(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535;
+  const openaiKeyGuard = evaluateOpenAiKeySaveGuard({
+    persistedBaseUrl: aiSettings.openaiCompatible.baseUrl,
+    baseUrlDraft,
+    persistedAllowLoopback: aiSettings.openaiCompatible.allowLocalLoopback,
+    allowLoopbackDraft,
+    endpointSaveStatus,
+    endpointSaveError,
+  });
+
+  const commitOpenAiEndpoint = async (overrides?: {
+    baseUrl?: string;
+    model?: string;
+    allowLocalLoopback?: boolean;
+  }) => {
+    const nextBaseUrl = (overrides?.baseUrl ?? baseUrlDraft).trim() || "https://api.openai.com/v1";
+    const nextModel = (overrides?.model ?? openaiModelDraft).trim() || "gpt-4.1-mini";
+    const nextLoopback = overrides?.allowLocalLoopback ?? allowLoopbackDraft;
+    setEndpointSaveStatus("saving");
+    setEndpointSaveError(null);
+    try {
+      await onUpdateAiSettings({
+        openaiCompatible: {
+          baseUrl: nextBaseUrl,
+          model: nextModel,
+          allowLocalLoopback: nextLoopback,
+        },
+      });
+      setEndpointSaveStatus("idle");
+      setEndpointSaveError(null);
+    } catch (error) {
+      setEndpointSaveStatus("error");
+      setEndpointSaveError(error instanceof Error ? error.message : String(error));
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -263,14 +322,26 @@ export function SettingsView({
               <input
                 type="url"
                 value={baseUrlDraft}
-                onChange={(e) => setBaseUrlDraft(e.target.value)}
-                onBlur={() =>
-                  void onUpdateAiSettings({
-                    openaiCompatible: {
-                      baseUrl: baseUrlDraft.trim() || "https://api.openai.com/v1",
-                    },
-                  })
-                }
+                onChange={(e) => {
+                  setBaseUrlDraft(e.target.value);
+                  if (endpointSaveStatus === "error") {
+                    setEndpointSaveStatus("idle");
+                    setEndpointSaveError(null);
+                  }
+                }}
+                onBlur={() => {
+                  const normalizedDraftUrl = baseUrlDraft.trim() || "https://api.openai.com/v1";
+                  const normalizedDraftModel = openaiModelDraft.trim() || "gpt-4.1-mini";
+                  if (
+                    normalizedDraftUrl === aiSettings.openaiCompatible.baseUrl &&
+                    allowLoopbackDraft === aiSettings.openaiCompatible.allowLocalLoopback &&
+                    normalizedDraftModel === aiSettings.openaiCompatible.model &&
+                    endpointSaveStatus === "idle"
+                  ) {
+                    return;
+                  }
+                  void commitOpenAiEndpoint();
+                }}
                 className="smooth-well h-9 w-full rounded-lg px-3 font-mono text-[12px] text-foreground outline-none"
               />
             </label>
@@ -285,29 +356,34 @@ export function SettingsView({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <SmoothSwitch
-                  checked={aiSettings.openaiCompatible.allowLocalLoopback}
-                  onCheckedChange={(checked) =>
-                    void onUpdateAiSettings({ openaiCompatible: { allowLocalLoopback: checked } })
-                  }
+                  checked={allowLoopbackDraft}
+                  onCheckedChange={(checked) => {
+                    setAllowLoopbackDraft(checked);
+                    void commitOpenAiEndpoint({ allowLocalLoopback: checked });
+                  }}
                   ariaLabel="允许本地回环地址"
                 />
                 <span className="text-[11.5px] text-muted-foreground">允许本地回环端点</span>
               </div>
               <button
                 type="button"
-                onClick={() =>
-                  void onUpdateAiSettings({
-                    openaiCompatible: {
-                      baseUrl: baseUrlDraft.trim() || "https://api.openai.com/v1",
-                      model: openaiModelDraft.trim() || "gpt-4.1-mini",
-                    },
-                  })
-                }
-                className="cursor-pointer rounded-lg border border-border bg-card px-2.5 py-1 text-[11.5px] font-medium hover:bg-muted"
+                disabled={endpointSaveStatus === "saving"}
+                onClick={() => void commitOpenAiEndpoint()}
+                className="cursor-pointer rounded-lg border border-border bg-card px-2.5 py-1 text-[11.5px] font-medium hover:bg-muted disabled:opacity-45"
               >
-                保存端点配置
+                {endpointSaveStatus === "saving" ? "保存中…" : "保存端点配置"}
               </button>
             </div>
+
+            {openaiKeyGuard.blockedReason && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-2.5 py-2 text-[11.5px] text-amber-800 dark:text-amber-300"
+              >
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span>{openaiKeyGuard.blockedReason}</span>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <SecretKeyInput
@@ -330,9 +406,16 @@ export function SettingsView({
                   !bridgeAvailable ||
                   !vaultStatus?.isOpen ||
                   Boolean(keyBusyProviders["openai-compatible"]) ||
-                  !keyDrafts["openai-compatible"].trim()
+                  !keyDrafts["openai-compatible"].trim() ||
+                  Boolean(openaiKeyGuard.blockedReason) ||
+                  !openaiKeyGuard.confirmedOrigin
                 }
-                onClick={() => void onSaveKey("openai-compatible")}
+                onClick={() => {
+                  if (openaiKeyGuard.blockedReason || !openaiKeyGuard.confirmedOrigin) {
+                    return;
+                  }
+                  void onSaveKey("openai-compatible", openaiKeyGuard.confirmedOrigin);
+                }}
                 className="smooth-button-primary cursor-pointer rounded-lg px-3 py-2 text-[12px] font-medium disabled:opacity-45"
               >
                 保存 Key
@@ -401,7 +484,7 @@ export function SettingsView({
                   Boolean(keyBusyProviders.gemini) ||
                   !keyDrafts.gemini.trim()
                 }
-                onClick={() => void onSaveKey("gemini")}
+                onClick={() => void onSaveKey("gemini", GEMINI_API_ORIGIN)}
                 className="smooth-button-primary cursor-pointer rounded-lg px-3 py-2 text-[12px] font-medium disabled:opacity-45"
               >
                 保存 Key

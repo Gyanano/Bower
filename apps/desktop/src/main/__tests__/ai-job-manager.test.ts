@@ -12,6 +12,7 @@ import {
   type AiJobRecord,
   BowerError,
   type DesignTokensDtcgInput,
+  GEMINI_API_ORIGIN,
   InspirationMetaSchema,
   IPC_CHANNELS,
   type IpcResult,
@@ -259,6 +260,7 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
       provider: "openai-compatible",
       apiKey: "sk-origin-a-secret",
+      expectedOrigin: "https://origin-a.example.com",
     });
 
     // Single atomic encrypted credential record stores apiKey + boundOrigin together outside Vault
@@ -307,6 +309,7 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
       provider: "openai-compatible",
       apiKey: "sk-origin-b-secret",
+      expectedOrigin: "https://origin-b.example.com",
     });
     const job2Res = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startImageAnalysis, {
       session,
@@ -386,6 +389,7 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
       provider: "gemini",
       apiKey: "AIza-test-gemini",
+      expectedOrigin: GEMINI_API_ORIGIN,
     });
 
     const png = await createSamplePng([80, 160, 200]);
@@ -597,6 +601,7 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     await hA.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
       provider: "gemini",
       apiKey: "AIza-concurrency-key",
+      expectedOrigin: GEMINI_API_ORIGIN,
     });
 
     const png = await createSamplePng();
@@ -696,6 +701,7 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     await hB.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
       provider: "gemini",
       apiKey: "AIza-retry-key",
+      expectedOrigin: GEMINI_API_ORIGIN,
     });
     const retryInsp = await hB.vaultManager.importImage({
       bytesBase64: png.toString("base64"),
@@ -725,6 +731,7 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     await hC.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
       provider: "gemini",
       apiKey: "AIza-bad-key",
+      expectedOrigin: GEMINI_API_ORIGIN,
     });
     const authInsp = await hC.vaultManager.importImage({
       bytesBase64: png.toString("base64"),
@@ -764,6 +771,7 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
       provider: "gemini",
       apiKey: "AIza-close-abort-key",
+      expectedOrigin: GEMINI_API_ORIGIN,
     });
     const png = await createSamplePng();
     const imported = await h.vaultManager.importImage({
@@ -899,6 +907,7 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     const saveA = await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
       provider: "openai-compatible",
       apiKey: "sk-key-alpha-1111",
+      expectedOrigin: "https://origin-a.example.com",
     });
     expect(saveA.ok).toBe(true);
 
@@ -909,6 +918,7 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     const failedSaveB = await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
       provider: "openai-compatible",
       apiKey: "sk-key-beta-2222",
+      expectedOrigin: "https://origin-b.example.com",
     });
     expect(failedSaveB.ok).toBe(false);
     failAtomicSecretWrite = false;
@@ -1001,6 +1011,7 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
       provider: "gemini",
       apiKey: "AIza-b3b-cross-vault-key",
+      expectedOrigin: GEMINI_API_ORIGIN,
     });
 
     const png1 = await createSamplePng([25, 95, 190]);
@@ -1101,5 +1112,134 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
       true,
     );
     expect(fetchCalls).toBe(0);
+  });
+
+  it("[SPEC-R2-2] blocks key save when expectedOrigin mismatches persisted config after failed endpoint switch and serializes concurrent settings/key mutations", async () => {
+    const seenRequests: Array<{ url: string; auth: string | null }> = [];
+    const h = await createAiHarness({
+      fetchImpl: async (url, init) => {
+        const headers = new Headers(init?.headers ?? {});
+        seenRequests.push({
+          url: String(url),
+          auth: headers.get("authorization"),
+        });
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: "Origin A clean analysis",
+                    suggestedTags: ["clean"],
+                    suggestedDimensions: ["color"],
+                    notes: "ok",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    await h.invoke(IPC_CHANNELS.ai.updateSettings, {
+      activeProvider: "openai-compatible",
+      openaiCompatible: {
+        baseUrl: "https://origin-a.example.com/v1",
+        model: "gpt-4.1-mini",
+        allowLocalLoopback: false,
+      },
+    });
+    const saveKeyA = await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "openai-compatible",
+      apiKey: "sk-key-for-a-1111",
+      expectedOrigin: "https://origin-a.example.com",
+    });
+    expect(saveKeyA.ok).toBe(true);
+
+    // Attempt switch to loopback endpoint B without allowLocalLoopback -> MUST fail; config stays A
+    const failedSwitchB = await h.invoke(IPC_CHANNELS.ai.updateSettings, {
+      openaiCompatible: {
+        baseUrl: "http://127.0.0.1:11434/v1",
+      },
+    });
+    expect(failedSwitchB.ok).toBe(false);
+
+    // Caller tries saving key for B against failed switch -> rejected with AI_ENDPOINT_ORIGIN_CHANGED, zero overwrite
+    const rejectedKeyForB = await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "openai-compatible",
+      apiKey: "sk-secret-for-b-9999",
+      expectedOrigin: "http://127.0.0.1:11434",
+    });
+    expect(rejectedKeyForB.ok).toBe(false);
+    if (!rejectedKeyForB.ok) {
+      expect(rejectedKeyForB.error.code).toBe("AI_ENDPOINT_ORIGIN_CHANGED");
+    }
+
+    const storedAfterReject =
+      await h.secretStore.getAiCredentialForInternalUse("openai-compatible");
+    expect(storedAfterReject).toMatchObject({
+      apiKey: "sk-key-for-a-1111",
+      boundOrigin: "https://origin-a.example.com",
+    });
+
+    const png = await createSamplePng([60, 140, 220]);
+    const insp = await h.vaultManager.importImage({
+      bytesBase64: png.toString("base64"),
+      title: "Origin Verify Image",
+    });
+    const jobRes = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startImageAnalysis, {
+      session: h.vaultManager.getSessionRef(),
+      inspirationId: insp.inspiration.id,
+    });
+    expect(jobRes.ok).toBe(true);
+    if (!jobRes.ok) throw new Error("Expected job");
+    await waitForCondition(
+      () =>
+        h.aiJobManager.listJobs().find((j) => j.jobId === jobRes.data.jobId)?.status ===
+        "succeeded",
+    );
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]).toMatchObject({
+      url: "https://origin-a.example.com/v1/chat/completions",
+      auth: "Bearer sk-key-for-a-1111",
+    });
+
+    // Concurrent race between updateSettings(B) and setAiApiKey(expectedOrigin: A): serialized cleanly
+    const [raceUpdateRes, raceKeyRes] = await Promise.all([
+      h.invoke(IPC_CHANNELS.ai.updateSettings, {
+        openaiCompatible: {
+          baseUrl: "https://origin-b.example.com/v1",
+        },
+      }),
+      h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+        provider: "openai-compatible",
+        apiKey: "sk-race-for-a-only",
+        expectedOrigin: "https://origin-a.example.com",
+      }),
+    ]);
+    expect(raceUpdateRes.ok).toBe(true);
+    if (raceKeyRes.ok) {
+      // Ran strictly BEFORE updateSettings(B), so stored credential MUST be bound to A and rejected for B
+      await expect(
+        h.secretStore.getAiCredentialForInternalUse("openai-compatible"),
+      ).resolves.toMatchObject({
+        apiKey: "sk-race-for-a-only",
+        boundOrigin: "https://origin-a.example.com",
+      });
+    } else {
+      // Ran strictly AFTER updateSettings(B), so rejected as origin mismatch
+      expect(raceKeyRes.error.code).toBe("AI_ENDPOINT_ORIGIN_CHANGED");
+    }
+    const postRaceJob = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startImageAnalysis, {
+      session: h.vaultManager.getSessionRef(),
+      inspirationId: insp.inspiration.id,
+    });
+    expect(postRaceJob.ok).toBe(false);
+    if (!postRaceJob.ok) {
+      expect(postRaceJob.error.code).toBe("AI_ENDPOINT_ORIGIN_CHANGED");
+    }
+    expect(seenRequests.every((r) => r.url.startsWith("https://origin-a.example.com"))).toBe(true);
   });
 });
