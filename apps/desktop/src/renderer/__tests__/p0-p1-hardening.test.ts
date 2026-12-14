@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { BowerHostBridge, InspirationMeta, VaultSessionRef } from "@bower/shared";
 import * as React from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -13,7 +15,10 @@ import {
   UNDO_DEMO_TOAST_MS,
 } from "@/components/workbench/toast-center";
 import { extractDroppedMediaFiles } from "@/lib/capture-routing";
-import { runSessionBoundImageImportBatch } from "@/lib/host-bridge-adapter";
+import {
+  createImportBatchTracker,
+  runSessionBoundImageImportBatch,
+} from "@/lib/host-bridge-adapter";
 import {
   computeRegularPanBounds,
   computeTallPageRenderWidth,
@@ -59,7 +64,37 @@ describe("P0-2 tall-page classification & reader geometry", () => {
       naturalHeight: 5930,
     });
     expect(overview).toBeLessThan(fitWidth);
-    expect(Math.round((overview / 1440) * 5930)).toBeLessThanOrEqual(700);
+    expect(overview).toBeLessThanOrEqual(Math.floor(1440 * ((720 - 32) / 5930)));
+    expect(Math.ceil((overview / 1440) * 5930) + 26).toBeLessThanOrEqual(720);
+
+    // N1: verify ultra-tall pages (1440x5930 and 1440x7991) never clamp at 160px and never overflow stageHeight
+    for (const [natW, natH] of [
+      [1440, 5930],
+      [1440, 7991],
+    ] as const) {
+      for (const stageH of [560, 590, 640, 720]) {
+        const w = computeTallPageRenderWidth({
+          mode: "overview",
+          stageWidth: 1264,
+          stageHeight: stageH,
+          naturalWidth: natW,
+          naturalHeight: natH,
+        });
+        expect(w).toBeGreaterThanOrEqual(1);
+        if (natH === 7991 || stageH < 688) {
+          expect(w).toBeLessThan(160);
+        }
+        const renderedH = Math.ceil((w / natW) * natH);
+        expect(renderedH + 26).toBeLessThanOrEqual(stageH);
+      }
+    }
+
+    const modalSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, "../components/smoothui/quick-look-modal.tsx"),
+      "utf8",
+    );
+    expect(modalSrc).toContain("mx-auto block max-w-none");
+    expect(modalSrc).not.toMatch(/tallScrollRef[\s\S]{0,160}justify-center/);
   });
 
   it("computes edge-accurate pan bounds without artificial horizontal drift on narrow assets", () => {
@@ -179,6 +214,116 @@ describe("P1-1 toast queue dedup & bulk import progress callbacks", () => {
     expect(result.importedItems).toHaveLength(3);
     expect(importedIds).toEqual(["insp_1", "insp_2", "insp_3"]);
     expect(progressEvents.map((p) => p.completed)).toEqual([0, 1, 2, 3]);
+  });
+
+  it("[Pre-Trial 2] tracks out-of-order concurrent batches and resets progress immediately on Vault A->B switch", async () => {
+    const sessionA: VaultSessionRef = { vaultInstanceKey: "a".repeat(64), vaultEpoch: 1 };
+    const sessionB: VaultSessionRef = { vaultInstanceKey: "b".repeat(64), vaultEpoch: 2 };
+    const tracker = createImportBatchTracker();
+    let displayProgress: { completed: number; total: number; currentName: string } | null = null;
+
+    // 1. Two concurrent bulk batches where Batch 2 finishes before Batch 1
+    const b1 = tracker.beginBatch(sessionA, 3, "a1.png");
+    displayProgress = b1.displayProgress;
+    expect(displayProgress).toEqual({ completed: 0, total: 3, currentName: "a1.png" });
+
+    const b2 = tracker.beginBatch(sessionA, 2, "b1.png");
+    displayProgress = b2.displayProgress;
+    expect(displayProgress).toEqual({ completed: 0, total: 2, currentName: "b1.png" });
+
+    const b2Done = tracker.finishBatch(b2.batchId, b2.generation);
+    expect(b2Done.accepted).toBe(true);
+    displayProgress = b2Done.displayProgress;
+    // Batch 1 is still active, so Batch 2 finishing does not wipe progress
+    expect(displayProgress).toEqual({ completed: 0, total: 3, currentName: "a1.png" });
+
+    const b1Step = tracker.updateProgress(b1.batchId, b1.generation, sessionA, {
+      completed: 2,
+      total: 3,
+      currentName: "a2.png",
+    });
+    expect(b1Step.accepted).toBe(true);
+    displayProgress = b1Step.displayProgress;
+    expect(displayProgress).toEqual({ completed: 2, total: 3, currentName: "a2.png" });
+
+    const b1Done = tracker.finishBatch(b1.batchId, b1.generation);
+    expect(b1Done.accepted).toBe(true);
+    displayProgress = b1Done.displayProgress;
+    expect(displayProgress).toBeNull();
+
+    // 2. Vault switch mid-read clears progress immediately and blocks stale Batch A callbacks
+    let currentSession: VaultSessionRef = sessionA;
+    let releaseRead!: () => void;
+    let markReadStarted!: () => void;
+    const readStarted = new Promise<void>((resolve) => {
+      markReadStarted = resolve;
+    });
+    const stalledFile = {
+      name: "vault-a-slow.png",
+      arrayBuffer: async () => {
+        markReadStarted();
+        await new Promise<void>((resolve) => {
+          releaseRead = resolve;
+        });
+        return new Uint8Array([1, 2, 3, 4]).buffer;
+      },
+    } as unknown as File;
+    const batchATrack = tracker.beginBatch(sessionA, 2, "vault-a-slow.png");
+    displayProgress = batchATrack.displayProgress;
+
+    const importedToVaultB: string[] = [];
+    const importSpyA = vi.fn(async () => {
+      throw new Error("Should not import after vault switch");
+    });
+    const batchAPromise = runSessionBoundImageImportBatch({
+      bridge: {
+        inspirations: { importImage: importSpyA } as unknown as BowerHostBridge["inspirations"],
+      },
+      files: [stalledFile, stalledFile],
+      captureSource: "drop",
+      boardSlugs: ["vault-a-board"],
+      getCurrentSession: () => currentSession,
+      onProgress: (p) => {
+        const res = tracker.updateProgress(
+          batchATrack.batchId,
+          batchATrack.generation,
+          currentSession,
+          p,
+        );
+        if (res.accepted) {
+          displayProgress = res.displayProgress;
+        }
+      },
+      onItemImported: (item) => {
+        importedToVaultB.push(item.id);
+      },
+    });
+
+    await readStarted;
+    // Switch vault A -> B while Batch A read is paused
+    currentSession = sessionB;
+    displayProgress = tracker.resetForVaultTransition();
+    expect(displayProgress).toBeNull();
+
+    // Start a fresh Batch B on Vault B
+    const batchBTrack = tracker.beginBatch(sessionB, 2, "vault-b-1.png");
+    displayProgress = batchBTrack.displayProgress;
+    expect(displayProgress).toEqual({ completed: 0, total: 2, currentName: "vault-b-1.png" });
+
+    // Resume Vault A's paused read and let Batch A finish/abort -> must NOT clear or alter Vault B's progress
+    releaseRead();
+    const batchAResult = await batchAPromise;
+    expect(batchAResult.abortedBySessionChange).toBe(true);
+    expect(importSpyA).not.toHaveBeenCalled();
+    const lateFinish = tracker.finishBatch(batchATrack.batchId, batchATrack.generation);
+    expect(lateFinish.accepted).toBe(false);
+    expect(tracker.getDisplayProgress()).toEqual({
+      completed: 0,
+      total: 2,
+      currentName: "vault-b-1.png",
+    });
+    expect(displayProgress).toEqual({ completed: 0, total: 2, currentName: "vault-b-1.png" });
+    expect(importedToVaultB).toEqual([]);
   });
 });
 

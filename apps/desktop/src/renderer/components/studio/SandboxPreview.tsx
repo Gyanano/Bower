@@ -7,6 +7,25 @@ export type SandboxPreviewStatus = "loading" | "ready" | "error";
 export interface SandboxPreviewParsedMessage {
   type: "ready" | "error";
   message?: string;
+  cacheKey?: string;
+}
+
+const PREVIEW_URL_CACHE_KEY_PATTERN = /^bower-sandbox:\/\/preview\/([0-9a-f]{64})\/index\.html$/i;
+
+function resolveExpectedCacheKey(
+  cacheKey: string | null | undefined,
+  resolvedUrl: string | null | undefined,
+): string | null {
+  if (cacheKey && /^[0-9a-f]{64}$/i.test(cacheKey)) {
+    return cacheKey.toLowerCase();
+  }
+  if (resolvedUrl) {
+    const match = PREVIEW_URL_CACHE_KEY_PATTERN.exec(resolvedUrl);
+    if (match?.[1]) {
+      return match[1].toLowerCase();
+    }
+  }
+  return null;
 }
 
 export function parseSandboxPreviewMessage(data: unknown): SandboxPreviewParsedMessage | null {
@@ -26,7 +45,7 @@ export function parseSandboxPreviewMessage(data: unknown): SandboxPreviewParsedM
   }
   const record = candidate as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (key !== "source" && key !== "type" && key !== "message") {
+    if (key !== "source" && key !== "type" && key !== "message" && key !== "cacheKey") {
       return null;
     }
   }
@@ -41,11 +60,17 @@ export function parseSandboxPreviewMessage(data: unknown): SandboxPreviewParsedM
       return null;
     }
   }
+  if (record.cacheKey !== undefined) {
+    if (typeof record.cacheKey !== "string" || !/^[0-9a-f]{64}$/i.test(record.cacheKey)) {
+      return null;
+    }
+  }
   return {
     type: record.type,
     ...(typeof record.message === "string" && record.message.length > 0
       ? { message: record.message }
       : {}),
+    ...(typeof record.cacheKey === "string" ? { cacheKey: record.cacheKey.toLowerCase() } : {}),
   };
 }
 
@@ -154,6 +179,11 @@ export function SandboxPreview({
     setMessage(null);
   }, [resolvedUrl]);
 
+  const expectedCacheKey = React.useMemo(
+    () => resolveExpectedCacheKey(cacheKey, resolvedUrl),
+    [cacheKey, resolvedUrl],
+  );
+
   React.useEffect(() => {
     if (!isActiveOwner || !resolvedUrl) {
       return;
@@ -167,6 +197,9 @@ export function SandboxPreview({
       if (!parsed) {
         return;
       }
+      if (parsed.cacheKey && expectedCacheKey && parsed.cacheKey !== expectedCacheKey) {
+        return;
+      }
       setStatus(parsed.type);
       const nextMessage = parsed.type === "error" ? (parsed.message ?? "预览运行出错") : undefined;
       setMessage(nextMessage ?? null);
@@ -176,7 +209,7 @@ export function SandboxPreview({
     return () => {
       window.removeEventListener("message", handleMessage);
     };
-  }, [isActiveOwner, resolvedUrl, onStatusChange]);
+  }, [expectedCacheKey, isActiveOwner, resolvedUrl, onStatusChange]);
 
   React.useEffect(() => {
     const iframe = iframeRef.current;

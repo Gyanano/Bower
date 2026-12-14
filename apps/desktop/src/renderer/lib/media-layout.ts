@@ -4,6 +4,28 @@ export const TALL_PAGE_MIN_HEIGHT = 1200;
 export type TallPageReaderMode = "fit-width" | "actual" | "overview";
 
 /**
+ * Resolves the active QuickLook array index anchored by item ID so head-prepending
+ * during bulk imports preserves the user's open item cleanly.
+ */
+export function resolveAnchoredQuickLookIndex(
+  items: readonly { id: string }[],
+  activeItemId: string | null | undefined,
+  fallbackIndex: number,
+): number {
+  if (items.length === 0) {
+    return 0;
+  }
+  if (activeItemId) {
+    const matched = items.findIndex((item) => item.id === activeItemId);
+    if (matched >= 0) {
+      return matched;
+    }
+  }
+  const safeFallback = Number.isFinite(fallbackIndex) ? Math.trunc(fallbackIndex) : 0;
+  return ((safeFallback % items.length) + items.length) % items.length;
+}
+
+/**
  * Classifies full-page screenshots that need top-anchored card framing and scroll reading.
  */
 export function isTallFullPageDimensions(width?: number | null, height?: number | null): boolean {
@@ -40,20 +62,24 @@ export function computeTallPageRenderWidth(input: {
       ? Math.max(0.25, Math.min(4, input.zoom))
       : 1;
 
-  let baseWidth: number;
-  if (input.mode === "actual") {
-    baseWidth = safeNaturalWidth;
-  } else if (input.mode === "overview") {
+  if (input.mode === "overview") {
+    const availableWidth = Math.max(1, safeStageWidth - 64);
+    const availableHeight = Math.max(1, safeStageHeight - 32);
     const fitScale = Math.min(
-      Math.max(160, safeStageWidth - 64) / safeNaturalWidth,
-      Math.max(160, safeStageHeight - 32) / safeNaturalHeight,
+      availableWidth / safeNaturalWidth,
+      availableHeight / safeNaturalHeight,
       1,
     );
-    baseWidth = Math.max(160, Math.round(safeNaturalWidth * fitScale));
-  } else {
-    const availableWidth = Math.max(320, safeStageWidth - 96);
-    baseWidth = Math.min(availableWidth, safeNaturalWidth);
+    const fitWidth = Math.max(
+      1,
+      Math.min(safeNaturalWidth, Math.floor(safeNaturalWidth * fitScale)),
+    );
+    return Math.max(1, Math.floor(fitWidth * zoom));
   }
+
+  const availableWidth = Math.max(320, safeStageWidth - 96);
+  const baseWidth =
+    input.mode === "actual" ? safeNaturalWidth : Math.min(availableWidth, safeNaturalWidth);
   return Math.max(160, Math.round(baseWidth * zoom));
 }
 

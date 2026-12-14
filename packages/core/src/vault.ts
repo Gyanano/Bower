@@ -130,7 +130,6 @@ import {
   getStarterDemoBoardSeed,
   getStarterDemoComponentSeeds,
   getStarterDemoTasteSeed,
-  resolveStarterDemoComponentInstanceUid,
   STARTER_DEMO_BOARD_SLUG,
   STARTER_DEMO_COMPONENT_SLUGS,
   STARTER_DEMO_INSPIRATION_IDS,
@@ -197,6 +196,11 @@ export interface VaultManagerTestHooks {
     vaultDir: string;
     slug: string;
     file: "tokens.json" | "DESIGN.md" | "manifest.json";
+  }) => Promise<void> | void;
+  beforeComponentIndexSync?: (info: {
+    vaultDir: string;
+    slug: string;
+    instanceUid?: string;
   }) => Promise<void> | void;
   onContextLockWait?: (info: { vaultDir: string }) => void;
   onPreviousLockWait?: (info: { previousVaultDir: string; nextVaultDir: string }) => void;
@@ -1490,7 +1494,7 @@ export class VaultManager {
       for (const item of missingComponents) {
         const existingComponent = await this.getComponentOnContext(ctx, item.slug);
         if (existingComponent) {
-          await this.backfillComponentInstanceUidLocked(ctx, existingComponent, {
+          await this.backfillComponentInstanceUidLocked(ctx, existingComponent, item.slug, {
             emitEvent: false,
           });
         }
@@ -3045,6 +3049,11 @@ export class VaultManager {
     };
   }
 
+  isReconcileNeeded(): boolean {
+    const ctx = this.activeContext;
+    return Boolean(ctx && !ctx.closed && ctx.needsReconcile);
+  }
+
   getIndexJournalMode(): string | null {
     const ctx = this.activeContext;
     return ctx && !ctx.closed ? ctx.indexManager.getJournalMode() : null;
@@ -3147,19 +3156,37 @@ export class VaultManager {
   private async backfillComponentInstanceUidLocked(
     ctx: VaultContext,
     existing: ComponentDetail,
+    requestedSlug: string,
     options?: { emitEvent?: boolean },
   ): Promise<{ entity: ComponentDetail; backfilled: boolean }> {
+    const safeSlug = assertSafeSlug(requestedSlug, "componentSlug");
+    if (existing.meta.slug !== safeSlug) {
+      throw new BowerError(
+        "VAULT_CONFLICT_DETECTED",
+        `Component meta directory mismatch: components/${safeSlug}/meta.json has slug "${existing.meta.slug}"`,
+        {
+          relPath: `components/${safeSlug}/meta.json`,
+          expectedSlug: safeSlug,
+          actualSlug: existing.meta.slug,
+        },
+      );
+    }
     if (existing.meta.instanceUid?.trim()) {
       return { entity: existing, backfilled: false };
     }
     const nextMeta = ComponentMetaSchema.parse({
       ...existing.meta,
-      instanceUid: resolveStarterDemoComponentInstanceUid(existing.meta) ?? crypto.randomUUID(),
+      instanceUid: crypto.randomUUID(),
       updatedAt: new Date().toISOString(),
     });
-    const componentDir = assertSafeDirectChildEntry(ctx.vaultDir, "components", nextMeta.slug);
+    const componentDir = assertSafeDirectChildEntry(ctx.vaultDir, "components", safeSlug);
     const metaPath = assertNoSymlinkAlongSegments(componentDir, ["meta.json"]);
     await writeJsonAtomic(metaPath, nextMeta, { rootDir: ctx.vaultDir });
+    await this.options.testHooks?.beforeComponentIndexSync?.({
+      vaultDir: ctx.vaultDir,
+      slug: safeSlug,
+      instanceUid: nextMeta.instanceUid,
+    });
     await ctx.indexManager.syncComponentFile(nextMeta, metaPath);
     if (options?.emitEvent !== false) {
       this.emitVaultEvent(ctx, {
@@ -3198,8 +3225,14 @@ export class VaultManager {
         if (result.backfilled) {
           healed += 1;
         }
-      } catch {
-        // Best-effort auto-heal; read-only or closed vaults still remain usable.
+      } catch (error) {
+        if (
+          BowerError.isBowerError(error) &&
+          (error.code === "VAULT_TARGET_MISMATCH" || error.code === "VAULT_NOT_OPEN")
+        ) {
+          break;
+        }
+        // Best-effort auto-heal; read-only or conflicted components remain isolated.
       }
     }
     return healed;
@@ -3254,16 +3287,11 @@ export class VaultManager {
           return { entity: existing, backfilled: false };
         }
         this.setContextDirtyState(ctx, true);
-        try {
-          const result = await this.backfillComponentInstanceUidLocked(ctx, existing, {
-            emitEvent: true,
-          });
-          this.setContextDirtyState(ctx, false);
-          return result;
-        } catch (err) {
-          this.setContextDirtyState(ctx, false);
-          throw err;
-        }
+        const result = await this.backfillComponentInstanceUidLocked(ctx, existing, idOrSlug, {
+          emitEvent: true,
+        });
+        this.setContextDirtyState(ctx, false);
+        return result;
       }
       if (entityType === "inspiration") {
         const existing = await this.getInspirationOnContext(ctx, idOrSlug);
@@ -4848,13 +4876,35 @@ export class VaultManager {
 
     const codePath = assertNoSymlinkAlongSegments(componentDir, ["Component.tsx"]);
     const meta = ComponentMetaSchema.parse(await readJsonFile(metaPath));
+    if (meta.slug !== safeSlug) {
+      throw new BowerError(
+        "VAULT_CONFLICT_DETECTED",
+        `Component meta directory mismatch: components/${safeSlug}/meta.json has slug "${meta.slug}"`,
+        {
+          relPath: `components/${safeSlug}/meta.json`,
+          expectedSlug: safeSlug,
+          actualSlug: meta.slug,
+        },
+      );
+    }
     const code = fs.existsSync(codePath) ? await fsp.readFile(codePath, "utf8") : "";
     return { meta, code };
   }
 
-  async getComponent(slug: string): Promise<ComponentDetail | null> {
+  async getComponent(
+    slug: string,
+    options?: { session?: VaultSessionRef },
+  ): Promise<ComponentDetail | null> {
     const ctx = this.requireActiveContext();
-    return this.getComponentOnContext(ctx, slug);
+    if (options?.session) {
+      this.assertSessionMatches(ctx, options.session);
+    }
+    const detail = await this.getComponentOnContext(ctx, slug);
+    if (options?.session) {
+      const current = this.requireActiveContext();
+      this.assertSessionMatches(current, options.session);
+    }
+    return detail;
   }
 
   async upsertComponent(rawInput: UpsertComponentWithLockInput): Promise<ComponentDetail> {

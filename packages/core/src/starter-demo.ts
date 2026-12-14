@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import {
   type BoardEntity,
   type ComponentMeta,
@@ -24,15 +25,6 @@ export const STARTER_DEMO_COMPONENT_SLUGS = [
   "demo-editorial-card",
   "demo-metric-card",
 ] as const;
-
-export const STARTER_DEMO_COMPONENT_UIDS: Record<
-  (typeof STARTER_DEMO_COMPONENT_SLUGS)[number],
-  string
-> = {
-  "demo-action-bar": "33333333-3333-4333-8333-333333333301",
-  "demo-editorial-card": "33333333-3333-4333-8333-333333333302",
-  "demo-metric-card": "33333333-3333-4333-8333-333333333303",
-};
 
 export const DEFAULT_PERSONAL_TASTE_SLUG = "my-taste";
 export const DEFAULT_PERSONAL_TASTE_NAME = "我的审美";
@@ -556,22 +548,13 @@ export function getStarterDemoComponentSeeds(): StarterDemoComponentSeed[] {
   ];
 }
 
-export function resolveStarterDemoComponentInstanceUid(
-  meta: Pick<ComponentMeta, "slug" | "isDemo">,
-): string | undefined {
-  if (meta.isDemo !== true) {
-    return undefined;
-  }
-  return (STARTER_DEMO_COMPONENT_UIDS as Record<string, string | undefined>)[meta.slug];
-}
-
 export function buildDemoComponentMeta(
   seed: StarterDemoComponentSeed,
   timestamp: string,
 ): ComponentMeta {
   return {
     slug: seed.slug,
-    instanceUid: STARTER_DEMO_COMPONENT_UIDS[seed.slug],
+    instanceUid: crypto.randomUUID(),
     name: seed.name,
     category: seed.category,
     framework: "react-tailwind",

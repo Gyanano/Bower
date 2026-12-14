@@ -64,6 +64,7 @@ export interface StudioAiControllerOptions {
   getSession?: () => Promise<VaultSessionRef | null>;
   getComponent?: () => ComponentDetail | null;
   getTasteSlug?: () => string;
+  getEditGeneration?: () => number;
   onShowStatusToast?: (
     tone: "success" | "error" | "info",
     title: string,
@@ -72,7 +73,12 @@ export interface StudioAiControllerOptions {
   onOpenAiKeyDrawer?: (reasonHint?: string) => void;
   onProposalAccepted?: (
     detail: ComponentDetail,
-    context: { initiatingComponentSlug: string | null },
+    context: {
+      initiatingComponentSlug: string | null;
+      initiatingInstanceUid?: string | null;
+      originSession?: VaultSessionRef | null;
+      initiatingEditGeneration?: number;
+    },
   ) => void;
 }
 
@@ -866,7 +872,10 @@ export class StudioAiController {
     if (this.disposed) {
       return null;
     }
-    const initiatingComponentSlug = this.options.getComponent?.()?.meta.slug ?? null;
+    const initiatingComponent = this.options.getComponent?.() ?? null;
+    const initiatingComponentSlug = initiatingComponent?.meta.slug ?? null;
+    const initiatingInstanceUid = initiatingComponent?.meta.instanceUid ?? null;
+    const initiatingEditGeneration = this.options.getEditGeneration?.();
     const bridge = this.options.bridge;
     if (!bridge?.components || typeof bridge.components.applyAiProposal !== "function") {
       this.notifyError("当前环境无法采纳提案", new Error("组件服务暂不可用"));
@@ -906,8 +915,37 @@ export class StudioAiController {
       return null;
     }
     this.patch({ applyingProposal: true, error: null });
+    const hasSessionStillMatching = async (): Promise<boolean> => {
+      if (this.disposed) {
+        return false;
+      }
+      if (
+        !this.session ||
+        this.session.vaultInstanceKey !== session.vaultInstanceKey ||
+        this.session.vaultEpoch !== session.vaultEpoch
+      ) {
+        return false;
+      }
+      if (this.options.getSession) {
+        const liveSession = await this.options.getSession();
+        if (
+          !liveSession ||
+          liveSession.vaultInstanceKey !== session.vaultInstanceKey ||
+          liveSession.vaultEpoch !== session.vaultEpoch
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
     try {
       const detail = await bridge.components.applyAiProposal(input);
+      if (!(await hasSessionStillMatching())) {
+        if (!this.disposed) {
+          this.patch({ applyingProposal: false });
+        }
+        return null;
+      }
       this.compileSeq += 1;
       this.patch({
         applyingProposal: false,
@@ -923,11 +961,21 @@ export class StudioAiController {
         "已存入我的组件库",
         `${detail.meta.name} · v${detail.meta.version}`,
       );
-      this.options.onProposalAccepted?.(detail, { initiatingComponentSlug });
+      this.options.onProposalAccepted?.(detail, {
+        initiatingComponentSlug,
+        initiatingInstanceUid,
+        originSession: session,
+        ...(initiatingEditGeneration !== undefined ? { initiatingEditGeneration } : {}),
+      });
       return detail;
     } catch (error) {
-      this.patch({ applyingProposal: false });
-      this.notifyError("采纳提案失败", error);
+      const stillActive = await hasSessionStillMatching();
+      if (!this.disposed) {
+        this.patch({ applyingProposal: false });
+      }
+      if (stillActive) {
+        this.notifyError("采纳提案失败", error);
+      }
       return null;
     }
   }

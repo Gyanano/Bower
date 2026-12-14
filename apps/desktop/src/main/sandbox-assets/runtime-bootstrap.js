@@ -1,9 +1,23 @@
+function resolvePreviewCacheKey() {
+  try {
+    const pathname = typeof window !== "undefined" ? (window.location?.pathname ?? "") : "";
+    const match = /^\/([0-9a-f]{64})\/index\.html$/i.exec(pathname);
+    return match ? match[1].toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 function postPreviewStatus(type, message) {
   try {
     if (typeof window === "undefined" || !window.parent || window.parent === window) {
       return;
     }
     const payload = { source: "bower-preview", type };
+    const cacheKey = resolvePreviewCacheKey();
+    if (cacheKey) {
+      payload.cacheKey = cacheKey;
+    }
     if (typeof message === "string" && message.length > 0) {
       payload.message = message.slice(0, 500);
     }

@@ -20,10 +20,13 @@ import {
   computeRegularPanBounds,
   computeTallPageRenderWidth,
   isTallFullPageDimensions,
+  resolveAnchoredQuickLookIndex,
   type TallPageReaderMode,
 } from "@/lib/media-layout";
 import { cn } from "@/lib/utils";
 import { CopyPromptButton, type CopyPromptVariant } from "./copy-prompt-button";
+
+export { resolveAnchoredQuickLookIndex };
 
 export async function openQuickLookExternalUrl(
   rawUrl: string,
@@ -101,8 +104,10 @@ export interface QuickLookModalProps {
   open: boolean;
   items: QuickLookItem[];
   currentIndex: number;
+  activeItemId?: string | null;
   onClose: () => void;
   onIndexChange: (nextIndex: number) => void;
+  onActiveItemIdChange?: (itemId: string) => void;
   language?: "zh-CN" | "en";
   onOpenInspector?: (item: QuickLookItem) => void;
   onColorCopied?: (hex: string) => void;
@@ -121,8 +126,10 @@ export function QuickLookModal({
   open,
   items,
   currentIndex,
+  activeItemId = null,
   onClose,
   onIndexChange,
+  onActiveItemIdChange,
   language = "zh-CN",
   onOpenInspector,
   onColorCopied,
@@ -180,8 +187,7 @@ export function QuickLookModal({
     moved: false,
   });
 
-  const safeIndex =
-    items.length > 0 ? ((currentIndex % items.length) + items.length) % items.length : 0;
+  const safeIndex = resolveAnchoredQuickLookIndex(items, activeItemId, currentIndex);
   const activeItem = items[safeIndex] ?? null;
 
   const activeMediaKind: MediaKind = activeItem
@@ -268,7 +274,7 @@ export function QuickLookModal({
     [clampPan, isTallPageActive, minZoom, panX, panY],
   );
 
-  // Reset zoom/pan/tallMode when switching items or closing, and release full-res GPU buffers cleanly on close
+  // Reset zoom/pan/tallMode only when switching active item ID or closing, never on mere index shifts
   // biome-ignore lint/correctness/useExhaustiveDependencies: MotionValue setters and refs reset imperatively on item/open change
   React.useEffect(() => {
     zoomRef.current = 1;
@@ -283,6 +289,7 @@ export function QuickLookModal({
     dragRef.current.moved = false;
     if (tallScrollRef.current) {
       tallScrollRef.current.scrollTop = 0;
+      tallScrollRef.current.scrollLeft = 0;
     }
     if (!open) {
       const video = videoRef.current;
@@ -296,7 +303,27 @@ export function QuickLookModal({
         img.removeAttribute("src");
       }
     }
-  }, [safeIndex, activeItem?.id, open]);
+  }, [activeItem?.id, open]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: activeItem?.id ensures previous video buffer is paused and released on item switch
+  React.useEffect(() => {
+    const video = videoRef.current;
+    if (!open || !isVideoActive) {
+      if (video) {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      }
+      return;
+    }
+    return () => {
+      if (video) {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      }
+    };
+  }, [open, isVideoActive, activeItem?.id]);
 
   React.useEffect(() => {
     return () => {
@@ -323,13 +350,23 @@ export function QuickLookModal({
 
   const goPrevious = React.useCallback(() => {
     if (items.length <= 1) return;
-    onIndexChange((safeIndex - 1 + items.length) % items.length);
-  }, [items.length, onIndexChange, safeIndex]);
+    const nextIdx = (safeIndex - 1 + items.length) % items.length;
+    onIndexChange(nextIdx);
+    const nextItem = items[nextIdx];
+    if (nextItem) {
+      onActiveItemIdChange?.(nextItem.id);
+    }
+  }, [items, onActiveItemIdChange, onIndexChange, safeIndex]);
 
   const goNext = React.useCallback(() => {
     if (items.length <= 1) return;
-    onIndexChange((safeIndex + 1) % items.length);
-  }, [items.length, onIndexChange, safeIndex]);
+    const nextIdx = (safeIndex + 1) % items.length;
+    onIndexChange(nextIdx);
+    const nextItem = items[nextIdx];
+    if (nextItem) {
+      onActiveItemIdChange?.(nextItem.id);
+    }
+  }, [items, onActiveItemIdChange, onIndexChange, safeIndex]);
 
   // P2-16: hold latest keyboard handlers in a ref so the keydown listener mounts once per open
   const keyActionsRef = React.useRef({
@@ -653,6 +690,7 @@ export function QuickLookModal({
                           applyZoom(1);
                           if (tallScrollRef.current) {
                             tallScrollRef.current.scrollTop = 0;
+                            tallScrollRef.current.scrollLeft = 0;
                           }
                         }}
                         className={cn(
@@ -821,7 +859,7 @@ export function QuickLookModal({
               <div
                 ref={tallScrollRef}
                 onWheel={handleTallStageWheel}
-                className="flex h-full w-full items-start justify-center overflow-x-auto overflow-y-auto rounded-[16px] px-4 py-3"
+                className="flex h-full w-full items-start overflow-x-auto overflow-y-auto rounded-[16px] px-4 py-3"
               >
                 <img
                   ref={imgRef}
@@ -838,10 +876,11 @@ export function QuickLookModal({
                     }
                     if (tallScrollRef.current) {
                       tallScrollRef.current.scrollTop = 0;
+                      tallScrollRef.current.scrollLeft = 0;
                     }
                   }}
                   style={{ width: `${tallRenderWidth}px`, height: "auto" }}
-                  className="block max-w-none shrink-0 rounded-[8px] border border-white/12 shadow-2xl select-none"
+                  className="mx-auto block max-w-none shrink-0 rounded-[8px] border border-white/12 shadow-2xl select-none"
                   draggable={false}
                 />
               </div>

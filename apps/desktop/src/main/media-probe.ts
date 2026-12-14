@@ -52,14 +52,13 @@ export interface VideoSourceInputResult {
 }
 
 async function selectRepresentativePosterFrame(frames: readonly Uint8Array[]): Promise<Uint8Array> {
-  if (frames.length <= 1) {
+  if (frames.length === 0) {
+    throw new BowerError("MEDIA_PROBE_FAILED", "Video probe returned no poster frame");
+  }
+  if (frames.length === 1) {
     return frames[0] ?? new Uint8Array();
   }
-  const firstFrame = frames[0];
-  if (!firstFrame) {
-    return new Uint8Array();
-  }
-  let bestFrame: Uint8Array = firstFrame;
+  let bestFrame: Uint8Array | null = null;
   let bestScore = Number.NEGATIVE_INFINITY;
   for (const frame of frames) {
     try {
@@ -96,8 +95,11 @@ async function selectRepresentativePosterFrame(frames: readonly Uint8Array[]): P
         bestFrame = frame;
       }
     } catch {
-      return bestFrame;
+      // Skip corrupt or unscorable frame so valid remaining frames can still be chosen.
     }
+  }
+  if (!bestFrame) {
+    throw new BowerError("MEDIA_PROBE_FAILED", "Video probe failed to score any valid frame");
   }
   return bestFrame;
 }
@@ -461,15 +463,37 @@ export class VideoPosterProbe {
         if (!Array.isArray(outcome.frames) || outcome.frames.length === 0) {
           throw new BowerError("MEDIA_PROBE_FAILED", "Video probe returned no frames");
         }
+        const rawTimes = Array.isArray(outcome.timesMs) ? outcome.timesMs : [];
         const frames: Uint8Array[] = [];
-        for (const frameDataUrl of outcome.frames) {
-          const jpeg = decodeJpegDataUrl(frameDataUrl);
-          await this.validateFrame(jpeg);
-          frames.push(jpeg);
+        const timesMs: number[] = [];
+        let lastFrameError: unknown = null;
+        for (let i = 0; i < outcome.frames.length; i += 1) {
+          const frameDataUrl = outcome.frames[i];
+          if (typeof frameDataUrl !== "string") {
+            lastFrameError = new BowerError(
+              "MEDIA_PROBE_FAILED",
+              "Video probe returned invalid frame data",
+            );
+            continue;
+          }
+          try {
+            const jpeg = decodeJpegDataUrl(frameDataUrl);
+            await this.validateFrame(jpeg);
+            frames.push(jpeg);
+            timesMs.push(Number(rawTimes[i]) || 0);
+          } catch (error) {
+            lastFrameError = error;
+          }
         }
-        const timesMs = Array.isArray(outcome.timesMs)
-          ? outcome.timesMs.map((value) => Number(value) || 0)
-          : frames.map(() => 0);
+        if (frames.length === 0) {
+          if (BowerError.isBowerError(lastFrameError)) {
+            throw lastFrameError;
+          }
+          throw new BowerError("MEDIA_PROBE_FAILED", "Video probe decoded zero valid frames", {
+            cause:
+              lastFrameError instanceof Error ? lastFrameError.message : String(lastFrameError),
+          });
+        }
         return {
           width,
           height,

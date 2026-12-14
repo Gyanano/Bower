@@ -164,6 +164,35 @@ export class MiniElement extends MiniNode {
   private readonly attrs = new Map<string, string>();
   readonly style: Record<string, string> = {};
   readonly srcHistory: string[] = [];
+  private _value = "";
+  private _defaultValue = "";
+  private _dirtyValue = false;
+  scrollTop = 0;
+  scrollLeft = 0;
+
+  get defaultValue(): string {
+    return this._defaultValue;
+  }
+
+  set defaultValue(next: string) {
+    this._defaultValue = String(next);
+    if (!this._dirtyValue) {
+      this._value = this._defaultValue;
+    }
+  }
+
+  get value(): string {
+    return this._value;
+  }
+
+  set value(next: string) {
+    this._dirtyValue = true;
+    this._value = String(next);
+  }
+
+  attachEvent(_type: string, _listener: unknown): void {}
+
+  detachEvent(_type: string, _listener: unknown): void {}
 
   constructor(tag: string, ownerDocument: MiniDocument) {
     super(1, tag.toUpperCase(), ownerDocument);

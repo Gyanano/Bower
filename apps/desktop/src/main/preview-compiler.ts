@@ -8,8 +8,10 @@ import {
   assertCanonicalPathInside,
   assertNoSymlinkAlongSegmentsAsync,
   componentImportRequiresRuntimeDep,
+  resolveCanonicalPath,
   type VaultManager,
   validateComponentSource,
+  verifyExistingFileInsideCanonicalRootAsync,
   writeFileAtomic,
 } from "@bower/core";
 import {
@@ -28,12 +30,14 @@ import {
 import type { Message, Plugin } from "esbuild";
 import { compileSandboxTailwindCss } from "./tailwind-sandbox.js";
 
-export const PREVIEW_BASE_VERSION = "preview-v3";
+export const PREVIEW_BASE_VERSION = "preview-v4";
 export const DEFAULT_MAX_PREVIEW_CACHE_ENTRIES = 256;
 export const PREVIEW_COMPILE_TIMEOUT_MS = 5_000;
 export const PREVIEW_CACHE_DIR_NAME = "cp";
+export const PREVIEW_CACHE_META_FILE = "cache-key.txt";
 export const PREVIEW_SHORT_HASH_LEN = 16;
 const SHORT_PREVIEW_DIR_PATTERN = /^[0-9a-f]{16}$/;
+const FULL_CACHE_KEY_PATTERN = /^[0-9a-f]{64}$/;
 const CONFIG_PLACEHOLDER = "__BOWER_PREVIEW_CONFIG__";
 const CANVAS_BG_PLACEHOLDER = "__BOWER_CANVAS_BG__";
 const CANVAS_THEME_PLACEHOLDER = "__BOWER_CANVAS_THEME__";
@@ -54,6 +58,30 @@ export function formatPreviewSessionPartition(
 
 export function resolvePreviewCacheEntryDir(previewRoot: string, cacheKey: string): string {
   return path.resolve(previewRoot, toShortPreviewHash(cacheKey));
+}
+
+export async function verifyPreviewCacheKeyMarker(
+  previewRoot: string,
+  cacheDir: string,
+  expectedCacheKey: string,
+): Promise<boolean> {
+  if (!FULL_CACHE_KEY_PATTERN.test(expectedCacheKey)) {
+    return false;
+  }
+  const entryDirName = toShortPreviewHash(expectedCacheKey);
+  if (path.basename(cacheDir) !== entryDirName) {
+    return false;
+  }
+  const canonicalRoot = resolveCanonicalPath(previewRoot);
+  const resolvedEntryDir = path.resolve(canonicalRoot, entryDirName);
+  assertCanonicalPathInside(canonicalRoot, resolvedEntryDir);
+  const markerPath = path.join(resolvedEntryDir, PREVIEW_CACHE_META_FILE);
+  const verified = await verifyExistingFileInsideCanonicalRootAsync(canonicalRoot, markerPath);
+  if (!verified || verified.sizeBytes <= 0 || verified.sizeBytes > 128) {
+    return false;
+  }
+  const recorded = (await fsp.readFile(verified.realPath, "utf8")).trim();
+  return recorded === expectedCacheKey;
 }
 
 function resolveCanvasShellPresentation(
@@ -931,6 +959,7 @@ export class PreviewCompiler {
       const cached = await this.readCacheHit(
         root,
         cacheDir,
+        cacheKey,
         paths.bundle,
         paths.tokens,
         paths.base,
@@ -967,6 +996,13 @@ export class PreviewCompiler {
 
     this.assertSessionStillActive(startedSession);
     await this.prepareCacheDir(root, entryDirName, startedSession);
+    await this.writeCacheFile(
+      root,
+      cacheDir,
+      PREVIEW_CACHE_META_FILE,
+      `${cacheKey}\n`,
+      startedSession,
+    );
     await this.writeCacheFile(root, cacheDir, "bundle.js", bundle, startedSession);
     await this.writeCacheFile(root, cacheDir, "tokens.css", normalizedTasteCss, startedSession);
     await this.writeCacheFile(root, cacheDir, "preview-base.css", previewBaseCss, startedSession);
@@ -1092,15 +1128,20 @@ export class PreviewCompiler {
   private async readCacheHit(
     root: string,
     cacheDir: string,
+    expectedCacheKey: string,
     bundlePath: string,
     tokensPath: string,
     basePath: string,
   ): Promise<number | null> {
-    const cacheKey = path.basename(cacheDir);
+    const entryDirName = path.basename(cacheDir);
     try {
-      await assertNoSymlinkAlongSegmentsAsync(root, [cacheKey, "bundle.js"]);
-      await assertNoSymlinkAlongSegmentsAsync(root, [cacheKey, "tokens.css"]);
-      await assertNoSymlinkAlongSegmentsAsync(root, [cacheKey, "preview-base.css"]);
+      const markerMatches = await verifyPreviewCacheKeyMarker(root, cacheDir, expectedCacheKey);
+      if (!markerMatches) {
+        return null;
+      }
+      await assertNoSymlinkAlongSegmentsAsync(root, [entryDirName, "bundle.js"]);
+      await assertNoSymlinkAlongSegmentsAsync(root, [entryDirName, "tokens.css"]);
+      await assertNoSymlinkAlongSegmentsAsync(root, [entryDirName, "preview-base.css"]);
       const [bundleStat, tokensStat, baseStat] = await Promise.all([
         fsp.stat(bundlePath),
         fsp.stat(tokensPath),

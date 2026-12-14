@@ -1,9 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ComponentDetail, ComponentMeta } from "@bower/shared";
+import type {
+  BowerHostBridge,
+  ComponentDetail,
+  ComponentMeta,
+  VaultSessionRef,
+} from "@bower/shared";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildComponentMarkdownCopy,
   buildComponentMetaJsonCopy,
@@ -15,6 +20,7 @@ import {
   ComponentStudio,
   DEFAULT_PREVIEW_PARAMS,
   formatStudioError,
+  isComponentAsyncResultOwned,
   parseComponentTags,
 } from "@/components/studio/ComponentStudio";
 import { findViewportPresetId, PreviewControls } from "@/components/studio/PreviewControls";
@@ -36,7 +42,13 @@ import {
   hydrateComponentMeta,
   hydrateComponentsList,
 } from "@/lib/host-bridge-adapter";
-import { findMiniElements, MiniIFrameElement, setupMiniDom } from "./mini-dom-harness";
+import {
+  createMiniDispatchEvent,
+  findMiniElements,
+  MiniElement,
+  MiniIFrameElement,
+  setupMiniDom,
+} from "./mini-dom-harness";
 
 const RENDERER_ROOT = path.resolve(import.meta.dirname, "..");
 const VALID_KEY = "9f2c4d1b7a5e8036c4b2a1908f7e6d5c4b3a291807f6e5d4c3b2a1908f7e6d5c";
@@ -285,6 +297,74 @@ describe("SandboxPreview security contract", () => {
       resetSandboxPreviewRegistry();
     }
   });
+
+  it("[Pre-Trial 1] ignores stale SandboxPreview postMessage payloads whose cacheKey mismatches the current preview URL", () => {
+    resetSandboxPreviewRegistry();
+    const dom = setupMiniDom();
+    const key1 = "1".repeat(64);
+    const key2 = "2".repeat(64);
+    const url1 = `bower-sandbox://preview/${key1}/index.html`;
+    const url2 = `bower-sandbox://preview/${key2}/index.html`;
+    const statuses: Array<{ status: string; msg?: string }> = [];
+    try {
+      dom.mount(
+        React.createElement(SandboxPreview, {
+          previewUrl: url1,
+          cacheKey: key1,
+          active: true,
+          onStatusChange: (status, msg) => statuses.push({ status, msg }),
+        }),
+      );
+      dom.mount(
+        React.createElement(SandboxPreview, {
+          previewUrl: url2,
+          cacheKey: key2,
+          active: true,
+          onStatusChange: (status, msg) => statuses.push({ status, msg }),
+        }),
+      );
+      const iframe = findMiniElements(
+        dom.container,
+        (el) => el instanceof MiniIFrameElement,
+      )[0] as MiniIFrameElement;
+      expect(iframe).toBeDefined();
+
+      // Stale ready/error from url1 must be ignored
+      React.act(() => {
+        dom.doc.dispatchEvent(
+          createMiniDispatchEvent("message", {
+            source: iframe.contentWindow,
+            data: JSON.stringify({
+              source: "bower-preview",
+              type: "error",
+              cacheKey: key1,
+              message: "stale error",
+            }),
+          } as Record<string, unknown>),
+        );
+      });
+      expect(statuses).toEqual([]);
+      const wrapper = findMiniElements(dom.container, (el) =>
+        el.hasAttribute("data-sandbox-preview-status"),
+      )[0];
+      expect(wrapper?.getAttribute("data-sandbox-preview-status")).toBe("loading");
+
+      // Matching key2 ready transitions cleanly
+      React.act(() => {
+        dom.doc.dispatchEvent(
+          createMiniDispatchEvent("message", {
+            source: iframe.contentWindow,
+            data: JSON.stringify({ source: "bower-preview", type: "ready", cacheKey: key2 }),
+          } as Record<string, unknown>),
+        );
+      });
+      expect(statuses).toEqual([{ status: "ready", msg: undefined }]);
+      expect(wrapper?.getAttribute("data-sandbox-preview-status")).toBe("ready");
+    } finally {
+      dom.restore();
+      resetSandboxPreviewRegistry();
+    }
+  });
 });
 
 describe("Component Studio copy engine and panels", () => {
@@ -500,5 +580,363 @@ describe("component hydration helpers", () => {
     const changed = hydrateComponentsList([{ ...prevMeta, version: 3 }], prevMap);
     expect(changed[0]).not.toBe(prevMeta);
     expect(changed[0]?.version).toBe(3);
+  });
+});
+
+describe("Step 4C Codex R1 B6 component list decoupling & async draft protection", () => {
+  it("[B6] preserves active component selection and unsaved draft when delayed save, reload, or AI adopt resolves for A, and discards callbacks on vault switch", async () => {
+    resetSandboxPreviewRegistry();
+    const dom = setupMiniDom();
+    try {
+      const sessionA: VaultSessionRef = { vaultInstanceKey: "a".repeat(64), vaultEpoch: 1 };
+      const sessionB: VaultSessionRef = { vaultInstanceKey: "b".repeat(64), vaultEpoch: 2 };
+      const detailA1 = makeDetail({
+        meta: makeMeta({
+          slug: "comp-a",
+          instanceUid: "11111111-1111-4111-8111-111111111111",
+          name: "Component A",
+          version: 1,
+        }),
+        code: "export default function A() { return <div>A v1</div>; }\n",
+      });
+      const detailB1 = makeDetail({
+        meta: makeMeta({
+          slug: "comp-b",
+          instanceUid: "22222222-2222-4222-8222-222222222222",
+          name: "Component B",
+          version: 1,
+        }),
+        code: "export default function B() { return <div>B v1</div>; }\n",
+      });
+
+      const createDeferredDetail = () => {
+        let resolve!: (value: ComponentDetail | null) => void;
+        const promise = new Promise<ComponentDetail | null>((res) => {
+          resolve = res;
+        });
+        return { promise, resolve };
+      };
+
+      let upsertGate = createDeferredDetail();
+      let getGate = createDeferredDetail();
+      let applyProposalGate = createDeferredDetail();
+
+      const componentsMap = new Map<string, ComponentDetail>([
+        ["comp-a", detailA1],
+        ["comp-b", detailB1],
+      ]);
+      const vaultBListUpdates: string[] = [];
+
+      let currentSession: VaultSessionRef = sessionA;
+      let selectedSlug = "comp-a";
+      let listState: ComponentMeta[] = [detailA1.meta, detailB1.meta];
+      const aiEvents = new Set<(event: unknown) => void>();
+
+      const upsertMock = vi.fn(async () => {
+        const res = await upsertGate.promise;
+        if (!res) throw new Error("Cancelled");
+        return res;
+      });
+      const bridge = {
+        vault: {
+          getStatus: async () => ({ isOpen: true, ...currentSession }),
+        },
+        secrets: {
+          getAiKeyStatus: async () => ({ provider: "gemini", configured: true }),
+        },
+        inspirations: {
+          list: async () => [],
+        },
+        ai: {
+          getSettings: async () => ({ activeProvider: "gemini" }),
+          updateSettings: async () => ({ activeProvider: "gemini" }),
+        },
+        events: {
+          onVaultEvent: (listener: (event: unknown) => void) => {
+            aiEvents.add(listener);
+            return () => aiEvents.delete(listener);
+          },
+        },
+        components: {
+          compilePreview: vi.fn(async () => ({
+            cacheKey: "3".repeat(64),
+            previewUrl: `bower-sandbox://preview/${"3".repeat(64)}/index.html`,
+            compiledAt: "2026-01-01T00:00:00.000Z",
+            durationMs: 1,
+            bundleBytes: 512,
+            warnings: [],
+          })),
+          upsert: upsertMock,
+          get: vi.fn(async () => getGate.promise),
+          applyAiProposal: vi.fn(async () => {
+            const res = await applyProposalGate.promise;
+            if (!res) throw new Error("Cancelled");
+            return res;
+          }),
+        },
+      } as unknown as Partial<BowerHostBridge>;
+
+      const renderHarness = () => {
+        const selectedDetail = componentsMap.get(selectedSlug) ?? null;
+        dom.mount(
+          React.createElement(ComponentStudio, {
+            component: selectedDetail,
+            bridge,
+            activeTaste: null,
+            tasteOptions: [],
+            activeTasteSlug: "",
+            onSelectTasteSlug: () => undefined,
+            onShowStatusToast: () => undefined,
+            onSelectComponentSlug: (slug) => {
+              selectedSlug = slug;
+              renderHarness();
+            },
+            onComponentUpdated: (detail, originSession) => {
+              if (
+                originSession &&
+                (originSession.vaultInstanceKey !== currentSession.vaultInstanceKey ||
+                  originSession.vaultEpoch !== currentSession.vaultEpoch)
+              ) {
+                vaultBListUpdates.push(detail.meta.slug);
+                return;
+              }
+              componentsMap.set(detail.meta.slug, detail);
+              listState = listState.map((item) =>
+                item.slug === detail.meta.slug ? detail.meta : item,
+              );
+              // Decoupled list update: NEVER overwrite selectedSlug!
+              renderHarness();
+            },
+            session: currentSession,
+          }),
+        );
+      };
+
+      const setTextareaValue = (text: string) => {
+        const textarea = findMiniElements(dom.container, (el) => el.tagName === "TEXTAREA")[0];
+        expect(textarea).toBeDefined();
+        if (!textarea) return;
+        const valueSetter = Object.getOwnPropertyDescriptor(MiniElement.prototype, "value")?.set;
+        React.act(() => {
+          textarea.dispatchEvent(createMiniDispatchEvent("focusin", { bubbles: true }));
+          valueSetter?.call(textarea, text);
+          textarea.dispatchEvent(createMiniDispatchEvent("keyup", { bubbles: true }));
+          textarea.dispatchEvent(createMiniDispatchEvent("focusout", { bubbles: true }));
+        });
+      };
+
+      const flushAct = async () => {
+        await React.act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      };
+
+      const clickButtonByText = (label: string) => {
+        const btn = findMiniElements(
+          dom.container,
+          (el) => el.tagName === "BUTTON" && el.textContent.includes(label),
+        )[0];
+        expect(btn).toBeDefined();
+        React.act(() => {
+          btn?.dispatchEvent(createMiniDispatchEvent("click", { bubbles: true }));
+        });
+      };
+
+      // Case 1: Delayed save of A while user switches to B and types an unsaved draft
+      renderHarness();
+      await flushAct();
+      clickButtonByText("保存组件");
+      await flushAct();
+
+      selectedSlug = "comp-b";
+      renderHarness();
+      await flushAct();
+      setTextareaValue("// unsaved draft on B during save A");
+      expect(findMiniElements(dom.container, (el) => el.tagName === "TEXTAREA")[0]?.value).toBe(
+        "// unsaved draft on B during save A",
+      );
+
+      const detailA2: ComponentDetail = {
+        ...detailA1,
+        meta: { ...detailA1.meta, version: 2 },
+      };
+      await React.act(async () => {
+        upsertGate.resolve(detailA2);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(selectedSlug).toBe("comp-b");
+      expect(listState.find((c) => c.slug === "comp-a")?.version).toBe(2);
+      expect(findMiniElements(dom.container, (el) => el.tagName === "TEXTAREA")[0]?.value).toBe(
+        "// unsaved draft on B during save A",
+      );
+
+      // Case 2: Delayed reload of A while user switches to B and keeps unsaved draft
+      upsertGate = createDeferredDetail();
+      getGate = createDeferredDetail();
+      // Trigger a conflict error on A so "重新载入最新" button renders, then switch to B mid-reload
+      selectedSlug = "comp-a";
+      renderHarness();
+      await flushAct();
+      upsertMock.mockRejectedValueOnce({
+        code: "VERSION_CONFLICT",
+        message: "conflict",
+      });
+      clickButtonByText("保存组件");
+      await flushAct();
+      clickButtonByText("重新载入最新");
+      await flushAct();
+
+      selectedSlug = "comp-b";
+      renderHarness();
+      await flushAct();
+      setTextareaValue("// unsaved draft on B during reload A");
+
+      const detailA3: ComponentDetail = {
+        meta: { ...detailA1.meta, version: 3, name: "Component A Reloaded" },
+        code: "export default function A3() { return <div>A v3</div>; }\n",
+      };
+      await React.act(async () => {
+        getGate.resolve(detailA3);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(selectedSlug).toBe("comp-b");
+      expect(listState.find((c) => c.slug === "comp-a")?.version).toBe(3);
+      expect(findMiniElements(dom.container, (el) => el.tagName === "TEXTAREA")[0]?.value).toBe(
+        "// unsaved draft on B during reload A",
+      );
+
+      // Case 3: Mounted delayed AI adopt of A while user switches to B and edits unsaved draft
+      applyProposalGate = createDeferredDetail();
+      selectedSlug = "comp-a";
+      renderHarness();
+      await flushAct();
+      await React.act(async () => {
+        for (const listener of aiEvents) {
+          listener({
+            type: "ai:job:updated",
+            vaultInstanceKey: sessionA.vaultInstanceKey,
+            vaultEpoch: sessionA.vaultEpoch,
+            ts: "2026-01-01T00:00:00.000Z",
+            job: {
+              jobId: "job_ui_b6",
+              kind: "component-replication",
+              status: "succeeded",
+              provider: "gemini",
+              model: "gemini-2.5-flash",
+              vaultInstanceKey: sessionA.vaultInstanceKey,
+              vaultEpoch: sessionA.vaultEpoch,
+              targetIdOrSlug: "comp-a",
+              targetInstanceUid: detailA1.meta.instanceUid,
+              targetBaseVersion: 3,
+              sourceInspirationIds: ["insp_01abcdef"],
+              componentReplicationResult: {
+                summary: "AI 复刻组件 A",
+                code: "export default function A4() { return <div>A v4</div>; }\n",
+                runtimeDeps: ["react"],
+                aestheticTags: ["弹性"],
+                warnings: [],
+              },
+              createdAt: "2026-01-01T00:00:00.000Z",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            },
+          });
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      clickButtonByText("采纳存入我的组件库");
+      await flushAct();
+
+      selectedSlug = "comp-b";
+      renderHarness();
+      await flushAct();
+      setTextareaValue("// unsaved draft on B during AI adopt A");
+
+      const detailA4: ComponentDetail = {
+        meta: { ...detailA1.meta, version: 4, name: "Component A AI Adopted" },
+        code: "export default function A4() { return <div>A v4</div>; }\n",
+      };
+      await React.act(async () => {
+        applyProposalGate.resolve(detailA4);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(selectedSlug).toBe("comp-b");
+      expect(listState.find((c) => c.slug === "comp-a")?.version).toBe(4);
+      expect(findMiniElements(dom.container, (el) => el.tagName === "TEXTAREA")[0]?.value).toBe(
+        "// unsaved draft on B during AI adopt A",
+      );
+
+      expect(
+        isComponentAsyncResultOwned({
+          currentSession: sessionA,
+          originSession: sessionA,
+          currentSlug: "comp-b",
+          targetSlug: "comp-a",
+          currentInstanceUid: detailB1.meta.instanceUid,
+          targetInstanceUid: detailA1.meta.instanceUid,
+          currentGeneration: 5,
+          expectedGeneration: 5,
+        }),
+      ).toBe(false);
+      expect(
+        isComponentAsyncResultOwned({
+          currentSession: sessionB,
+          originSession: sessionA,
+          currentSlug: "comp-a",
+          targetSlug: "comp-a",
+          currentInstanceUid: detailA1.meta.instanceUid,
+          targetInstanceUid: detailA1.meta.instanceUid,
+          currentGeneration: 5,
+          expectedGeneration: 5,
+        }),
+      ).toBe(false);
+
+      // Case 4: Delayed save of A while switching Vault A -> Vault B discards completely
+      upsertGate = createDeferredDetail();
+      upsertMock.mockImplementationOnce(async () => {
+        const res = await upsertGate.promise;
+        if (!res) throw new Error("Cancelled");
+        return res;
+      });
+      selectedSlug = "comp-a";
+      renderHarness();
+      await flushAct();
+      clickButtonByText("保存组件");
+      await flushAct();
+
+      currentSession = sessionB;
+      selectedSlug = "comp-b";
+      listState = [detailB1.meta];
+      renderHarness();
+      await flushAct();
+      setTextareaValue("// vault B protected draft");
+
+      await React.act(async () => {
+        upsertGate.resolve({
+          ...detailA1,
+          meta: { ...detailA1.meta, version: 99, name: "Stale Vault A Save" },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(vaultBListUpdates).toEqual([]);
+      expect(listState.map((c) => c.slug)).toEqual(["comp-b"]);
+      expect(selectedSlug).toBe("comp-b");
+      expect(findMiniElements(dom.container, (el) => el.tagName === "TEXTAREA")[0]?.value).toBe(
+        "// vault B protected draft",
+      );
+    } finally {
+      dom.restore();
+      resetSandboxPreviewRegistry();
+    }
   });
 });

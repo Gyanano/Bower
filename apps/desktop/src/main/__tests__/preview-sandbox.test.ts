@@ -14,6 +14,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   computePreviewCacheKey,
   PREVIEW_BASE_VERSION,
+  PREVIEW_CACHE_META_FILE,
   PreviewCompiler,
   resolvePreviewCacheEntryDir,
   toShortPreviewHash,
@@ -727,5 +728,56 @@ describe("preview compiler and sandbox protocol", () => {
       }
       await sessionVault.close().catch(() => undefined);
     }
+  });
+
+  it("[N4] verifies full 64-hex cacheKey marker and rejects same-16-hex-prefix tail mismatch on protocol serve & cache hit", async () => {
+    const rootDir = compiler.getPreviewRoot();
+    if (!rootDir) {
+      throw new Error("preview root missing");
+    }
+    const compiled = await compiler.compile({
+      source: VALID_COMPONENT_SOURCE,
+      runtimeDeps: ["react"],
+      tasteTokensCss: DEFAULT_TASTE_CSS,
+      forceRecompile: true,
+    });
+    const entryDir = resolvePreviewCacheEntryDir(rootDir, compiled.cacheKey);
+    const markerPath = path.join(entryDir, PREVIEW_CACHE_META_FILE);
+    expect((await fsp.readFile(markerPath, "utf8")).trim()).toBe(compiled.cacheKey);
+
+    registerSandboxProtocolHandler({
+      resolvePreviewRoot: () => compiler.getPreviewRoot(),
+      allowedEntry: {
+        kind: "file",
+        filePath: path.normalize("C:\\Bower\\dist\\renderer\\index.html"),
+        fileUrl: "file:///C:/Bower/dist/renderer/index.html",
+      },
+    });
+
+    const flippedLastChar = compiled.cacheKey.endsWith("0") ? "1" : "0";
+    const collidingPrefixKey = `${compiled.cacheKey.slice(0, 63)}${flippedLastChar}`;
+    expect(toShortPreviewHash(collidingPrefixKey)).toBe(toShortPreviewHash(compiled.cacheKey));
+
+    expect(
+      (await callSandboxHandler(`bower-sandbox://preview/${compiled.cacheKey}/index.html`)).status,
+    ).toBe(200);
+    expect(
+      (await callSandboxHandler(`bower-sandbox://preview/${collidingPrefixKey}/index.html`)).status,
+    ).toBe(404);
+
+    await fsp.writeFile(markerPath, `${collidingPrefixKey}\n`, "utf8");
+    expect(
+      (await callSandboxHandler(`bower-sandbox://preview/${compiled.cacheKey}/index.html`)).status,
+    ).toBe(404);
+    const recompiled = await compiler.compile({
+      source: VALID_COMPONENT_SOURCE,
+      runtimeDeps: ["react"],
+      tasteTokensCss: DEFAULT_TASTE_CSS,
+    });
+    expect(recompiled.cacheKey).toBe(compiled.cacheKey);
+    expect((await fsp.readFile(markerPath, "utf8")).trim()).toBe(compiled.cacheKey);
+    expect(
+      (await callSandboxHandler(`bower-sandbox://preview/${compiled.cacheKey}/index.html`)).status,
+    ).toBe(200);
   });
 });

@@ -9,7 +9,8 @@ import {
   extractPaletteFromMultiFrameRgba,
   extractPaletteFromVideoFrames,
   getStarterDemoComponentSeeds,
-  STARTER_DEMO_COMPONENT_UIDS,
+  SqliteIndexManager,
+  STARTER_DEMO_COMPONENT_SLUGS,
   VaultManager,
   validateComponentSource,
   validateVideoProbeResult,
@@ -24,15 +25,23 @@ afterEach(async () => {
 });
 
 describe("P0-1 starter demo determinism & save lifecycle", () => {
-  it("gives every starter demo component a valid deterministic instanceUid and non-empty default props", () => {
+  it("gives every starter demo component a fresh unique random UUID instanceUid and non-empty default props", () => {
     const seeds = getStarterDemoComponentSeeds();
     expect(seeds).toHaveLength(3);
 
+    const generatedUids = new Set<string>();
     for (const seed of seeds) {
-      const uid = STARTER_DEMO_COMPONENT_UIDS[seed.slug];
-      expect(uid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
-      const meta = buildDemoComponentMeta(seed, "2026-12-15T00:00:00.000Z");
-      expect(meta.instanceUid).toBe(uid);
+      const meta1 = buildDemoComponentMeta(seed, "2026-12-15T00:00:00.000Z");
+      const meta2 = buildDemoComponentMeta(seed, "2026-12-15T00:00:01.000Z");
+      expect(meta1.instanceUid).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+      expect(meta2.instanceUid).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+      expect(meta1.instanceUid).not.toBe(meta2.instanceUid);
+      if (meta1.instanceUid) generatedUids.add(meta1.instanceUid);
+      if (meta2.instanceUid) generatedUids.add(meta2.instanceUid);
       expect(Object.keys(seed.previewParams.defaultProps).length).toBeGreaterThan(0);
       for (const value of Object.values(seed.previewParams.defaultProps)) {
         if (typeof value === "string") {
@@ -43,6 +52,7 @@ describe("P0-1 starter demo determinism & save lifecycle", () => {
         validateComponentSource(seed.code, { runtimeDeps: seed.runtimeDeps }),
       ).not.toThrow();
     }
+    expect(generatedUids.size).toBe(6);
   });
 
   it("allows editing and saving starter demo components in VaultManager without instanceUid conflict", async () => {
@@ -61,7 +71,9 @@ describe("P0-1 starter demo determinism & save lifecycle", () => {
       if (!loaded) {
         throw new Error("Expected demo-action-bar to be seeded");
       }
-      expect(loaded.meta.instanceUid).toBe(STARTER_DEMO_COMPONENT_UIDS["demo-action-bar"]);
+      expect(loaded.meta.instanceUid).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      );
 
       const updated = await vault.upsertComponent({
         slug: "demo-action-bar",
@@ -125,13 +137,15 @@ describe("P0-1 starter demo determinism & save lifecycle", () => {
         const listed = reopened.listComponents();
         const demoListed = listed.find((c) => c.slug === "demo-action-bar");
         const customListed = listed.find((c) => c.slug === "legacy-custom-card");
-        expect(demoListed?.instanceUid).toBe(STARTER_DEMO_COMPONENT_UIDS["demo-action-bar"]);
+        expect(demoListed?.instanceUid).toMatch(
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+        );
         expect(customListed?.instanceUid).toMatch(
           /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
         );
 
         const loadedDemo = await reopened.getComponent("demo-action-bar");
-        expect(loadedDemo?.meta.instanceUid).toBe(STARTER_DEMO_COMPONENT_UIDS["demo-action-bar"]);
+        expect(loadedDemo?.meta.instanceUid).toBe(demoListed?.instanceUid);
         if (!loadedDemo) {
           throw new Error("Expected healed demo-action-bar");
         }
@@ -156,7 +170,7 @@ describe("P0-1 starter demo determinism & save lifecycle", () => {
           code: `${loadedDemo.code}\n// legacy healed\n`,
         });
         expect(saved.meta.version).toBe(2);
-        expect(saved.meta.instanceUid).toBe(STARTER_DEMO_COMPONENT_UIDS["demo-action-bar"]);
+        expect(saved.meta.instanceUid).toBe(loadedDemo.meta.instanceUid);
 
         await reopened.close();
 
@@ -166,7 +180,7 @@ describe("P0-1 starter demo determinism & save lifecycle", () => {
         try {
           const persisted = await thirdOpen.getComponent("demo-action-bar");
           expect(persisted?.meta.version).toBe(2);
-          expect(persisted?.meta.instanceUid).toBe(STARTER_DEMO_COMPONENT_UIDS["demo-action-bar"]);
+          expect(persisted?.meta.instanceUid).toBe(loadedDemo.meta.instanceUid);
           const persistedCustom = await thirdOpen.getComponent("legacy-custom-card");
           expect(persistedCustom?.meta.instanceUid).toBe(customListed?.instanceUid);
         } finally {
@@ -308,5 +322,318 @@ describe("P1-4 multi-frame dark video palette extraction", () => {
       sampleFramesJpeg: Array.from({ length: 12 }, () => new Uint8Array(validFrame)),
     });
     expect(validated.sampleFramesJpeg).toHaveLength(8);
+  });
+});
+
+describe("Step 4C Codex R1 core regressions (B1, B3, B4)", () => {
+  it("[B1] rejects directory/meta.slug mismatch with VAULT_CONFLICT_DETECTED and performs zero writes to alpha, bravo, or SQLite", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "bower-b1-slug-mismatch-"));
+    tempDirs.push(root);
+    const vaultDir = path.join(root, "vault");
+    const cacheRoot = path.join(root, "cache");
+    const vault = new VaultManager({ cacheRootOverride: cacheRoot });
+    await vault.open(vaultDir, { name: "B1 Slug Mismatch", createIfMissing: true });
+    try {
+      const session = vault.getSessionRef();
+      await vault.upsertComponent({
+        slug: "alpha",
+        name: "Alpha Component",
+        category: "surfaces",
+        code: "export default function Alpha() { return <div>Alpha</div>; }\n",
+        createOnly: true,
+        session,
+      });
+      await vault.upsertComponent({
+        slug: "bravo",
+        name: "Bravo Component",
+        category: "surfaces",
+        code: "export default function Bravo() { return <div>Bravo</div>; }\n",
+        createOnly: true,
+        session,
+      });
+
+      const alphaDir = path.join(vaultDir, "components", "alpha");
+      const bravoDir = path.join(vaultDir, "components", "bravo");
+      const alphaMetaPath = path.join(alphaDir, "meta.json");
+      const alphaCodePath = path.join(alphaDir, "Component.tsx");
+      const bravoMetaPath = path.join(bravoDir, "meta.json");
+      const bravoCodePath = path.join(bravoDir, "Component.tsx");
+
+      const tamperedAlpha = JSON.parse(await fs.readFile(alphaMetaPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      delete tamperedAlpha.instanceUid;
+      tamperedAlpha.slug = "bravo";
+      await fs.writeFile(alphaMetaPath, `${JSON.stringify(tamperedAlpha, null, 2)}\n`, "utf8");
+
+      const baselineAlphaMeta = await fs.readFile(alphaMetaPath);
+      const baselineAlphaCode = await fs.readFile(alphaCodePath);
+      const baselineBravoMeta = await fs.readFile(bravoMetaPath);
+      const baselineBravoCode = await fs.readFile(bravoCodePath);
+      const baselineList = vault.listComponents();
+
+      await expect(vault.getComponent("alpha")).rejects.toMatchObject({
+        code: "VAULT_CONFLICT_DETECTED",
+      });
+      await expect(
+        vault.ensureEntityInstanceUid("component", "alpha", { session }),
+      ).rejects.toMatchObject({
+        code: "VAULT_CONFLICT_DETECTED",
+      });
+
+      expect((await fs.readFile(alphaMetaPath)).equals(baselineAlphaMeta)).toBe(true);
+      expect((await fs.readFile(alphaCodePath)).equals(baselineAlphaCode)).toBe(true);
+      expect((await fs.readFile(bravoMetaPath)).equals(baselineBravoMeta)).toBe(true);
+      expect((await fs.readFile(bravoCodePath)).equals(baselineBravoCode)).toBe(true);
+      expect(await fs.readdir(alphaDir)).toEqual(["Component.tsx", "meta.json"]);
+      expect(await fs.readdir(bravoDir)).toEqual(["Component.tsx", "meta.json"]);
+      expect(vault.listComponents()).toEqual(baselineList);
+    } finally {
+      vault.close();
+    }
+  });
+
+  it("[B3] preserves needsReconcile when component UID backfill writes disk but index sync fails, then auto-reconciles seamlessly on next write", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "bower-b3-reconcile-"));
+    tempDirs.push(root);
+    const vaultDir = path.join(root, "vault");
+    const cacheRoot = path.join(root, "cache");
+
+    const seedVault = new VaultManager({ cacheRootOverride: cacheRoot });
+    await seedVault.open(vaultDir, { name: "B3 Reconcile", createIfMissing: true });
+    await seedVault.upsertComponent({
+      slug: "legacy-sync-card",
+      name: "Legacy Sync Card",
+      category: "surfaces",
+      code: "export default function LegacySyncCard() { return <div>Sync</div>; }\n",
+      createOnly: true,
+      session: seedVault.getSessionRef(),
+    });
+    const cacheDir = seedVault.getStatus().cacheDir;
+    seedVault.close();
+    if (!cacheDir) {
+      throw new Error("Expected cacheDir");
+    }
+
+    const metaPath = path.join(vaultDir, "components", "legacy-sync-card", "meta.json");
+    const strippedMeta = JSON.parse(await fs.readFile(metaPath, "utf8")) as Record<string, unknown>;
+    delete strippedMeta.instanceUid;
+    await fs.writeFile(metaPath, `${JSON.stringify(strippedMeta, null, 2)}\n`, "utf8");
+
+    const indexer = new SqliteIndexManager(vaultDir, cacheDir);
+    indexer.open();
+    await indexer.rebuildFromVault();
+    indexer.close();
+
+    let injectSyncFailure = true;
+    let failedSyncUid: string | undefined;
+    const vault = new VaultManager({
+      cacheRootOverride: cacheRoot,
+      testHooks: {
+        beforeComponentIndexSync: async ({ slug, instanceUid }) => {
+          if (injectSyncFailure && slug === "legacy-sync-card") {
+            failedSyncUid = instanceUid;
+            throw new Error("Injected SQLite component index sync failure");
+          }
+        },
+      },
+    });
+    const reconciledEvents: number[] = [];
+    vault.onVaultEvent((event) => {
+      if (event.type === "vault:reconciled") {
+        reconciledEvents.push(event.vaultEpoch);
+      }
+    });
+
+    await vault.open(vaultDir, { createIfMissing: false });
+    try {
+      expect(failedSyncUid).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+      expect(vault.isReconcileNeeded()).toBe(true);
+      const diskAfterFail = JSON.parse(await fs.readFile(metaPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      expect(diskAfterFail.instanceUid).toBe(failedSyncUid);
+      expect(
+        vault.listComponents().find((c) => c.slug === "legacy-sync-card")?.instanceUid,
+      ).toBeUndefined();
+
+      injectSyncFailure = false;
+      await vault.upsertBoard({ slug: "reconcile-trigger", name: "Reconcile Trigger" });
+      expect(reconciledEvents.length).toBeGreaterThanOrEqual(1);
+      expect(vault.isReconcileNeeded()).toBe(false);
+
+      const listed = vault.listComponents().find((c) => c.slug === "legacy-sync-card");
+      const loaded = await vault.getComponent("legacy-sync-card");
+      const diskAfterReconcile = JSON.parse(await fs.readFile(metaPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      expect(listed?.instanceUid).toBe(failedSyncUid);
+      expect(loaded?.meta.instanceUid).toBe(failedSyncUid);
+      expect(diskAfterReconcile.instanceUid).toBe(failedSyncUid);
+
+      // Also test explicit ensureEntityInstanceUid sync failure -> dirty preserved -> next write reconciles
+      vault.close();
+      const metaPath2 = path.join(vaultDir, "components", "explicit-sync-card", "meta.json");
+      await fs.mkdir(path.dirname(metaPath2), { recursive: true });
+      await fs.writeFile(
+        path.join(path.dirname(metaPath2), "Component.tsx"),
+        "export default function Explicit() { return <div>Explicit</div>; }\n",
+        "utf8",
+      );
+      const explicitBareMeta = {
+        slug: "explicit-sync-card",
+        name: "Explicit Sync Card",
+        category: "surfaces",
+        framework: "react-tailwind",
+        sourceInspirationIds: [],
+        status: "draft",
+        version: 1,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      };
+      await fs.writeFile(metaPath2, `${JSON.stringify(explicitBareMeta, null, 2)}\n`, "utf8");
+      let explicitFailedUid: string | undefined;
+      let failExplicitOnce = false;
+      const explicitVault = new VaultManager({
+        cacheRootOverride: cacheRoot,
+        testHooks: {
+          beforeComponentIndexSync: async ({ slug, instanceUid }) => {
+            if (failExplicitOnce && slug === "explicit-sync-card") {
+              failExplicitOnce = false;
+              explicitFailedUid = instanceUid;
+              throw new Error("Simulated explicit sync fault");
+            }
+          },
+        },
+      });
+      const explicitReconcileEvents: number[] = [];
+      explicitVault.onVaultEvent((event) => {
+        if (event.type === "vault:reconciled") {
+          explicitReconcileEvents.push(event.vaultEpoch);
+        }
+      });
+      await explicitVault.open(vaultDir, { createIfMissing: false });
+      try {
+        expect(explicitVault.isReconcileNeeded()).toBe(false);
+        await fs.writeFile(metaPath2, `${JSON.stringify(explicitBareMeta, null, 2)}\n`, "utf8");
+        failExplicitOnce = true;
+        await expect(
+          explicitVault.ensureEntityInstanceUid("component", "explicit-sync-card", {
+            session: explicitVault.getSessionRef(),
+          }),
+        ).rejects.toThrow("Simulated explicit sync fault");
+        expect(explicitVault.isReconcileNeeded()).toBe(true);
+        expect(explicitFailedUid).toMatch(
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+        );
+        const explicitDiskMid = JSON.parse(await fs.readFile(metaPath2, "utf8")) as Record<
+          string,
+          unknown
+        >;
+        expect(explicitDiskMid.instanceUid).toBe(explicitFailedUid);
+
+        await explicitVault.upsertBoard({
+          slug: "reconcile-trigger-2",
+          name: "Reconcile Trigger 2",
+        });
+        expect(explicitReconcileEvents.length).toBe(1);
+        expect(explicitVault.isReconcileNeeded()).toBe(false);
+        expect(
+          explicitVault.listComponents().find((c) => c.slug === "explicit-sync-card")?.instanceUid,
+        ).toBe(explicitFailedUid);
+        expect((await explicitVault.getComponent("explicit-sync-card"))?.meta.instanceUid).toBe(
+          explicitFailedUid,
+        );
+        const explicitDiskFinal = JSON.parse(await fs.readFile(metaPath2, "utf8")) as Record<
+          string,
+          unknown
+        >;
+        expect(explicitDiskFinal.instanceUid).toBe(explicitFailedUid);
+      } finally {
+        explicitVault.close();
+      }
+    } finally {
+      vault.close();
+    }
+  });
+
+  it("[B4] mints fresh UUID on clear/restore rejecting stale pre-restore v1 save while preserving stable UID across vault reopen", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "bower-b4-fresh-uid-"));
+    tempDirs.push(root);
+    const vaultDir = path.join(root, "vault");
+    const cacheRoot = path.join(root, "cache");
+    const vault = new VaultManager({ cacheRootOverride: cacheRoot });
+    await vault.open(vaultDir, {
+      name: "B4 Fresh UID",
+      createIfMissing: true,
+      seedStarterDemo: true,
+    });
+    try {
+      const initialUids = new Map<string, string>();
+      for (const slug of STARTER_DEMO_COMPONENT_SLUGS) {
+        const comp = await vault.getComponent(slug);
+        if (!comp?.meta.instanceUid) {
+          throw new Error(`Missing initial starter demo component: ${slug}`);
+        }
+        initialUids.set(slug, comp.meta.instanceUid);
+      }
+
+      vault.close();
+      await vault.open(vaultDir, { createIfMissing: false, seedStarterDemo: true });
+      for (const slug of STARTER_DEMO_COMPONENT_SLUGS) {
+        const reopenedComp = await vault.getComponent(slug);
+        expect(reopenedComp?.meta.instanceUid).toBe(initialUids.get(slug));
+      }
+
+      const sessionAfterReopen = vault.getSessionRef();
+      const oldBar = await vault.getComponent("demo-action-bar");
+      if (!oldBar?.meta.instanceUid) {
+        throw new Error("Missing demo-action-bar");
+      }
+      const oldUid = oldBar.meta.instanceUid;
+
+      await vault.clearDemoBoard({ session: sessionAfterReopen });
+      const restoreRes = await vault.restoreDemoBoard({ expectedSession: sessionAfterReopen });
+      expect(restoreRes.restored).toBe(true);
+
+      const restoredBar = await vault.getComponent("demo-action-bar");
+      if (!restoredBar?.meta.instanceUid) {
+        throw new Error("Missing restored demo-action-bar");
+      }
+      expect(restoredBar.meta.instanceUid).not.toBe(oldUid);
+      expect(restoredBar.meta.version).toBe(1);
+
+      await expect(
+        vault.upsertComponent({
+          slug: "demo-action-bar",
+          name: "Stale Pre-Restore Overwrite",
+          category: restoredBar.meta.category,
+          tasteSlug: restoredBar.meta.tasteSlug,
+          sourceInspirationIds: restoredBar.meta.sourceInspirationIds,
+          runtimeDeps: restoredBar.meta.runtimeDeps,
+          previewParams: restoredBar.meta.previewParams,
+          isStarterTemplate: true,
+          isDemo: true,
+          status: "canonical",
+          session: sessionAfterReopen,
+          expectedVersion: 1,
+          expectedInstanceUid: oldUid,
+          code: "export default function Stale() { return <div>CORRUPTED</div>; }\n",
+        }),
+      ).rejects.toMatchObject({ code: "ENTITY_INSTANCE_MISMATCH" });
+
+      const verifiedAfterReject = await vault.getComponent("demo-action-bar");
+      expect(verifiedAfterReject?.meta.instanceUid).toBe(restoredBar.meta.instanceUid);
+      expect(verifiedAfterReject?.meta.version).toBe(1);
+      expect(verifiedAfterReject?.code).toBe(restoredBar.code);
+      expect(verifiedAfterReject?.code).not.toContain("CORRUPTED");
+    } finally {
+      vault.close();
+    }
   });
 });

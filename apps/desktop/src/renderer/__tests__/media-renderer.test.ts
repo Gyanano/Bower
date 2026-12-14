@@ -4,7 +4,10 @@ import type { BowerHostBridge, ImportMediaInput, InspirationMeta } from "@bower/
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { QuickLookModal } from "@/components/smoothui/quick-look-modal";
+import {
+  QuickLookModal,
+  resolveAnchoredQuickLookIndex,
+} from "@/components/smoothui/quick-look-modal";
 import { formatMediaDuration, InspirationCard } from "@/components/workbench/inspiration-card";
 import {
   deriveBlobUrlFromThumbUrl,
@@ -17,6 +20,7 @@ import {
   listInspirationsPage,
   resolveMediaKindForBlobUrl,
 } from "@/lib/host-bridge-adapter";
+import { findMiniElements, setupMiniDom } from "./mini-dom-harness";
 
 const RENDERER_ROOT = path.resolve(import.meta.dirname, "..");
 const DESKTOP_ROOT = path.resolve(RENDERER_ROOT, "../..");
@@ -330,5 +334,124 @@ describe("media CSP and preload wiring", () => {
     expect(workspaceSrc).not.toContain("setInterval");
     expect(workspaceSrc).not.toContain("backdrop-filter");
     expect(workspaceSrc).not.toContain("transition-all");
+  });
+
+  it("[N2] anchors QuickLook by inspirationId across head-prepends without resetting zoom, tallMode, or scrollTop, and resets on real item switch", () => {
+    expect(
+      resolveAnchoredQuickLookIndex(
+        [{ id: "new-1" }, { id: "new-2" }, { id: "tall-b" }, { id: "tall-c" }],
+        "tall-b",
+        0,
+      ),
+    ).toBe(2);
+
+    const dom = setupMiniDom();
+    try {
+      const makeTall = (id: string, title: string) => ({
+        id,
+        title,
+        imageUrl: `bower-media://blob/${"4".repeat(64)}?v=1-abcdef123456`,
+        previewUrl: `bower-media://thumb/${"4".repeat(64)}/960?v=1-abcdef123456`,
+        width: 1440,
+        height: 5930,
+      });
+      const baseItems = [makeTall("tall-b", "Tall B"), makeTall("tall-c", "Tall C")];
+      let activeId = "tall-b";
+      let fallbackIdx = 0;
+
+      const mountWith = (items: typeof baseItems, id: string, idx: number) => {
+        dom.mount(
+          React.createElement(QuickLookModal, {
+            open: true,
+            items,
+            activeItemId: id,
+            currentIndex: idx,
+            onClose: () => undefined,
+            onActiveItemIdChange: (nextId) => {
+              activeId = nextId;
+            },
+            onIndexChange: (nextIdx) => {
+              fallbackIdx = nextIdx;
+            },
+          }),
+        );
+      };
+
+      mountWith(baseItems, activeId, fallbackIdx);
+
+      // Switch tallMode to 100% 原像素 first (which resets zoom to 1), then zoom in (+0.35 -> 135%)
+      const zoomInBtn = findMiniElements(
+        dom.container,
+        (el) => el.tagName === "BUTTON" && el.getAttribute("aria-label") === "放大",
+      )[0];
+      const actualBtn = findMiniElements(
+        dom.container,
+        (el) => el.tagName === "BUTTON" && el.textContent === "100% 原像素",
+      )[0];
+      expect(zoomInBtn).toBeDefined();
+      expect(actualBtn).toBeDefined();
+      React.act(() => {
+        actualBtn?.dispatchEvent({
+          type: "click",
+          bubbles: true,
+          cancelable: true,
+          preventDefault() {},
+          stopPropagation() {},
+        });
+      });
+      React.act(() => {
+        zoomInBtn?.dispatchEvent({
+          type: "click",
+          bubbles: true,
+          cancelable: true,
+          preventDefault() {},
+          stopPropagation() {},
+        });
+      });
+
+      const tallScrollDiv = findMiniElements(
+        dom.container,
+        (el) => el.tagName === "DIV" && el.className.includes("overflow-y-auto"),
+      )[0];
+      expect(tallScrollDiv).toBeDefined();
+      if (tallScrollDiv) {
+        tallScrollDiv.scrollTop = 420;
+      }
+      expect(dom.container.textContent).toContain("135%");
+      expect(actualBtn?.getAttribute("aria-pressed")).toBe("true");
+
+      // Bulk import prepends 3 items at the head -> index shifts 0 -> 3 while activeItemId stays "tall-b"
+      const prependedItems = [
+        makeTall("new-1", "New 1"),
+        makeTall("new-2", "New 2"),
+        makeTall("new-3", "New 3"),
+        ...baseItems,
+      ];
+      mountWith(prependedItems, "tall-b", 3);
+
+      expect(dom.container.textContent).toContain("Tall B");
+      expect(dom.container.textContent).toContain("4 / 5");
+      expect(dom.container.textContent).toContain("135%");
+      const actualBtnAfter = findMiniElements(
+        dom.container,
+        (el) => el.tagName === "BUTTON" && el.textContent === "100% 原像素",
+      )[0];
+      expect(actualBtnAfter?.getAttribute("aria-pressed")).toBe("true");
+      expect(tallScrollDiv?.scrollTop).toBe(420);
+
+      // Switching to a genuinely different item ("tall-c") resets zoom, tallMode, and scrollTop
+      mountWith(prependedItems, "tall-c", 4);
+      expect(dom.container.textContent).toContain("Tall C");
+      expect(dom.container.textContent).toContain("5 / 5");
+      expect(dom.container.textContent).toContain("100%");
+      const fitWidthBtn = findMiniElements(
+        dom.container,
+        (el) => el.tagName === "BUTTON" && el.textContent === "适宽阅读",
+      )[0];
+      expect(fitWidthBtn?.getAttribute("aria-pressed")).toBe("true");
+      expect(tallScrollDiv?.scrollTop).toBe(0);
+    } finally {
+      dom.restore();
+    }
   });
 });

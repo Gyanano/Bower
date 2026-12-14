@@ -6,7 +6,11 @@ import { VaultManager } from "@bower/core";
 import { BowerError, type VaultSessionRef } from "@bower/shared";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { exportComponentBundle, OFFLINE_EXPORT_CSP } from "../component-export.js";
-import { PreviewCompiler } from "../preview-compiler.js";
+import {
+  PREVIEW_CACHE_META_FILE,
+  PreviewCompiler,
+  resolvePreviewCacheEntryDir,
+} from "../preview-compiler.js";
 
 const SANDBOX_ASSETS_DIR = path.resolve(import.meta.dirname, "../sandbox-assets");
 const VALID_COMPONENT_SOURCE = [
@@ -364,5 +368,40 @@ describe("[R1-B7] export rejects symlink/junction escapes and non-empty target d
       "PATH_TRAVERSAL",
     );
     expect(await fsp.readFile(protectedSentinel, "utf8")).toBe('{"theme":"dark"}\n');
+  });
+
+  it("[N4] rejects static export when preview cache-key.txt has same 16-hex prefix but mismatched tail", async () => {
+    const h = await createExportHarness("bower-export-n4-collision-");
+    await seedComponent(h.vault);
+    const compiled = await h.compiler.compile({
+      session: h.session,
+      source: VALID_COMPONENT_SOURCE,
+      runtimeDeps: ["react"],
+      forceRecompile: true,
+    });
+    const previewRoot = h.compiler.getPreviewRoot();
+    if (!previewRoot) {
+      throw new Error("Expected previewRoot");
+    }
+    const cacheDir = resolvePreviewCacheEntryDir(previewRoot, compiled.cacheKey);
+    const flippedTail = compiled.cacheKey.endsWith("0") ? "1" : "0";
+    const mismatchedKey = `${compiled.cacheKey.slice(0, 63)}${flippedTail}`;
+    await fsp.writeFile(path.join(cacheDir, PREVIEW_CACHE_META_FILE), `${mismatchedKey}\n`, "utf8");
+
+    const collisionTarget = path.join(h.root, "exports-n4-collision");
+    const tamperingCompiler = {
+      getPreviewRoot: () => h.compiler.getPreviewRoot(),
+      compile: async () => compiled,
+    };
+    await expectBowerErrorCode(
+      () =>
+        exportComponentBundle({
+          vaultManager: h.vault,
+          previewCompiler: tamperingCompiler,
+          request: { session: h.session, slug: "export-card", targetDir: collisionTarget },
+        }),
+      "COMPONENT_COMPILE_FAILED",
+    );
+    expect(fs.existsSync(path.join(collisionTarget, "export-card"))).toBe(false);
   });
 });

@@ -556,34 +556,61 @@ export function registerIpcHandlers(deps: {
     return vaultManager.applyTasteAiProposal(input);
   });
 
+  const isFatalComponentReadError = (error: unknown): boolean =>
+    BowerError.isBowerError(error) &&
+    (error.code === "VAULT_TARGET_MISMATCH" ||
+      error.code === "VAULT_NOT_OPEN" ||
+      error.code === "VAULT_CONFLICT_DETECTED" ||
+      error.code === "VAULT_RECOVERY_REQUIRED");
+
   registerTrackedIpc(IPC_CHANNELS.components.list, async () => {
     await ensureBootstrapped();
+    const originSession = vaultManager.getSessionRef();
     const listed = vaultManager.listComponents();
+    assertActiveVaultSession(originSession, IPC_CHANNELS.components.list);
     const missing = listed.filter((item) => !item.instanceUid?.trim());
     if (missing.length === 0) {
       return listed;
     }
     for (const item of missing) {
+      assertActiveVaultSession(originSession, IPC_CHANNELS.components.list);
       try {
-        await vaultManager.ensureEntityInstanceUid("component", item.slug);
-      } catch {
-        // Best-effort auto-heal for legacy components missing instanceUid.
+        await vaultManager.ensureEntityInstanceUid("component", item.slug, {
+          session: originSession,
+        });
+      } catch (error) {
+        if (isFatalComponentReadError(error)) {
+          throw error;
+        }
+        assertActiveVaultSession(originSession, IPC_CHANNELS.components.list);
       }
     }
-    return vaultManager.listComponents();
+    assertActiveVaultSession(originSession, IPC_CHANNELS.components.list);
+    const refreshed = vaultManager.listComponents();
+    assertActiveVaultSession(originSession, IPC_CHANNELS.components.list);
+    return refreshed;
   });
 
   registerTrackedIpc(IPC_CHANNELS.components.get, async (_event, rawInput) => {
     await ensureBootstrapped();
     const { slug } = GetComponentInputSchema.parse(rawInput);
-    const detail = await vaultManager.getComponent(slug);
+    const originSession = vaultManager.getSessionRef();
+    const detail = await vaultManager.getComponent(slug, { session: originSession });
+    assertActiveVaultSession(originSession, IPC_CHANNELS.components.get);
     if (!detail || detail.meta.instanceUid?.trim()) {
       return detail;
     }
     try {
-      const { entity } = await vaultManager.ensureEntityInstanceUid("component", slug);
+      const { entity } = await vaultManager.ensureEntityInstanceUid("component", slug, {
+        session: originSession,
+      });
+      assertActiveVaultSession(originSession, IPC_CHANNELS.components.get);
       return entity;
-    } catch {
+    } catch (error) {
+      if (isFatalComponentReadError(error)) {
+        throw error;
+      }
+      assertActiveVaultSession(originSession, IPC_CHANNELS.components.get);
       return detail;
     }
   });

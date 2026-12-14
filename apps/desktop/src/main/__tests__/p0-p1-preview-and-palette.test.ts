@@ -207,3 +207,126 @@ describe("P0-3 offline Tailwind CSS compilation, dark color-scheme & P1-4 Window
     }
   });
 });
+
+describe("Step 4C Codex R1 B2 stateless Tailwind v4 compilation", () => {
+  it("[B2] isolates compiled CSS across sequential components byte-for-byte, across vaults/exports, and after >2 MiB failure", async () => {
+    const sourceB = [
+      "export default function SmallFlex() {",
+      '  return <div className="flex">Small Flex</div>;',
+      "}",
+      "",
+    ].join("\n");
+    const sourceA = [
+      "export default function HeavyWidth() {",
+      '  return <div className="w-[137px] bg-[#123456] p-7">A</div>;',
+      "}",
+      "",
+    ].join("\n");
+
+    const coldCssB = await compileSandboxTailwindCss({
+      source: sourceB,
+      assetsDir: SANDBOX_ASSETS_DIR,
+    });
+    const cssA = await compileSandboxTailwindCss({
+      source: sourceA,
+      assetsDir: SANDBOX_ASSETS_DIR,
+    });
+    expect(cssA).toContain("137px");
+    expect(cssA).toContain("#123456");
+
+    const sequentialCssB = await compileSandboxTailwindCss({
+      source: sourceB,
+      assetsDir: SANDBOX_ASSETS_DIR,
+    });
+    expect(sequentialCssB).not.toContain("w-[137px]");
+    expect(sequentialCssB).not.toContain("137px");
+    expect(sequentialCssB).not.toContain("#123456");
+    expect(sequentialCssB).toBe(coldCssB);
+
+    const hugeClasses: string[] = [];
+    for (let i = 0; i < 4000; i += 1) {
+      const hex = i.toString(16).padStart(6, "0");
+      hugeClasses.push(
+        `hover:focus:active:shadow-[0_1px_2px_rgba(0,0,0,0.1),0_2px_4px_rgba(0,0,0,0.1),0_4px_8px_rgba(0,0,0,0.1),0_8px_16px_rgba(0,0,0,0.1),0_${i}px_32px_#${hex}]`,
+      );
+    }
+    const oversizedSource = `export default function Oversized() { return <div className="${hugeClasses.join(" ")}" />; }\n`;
+    await expect(
+      compileSandboxTailwindCss({
+        source: oversizedSource,
+        assetsDir: SANDBOX_ASSETS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "COMPONENT_COMPILE_FAILED" });
+
+    const recoveredCssB = await compileSandboxTailwindCss({
+      source: sourceB,
+      assetsDir: SANDBOX_ASSETS_DIR,
+    });
+    expect(recoveredCssB).toBe(coldCssB);
+
+    const tempBase = await fsp.realpath(
+      await fsp.mkdtemp(path.join(os.tmpdir(), "bower-b2-cross-vault-")),
+    );
+    tempRoots.push(tempBase);
+    const cacheRoot = path.join(tempBase, "cache");
+    const vaultADir = path.join(tempBase, "vault-a");
+    const vaultBDir = path.join(tempBase, "vault-b");
+    const vault = new VaultManager({ cacheRootOverride: cacheRoot });
+    const compiler = new PreviewCompiler({
+      vaultManager: vault,
+      assetsDir: SANDBOX_ASSETS_DIR,
+    });
+    try {
+      await vault.open(vaultADir, { name: "Vault A", createIfMissing: true });
+      const sessionA = vault.getSessionRef();
+      await vault.upsertComponent({
+        slug: "comp-a",
+        name: "Comp A",
+        category: "surfaces",
+        runtimeDeps: ["react"],
+        code: sourceA,
+        session: sessionA,
+        createOnly: true,
+      });
+      const exportA = await exportComponentBundle({
+        vaultManager: vault,
+        previewCompiler: compiler,
+        request: { session: sessionA, slug: "comp-a", targetDir: path.join(tempBase, "export-a") },
+        exportedAt: "2026-12-15T00:00:00.000Z",
+      });
+      const exportedCssA = await fsp.readFile(
+        path.join(exportA.exportDir, "preview-base.css"),
+        "utf8",
+      );
+      expect(exportedCssA).toContain("137px");
+
+      await vault.open(vaultBDir, { name: "Vault B", createIfMissing: true });
+      const sessionB = vault.getSessionRef();
+      await vault.upsertComponent({
+        slug: "comp-b",
+        name: "Comp B",
+        category: "surfaces",
+        runtimeDeps: ["react"],
+        code: sourceB,
+        session: sessionB,
+        createOnly: true,
+      });
+      const exportB = await exportComponentBundle({
+        vaultManager: vault,
+        previewCompiler: compiler,
+        request: { session: sessionB, slug: "comp-b", targetDir: path.join(tempBase, "export-b") },
+        exportedAt: "2026-12-15T00:00:00.000Z",
+      });
+      const exportedCssB = await fsp.readFile(
+        path.join(exportB.exportDir, "preview-base.css"),
+        "utf8",
+      );
+      expect(exportedCssB).toContain(".flex");
+      expect(exportedCssB).not.toContain("w-[137px]");
+      expect(exportedCssB).not.toContain("137px");
+      expect(exportedCssB).not.toContain("#123456");
+    } finally {
+      await vault.close();
+    }
+  });
+});

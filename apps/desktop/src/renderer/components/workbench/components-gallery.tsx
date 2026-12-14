@@ -22,10 +22,11 @@ export interface ComponentsGalleryProps {
   activeTasteSlug: string;
   onSelectTasteSlug: (slug: string) => void;
   components: readonly ComponentMeta[];
+  selectedComponentSlug?: string;
   selectedComponent: ComponentDetail | null;
   onSelectComponentSlug: (slug: string) => void;
-  onComponentCreated?: (detail: ComponentDetail) => void;
-  onComponentUpdated?: (detail: ComponentDetail) => void;
+  onComponentCreated?: (detail: ComponentDetail, originSession?: VaultSessionRef | null) => void;
+  onComponentUpdated?: (detail: ComponentDetail, originSession?: VaultSessionRef | null) => void;
   onCreateManualComponent?: (sourceIds?: readonly string[]) => Promise<void> | void;
   onShowStatusToast: (tone: "success" | "error" | "info", title: string, subtitle?: string) => void;
   onOpenAiKeyDrawer?: (reasonHint?: string) => void;
@@ -41,6 +42,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
   activeTasteSlug,
   onSelectTasteSlug,
   components,
+  selectedComponentSlug,
   selectedComponent,
   onSelectComponentSlug,
   onComponentCreated,
@@ -55,6 +57,8 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
 }: ComponentsGalleryProps) {
   const [reviewBg, setReviewBg] = React.useState<"light" | "dark">(hostTheme);
   const [creatingDraft, setCreatingDraft] = React.useState(false);
+  const sessionRef = React.useRef<VaultSessionRef | null>(session);
+  sessionRef.current = session;
   const hostBridge = React.useMemo(
     () => (typeof window !== "undefined" && window.bowerBridge ? window.bowerBridge : null),
     [],
@@ -108,9 +112,19 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
           session: resolvedSession,
         });
         const detail = await hostBridge.components.upsert(draftInput);
-        onComponentCreated?.(detail);
-        onComponentUpdated?.(detail);
-        onSelectComponentSlug(detail.meta.slug);
+        if (
+          sessionRef.current &&
+          (sessionRef.current.vaultInstanceKey !== resolvedSession.vaultInstanceKey ||
+            sessionRef.current.vaultEpoch !== resolvedSession.vaultEpoch)
+        ) {
+          return;
+        }
+        if (onComponentCreated) {
+          onComponentCreated(detail, resolvedSession);
+        } else {
+          onComponentUpdated?.(detail, resolvedSession);
+          onSelectComponentSlug(detail.meta.slug);
+        }
         onShowStatusToast("success", "已新建手工组件", detail.meta.name);
       } catch (error) {
         onShowStatusToast(
@@ -208,6 +222,8 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
               activeTasteSlug={activeTasteSlug}
               onSelectTasteSlug={onSelectTasteSlug}
               onShowStatusToast={onShowStatusToast}
+              onComponentCreated={onComponentCreated}
+              onComponentUpdated={onComponentUpdated}
               onSelectComponentSlug={onSelectComponentSlug}
               onOpenAiKeyDrawer={onOpenAiKeyDrawer}
               onCreateManualFromSources={(sourceIds) => void handleCreateManualDraft(sourceIds)}
@@ -222,7 +238,8 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
           <div className="grid gap-4 lg:grid-cols-[248px_minmax(0,1fr)]">
             <div className="flex flex-col gap-2">
               {components.map((comp) => {
-                const selected = selectedComponent?.meta.slug === comp.slug;
+                const selected =
+                  (selectedComponentSlug ?? selectedComponent?.meta.slug) === comp.slug;
                 return (
                   <button
                     key={comp.slug}
@@ -271,6 +288,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
                 activeTasteSlug={activeTasteSlug}
                 onSelectTasteSlug={onSelectTasteSlug}
                 onShowStatusToast={onShowStatusToast}
+                onComponentCreated={onComponentCreated}
                 onComponentUpdated={onComponentUpdated}
                 onSelectComponentSlug={onSelectComponentSlug}
                 onOpenAiKeyDrawer={onOpenAiKeyDrawer}

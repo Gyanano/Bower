@@ -71,6 +71,7 @@ import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
 import {
   advancePaginationOffset,
   applyIncrementalVaultEvent,
+  createImportBatchTracker,
   getHostTheme,
   getOrComputePaletteHex,
   type HostTheme,
@@ -88,6 +89,7 @@ import {
   syncHostTheme,
   type ThumbSize,
 } from "@/lib/host-bridge-adapter";
+import { resolveAnchoredQuickLookIndex } from "@/lib/media-layout";
 import {
   aggregateCorpusPalette,
   type BoundAiKeyDraft,
@@ -208,7 +210,8 @@ export function App() {
   const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [quickLookOpen, setQuickLookOpen] = useState(false);
-  const [quickLookIndex, setQuickLookIndex] = useState(0);
+  const [quickLookItemId, setQuickLookItemId] = useState<string | null>(null);
+  const [quickLookFallbackIndex, setQuickLookFallbackIndex] = useState(0);
   const [inspectorId, setInspectorId] = useState<string | null>(null);
   const [pairingModalOpen, setPairingModalOpen] = useState(false);
   const [keyDrawerOpen, setKeyDrawerOpen] = useState(false);
@@ -298,7 +301,9 @@ export function App() {
   const refreshTrackerRef = useRef(createWorkspaceRefreshTracker());
   const toastSeqRef = useRef(0);
   const pulseTimerRef = useRef<number | null>(null);
-  const activeImportBatchIdRef = useRef(0);
+  const importBatchTrackerRef = useRef(createImportBatchTracker());
+  const selectedComponentSlugRef = useRef<string>("");
+  const selectedComponentDetailRef = useRef<ComponentDetail | null>(null);
   const themeHydratedRef = useRef(!hasHostBridge());
   const userToggledThemeRef = useRef(false);
   const vaultCountsRef = useRef<VaultStatus["counts"] | undefined>(undefined);
@@ -330,6 +335,8 @@ export function App() {
   boardsRef.current = boards;
   tastesRef.current = tastes;
   componentsRef.current = components;
+  selectedComponentSlugRef.current = selectedComponentSlug;
+  selectedComponentDetailRef.current = selectedComponentDetail;
   activeTasteRecordRef.current = activeTasteRecord;
   vaultCountsRef.current = vaultStatus?.counts;
   scopeCountsRef.current = vaultStatus?.scopeCounts;
@@ -511,6 +518,8 @@ export function App() {
 
   const resetWorkspaceForTransition = useCallback((options?: { resetScopeAndToasts?: boolean }) => {
     refreshTrackerRef.current.beginTransition();
+    importBatchTrackerRef.current.resetForVaultTransition();
+    setImportProgress(null);
     galleryRevisionRef.current += 1;
     activeTasteSlugRef.current = "";
     nextPageOffsetRef.current = null;
@@ -522,6 +531,11 @@ export function App() {
     inspectorRequestKeyRef.current = null;
     boardsRef.current = [];
     inspirationsRef.current = [];
+    selectedComponentSlugRef.current = "";
+    selectedComponentDetailRef.current = null;
+    setQuickLookOpen(false);
+    setQuickLookItemId(null);
+    setQuickLookFallbackIndex(0);
     setWorkspaceReady(false);
     setBoards([]);
     setAllInspirations([]);
@@ -1158,27 +1172,49 @@ export function App() {
       studioView !== "components" ||
       !hasHostBridge() ||
       !selectedComponentSlug ||
-      selectedComponentVersion < 0
+      selectedComponentVersion < 0 ||
+      !currentSession
+    ) {
+      return;
+    }
+    const existingDetail = selectedComponentDetailRef.current;
+    if (
+      existingDetail &&
+      existingDetail.meta.slug === selectedComponentSlug &&
+      existingDetail.meta.version === selectedComponentVersion
     ) {
       return;
     }
     let cancelled = false;
+    const requestSlug = selectedComponentSlug;
+    const requestSession = currentSession;
     void getHostBridge()
-      .components.get(selectedComponentSlug)
+      .components.get(requestSlug)
       .then((detail) => {
-        if (!cancelled) {
-          setSelectedComponentDetail(detail);
+        if (
+          cancelled ||
+          !isSameVaultSession(sessionRef.current, requestSession) ||
+          selectedComponentSlugRef.current !== requestSlug
+        ) {
+          return;
         }
+        selectedComponentDetailRef.current = detail;
+        setSelectedComponentDetail(detail);
       })
       .catch(() => {
-        if (!cancelled) {
+        if (
+          !cancelled &&
+          isSameVaultSession(sessionRef.current, requestSession) &&
+          selectedComponentSlugRef.current === requestSlug
+        ) {
+          selectedComponentDetailRef.current = null;
           setSelectedComponentDetail(null);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [studioView, selectedComponentSlug, selectedComponentVersion]);
+  }, [studioView, selectedComponentSlug, selectedComponentVersion, currentSession]);
 
   // Search + color filter sync (depends ONLY on primitive scope values, not object ref)
   const scopeKind = scope.kind;
@@ -1644,7 +1680,10 @@ export function App() {
         setScope((prev) => sanitizeScopeForBoards(prev, nextBoards));
       }
       if (patch.nextTastes) setTastes(patch.nextTastes);
-      if (patch.nextComponents) setComponents(patch.nextComponents);
+      if (patch.nextComponents) {
+        componentsRef.current = patch.nextComponents;
+        setComponents(patch.nextComponents);
+      }
       if (patch.nextCounts || patch.nextScopeCounts) {
         const nextCounts = patch.nextCounts;
         const nextScopeCounts = patch.nextScopeCounts;
@@ -1862,20 +1901,26 @@ export function App() {
   // Context-Aware Binary Import Pipeline (session-locked across async reads and multi-file batches)
   const importFiles = useCallback(
     async (files: File[], captureSource: "manual" | "paste" | "drop") => {
-      if (!hasHostBridge() || !vaultStatus?.isOpen || !sessionRef.current || files.length === 0) {
+      const originSession = sessionRef.current;
+      if (!hasHostBridge() || !vaultStatus?.isOpen || !originSession || files.length === 0) {
         return;
       }
       const bridge = getHostBridge();
       const activeBoards = boardsRef.current;
       const target = resolveImportTarget(sanitizeScopeForBoards(scope, activeBoards), activeBoards);
       const isBulkBatch = files.length > 1;
-      const batchId = isBulkBatch ? ++activeImportBatchIdRef.current : 0;
+      const trackedBatch = isBulkBatch
+        ? importBatchTrackerRef.current.beginBatch(originSession, files.length, files[0]?.name)
+        : null;
+      if (trackedBatch) {
+        setImportProgress(trackedBatch.displayProgress);
+      }
       const pendingFlush: InspirationViewItem[] = [];
       const flushedIds = new Set<string>();
       let lastFlushAt = Date.now();
 
       const flushImportedItems = (itemsToFlush: readonly InspirationViewItem[]) => {
-        if (itemsToFlush.length === 0) {
+        if (!isSameVaultSession(sessionRef.current, originSession) || itemsToFlush.length === 0) {
           return;
         }
         const uniqueIncoming = itemsToFlush.filter((item) => !flushedIds.has(item.id));
@@ -1931,11 +1976,23 @@ export function App() {
           boardSlugs: target.boardSlugs,
           getCurrentSession: () => sessionRef.current,
           onProgress: (progress) => {
-            if (isBulkBatch && activeImportBatchIdRef.current === batchId) {
-              setImportProgress(progress);
+            if (!trackedBatch) {
+              return;
+            }
+            const update = importBatchTrackerRef.current.updateProgress(
+              trackedBatch.batchId,
+              trackedBatch.generation,
+              sessionRef.current,
+              progress,
+            );
+            if (update.accepted) {
+              setImportProgress(update.displayProgress);
             }
           },
           onItemImported: (item, progress) => {
+            if (!isSameVaultSession(sessionRef.current, originSession)) {
+              return;
+            }
             pendingFlush.push(item);
             const now = Date.now();
             if (
@@ -1998,8 +2055,14 @@ export function App() {
           );
         }
       } finally {
-        if (isBulkBatch && activeImportBatchIdRef.current === batchId) {
-          setImportProgress(null);
+        if (trackedBatch) {
+          const finish = importBatchTrackerRef.current.finishBatch(
+            trackedBatch.batchId,
+            trackedBatch.generation,
+          );
+          if (finish.accepted) {
+            setImportProgress(finish.displayProgress);
+          }
         }
       }
     },
@@ -2852,7 +2915,8 @@ export function App() {
 
   const handleOpenQuickLookByItem = useCallback((item: InspirationViewItem | { id: string }) => {
     const idx = displayedInspirationsRef.current.findIndex((x) => x.id === item.id);
-    setQuickLookIndex(Math.max(idx, 0));
+    setQuickLookItemId(item.id);
+    setQuickLookFallbackIndex(Math.max(idx, 0));
     setQuickLookOpen(true);
   }, []);
 
@@ -2903,6 +2967,8 @@ export function App() {
         return;
       }
       setReplicateSeedSourceId(item.id);
+      selectedComponentSlugRef.current = "";
+      selectedComponentDetailRef.current = null;
       setSelectedComponentSlug("");
       setSelectedComponentDetail(null);
       setInspectorId(null);
@@ -2918,15 +2984,52 @@ export function App() {
     [pushStatusToast],
   );
 
-  const handleComponentUpsertResult = useCallback((detail: ComponentDetail) => {
-    setComponents((prev) => {
-      const next = [detail.meta, ...prev.filter((comp) => comp.slug !== detail.meta.slug)];
-      componentsRef.current = next;
-      return next;
-    });
-    setSelectedComponentSlug(detail.meta.slug);
-    setSelectedComponentDetail(detail);
+  const handleSelectComponentSlug = useCallback((slug: string) => {
+    selectedComponentSlugRef.current = slug;
+    setSelectedComponentSlug(slug);
   }, []);
+
+  const handleComponentListUpdated = useCallback(
+    (detail: ComponentDetail, originSession?: VaultSessionRef | null) => {
+      if (originSession && !isSameVaultSession(sessionRef.current, originSession)) {
+        return;
+      }
+      setComponents((prev) => {
+        const exists = prev.some((comp) => comp.slug === detail.meta.slug);
+        const next = exists
+          ? prev.map((comp) => (comp.slug === detail.meta.slug ? detail.meta : comp))
+          : [detail.meta, ...prev];
+        componentsRef.current = next;
+        return next;
+      });
+      if (selectedComponentSlugRef.current === detail.meta.slug) {
+        selectedComponentDetailRef.current = detail;
+        setSelectedComponentDetail(detail);
+      }
+    },
+    [],
+  );
+
+  const handleComponentCreated = useCallback(
+    (detail: ComponentDetail, originSession?: VaultSessionRef | null) => {
+      if (originSession && !isSameVaultSession(sessionRef.current, originSession)) {
+        return;
+      }
+      setComponents((prev) => {
+        const exists = prev.some((comp) => comp.slug === detail.meta.slug);
+        const next = exists
+          ? prev.map((comp) => (comp.slug === detail.meta.slug ? detail.meta : comp))
+          : [detail.meta, ...prev];
+        componentsRef.current = next;
+        return next;
+      });
+      selectedComponentSlugRef.current = detail.meta.slug;
+      selectedComponentDetailRef.current = detail;
+      setSelectedComponentSlug(detail.meta.slug);
+      setSelectedComponentDetail(detail);
+    },
+    [],
+  );
 
   const handleCreateManualComponent = useCallback(
     async (sourceIds?: readonly string[]) => {
@@ -2935,18 +3038,22 @@ export function App() {
         return;
       }
       const bridge = getHostBridge();
+      const originSession = sessionRef.current;
       const draftInput = buildManualComponentDraftInput({
         tasteSlug: activeTasteSlugRef.current || undefined,
         sourceInspirationIds: sourceIds,
         existingSlugs: componentsRef.current.map((comp) => comp.slug),
-        session: sessionRef.current,
+        session: originSession,
       });
       const detail = await bridge.components.upsert(draftInput);
-      handleComponentUpsertResult(detail);
+      if (!isSameVaultSession(sessionRef.current, originSession)) {
+        return;
+      }
+      handleComponentCreated(detail, originSession);
       setReplicateSeedSourceId(null);
       pushStatusToast("success", "已新建手工组件", detail.meta.name, undefined, "component");
     },
-    [handleComponentUpsertResult, pushStatusToast, vaultStatus?.isOpen],
+    [handleComponentCreated, pushStatusToast, vaultStatus?.isOpen],
   );
 
   const renderTasteWorkbench = (layout: "page" | "drawer") => (
@@ -3164,12 +3271,15 @@ export function App() {
                     activeTasteSlug={activeTasteSlug}
                     onSelectTasteSlug={setActiveTasteSlug}
                     components={components}
-                    selectedComponent={selectedComponentDetail}
-                    onSelectComponentSlug={setSelectedComponentSlug}
-                    onComponentCreated={handleComponentUpsertResult}
-                    onComponentUpdated={(detail) => {
-                      handleComponentUpsertResult(detail);
-                    }}
+                    selectedComponentSlug={selectedComponentSlug}
+                    selectedComponent={
+                      selectedComponentDetail?.meta.slug === selectedComponentSlug
+                        ? selectedComponentDetail
+                        : null
+                    }
+                    onSelectComponentSlug={handleSelectComponentSlug}
+                    onComponentCreated={handleComponentCreated}
+                    onComponentUpdated={handleComponentListUpdated}
                     onCreateManualComponent={handleCreateManualComponent}
                     onShowStatusToast={(tone, title, subtitle) =>
                       pushStatusToast(tone, title, subtitle)
@@ -3421,9 +3531,21 @@ export function App() {
             <QuickLookModal
               open={quickLookOpen}
               items={quickLookItems}
-              currentIndex={quickLookIndex}
+              activeItemId={quickLookItemId}
+              currentIndex={resolveAnchoredQuickLookIndex(
+                quickLookItems,
+                quickLookItemId,
+                quickLookFallbackIndex,
+              )}
               onClose={() => setQuickLookOpen(false)}
-              onIndexChange={setQuickLookIndex}
+              onActiveItemIdChange={setQuickLookItemId}
+              onIndexChange={(nextIndex) => {
+                setQuickLookFallbackIndex(nextIndex);
+                const nextItem = quickLookItems[nextIndex];
+                if (nextItem) {
+                  setQuickLookItemId(nextItem.id);
+                }
+              }}
               language="zh-CN"
               onOpenInspector={(item) => setInspectorId(item.id)}
               onColorCopied={(hex) => pushStatusToast("success", `已复制色值 ${hex.toUpperCase()}`)}

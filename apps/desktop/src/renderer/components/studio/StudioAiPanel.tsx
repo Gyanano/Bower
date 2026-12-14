@@ -38,6 +38,9 @@ export function useStudioAi(options: StudioAiControllerOptions): {
         getSession: async () => (await optionsRef.current.getSession?.()) ?? null,
         getComponent: () => optionsRef.current.getComponent?.() ?? null,
         getTasteSlug: () => optionsRef.current.getTasteSlug?.() ?? "",
+        getEditGeneration: optionsRef.current.getEditGeneration
+          ? () => optionsRef.current.getEditGeneration?.() ?? 0
+          : undefined,
         onShowStatusToast: (tone, title, subtitle) =>
           optionsRef.current.onShowStatusToast?.(tone, title, subtitle),
         onOpenAiKeyDrawer: (reasonHint) => optionsRef.current.onOpenAiKeyDrawer?.(reasonHint),

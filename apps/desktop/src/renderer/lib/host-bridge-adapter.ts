@@ -550,6 +550,100 @@ export async function importImageBinary(
   }
 }
 
+export interface ImportBatchTrackHandle {
+  batchId: number;
+  generation: number;
+  displayProgress: ImportBatchProgress;
+}
+
+export interface ImportBatchProgressUpdateResult {
+  accepted: boolean;
+  displayProgress: ImportBatchProgress | null;
+}
+
+export interface ImportBatchTracker {
+  beginBatch: (
+    session: VaultSessionRef,
+    total: number,
+    initialName?: string,
+  ) => ImportBatchTrackHandle;
+  updateProgress: (
+    batchId: number,
+    generation: number,
+    currentSession: VaultSessionRef | null | undefined,
+    progress: ImportBatchProgress,
+  ) => ImportBatchProgressUpdateResult;
+  finishBatch: (batchId: number, generation: number) => ImportBatchProgressUpdateResult;
+  resetForVaultTransition: () => null;
+  getDisplayProgress: () => ImportBatchProgress | null;
+  getGeneration: () => number;
+}
+
+export function createImportBatchTracker(): ImportBatchTracker {
+  let generation = 1;
+  let seq = 0;
+  const activeBatches = new Map<
+    number,
+    { session: VaultSessionRef; progress: ImportBatchProgress }
+  >();
+
+  const pickLatestProgress = (): ImportBatchProgress | null => {
+    let latest: ImportBatchProgress | null = null;
+    for (const entry of activeBatches.values()) {
+      latest = entry.progress;
+    }
+    return latest;
+  };
+
+  return {
+    beginBatch: (session, total, initialName) => {
+      const batchId = ++seq;
+      const initialProgress: ImportBatchProgress = {
+        completed: 0,
+        total,
+        currentName: initialName?.trim() || "素材",
+      };
+      activeBatches.set(batchId, {
+        session: {
+          vaultInstanceKey: session.vaultInstanceKey,
+          vaultEpoch: session.vaultEpoch,
+        },
+        progress: initialProgress,
+      });
+      return {
+        batchId,
+        generation,
+        displayProgress: pickLatestProgress() ?? initialProgress,
+      };
+    },
+    updateProgress: (batchId, batchGeneration, currentSession, progress) => {
+      if (batchGeneration !== generation) {
+        return { accepted: false, displayProgress: pickLatestProgress() };
+      }
+      const existing = activeBatches.get(batchId);
+      if (!existing || !sessionsMatch(currentSession, existing.session)) {
+        return { accepted: false, displayProgress: pickLatestProgress() };
+      }
+      existing.progress = progress;
+      return { accepted: true, displayProgress: pickLatestProgress() };
+    },
+    finishBatch: (batchId, batchGeneration) => {
+      if (batchGeneration !== generation) {
+        return { accepted: false, displayProgress: pickLatestProgress() };
+      }
+      activeBatches.delete(batchId);
+      return { accepted: true, displayProgress: pickLatestProgress() };
+    },
+    resetForVaultTransition: () => {
+      generation += 1;
+      activeBatches.clear();
+      return null;
+    },
+    getDisplayProgress: () => pickLatestProgress(),
+    getGeneration: () => generation,
+  };
+}
+
 export async function runSessionBoundImageImportBatch(
   input: SessionBoundImportBatchInput,
 ): Promise<SessionBoundImportBatchResult> {

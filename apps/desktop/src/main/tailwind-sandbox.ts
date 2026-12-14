@@ -88,8 +88,7 @@ async function isElectronPackagedRuntime(): Promise<boolean> {
   }
 }
 
-type TailwindCompiler = Awaited<ReturnType<typeof compile>>;
-const compilerCache = new Map<string, Promise<TailwindCompiler>>();
+const preparedBaseCssCache = new Map<string, Promise<string>>();
 
 export function stripCssComments(css: string): string {
   return css.replace(/\/\*[\s\S]*?\*\//g, "");
@@ -319,28 +318,34 @@ async function resolveTailwindBaseCss(
   throw new BowerError("INTERNAL_ERROR", "Unable to locate bundled tailwindcss/index.css");
 }
 
-async function getTailwindCompiler(
+async function getPreparedTailwindBaseCss(
   assetsDir: string,
   isPackaged?: boolean,
-): Promise<TailwindCompiler> {
-  const { cacheKey, css } = await resolveTailwindBaseCss(assetsDir, isPackaged);
-  let pending = compilerCache.get(cacheKey);
+): Promise<string> {
+  const packaged =
+    isPackaged ?? (APP_ASAR_SEGMENT_PATTERN.test(assetsDir) || (await isElectronPackagedRuntime()));
+  const cacheKey = `${packaged ? "pkg" : "dev"}:${path.resolve(assetsDir)}`;
+  let pending = preparedBaseCssCache.get(cacheKey);
   if (!pending) {
-    const cleanCss = stripCssComments(css);
-    const baseCss = cleanCss.includes(LAYER_HEADER)
-      ? cleanCss.replace(LAYER_HEADER, `${LAYER_HEADER}\n${DARK_VARIANT_DIRECTIVE}`)
-      : `${DARK_VARIANT_DIRECTIVE}\n${cleanCss}`;
-    pending = compile(baseCss).catch((error) => {
-      compilerCache.delete(cacheKey);
-      throw error;
-    });
-    compilerCache.set(cacheKey, pending);
+    pending = resolveTailwindBaseCss(assetsDir, packaged)
+      .then(({ css }) => {
+        const cleanCss = stripCssComments(css);
+        return cleanCss.includes(LAYER_HEADER)
+          ? cleanCss.replace(LAYER_HEADER, `${LAYER_HEADER}\n${DARK_VARIANT_DIRECTIVE}`)
+          : `${DARK_VARIANT_DIRECTIVE}\n${cleanCss}`;
+      })
+      .catch((error) => {
+        preparedBaseCssCache.delete(cacheKey);
+        throw error;
+      });
+    preparedBaseCssCache.set(cacheKey, pending);
   }
   return pending;
 }
 
 /**
  * Compiles Tailwind v4 utility CSS purely offline with zero CDN and zero native oxide bindings.
+ * Creates a fresh stateless compiler instance per build so utility CSS never leaks across components or vaults.
  */
 export async function compileSandboxTailwindCss(params: {
   source: string;
@@ -348,7 +353,8 @@ export async function compileSandboxTailwindCss(params: {
   isPackaged?: boolean;
   maxCssBytes?: number;
 }): Promise<string> {
-  const compiler = await getTailwindCompiler(params.assetsDir, params.isPackaged);
+  const baseCss = await getPreparedTailwindBaseCss(params.assetsDir, params.isPackaged);
+  const compiler = await compile(baseCss);
   const candidates = extractTailwindCandidates(params.source);
   const rawCss = compiler.build(candidates);
   const cleanCss = stripCssComments(rawCss).trim();

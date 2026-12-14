@@ -5,6 +5,8 @@ import path from "node:path";
 import { EncryptedFileSecretStore, type SecretCipher, VaultManager } from "@bower/core";
 import {
   type CompileComponentPreviewResult,
+  type ComponentDetail,
+  type ComponentMeta,
   type DesignTokensDtcgInput,
   IPC_CHANNELS,
   type IpcResult,
@@ -270,5 +272,137 @@ describe("[R2-B5] compilePreview locks Vault session across async reads", () => 
     const partition = await collectPreviewPartitionFiles(statusB);
     expect(partition.files).toEqual([]);
     expect(partition.totalBytes).toBe(0);
+  });
+});
+
+describe("Step 4C Codex R1 IPC component backfill & slug validation (B1, B5)", () => {
+  it("[B1] IPC components.get rejects slug/directory mismatch with VAULT_CONFLICT_DETECTED and zero writes", async () => {
+    const h = await createPreviewSwitchHarness();
+    const vaultDir = h.vaultManager.getStatus().vaultDir;
+    if (!vaultDir) throw new Error("Expected vaultDir");
+
+    await h.vaultManager.upsertComponent({
+      slug: "alpha-ipc",
+      name: "Alpha IPC",
+      category: "surfaces",
+      code: VALID_COMPONENT_SOURCE,
+      createOnly: true,
+      session: h.sessionA,
+    });
+    await h.vaultManager.upsertComponent({
+      slug: "bravo-ipc",
+      name: "Bravo IPC",
+      category: "surfaces",
+      code: VALID_COMPONENT_SOURCE,
+      createOnly: true,
+      session: h.sessionA,
+    });
+
+    const alphaMetaPath = path.join(vaultDir, "components", "alpha-ipc", "meta.json");
+    const bravoMetaPath = path.join(vaultDir, "components", "bravo-ipc", "meta.json");
+    const tampered = JSON.parse(await fsp.readFile(alphaMetaPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    delete tampered.instanceUid;
+    tampered.slug = "bravo-ipc";
+    await fsp.writeFile(alphaMetaPath, `${JSON.stringify(tampered, null, 2)}\n`, "utf8");
+    const baselineAlpha = await fsp.readFile(alphaMetaPath);
+    const baselineBravo = await fsp.readFile(bravoMetaPath);
+
+    const res = await h.invoke<ComponentDetail | null>(IPC_CHANNELS.components.get, {
+      slug: "alpha-ipc",
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("VAULT_CONFLICT_DETECTED");
+    }
+    expect((await fsp.readFile(alphaMetaPath)).equals(baselineAlpha)).toBe(true);
+    expect((await fsp.readFile(bravoMetaPath)).equals(baselineBravo)).toBe(true);
+  });
+
+  it("[B5] aborts paused IPC components.get and components.list backfills on Vault A->B switch with zero writes to Vault B", async () => {
+    const h = await createPreviewSwitchHarness();
+    const vaultADir = h.vaultManager.getStatus().vaultDir;
+    if (!vaultADir) throw new Error("Expected vaultADir");
+
+    await h.vaultManager.upsertComponent({
+      slug: "shared-legacy",
+      name: "Shared Legacy",
+      category: "surfaces",
+      code: VALID_COMPONENT_SOURCE,
+      createOnly: true,
+      session: h.sessionA,
+    });
+    const metaA = path.join(vaultADir, "components", "shared-legacy", "meta.json");
+    const rawA = JSON.parse(await fsp.readFile(metaA, "utf8")) as Record<string, unknown>;
+    delete rawA.instanceUid;
+    await fsp.writeFile(metaA, `${JSON.stringify(rawA, null, 2)}\n`, "utf8");
+    await fsp.rm(h.vaultBDir, { recursive: true, force: true });
+    await fsp.cp(vaultADir, h.vaultBDir, { recursive: true });
+    const metaB = path.join(h.vaultBDir, "components", "shared-legacy", "meta.json");
+    const baselineBBytes = await fsp.readFile(metaB);
+
+    const origEnsure = h.vaultManager.ensureEntityInstanceUid.bind(h.vaultManager);
+    let pauseEnsure = true;
+    const ensureSpy = vi
+      .spyOn(h.vaultManager, "ensureEntityInstanceUid")
+      .mockImplementation((async (entityType, idOrSlug, options) => {
+        if (pauseEnsure && entityType === "component" && idOrSlug === "shared-legacy") {
+          pauseEnsure = false;
+          await h.vaultManager.open(h.vaultBDir, { name: "Vault B", createIfMissing: false });
+          await fsp.writeFile(metaB, baselineBBytes);
+        }
+        return origEnsure(entityType as never, idOrSlug, options);
+      }) as typeof h.vaultManager.ensureEntityInstanceUid);
+
+    const getRes = await h.invoke<ComponentDetail | null>(IPC_CHANNELS.components.get, {
+      slug: "shared-legacy",
+    });
+    ensureSpy.mockRestore();
+
+    expect(getRes.ok).toBe(false);
+    if (!getRes.ok) {
+      expect(getRes.error.code).toBe("VAULT_TARGET_MISMATCH");
+    }
+    expect((await fsp.readFile(metaB)).equals(baselineBBytes)).toBe(true);
+
+    await h.vaultManager.open(vaultADir, { name: "Vault A", createIfMissing: false });
+    await fsp.writeFile(metaA, `${JSON.stringify(rawA, null, 2)}\n`, "utf8");
+    await fsp.writeFile(metaB, baselineBBytes);
+    const listSpy = vi.spyOn(h.vaultManager, "listComponents").mockImplementationOnce(() => [
+      {
+        slug: "shared-legacy",
+        name: "Shared Legacy",
+        category: "surfaces",
+        framework: "react-tailwind",
+        sourceInspirationIds: [],
+        status: "draft",
+        version: 1,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+    ]);
+    let pauseListEnsure = true;
+    const ensureListSpy = vi
+      .spyOn(h.vaultManager, "ensureEntityInstanceUid")
+      .mockImplementation((async (entityType, idOrSlug, options) => {
+        if (pauseListEnsure && entityType === "component" && idOrSlug === "shared-legacy") {
+          pauseListEnsure = false;
+          await h.vaultManager.open(h.vaultBDir, { name: "Vault B", createIfMissing: false });
+          await fsp.writeFile(metaB, baselineBBytes);
+        }
+        return origEnsure(entityType as never, idOrSlug, options);
+      }) as typeof h.vaultManager.ensureEntityInstanceUid);
+
+    const listRes = await h.invoke<ComponentMeta[]>(IPC_CHANNELS.components.list);
+    listSpy.mockRestore();
+    ensureListSpy.mockRestore();
+
+    expect(listRes.ok).toBe(false);
+    if (!listRes.ok) {
+      expect(listRes.error.code).toBe("VAULT_TARGET_MISMATCH");
+    }
+    expect((await fsp.readFile(metaB)).equals(baselineBBytes)).toBe(true);
   });
 });
