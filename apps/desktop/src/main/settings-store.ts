@@ -13,6 +13,8 @@ import {
 import {
   type AiSettings,
   AiSettingsSchema,
+  type AppThemePreference,
+  AppThemePreferenceSchema,
   BowerError,
   IsoDateTimeSchema,
   type UpdateAiSettingsInput,
@@ -39,6 +41,7 @@ export const AppSettingsSchema = z.strictObject({
   bridgePort: z.number().int().min(1024).max(65535).default(DEFAULT_BRIDGE_PORT),
   pairedExtensionOrigin: z.string().min(1).optional(),
   pairedAt: IsoDateTimeSchema.optional(),
+  theme: AppThemePreferenceSchema.default("light"),
   ai: AiSettingsSchema.default({
     activeProvider: "gemini",
     openaiCompatible: {
@@ -180,6 +183,23 @@ export class AppSettingsStore {
     });
   }
 
+  async getTheme(): Promise<AppThemePreference> {
+    const settings = await this.load();
+    return settings.theme;
+  }
+
+  async setTheme(rawTheme: AppThemePreference): Promise<AppThemePreference> {
+    const theme = AppThemePreferenceSchema.parse(rawTheme);
+    return getSettingsFileLock(this.filePath).runExclusive(async () => {
+      const current = await this.loadUnlocked();
+      const saved = await this.saveUnlocked({
+        ...current,
+        theme,
+      });
+      return saved.theme;
+    });
+  }
+
   async getBridgePort(): Promise<number> {
     const settings = await this.load();
     return settings.bridgePort;
@@ -214,6 +234,7 @@ export class AppSettingsStore {
         const next: AppSettings = {
           schemaVersion: current.schemaVersion,
           bridgePort: current.bridgePort,
+          theme: current.theme,
           ai: current.ai,
         };
         await this.saveUnlocked(next);

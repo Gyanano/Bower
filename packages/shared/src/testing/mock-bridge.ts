@@ -7,6 +7,7 @@ import {
   tryParseColorToOklch,
 } from "../color-oklch.js";
 import {
+  buildThumbUrl,
   DESIGN_MD_DERIVED_END,
   DESIGN_MD_DERIVED_START,
   GEMINI_API_ORIGIN,
@@ -21,6 +22,7 @@ import {
   AiSettingsSchema,
   type AppInfo,
   type ApplyTasteAiProposalInput,
+  type AppThemePreference,
   type BatchUpdateInspirationDimensionsInput,
   type ClearDemoBoardInput,
   ClearDemoBoardInputSchema,
@@ -32,19 +34,26 @@ import {
   type ExtensionBridgeStatus,
   type FilterInspirationsByColorInput,
   type ImportImageInput,
+  ImportImageInputSchema,
+  type InspirationListPageInput,
+  InspirationListPageInputSchema,
   type InspirationMeta,
   type ListAiJobsInput,
   type ListInspirationsQuery,
   normalizeBowerPlatform,
+  type PerfDiagnostics,
   type RestoreDemoBoardInput,
   RestoreDemoBoardInputSchema,
   type RestoreDemoBoardResult,
+  resolveAppThemeState,
   type SearchInspirationsInput,
   SetAiApiKeyInputSchema,
+  SetAppThemeInputSchema,
   type StartImageAnalysisInput,
   type StartTasteDistillationInput,
   type TasteDetail,
   type TasteManifest,
+  toInspirationListItem,
   type UpdateAiSettingsInput,
   type UpdateInspirationInput,
   type UpsertBoardInput,
@@ -263,6 +272,7 @@ export function createMockBowerHostBridge(options?: {
 
   let aiSettings: AiSettings = AiSettingsSchema.parse({});
   const aiJobs = new Map<string, AiJobRecord>();
+  let themePreference: AppThemePreference = "light";
   let bridgePort = 39482;
   const serverId = "srv_mock_bridge";
   let bridgeSecret = SEED_BRIDGE_SECRET;
@@ -321,6 +331,42 @@ export function createMockBowerHostBridge(options?: {
         return () => deepLinkListeners.delete(listener);
       },
       signalDeepLinkReady: async () => undefined,
+      getTheme: async () => resolveAppThemeState(themePreference, false),
+      setTheme: async (theme) => {
+        const parsed = SetAppThemeInputSchema.parse({ theme });
+        themePreference = parsed.theme;
+        return resolveAppThemeState(themePreference, false);
+      },
+      getPerfDiagnostics: async (): Promise<PerfDiagnostics> => ({
+        whenReadyMs: 1,
+        windowCreatedMs: 2,
+        readyToShowMs: 5,
+        didFinishLoadMs: 8,
+        hits: 0,
+        misses: 0,
+        hitP95Ms: 0,
+        coldStart: {
+          processStartTimeMs: Date.now(),
+          whenReadyMs: 1,
+          windowCreatedMs: 2,
+          readyToShowMs: 5,
+          didFinishLoadMs: 8,
+          vaultReadyMs: 10,
+        },
+        media: {
+          hits: 0,
+          misses: 0,
+          notModifiedCount: 0,
+          hitP95Ms: 0,
+          lruSize: 0,
+          lruCapacity: 4096,
+        },
+        ipc: {
+          totalCalls: 0,
+          totalBytes: 0,
+          channels: [],
+        },
+      }),
     },
     events: {
       onVaultEvent: (listener) => {
@@ -485,8 +531,35 @@ export function createMockBowerHostBridge(options?: {
         });
         return items.slice(query?.offset ?? 0, (query?.offset ?? 0) + (query?.limit ?? 200));
       },
+      listPage: async (rawInput?: InspirationListPageInput) => {
+        const query = InspirationListPageInputSchema.parse(rawInput ?? {});
+        const filtered = [...inspirations.values()].filter((item) => {
+          if (!query.includeDemo && item.isDemo) return false;
+          if (query.boardSlug && !item.boardSlugs.includes(query.boardSlug)) return false;
+          if (query.status && item.status !== query.status) return false;
+          if (query.tag && !item.tags.includes(query.tag)) return false;
+          if (query.dimension && !(item.dimensions ?? []).includes(query.dimension)) return false;
+          if (
+            query.excludedFromTaste !== undefined &&
+            Boolean(item.excludedFromTaste) !== query.excludedFromTaste
+          ) {
+            return false;
+          }
+          return true;
+        });
+        const slice = filtered.slice(query.offset, query.offset + query.limit);
+        const items = slice.map((item) => toInspirationListItem(item, query.compact));
+        const hasMore = query.offset + items.length < filtered.length;
+        return {
+          items,
+          total: filtered.length,
+          hasMore,
+          nextOffset: hasMore ? query.offset + items.length : null,
+        };
+      },
       get: async (id) => inspirations.get(id) ?? null,
-      importImage: async (input: ImportImageInput) => {
+      importImage: async (rawInput: ImportImageInput) => {
+        const input = ImportImageInputSchema.parse(rawInput);
         seq += 1;
         const id = `insp_mock_${seq}`;
         const sha = `${String(seq).padStart(8, "0")}${"a".repeat(56)}`;
@@ -497,7 +570,7 @@ export function createMockBowerHostBridge(options?: {
           blobSha256: sha,
           mimeType: "image/png",
           ext: "png",
-          sizeBytes: 1024,
+          sizeBytes: input.bytes?.byteLength ?? 1024,
           width: 800,
           height: 600,
           title: input.title ?? input.fileName ?? id,
@@ -988,7 +1061,7 @@ export function createMockBowerHostBridge(options?: {
     },
     media: {
       getBlobUrl: (sha256) => `bower-media://blob/${sha256}`,
-      getThumbUrl: (sha256) => `bower-media://thumb/${sha256}`,
+      getThumbUrl: (sha256, size) => buildThumbUrl(sha256, size),
     },
   };
 

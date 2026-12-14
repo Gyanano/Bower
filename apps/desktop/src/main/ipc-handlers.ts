@@ -12,6 +12,8 @@ import {
   type AiSettings,
   AiSettingsSchema,
   ApplyTasteAiProposalInputSchema,
+  type AppThemePreference,
+  type AppThemeState,
   BatchUpdateInspirationDimensionsInputSchema,
   BowerError,
   CancelAiJobInputSchema,
@@ -28,6 +30,7 @@ import {
   GetInspirationInputSchema,
   GetTasteInputSchema,
   ImportImageInputSchema,
+  InspirationListPageInputSchema,
   IPC_CHANNELS,
   type IpcResult,
   ListAiJobsInputSchema,
@@ -36,9 +39,12 @@ import {
   normalizeHttpOrigin,
   OpenExternalInputSchema,
   OpenVaultInputSchema,
+  type PerfDiagnostics,
   RestoreDemoBoardInputSchema,
+  resolveAppThemeState,
   SearchInspirationsInputSchema,
   SetAiApiKeyInputSchema,
+  SetAppThemeInputSchema,
   SetExtensionBridgePortInputSchema,
   StartImageAnalysisInputSchema,
   StartTasteDistillationInputSchema,
@@ -48,12 +54,21 @@ import {
   UpsertComponentInputSchema,
   UpsertTasteInputSchema,
 } from "@bower/shared";
-import { app, type BrowserWindow, dialog, type IpcMainInvokeEvent, ipcMain, shell } from "electron";
+import {
+  app,
+  type BrowserWindow,
+  dialog,
+  type IpcMainInvokeEvent,
+  ipcMain,
+  nativeTheme,
+  shell,
+} from "electron";
 import { ZodError } from "zod";
 import type { AiJobManager } from "./ai-job-manager.js";
 import type { DesktopStartupState } from "./bootstrap.js";
 import type { BridgeCredentialsStore } from "./bridge-credentials.js";
 import type { ExtensionBridgeServer } from "./extension-bridge.js";
+import type { MainPerfTracker } from "./perf-diagnostics.js";
 import type { DeepLinkRouter } from "./protocol.js";
 import type { AiKeyOriginBindingStore } from "./safe-storage.js";
 import { type AllowedRendererEntry, assertTrustedIpcEvent } from "./security.js";
@@ -76,11 +91,13 @@ function registerIpc<T>(
   getMainWindow: () => BrowserWindow | null,
   allowedEntry: AllowedRendererEntry,
   handler: (event: IpcMainInvokeEvent, ...args: unknown[]) => Promise<T> | T,
+  perfTracker?: MainPerfTracker,
 ): void {
   ipcMain.handle(channel, async (event, ...args): Promise<IpcResult<T>> => {
     try {
       assertTrustedIpcEvent(event, getMainWindow, allowedEntry);
       const data = await handler(event, ...args);
+      perfTracker?.recordIpcCall(channel, data);
       return { ok: true, data };
     } catch (err) {
       return {
@@ -122,6 +139,10 @@ export function registerIpcHandlers(deps: {
   aiJobManager?: AiJobManager;
   extensionBridge?: ExtensionBridgeServer;
   loadDemoImages?: () => Promise<StarterDemoImagesMap>;
+  waitForBootstrap?: () => Promise<unknown>;
+  waitForExtensionBridge?: () => Promise<unknown>;
+  perfTracker?: MainPerfTracker;
+  onThemeUpdated?: (state: AppThemeState) => void;
 }): void {
   const {
     vaultManager,
@@ -136,11 +157,37 @@ export function registerIpcHandlers(deps: {
     aiJobManager,
     extensionBridge,
     loadDemoImages,
+    waitForBootstrap,
+    waitForExtensionBridge,
+    perfTracker,
+    onThemeUpdated,
   } = deps;
 
   let fallbackAiSettings: AiSettings = AiSettingsSchema.parse({});
   const fallbackAiConfigMutex = new AsyncMutex();
   let fallbackBridgePort = DEFAULT_BRIDGE_PORT;
+  let fallbackTheme: AppThemePreference = "light";
+
+  const registerTrackedIpc = <T>(
+    channel: string,
+    handler: (event: IpcMainInvokeEvent, ...args: unknown[]) => Promise<T> | T,
+  ): void => {
+    registerIpc(channel, getMainWindow, allowedEntry, handler, perfTracker);
+  };
+
+  const ensureBootstrapped = async (): Promise<void> => {
+    if (waitForBootstrap) {
+      await waitForBootstrap();
+    }
+  };
+
+  const ensureExtensionBridgeReady = async (): Promise<void> => {
+    if (waitForExtensionBridge) {
+      await waitForExtensionBridge();
+    }
+  };
+
+  const getSystemDarkMode = (): boolean => Boolean(nativeTheme?.shouldUseDarkColors);
 
   const getFallbackBridgeStatus = (): ExtensionBridgeStatus => ({
     running: false,
@@ -174,7 +221,7 @@ export function registerIpcHandlers(deps: {
     };
   };
 
-  registerIpc(IPC_CHANNELS.app.getInfo, getMainWindow, allowedEntry, () => ({
+  registerTrackedIpc(IPC_CHANNELS.app.getInfo, () => ({
     name: app.getName(),
     version: app.getVersion(),
     platform: normalizeBowerPlatform(process.platform),
@@ -184,74 +231,134 @@ export function registerIpcHandlers(deps: {
     isPackaged: app.isPackaged,
   }));
 
-  registerIpc(
-    IPC_CHANNELS.app.openExternal,
-    getMainWindow,
-    allowedEntry,
-    async (_event, rawInput) => {
-      const parsed = OpenExternalInputSchema.parse(rawInput);
-      await shell.openExternal(parsed.url);
-    },
-  );
+  registerTrackedIpc(IPC_CHANNELS.app.openExternal, async (_event, rawInput) => {
+    const parsed = OpenExternalInputSchema.parse(rawInput);
+    await shell.openExternal(parsed.url);
+  });
 
-  registerIpc(IPC_CHANNELS.app.signalDeepLinkReady, getMainWindow, allowedEntry, (event) => {
+  registerTrackedIpc(IPC_CHANNELS.app.signalDeepLinkReady, (event) => {
     deepLinkRouter?.markHandshakeReady(event.sender);
   });
 
-  registerIpc(IPC_CHANNELS.vault.getStatus, getMainWindow, allowedEntry, () =>
-    vaultManager.getStatus(),
-  );
+  registerTrackedIpc(IPC_CHANNELS.app.getTheme, async (): Promise<AppThemeState> => {
+    const theme = settingsStore ? await settingsStore.getTheme() : fallbackTheme;
+    return resolveAppThemeState(theme, getSystemDarkMode());
+  });
 
-  registerIpc(IPC_CHANNELS.vault.getStartupState, getMainWindow, allowedEntry, () =>
-    startupState.getState(vaultManager),
-  );
-
-  registerIpc(
-    IPC_CHANNELS.vault.openVault,
-    getMainWindow,
-    allowedEntry,
-    async (_event, rawInput) => {
-      const input = OpenVaultInputSchema.parse(rawInput);
-      try {
-        const demoImages = loadDemoImages ? await loadDemoImages() : undefined;
-        const status = await vaultManager.open(input.vaultDir, {
-          createIfMissing: input.createIfMissing,
-          name: input.name,
-          credentialsDir: secretStore.credentialsDir,
-          forbiddenDirs: collectProtectedDirs(),
-          seedStarterDemo: true,
-          demoImages,
-          onBeforeCommit: prepareVaultGuards,
-        });
-        startupState.clearError();
-        return status;
-      } catch (err) {
-        let isVaultOpen = false;
-        try {
-          isVaultOpen = vaultManager.getStatus().isOpen;
-        } catch {
-          isVaultOpen = false;
-        }
-        const currentErr = startupState.getError();
-        if (!isVaultOpen && currentErr) {
-          const sameVault =
-            normalizeVaultDirForCompare(input.vaultDir) ===
-            normalizeVaultDirForCompare(currentErr.vaultDir);
-          if (sameVault) {
-            const bowerErr = toBowerError(err);
-            startupState.setError({
-              vaultDir: currentErr.vaultDir,
-              code: bowerErr.code,
-              message: bowerErr.message,
-            });
-          }
-        }
-        throw err;
+  registerTrackedIpc(
+    IPC_CHANNELS.app.setTheme,
+    async (_event, rawInput): Promise<AppThemeState> => {
+      const normalizedInput = typeof rawInput === "string" ? { theme: rawInput } : rawInput;
+      const parsed = SetAppThemeInputSchema.parse(normalizedInput);
+      let savedTheme: AppThemePreference;
+      if (settingsStore) {
+        savedTheme = await settingsStore.setTheme(parsed.theme);
+      } else {
+        fallbackTheme = parsed.theme;
+        savedTheme = parsed.theme;
       }
+      if (nativeTheme) {
+        nativeTheme.themeSource = savedTheme;
+      }
+      const nextState = resolveAppThemeState(savedTheme, getSystemDarkMode());
+      const win = getMainWindow();
+      if (win && !win.isDestroyed() && typeof win.setBackgroundColor === "function") {
+        win.setBackgroundColor(nextState.backgroundColor);
+      }
+      onThemeUpdated?.(nextState);
+      return nextState;
     },
   );
 
-  registerIpc(IPC_CHANNELS.vault.selectVaultDirectory, getMainWindow, allowedEntry, async () => {
+  registerTrackedIpc(IPC_CHANNELS.app.getPerfDiagnostics, (): PerfDiagnostics => {
+    const lruStats = vaultManager.getThumbCacheStats();
+    if (perfTracker) {
+      return perfTracker.getDiagnostics(lruStats);
+    }
+    return {
+      whenReadyMs: null,
+      windowCreatedMs: null,
+      readyToShowMs: null,
+      didFinishLoadMs: null,
+      hits: 0,
+      misses: 0,
+      hitP95Ms: 0,
+      coldStart: {
+        processStartTimeMs: Date.now(),
+        whenReadyMs: null,
+        windowCreatedMs: null,
+        readyToShowMs: null,
+        didFinishLoadMs: null,
+        vaultReadyMs: null,
+      },
+      media: {
+        hits: 0,
+        misses: 0,
+        notModifiedCount: 0,
+        hitP95Ms: 0,
+        lruSize: lruStats.lruSize,
+        lruCapacity: lruStats.lruCapacity,
+      },
+      ipc: {
+        totalCalls: 0,
+        totalBytes: 0,
+        channels: [],
+      },
+    };
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.vault.getStatus, async () => {
+    await ensureBootstrapped();
+    return vaultManager.getStatus();
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.vault.getStartupState, async () => {
+    await ensureBootstrapped();
+    return startupState.getState(vaultManager);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.vault.openVault, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input = OpenVaultInputSchema.parse(rawInput);
+    try {
+      const demoImages = loadDemoImages ? await loadDemoImages() : undefined;
+      const status = await vaultManager.open(input.vaultDir, {
+        createIfMissing: input.createIfMissing,
+        name: input.name,
+        credentialsDir: secretStore.credentialsDir,
+        forbiddenDirs: collectProtectedDirs(),
+        seedStarterDemo: true,
+        demoImages,
+        onBeforeCommit: prepareVaultGuards,
+      });
+      startupState.clearError();
+      return status;
+    } catch (err) {
+      let isVaultOpen = false;
+      try {
+        isVaultOpen = vaultManager.getStatus().isOpen;
+      } catch {
+        isVaultOpen = false;
+      }
+      const currentErr = startupState.getError();
+      if (!isVaultOpen && currentErr) {
+        const sameVault =
+          normalizeVaultDirForCompare(input.vaultDir) ===
+          normalizeVaultDirForCompare(currentErr.vaultDir);
+        if (sameVault) {
+          const bowerErr = toBowerError(err);
+          startupState.setError({
+            vaultDir: currentErr.vaultDir,
+            code: bowerErr.code,
+            message: bowerErr.message,
+          });
+        }
+      }
+      throw err;
+    }
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.vault.selectVaultDirectory, async () => {
     const win = getMainWindow();
     const dialogResult = win
       ? await dialog.showOpenDialog(win, {
@@ -269,108 +376,107 @@ export function registerIpcHandlers(deps: {
     };
   });
 
-  registerIpc(IPC_CHANNELS.vault.rebuildIndex, getMainWindow, allowedEntry, () =>
-    vaultManager.rebuildIndex(),
-  );
-  registerIpc(
-    IPC_CHANNELS.vault.clearDemoBoard,
-    getMainWindow,
-    allowedEntry,
-    (_event, rawInput) => {
-      const input = ClearDemoBoardInputSchema.parse(rawInput);
-      return vaultManager.clearDemoBoard(input);
-    },
-  );
-  registerIpc(
-    IPC_CHANNELS.vault.restoreDemoBoard,
-    getMainWindow,
-    allowedEntry,
-    async (_event, rawInput) => {
-      const input = RestoreDemoBoardInputSchema.parse(rawInput);
-      const demoImages = loadDemoImages ? await loadDemoImages() : undefined;
-      return vaultManager.restoreDemoBoard(input, demoImages ? { demoImages } : undefined);
-    },
-  );
+  registerTrackedIpc(IPC_CHANNELS.vault.rebuildIndex, async () => {
+    await ensureBootstrapped();
+    return vaultManager.rebuildIndex();
+  });
+  registerTrackedIpc(IPC_CHANNELS.vault.clearDemoBoard, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input = ClearDemoBoardInputSchema.parse(rawInput);
+    return vaultManager.clearDemoBoard(input);
+  });
+  registerTrackedIpc(IPC_CHANNELS.vault.restoreDemoBoard, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input = RestoreDemoBoardInputSchema.parse(rawInput);
+    const demoImages = loadDemoImages ? await loadDemoImages() : undefined;
+    return vaultManager.restoreDemoBoard(input, demoImages ? { demoImages } : undefined);
+  });
 
-  registerIpc(IPC_CHANNELS.inspirations.list, getMainWindow, allowedEntry, (_event, rawQuery) => {
+  registerTrackedIpc(IPC_CHANNELS.inspirations.list, async (_event, rawQuery) => {
+    await ensureBootstrapped();
     const query = rawQuery === undefined ? undefined : ListInspirationsQuerySchema.parse(rawQuery);
     return vaultManager.listInspirations(query);
   });
 
-  registerIpc(IPC_CHANNELS.inspirations.get, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.inspirations.listPage, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input =
+      rawInput === undefined ? undefined : InspirationListPageInputSchema.parse(rawInput);
+    return vaultManager.listInspirationsPage(input);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.inspirations.get, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const { id } = GetInspirationInputSchema.parse(rawInput);
     return vaultManager.getInspiration(id);
   });
 
-  registerIpc(
-    IPC_CHANNELS.inspirations.importImage,
-    getMainWindow,
-    allowedEntry,
-    (_event, rawInput) => {
-      const input = ImportImageInputSchema.parse(rawInput);
-      return vaultManager.importImage(input);
-    },
-  );
+  registerTrackedIpc(IPC_CHANNELS.inspirations.importImage, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input = ImportImageInputSchema.parse(rawInput);
+    return vaultManager.importImage(input);
+  });
 
-  registerIpc(IPC_CHANNELS.inspirations.update, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.inspirations.update, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const input = UpdateInspirationInputSchema.parse(rawInput);
     return vaultManager.updateInspiration(input);
   });
 
-  registerIpc(IPC_CHANNELS.inspirations.delete, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.inspirations.delete, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const input = DeleteInspirationInputSchema.parse(rawInput);
     return vaultManager.deleteInspiration(input);
   });
 
-  registerIpc(IPC_CHANNELS.inspirations.search, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.inspirations.search, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const input = SearchInspirationsInputSchema.parse(rawInput);
     return vaultManager.searchInspirations(input);
   });
 
-  registerIpc(
-    IPC_CHANNELS.inspirations.filterByColor,
-    getMainWindow,
-    allowedEntry,
-    (_event, rawInput) => {
-      const input = FilterInspirationsByColorInputSchema.parse(rawInput);
-      return vaultManager.filterInspirationsByColor(input);
-    },
-  );
+  registerTrackedIpc(IPC_CHANNELS.inspirations.filterByColor, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input = FilterInspirationsByColorInputSchema.parse(rawInput);
+    return vaultManager.filterInspirationsByColor(input);
+  });
 
-  registerIpc(
-    IPC_CHANNELS.inspirations.batchUpdateDimensions,
-    getMainWindow,
-    allowedEntry,
-    (_event, rawInput) => {
-      const input = BatchUpdateInspirationDimensionsInputSchema.parse(rawInput);
-      return vaultManager.batchUpdateInspirationDimensions(input);
-    },
-  );
+  registerTrackedIpc(IPC_CHANNELS.inspirations.batchUpdateDimensions, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input = BatchUpdateInspirationDimensionsInputSchema.parse(rawInput);
+    return vaultManager.batchUpdateInspirationDimensions(input);
+  });
 
-  registerIpc(IPC_CHANNELS.boards.list, getMainWindow, allowedEntry, () =>
-    vaultManager.listBoards(),
-  );
+  registerTrackedIpc(IPC_CHANNELS.boards.list, async () => {
+    await ensureBootstrapped();
+    return vaultManager.listBoards();
+  });
 
-  registerIpc(IPC_CHANNELS.boards.upsert, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.boards.upsert, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const input = UpsertBoardInputSchema.parse(rawInput);
     return vaultManager.upsertBoard(input);
   });
 
-  registerIpc(IPC_CHANNELS.boards.delete, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.boards.delete, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const { slug } = DeleteBoardInputSchema.parse(rawInput);
     return vaultManager.deleteBoard(slug);
   });
 
-  registerIpc(IPC_CHANNELS.tastes.list, getMainWindow, allowedEntry, () =>
-    vaultManager.listTastes(),
-  );
+  registerTrackedIpc(IPC_CHANNELS.tastes.list, async () => {
+    await ensureBootstrapped();
+    return vaultManager.listTastes();
+  });
 
-  registerIpc(IPC_CHANNELS.tastes.get, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.tastes.get, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const { slug } = GetTasteInputSchema.parse(rawInput);
     return vaultManager.getTaste(slug);
   });
 
-  registerIpc(IPC_CHANNELS.tastes.upsert, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.tastes.upsert, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const input = UpsertTasteInputSchema.parse(rawInput);
     if (!input.session) {
       throw new BowerError("VALIDATION_ERROR", "Vault session is required for tastes.upsert");
@@ -378,167 +484,144 @@ export function registerIpcHandlers(deps: {
     return vaultManager.upsertTaste(input);
   });
 
-  registerIpc(IPC_CHANNELS.tastes.delete, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.tastes.delete, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const { slug } = DeleteTasteInputSchema.parse(rawInput);
     return vaultManager.deleteTaste(slug);
   });
 
-  registerIpc(
-    IPC_CHANNELS.tastes.applyAiProposal,
-    getMainWindow,
-    allowedEntry,
-    (_event, rawInput) => {
-      const input = ApplyTasteAiProposalInputSchema.parse(rawInput);
-      return vaultManager.applyTasteAiProposal(input);
-    },
-  );
+  registerTrackedIpc(IPC_CHANNELS.tastes.applyAiProposal, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input = ApplyTasteAiProposalInputSchema.parse(rawInput);
+    return vaultManager.applyTasteAiProposal(input);
+  });
 
-  registerIpc(IPC_CHANNELS.components.list, getMainWindow, allowedEntry, () =>
-    vaultManager.listComponents(),
-  );
+  registerTrackedIpc(IPC_CHANNELS.components.list, async () => {
+    await ensureBootstrapped();
+    return vaultManager.listComponents();
+  });
 
-  registerIpc(IPC_CHANNELS.components.get, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.components.get, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const { slug } = GetComponentInputSchema.parse(rawInput);
     return vaultManager.getComponent(slug);
   });
 
-  registerIpc(IPC_CHANNELS.components.upsert, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.components.upsert, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const input = UpsertComponentInputSchema.parse(rawInput);
     return vaultManager.upsertComponent(input);
   });
 
-  registerIpc(IPC_CHANNELS.components.delete, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.components.delete, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const { slug } = DeleteComponentInputSchema.parse(rawInput);
     return vaultManager.deleteComponent(slug);
   });
 
-  registerIpc(
-    IPC_CHANNELS.secrets.getAiKeyStatus,
-    getMainWindow,
-    allowedEntry,
-    (_event, rawInput) => {
-      const { provider } = GetAiKeyStatusInputSchema.parse(rawInput);
-      return secretStore.getAiKeyStatus(provider);
-    },
-  );
+  registerTrackedIpc(IPC_CHANNELS.secrets.getAiKeyStatus, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const { provider } = GetAiKeyStatusInputSchema.parse(rawInput);
+    return secretStore.getAiKeyStatus(provider);
+  });
 
-  registerIpc(
-    IPC_CHANNELS.secrets.setAiApiKey,
-    getMainWindow,
-    allowedEntry,
-    async (_event, rawInput) => {
-      assertVaultOpenForSecretMutation(vaultManager);
-      const { provider, apiKey, expectedOrigin } = SetAiApiKeyInputSchema.parse(rawInput);
-      const normalizedExpectedOrigin = normalizeHttpOrigin(expectedOrigin);
+  registerTrackedIpc(IPC_CHANNELS.secrets.setAiApiKey, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    assertVaultOpenForSecretMutation(vaultManager);
+    const { provider, apiKey, expectedOrigin } = SetAiApiKeyInputSchema.parse(rawInput);
+    const normalizedExpectedOrigin = normalizeHttpOrigin(expectedOrigin);
 
-      const bindWithActiveConfig = async (aiSettings: AiSettings) => {
-        const effectiveOrigin =
-          provider === "gemini"
-            ? GEMINI_ALLOWED_ORIGIN
-            : assertSafeOpenAiCompatibleEndpoint(aiSettings.openaiCompatible.baseUrl, {
-                allowLocalLoopback: aiSettings.openaiCompatible.allowLocalLoopback,
-              }).origin;
+    const bindWithActiveConfig = async (aiSettings: AiSettings) => {
+      const effectiveOrigin =
+        provider === "gemini"
+          ? GEMINI_ALLOWED_ORIGIN
+          : assertSafeOpenAiCompatibleEndpoint(aiSettings.openaiCompatible.baseUrl, {
+              allowLocalLoopback: aiSettings.openaiCompatible.allowLocalLoopback,
+            }).origin;
 
-        if (normalizedExpectedOrigin !== effectiveOrigin) {
-          throw new BowerError(
-            "AI_ENDPOINT_ORIGIN_CHANGED",
-            `Expected origin ${normalizedExpectedOrigin} does not match persisted endpoint origin ${effectiveOrigin}`,
-            {
-              provider,
-              expectedOrigin: normalizedExpectedOrigin,
-              effectiveOrigin,
-            },
-          );
-        }
-
-        return secretStore.setAiApiKey(provider, apiKey, {
-          boundOrigin: effectiveOrigin,
-        });
-      };
-
-      if (settingsStore) {
-        return settingsStore.runWithAiConfigLock(bindWithActiveConfig);
+      if (normalizedExpectedOrigin !== effectiveOrigin) {
+        throw new BowerError(
+          "AI_ENDPOINT_ORIGIN_CHANGED",
+          `Expected origin ${normalizedExpectedOrigin} does not match persisted endpoint origin ${effectiveOrigin}`,
+          {
+            provider,
+            expectedOrigin: normalizedExpectedOrigin,
+            effectiveOrigin,
+          },
+        );
       }
-      return fallbackAiConfigMutex.runExclusive(() => bindWithActiveConfig(fallbackAiSettings));
-    },
-  );
 
-  registerIpc(
-    IPC_CHANNELS.secrets.deleteAiApiKey,
-    getMainWindow,
-    allowedEntry,
-    async (_event, rawInput) => {
-      assertVaultOpenForSecretMutation(vaultManager);
-      const { provider } = DeleteAiApiKeyInputSchema.parse(rawInput);
-      return secretStore.deleteAiApiKey(provider);
-    },
-  );
+      return secretStore.setAiApiKey(provider, apiKey, {
+        boundOrigin: effectiveOrigin,
+      });
+    };
 
-  registerIpc(IPC_CHANNELS.ai.getSettings, getMainWindow, allowedEntry, () => {
+    if (settingsStore) {
+      return settingsStore.runWithAiConfigLock(bindWithActiveConfig);
+    }
+    return fallbackAiConfigMutex.runExclusive(() => bindWithActiveConfig(fallbackAiSettings));
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.secrets.deleteAiApiKey, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    assertVaultOpenForSecretMutation(vaultManager);
+    const { provider } = DeleteAiApiKeyInputSchema.parse(rawInput);
+    return secretStore.deleteAiApiKey(provider);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.ai.getSettings, () => {
     if (settingsStore) {
       return settingsStore.getAiSettings();
     }
     return fallbackAiSettings;
   });
 
-  registerIpc(
-    IPC_CHANNELS.ai.updateSettings,
-    getMainWindow,
-    allowedEntry,
-    async (_event, rawInput) => {
-      const input = UpdateAiSettingsInputSchema.parse(rawInput);
-      if (!settingsStore) {
-        return fallbackAiConfigMutex.runExclusive(() => {
-          const next = AiSettingsSchema.parse({
-            activeProvider: input.activeProvider ?? fallbackAiSettings.activeProvider,
-            openaiCompatible: {
-              ...fallbackAiSettings.openaiCompatible,
-              ...input.openaiCompatible,
-            },
-            gemini: {
-              ...fallbackAiSettings.gemini,
-              ...input.gemini,
-            },
-          });
-          assertSafeOpenAiCompatibleEndpoint(next.openaiCompatible.baseUrl, {
-            allowLocalLoopback: next.openaiCompatible.allowLocalLoopback,
-          });
-          fallbackAiSettings = next;
-          return fallbackAiSettings;
+  registerTrackedIpc(IPC_CHANNELS.ai.updateSettings, async (_event, rawInput) => {
+    const input = UpdateAiSettingsInputSchema.parse(rawInput);
+    if (!settingsStore) {
+      return fallbackAiConfigMutex.runExclusive(() => {
+        const next = AiSettingsSchema.parse({
+          activeProvider: input.activeProvider ?? fallbackAiSettings.activeProvider,
+          openaiCompatible: {
+            ...fallbackAiSettings.openaiCompatible,
+            ...input.openaiCompatible,
+          },
+          gemini: {
+            ...fallbackAiSettings.gemini,
+            ...input.gemini,
+          },
         });
-      }
+        assertSafeOpenAiCompatibleEndpoint(next.openaiCompatible.baseUrl, {
+          allowLocalLoopback: next.openaiCompatible.allowLocalLoopback,
+        });
+        fallbackAiSettings = next;
+        return fallbackAiSettings;
+      });
+    }
 
-      return settingsStore.updateAiSettings(input);
-    },
-  );
+    return settingsStore.updateAiSettings(input);
+  });
 
-  registerIpc(
-    IPC_CHANNELS.ai.startImageAnalysis,
-    getMainWindow,
-    allowedEntry,
-    (_event, rawInput) => {
-      const input = StartImageAnalysisInputSchema.parse(rawInput);
-      if (!aiJobManager) {
-        throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is unavailable");
-      }
-      return aiJobManager.startImageAnalysis(input);
-    },
-  );
+  registerTrackedIpc(IPC_CHANNELS.ai.startImageAnalysis, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input = StartImageAnalysisInputSchema.parse(rawInput);
+    if (!aiJobManager) {
+      throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is unavailable");
+    }
+    return aiJobManager.startImageAnalysis(input);
+  });
 
-  registerIpc(
-    IPC_CHANNELS.ai.startTasteDistillation,
-    getMainWindow,
-    allowedEntry,
-    (_event, rawInput) => {
-      const input = StartTasteDistillationInputSchema.parse(rawInput);
-      if (!aiJobManager) {
-        throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is unavailable");
-      }
-      return aiJobManager.startTasteDistillation(input);
-    },
-  );
+  registerTrackedIpc(IPC_CHANNELS.ai.startTasteDistillation, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input = StartTasteDistillationInputSchema.parse(rawInput);
+    if (!aiJobManager) {
+      throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is unavailable");
+    }
+    return aiJobManager.startTasteDistillation(input);
+  });
 
-  registerIpc(IPC_CHANNELS.ai.cancelJob, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.ai.cancelJob, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const { jobId } = CancelAiJobInputSchema.parse(rawInput);
     if (!aiJobManager) {
       throw new BowerError("NOT_FOUND", `AI job not found: ${jobId}`);
@@ -546,7 +629,8 @@ export function registerIpcHandlers(deps: {
     return aiJobManager.cancelJob(jobId);
   });
 
-  registerIpc(IPC_CHANNELS.ai.listJobs, getMainWindow, allowedEntry, (_event, rawInput) => {
+  registerTrackedIpc(IPC_CHANNELS.ai.listJobs, async (_event, rawInput) => {
+    await ensureBootstrapped();
     const input = rawInput === undefined ? undefined : ListAiJobsInputSchema.parse(rawInput);
     if (!aiJobManager) {
       return [];
@@ -554,35 +638,34 @@ export function registerIpcHandlers(deps: {
     return aiJobManager.listJobs(input);
   });
 
-  registerIpc(IPC_CHANNELS.extensionBridge.getStatus, getMainWindow, allowedEntry, () => {
+  registerTrackedIpc(IPC_CHANNELS.extensionBridge.getStatus, async () => {
+    await ensureExtensionBridgeReady();
     if (extensionBridge) {
       return extensionBridge.getStatus();
     }
     return getFallbackBridgeStatus();
   });
 
-  registerIpc(IPC_CHANNELS.extensionBridge.getPairingCode, getMainWindow, allowedEntry, () => {
+  registerTrackedIpc(IPC_CHANNELS.extensionBridge.getPairingCode, async () => {
+    await ensureExtensionBridgeReady();
     if (!extensionBridge) {
       throw new BowerError("BRIDGE_AUTH_FAILED", "Extension bridge server is not started");
     }
     return extensionBridge.getPairingCode();
   });
 
-  registerIpc(
-    IPC_CHANNELS.extensionBridge.setPort,
-    getMainWindow,
-    allowedEntry,
-    (_event, rawInput) => {
-      const { port } = SetExtensionBridgePortInputSchema.parse(rawInput);
-      if (extensionBridge) {
-        return extensionBridge.setPort(port);
-      }
-      fallbackBridgePort = port;
-      return getFallbackBridgeStatus();
-    },
-  );
+  registerTrackedIpc(IPC_CHANNELS.extensionBridge.setPort, async (_event, rawInput) => {
+    await ensureExtensionBridgeReady();
+    const { port } = SetExtensionBridgePortInputSchema.parse(rawInput);
+    if (extensionBridge) {
+      return extensionBridge.setPort(port);
+    }
+    fallbackBridgePort = port;
+    return getFallbackBridgeStatus();
+  });
 
-  registerIpc(IPC_CHANNELS.extensionBridge.rotatePairingToken, getMainWindow, allowedEntry, () => {
+  registerTrackedIpc(IPC_CHANNELS.extensionBridge.rotatePairingToken, async () => {
+    await ensureExtensionBridgeReady();
     if (!extensionBridge) {
       throw new BowerError("BRIDGE_AUTH_FAILED", "Extension bridge server is not started");
     }

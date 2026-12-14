@@ -1,9 +1,12 @@
 import { z } from "zod";
+import { paletteOklchToDisplayHex } from "./color-oklch.js";
+import { APP_THEME_BACKGROUND_COLORS } from "./constants.js";
 import type { BowerErrorCode } from "./errors.js";
 import {
   AiProviderIdSchema,
   type BoardEntity,
   BoardEntitySchema,
+  type BoardMeta,
   CaptureSourceSchema,
   type ComponentDetail,
   type ComponentMeta,
@@ -27,6 +30,7 @@ import {
   type TasteDetail,
   type TasteManifest,
   TasteManifestSchema,
+  type TasteSummary,
   TasteSwatchOverridesSchema,
   type VaultManifest,
 } from "./schemas.js";
@@ -55,6 +59,88 @@ export const OpenExternalInputSchema = z.strictObject({
   url: HttpUrlSchema,
 });
 export type OpenExternalInput = z.infer<typeof OpenExternalInputSchema>;
+
+export const AppThemePreferenceSchema = z.enum(["light", "dark", "system"]);
+export type AppThemePreference = z.infer<typeof AppThemePreferenceSchema>;
+export type AppTheme = AppThemePreference;
+
+export const ResolvedAppThemeSchema = z.enum(["light", "dark"]);
+export type ResolvedAppTheme = z.infer<typeof ResolvedAppThemeSchema>;
+
+export const AppThemeBackgroundColorSchema = z.enum([
+  APP_THEME_BACKGROUND_COLORS.light,
+  APP_THEME_BACKGROUND_COLORS.dark,
+]);
+export type AppThemeBackgroundColor = z.infer<typeof AppThemeBackgroundColorSchema>;
+
+export const AppThemeStateSchema = z.strictObject({
+  theme: AppThemePreferenceSchema,
+  resolvedTheme: ResolvedAppThemeSchema,
+  backgroundColor: AppThemeBackgroundColorSchema,
+});
+export type AppThemeState = z.infer<typeof AppThemeStateSchema>;
+
+export const SetAppThemeInputSchema = z.strictObject({
+  theme: AppThemePreferenceSchema,
+});
+export type SetAppThemeInput = z.infer<typeof SetAppThemeInputSchema>;
+
+export function resolveAppThemeState(
+  theme: AppThemePreference,
+  systemShouldUseDarkColors: boolean,
+): AppThemeState {
+  const resolvedTheme: ResolvedAppTheme =
+    theme === "system" ? (systemShouldUseDarkColors ? "dark" : "light") : theme;
+  return {
+    theme,
+    resolvedTheme,
+    backgroundColor: APP_THEME_BACKGROUND_COLORS[resolvedTheme],
+  };
+}
+
+export const ColdStartPerfSchema = z.strictObject({
+  processStartTimeMs: z.number().nonnegative(),
+  whenReadyMs: z.number().nonnegative().nullable(),
+  windowCreatedMs: z.number().nonnegative().nullable(),
+  readyToShowMs: z.number().nonnegative().nullable(),
+  didFinishLoadMs: z.number().nonnegative().nullable(),
+  vaultReadyMs: z.number().nonnegative().nullable(),
+});
+
+export const MediaHotPathPerfSchema = z.strictObject({
+  hits: z.number().int().nonnegative(),
+  misses: z.number().int().nonnegative(),
+  notModifiedCount: z.number().int().nonnegative(),
+  hitP95Ms: z.number().nonnegative(),
+  lruSize: z.number().int().nonnegative(),
+  lruCapacity: z.number().int().positive(),
+});
+
+export const IpcChannelPerfSchema = z.strictObject({
+  channel: z.string(),
+  calls: z.number().int().nonnegative(),
+  bytes: z.number().int().nonnegative(),
+});
+
+export const IpcPerfSchema = z.strictObject({
+  totalCalls: z.number().int().nonnegative(),
+  totalBytes: z.number().int().nonnegative(),
+  channels: z.array(IpcChannelPerfSchema),
+});
+
+export const PerfDiagnosticsSchema = z.strictObject({
+  whenReadyMs: z.number().nonnegative().nullable(),
+  windowCreatedMs: z.number().nonnegative().nullable(),
+  readyToShowMs: z.number().nonnegative().nullable(),
+  didFinishLoadMs: z.number().nonnegative().nullable(),
+  hits: z.number().int().nonnegative(),
+  misses: z.number().int().nonnegative(),
+  hitP95Ms: z.number().nonnegative(),
+  coldStart: ColdStartPerfSchema,
+  media: MediaHotPathPerfSchema,
+  ipc: IpcPerfSchema,
+});
+export type PerfDiagnostics = z.infer<typeof PerfDiagnosticsSchema>;
 
 export const VaultSessionRefSchema = z.strictObject({
   vaultInstanceKey: Sha256HexSchema,
@@ -168,14 +254,89 @@ export const ListInspirationsQuerySchema = z.strictObject({
 });
 export type ListInspirationsQuery = z.input<typeof ListInspirationsQuerySchema>;
 
+export const INSPIRATION_COMPACT_NOTES_MAX_CHARS = 200;
+
+export const InspirationListItemSchema = InspirationMetaSchema.extend({
+  paletteHex: z.array(z.string()).optional(),
+});
+export type InspirationListItem = z.infer<typeof InspirationListItemSchema>;
+
+export function toInspirationListItem(meta: InspirationMeta, compact = true): InspirationListItem {
+  const paletteHex = paletteOklchToDisplayHex(meta.paletteOklch);
+  if (!compact) {
+    return {
+      ...meta,
+      paletteHex,
+    };
+  }
+  const { aiAnalysis: _omittedAiAnalysis, ...rest } = meta;
+  return {
+    ...rest,
+    notes:
+      meta.notes.length > INSPIRATION_COMPACT_NOTES_MAX_CHARS
+        ? meta.notes.slice(0, INSPIRATION_COMPACT_NOTES_MAX_CHARS)
+        : meta.notes,
+    paletteHex,
+  };
+}
+
+export const InspirationListPageInputSchema = z.strictObject({
+  boardSlug: SafeSlugSchema.optional(),
+  status: InspirationStatusSchema.optional(),
+  tag: z.string().trim().min(1).max(64).optional(),
+  dimension: DimensionTagSchema.optional(),
+  excludedFromTaste: z.boolean().optional(),
+  includeDemo: z.boolean().default(true),
+  offset: z.number().int().min(0).default(0),
+  limit: z.number().int().min(1).max(500).default(60),
+  compact: z.boolean().default(true),
+});
+export type InspirationListPageInput = z.input<typeof InspirationListPageInputSchema>;
+
+export interface InspirationListPageOutput {
+  items: InspirationListItem[];
+  total: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+}
+
 export const GetInspirationInputSchema = z.strictObject({
   id: SafeIdSchema,
 });
+
+function toBinaryUint8Array(value: unknown): Uint8Array | null {
+  if (value instanceof Uint8Array) {
+    return value.byteLength > 0 ? value : null;
+  }
+  if (value instanceof ArrayBuffer) {
+    return value.byteLength > 0 ? new Uint8Array(value) : null;
+  }
+  if (ArrayBuffer.isView(value)) {
+    return value.byteLength > 0
+      ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+      : null;
+  }
+  return null;
+}
+
+export const BinaryImageBytesSchema = z
+  .custom<Uint8Array>(
+    (value) => toBinaryUint8Array(value) !== null,
+    "Image bytes must be a non-empty Uint8Array or ArrayBuffer",
+  )
+  .transform((value) => {
+    const converted = toBinaryUint8Array(value);
+    if (!converted) {
+      throw new Error("Image bytes must be a non-empty Uint8Array or ArrayBuffer");
+    }
+    return converted;
+  });
 
 export const ImportImageInputSchema = z
   .strictObject({
     filePath: z.string().min(1).optional(),
     bytesBase64: z.string().min(1).optional(),
+    bytes: BinaryImageBytesSchema.optional(),
     fileName: z.string().max(255).optional(),
     title: z.string().trim().min(1).max(200).optional(),
     notes: z.string().max(10000).optional(),
@@ -189,8 +350,8 @@ export const ImportImageInputSchema = z
     paletteOklch: z.array(z.string().trim().min(1).max(64)).default([]),
     isDemo: z.boolean().optional(),
   })
-  .refine((value) => Boolean(value.filePath || value.bytesBase64), {
-    message: "Either filePath or bytesBase64 must be provided",
+  .refine((value) => Boolean(value.bytes || value.filePath || value.bytesBase64), {
+    message: "One of bytes, filePath, or bytesBase64 must be provided",
   });
 export type ImportImageInput = z.input<typeof ImportImageInputSchema>;
 
@@ -509,22 +670,65 @@ export const SetExtensionBridgePortInputSchema = z.strictObject({
 });
 export type SetExtensionBridgePortInput = z.infer<typeof SetExtensionBridgePortInputSchema>;
 
+export const VaultEventEntitySchema = z.enum([
+  "inspiration",
+  "board",
+  "taste",
+  "component",
+  "vault",
+]);
+export type VaultEventEntity = z.infer<typeof VaultEventEntitySchema>;
+
+export const VaultEventActionSchema = z.enum([
+  "created",
+  "updated",
+  "deleted",
+  "batch-updated",
+  "reconciled",
+  "demo-cleared",
+  "demo-restored",
+]);
+export type VaultEventAction = z.infer<typeof VaultEventActionSchema>;
+
+const incrementalMutationCommonFields = {
+  entity: VaultEventEntitySchema.optional(),
+  action: VaultEventActionSchema.optional(),
+  id: SafeIdSchema.optional(),
+  slug: SafeSlugSchema.optional(),
+  inspiration: InspirationListItemSchema.optional(),
+  board: BoardEntitySchema.optional(),
+  tasteSummary: TasteManifestSchema.optional(),
+  component: ComponentMetaSchema.optional(),
+  counts: VaultCountsSchema.optional(),
+  requiresFullRefresh: z.boolean().optional(),
+};
+
 export const VaultEventSchema = z.discriminatedUnion("type", [
   z.strictObject({
+    ...incrementalMutationCommonFields,
+    type: z.literal("entity-mutation"),
+    vaultInstanceKey: Sha256HexSchema,
+    vaultEpoch: z.number().int().nonnegative(),
+    ts: IsoDateTimeSchema,
+  }),
+  z.strictObject({
+    ...incrementalMutationCommonFields,
     type: z.literal("inspiration:created"),
     vaultInstanceKey: Sha256HexSchema,
     vaultEpoch: z.number().int().nonnegative(),
     ts: IsoDateTimeSchema,
-    inspiration: InspirationMetaSchema,
+    inspiration: InspirationListItemSchema,
   }),
   z.strictObject({
+    ...incrementalMutationCommonFields,
     type: z.literal("inspiration:updated"),
     vaultInstanceKey: Sha256HexSchema,
     vaultEpoch: z.number().int().nonnegative(),
     ts: IsoDateTimeSchema,
-    inspiration: InspirationMetaSchema,
+    inspiration: InspirationListItemSchema,
   }),
   z.strictObject({
+    ...incrementalMutationCommonFields,
     type: z.literal("inspiration:deleted"),
     vaultInstanceKey: Sha256HexSchema,
     vaultEpoch: z.number().int().nonnegative(),
@@ -532,6 +736,7 @@ export const VaultEventSchema = z.discriminatedUnion("type", [
     id: SafeIdSchema,
   }),
   z.strictObject({
+    ...incrementalMutationCommonFields,
     type: z.literal("board:upserted"),
     vaultInstanceKey: Sha256HexSchema,
     vaultEpoch: z.number().int().nonnegative(),
@@ -539,6 +744,7 @@ export const VaultEventSchema = z.discriminatedUnion("type", [
     board: BoardEntitySchema,
   }),
   z.strictObject({
+    ...incrementalMutationCommonFields,
     type: z.literal("board:deleted"),
     vaultInstanceKey: Sha256HexSchema,
     vaultEpoch: z.number().int().nonnegative(),
@@ -546,6 +752,7 @@ export const VaultEventSchema = z.discriminatedUnion("type", [
     slug: SafeSlugSchema,
   }),
   z.strictObject({
+    ...incrementalMutationCommonFields,
     type: z.literal("taste:upserted"),
     vaultInstanceKey: Sha256HexSchema,
     vaultEpoch: z.number().int().nonnegative(),
@@ -553,6 +760,7 @@ export const VaultEventSchema = z.discriminatedUnion("type", [
     taste: TasteManifestSchema,
   }),
   z.strictObject({
+    ...incrementalMutationCommonFields,
     type: z.literal("taste:deleted"),
     vaultInstanceKey: Sha256HexSchema,
     vaultEpoch: z.number().int().nonnegative(),
@@ -560,6 +768,7 @@ export const VaultEventSchema = z.discriminatedUnion("type", [
     slug: SafeSlugSchema,
   }),
   z.strictObject({
+    ...incrementalMutationCommonFields,
     type: z.literal("component:upserted"),
     vaultInstanceKey: Sha256HexSchema,
     vaultEpoch: z.number().int().nonnegative(),
@@ -567,6 +776,7 @@ export const VaultEventSchema = z.discriminatedUnion("type", [
     component: ComponentMetaSchema,
   }),
   z.strictObject({
+    ...incrementalMutationCommonFields,
     type: z.literal("component:deleted"),
     vaultInstanceKey: Sha256HexSchema,
     vaultEpoch: z.number().int().nonnegative(),
@@ -589,6 +799,9 @@ export const VaultEventSchema = z.discriminatedUnion("type", [
     ts: IsoDateTimeSchema,
     backfilledReceipts: z.number().int().nonnegative(),
     counts: VaultCountsSchema,
+    entity: VaultEventEntitySchema.optional(),
+    action: VaultEventActionSchema.optional(),
+    requiresFullRefresh: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal("vault:closed"),
@@ -616,11 +829,45 @@ export const VaultEventSchema = z.discriminatedUnion("type", [
 ]);
 export type VaultEvent = z.infer<typeof VaultEventSchema>;
 
+export type EntityMutationVaultEvent = Extract<
+  VaultEvent,
+  {
+    type:
+      | "entity-mutation"
+      | "inspiration:created"
+      | "inspiration:updated"
+      | "inspiration:deleted"
+      | "board:upserted"
+      | "board:deleted"
+      | "taste:upserted"
+      | "taste:deleted"
+      | "component:upserted"
+      | "component:deleted";
+  }
+>;
+
+export function isEntityMutationEvent(event: VaultEvent): event is EntityMutationVaultEvent {
+  return (
+    event.type === "entity-mutation" ||
+    event.type === "inspiration:created" ||
+    event.type === "inspiration:updated" ||
+    event.type === "inspiration:deleted" ||
+    event.type === "board:upserted" ||
+    event.type === "board:deleted" ||
+    event.type === "taste:upserted" ||
+    event.type === "taste:deleted" ||
+    event.type === "component:upserted" ||
+    event.type === "component:deleted"
+  );
+}
+
 export type {
   BoardEntity,
+  BoardMeta,
   ComponentDetail,
   ComponentMeta,
   InspirationMeta,
   TasteDetail,
   TasteManifest,
+  TasteSummary,
 };

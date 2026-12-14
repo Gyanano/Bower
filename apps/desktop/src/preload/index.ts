@@ -4,9 +4,10 @@ import {
   BowerError,
   type BowerHostBridge,
   buildMediaBlobUrl,
-  buildMediaThumbUrl,
+  buildThumbUrl,
   IPC_CHANNELS,
   type IpcResult,
+  type ThumbSize,
   type VaultEvent,
 } from "@bower/shared";
 import { contextBridge, type IpcRendererEvent, ipcRenderer } from "electron";
@@ -33,6 +34,9 @@ const bowerBridge: BowerHostBridge = {
       };
     },
     signalDeepLinkReady: () => invokeIpc(IPC_CHANNELS.app.signalDeepLinkReady),
+    getTheme: () => invokeIpc(IPC_CHANNELS.app.getTheme),
+    setTheme: (theme) => invokeIpc(IPC_CHANNELS.app.setTheme, { theme }),
+    getPerfDiagnostics: () => invokeIpc(IPC_CHANNELS.app.getPerfDiagnostics),
   },
   events: {
     onVaultEvent: (listener) => {
@@ -56,6 +60,7 @@ const bowerBridge: BowerHostBridge = {
   },
   inspirations: {
     list: (query) => invokeIpc(IPC_CHANNELS.inspirations.list, query),
+    listPage: (input) => invokeIpc(IPC_CHANNELS.inspirations.listPage, input),
     get: (id) => invokeIpc(IPC_CHANNELS.inspirations.get, { id }),
     importImage: (input) => invokeIpc(IPC_CHANNELS.inspirations.importImage, input),
     update: (input) => invokeIpc(IPC_CHANNELS.inspirations.update, input),
@@ -107,7 +112,7 @@ const bowerBridge: BowerHostBridge = {
   },
   media: {
     getBlobUrl: (sha256: string) => buildMediaBlobUrl(sha256),
-    getThumbUrl: (sha256: string) => buildMediaThumbUrl(sha256),
+    getThumbUrl: (sha256: string, size?: ThumbSize) => buildThumbUrl(sha256, size),
   },
 };
 

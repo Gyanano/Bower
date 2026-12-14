@@ -78,6 +78,7 @@ export async function bootstrapDesktopVault(deps: {
   forbiddenDirs?: readonly string[];
   validateVaultDir?: (canonicalVaultDir: string) => void;
   seedStarterDemo?: boolean;
+  deferStarterDemo?: boolean;
   demoImages?: StarterDemoImagesMap;
   onVaultCommitted?: (committedVaultDir: string) => void;
 }): Promise<VaultStartupState> {
@@ -95,6 +96,7 @@ export async function bootstrapDesktopVault(deps: {
       forbiddenDirs: deps.forbiddenDirs,
       validateVaultDir: deps.validateVaultDir,
       seedStarterDemo: deps.seedStarterDemo ?? true,
+      deferStarterDemo: deps.deferStarterDemo ?? false,
       demoImages: deps.demoImages,
       onBeforeCommit: (candidateVaultDir) => {
         const applySecretGuard = secretStore.prepareVaultDirGuard(candidateVaultDir);

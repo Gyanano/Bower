@@ -9,5 +9,6 @@ export * from "./path-boundary.js";
 export * from "./secret-store.js";
 export * from "./sqlite-index.js";
 export * from "./starter-demo.js";
+export * from "./thumb-worker.js";
 export * from "./thumbnails.js";
 export * from "./vault.js";

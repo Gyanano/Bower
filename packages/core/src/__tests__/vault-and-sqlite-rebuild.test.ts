@@ -595,7 +595,7 @@ describe("lossless full rebuild after wiping the OS cache", () => {
     expect(vault.getStatus().counts).toEqual(expectedCounts);
 
     const cacheDir = requireCacheDir(vault);
-    expect(collectFilesRecursive(path.join(cacheDir, "thumbs"))).toHaveLength(8);
+    expect(collectFilesRecursive(path.join(cacheDir, "thumbs"))).toHaveLength(24);
 
     vault.close();
     await fsp.rm(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });

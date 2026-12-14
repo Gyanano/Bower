@@ -1,10 +1,20 @@
 import os from "node:os";
 import path from "node:path";
-import { assertSafeId, assertSha256Hex, type BowerPlatform } from "@bower/shared";
+import {
+  assertSafeId,
+  assertSha256Hex,
+  BowerError,
+  type BowerPlatform,
+  DEFAULT_THUMB_SIZE,
+  isThumbSize,
+  THUMB_SIZES,
+  type ThumbSize,
+} from "@bower/shared";
 import {
   assertCanonicalPathInside,
   assertDirectoriesDisjoint,
   assertNoSymlinkAlongSegments,
+  isCanonicalPathInsideOrEqual,
   resolveSafeSubdir,
 } from "./path-boundary.js";
 
@@ -86,8 +96,47 @@ export function getThumbsRootDir(cacheDir: string): string {
   return path.join(cacheDir, "thumbs");
 }
 
-export function getThumbPath(cacheDir: string, sha256: string): string {
-  return path.join(cacheDir, "thumbs", sha256.slice(0, 2), `${sha256}_480.webp`);
+function assertValidThumbSize(size: ThumbSize): ThumbSize {
+  if (!isThumbSize(size)) {
+    throw new BowerError("VALIDATION_ERROR", `Unsupported thumbnail size: ${String(size)}`, {
+      size,
+      supportedSizes: THUMB_SIZES,
+    });
+  }
+  return size;
+}
+
+export function getThumbPath(
+  cacheDir: string,
+  sha256: string,
+  size: ThumbSize = DEFAULT_THUMB_SIZE,
+): string {
+  const validSize = assertValidThumbSize(size);
+  return path.join(cacheDir, "thumbs", sha256.slice(0, 2), `${sha256}_${validSize}.webp`);
+}
+
+/**
+ * Pure string-level path builder against an already-canonical `thumbs` root (zero fs calls).
+ */
+export function buildCanonicalThumbPath(
+  canonicalThumbsRoot: string,
+  sha256: string,
+  size: ThumbSize = DEFAULT_THUMB_SIZE,
+): string {
+  const safeSha = assertSha256Hex(sha256, "sha256");
+  const validSize = assertValidThumbSize(size);
+  const candidate = path.resolve(
+    canonicalThumbsRoot,
+    safeSha.slice(0, 2),
+    `${safeSha}_${validSize}.webp`,
+  );
+  if (!isCanonicalPathInsideOrEqual(canonicalThumbsRoot, candidate)) {
+    throw new BowerError("PATH_TRAVERSAL", "Thumbnail path escapes canonical thumbs root", {
+      canonicalThumbsRoot,
+      candidate,
+    });
+  }
+  return candidate;
 }
 
 /**
@@ -99,18 +148,20 @@ export function resolveSafeThumbsRoot(vaultDir: string, cacheDir: string): strin
 }
 
 /**
- * Resolves `<cacheDir>/thumbs/<sha[0:2]>/<sha>_480.webp`, rejecting symlinks/junctions at every segment.
+ * Resolves `<cacheDir>/thumbs/<sha[0:2]>/<sha>_<size>.webp`, rejecting symlinks/junctions at every segment.
  */
 export function resolveSafeThumbFilePath(
   vaultDir: string,
   cacheDir: string,
   sha256: string,
+  size: ThumbSize = DEFAULT_THUMB_SIZE,
 ): string {
   const safeSha = assertSha256Hex(sha256, "sha256");
+  const validSize = assertValidThumbSize(size);
   const thumbsRoot = resolveSafeThumbsRoot(vaultDir, cacheDir);
   const literalThumb = assertNoSymlinkAlongSegments(thumbsRoot, [
     safeSha.slice(0, 2),
-    `${safeSha}_480.webp`,
+    `${safeSha}_${validSize}.webp`,
   ]);
   return assertCanonicalPathInside(thumbsRoot, literalThumb);
 }

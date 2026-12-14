@@ -17,6 +17,45 @@ export type AllowedRendererEntry =
     };
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const MAX_CACHED_FRAME_URLS_PER_CONTENTS = 16;
+
+let trustedFrameCache = new WeakMap<object, Map<string, boolean>>();
+const observedWebContents = new WeakSet<object>();
+
+function getAllowedEntryCacheKey(allowedEntry: AllowedRendererEntry): string {
+  return allowedEntry.kind === "dev"
+    ? `dev:${allowedEntry.origin}`
+    : `file:${allowedEntry.filePath}`;
+}
+
+function attachWebContentsCacheInvalidation(sender: object): void {
+  if (observedWebContents.has(sender)) {
+    return;
+  }
+  const maybeEmitter = sender as {
+    on?: (event: string, listener: () => void) => unknown;
+  };
+  if (typeof maybeEmitter.on !== "function") {
+    return;
+  }
+  observedWebContents.add(sender);
+  const clearSenderCache = () => {
+    trustedFrameCache.delete(sender);
+  };
+  maybeEmitter.on("did-navigate", clearSenderCache);
+  maybeEmitter.on("destroyed", clearSenderCache);
+}
+
+/**
+ * Clears cached trusted-frame validation results for one `webContents` or all senders.
+ */
+export function clearTrustedIpcFrameCache(webContents?: object): void {
+  if (webContents) {
+    trustedFrameCache.delete(webContents);
+    return;
+  }
+  trustedFrameCache = new WeakMap<object, Map<string, boolean>>();
+}
 
 function normalizeFilePath(filePath: string): string {
   const resolved = path.resolve(filePath);
@@ -125,7 +164,33 @@ export function isTrustedIpcEvent(
   if (!event.senderFrame || event.senderFrame !== mainWindow.webContents.mainFrame) {
     return false;
   }
-  return isAllowedNavigationUrl(event.senderFrame.url, allowedEntry);
+  attachWebContentsCacheInvalidation(event.sender as object);
+
+  const senderUrl = event.senderFrame.url;
+  const routingId =
+    typeof (event.senderFrame as { routingId?: unknown }).routingId === "number"
+      ? String((event.senderFrame as { routingId: number }).routingId)
+      : "main";
+  const cacheKey = `${routingId}\0${senderUrl}\0${getAllowedEntryCacheKey(allowedEntry)}`;
+  let perSender = trustedFrameCache.get(event.sender as object);
+  const cachedDecision = perSender?.get(cacheKey);
+  if (cachedDecision !== undefined) {
+    return cachedDecision;
+  }
+
+  const decision = isAllowedNavigationUrl(senderUrl, allowedEntry);
+  if (!perSender) {
+    perSender = new Map<string, boolean>();
+    trustedFrameCache.set(event.sender as object, perSender);
+  }
+  if (perSender.size >= MAX_CACHED_FRAME_URLS_PER_CONTENTS) {
+    const oldestKey = perSender.keys().next().value;
+    if (oldestKey !== undefined) {
+      perSender.delete(oldestKey);
+    }
+  }
+  perSender.set(cacheKey, decision);
+  return decision;
 }
 
 export function assertTrustedIpcEvent(

@@ -1,9 +1,12 @@
+import type { ThumbSize } from "./constants.js";
 import type {
   AiJobRecord,
   AiKeyStatus,
   AiSettings,
   AppInfo,
   ApplyTasteAiProposalInput,
+  AppThemePreference,
+  AppThemeState,
   BatchUpdateInspirationDimensionsInput,
   BatchUpdateInspirationDimensionsResult,
   BoardEntity,
@@ -19,10 +22,13 @@ import type {
   FilterInspirationsByColorInput,
   ImportImageInput,
   ImportImageResult,
+  InspirationListPageInput,
+  InspirationListPageOutput,
   InspirationMeta,
   ListAiJobsInput,
   ListInspirationsQuery,
   OpenVaultInput,
+  PerfDiagnostics,
   RebuildIndexResult,
   RestoreDemoBoardInput,
   RestoreDemoBoardResult,
@@ -53,6 +59,9 @@ export interface BowerHostBridge {
     openExternal(url: string): Promise<void>;
     onDeepLink(listener: (link: BowerDeepLink) => void): () => void;
     signalDeepLinkReady(): Promise<void>;
+    getTheme(): Promise<AppThemeState>;
+    setTheme(theme: AppThemePreference): Promise<AppThemeState>;
+    getPerfDiagnostics(): Promise<PerfDiagnostics>;
   };
   events: {
     onVaultEvent(listener: (event: VaultEvent) => void): () => void;
@@ -68,6 +77,7 @@ export interface BowerHostBridge {
   };
   inspirations: {
     list(query?: ListInspirationsQuery): Promise<InspirationMeta[]>;
+    listPage(input?: InspirationListPageInput): Promise<InspirationListPageOutput>;
     get(id: string): Promise<InspirationMeta | null>;
     importImage(input: ImportImageInput): Promise<ImportImageResult>;
     update(input: UpdateInspirationInput): Promise<InspirationMeta>;
@@ -121,6 +131,6 @@ export interface BowerHostBridge {
   };
   media: {
     getBlobUrl(sha256: string): string;
-    getThumbUrl(sha256: string): string;
+    getThumbUrl(sha256: string, size?: ThumbSize): string;
   };
 }

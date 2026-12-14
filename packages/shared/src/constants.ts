@@ -33,6 +33,20 @@ export const DESIGN_MD_DERIVED_END = "<!-- bower:derived:end -->";
 /** Supported AI providers in Bower v3 (strictly capped to 2). */
 export const AI_PROVIDER_IDS = ["openai-compatible", "gemini"] as const;
 
+/** Supported thumbnail widths in pixels. */
+export const THUMB_SIZES = [96, 240, 480, 960] as const;
+export type ThumbSize = (typeof THUMB_SIZES)[number];
+export const DEFAULT_THUMB_SIZE: ThumbSize = 480;
+
+export function isThumbSize(value: unknown): value is ThumbSize {
+  return value === 96 || value === 240 || value === 480 || value === 960;
+}
+
+export const APP_THEME_BACKGROUND_COLORS = {
+  light: "#F8F5EF",
+  dark: "#111112",
+} as const;
+
 /** Typed IPC channel directory shared between Electron main and preload. */
 export const IPC_CHANNELS = {
   app: {
@@ -40,6 +54,9 @@ export const IPC_CHANNELS = {
     openExternal: "bower:app:openExternal",
     deepLink: "bower:app:deepLink",
     signalDeepLinkReady: "bower:app:signalDeepLinkReady",
+    getTheme: "bower:app:get-theme",
+    setTheme: "bower:app:set-theme",
+    getPerfDiagnostics: "bower:app:get-perf-diagnostics",
   },
   events: {
     vaultEvent: "bower:events:vaultEvent",
@@ -55,6 +72,7 @@ export const IPC_CHANNELS = {
   },
   inspirations: {
     list: "bower:inspirations:list",
+    listPage: "bower:inspirations:list-page",
     get: "bower:inspirations:get",
     importImage: "bower:inspirations:importImage",
     update: "bower:inspirations:update",
@@ -107,7 +125,20 @@ export function buildMediaBlobUrl(sha256: string): string {
   return `${BOWER_MEDIA_SCHEME}://blob/${safeHex}`;
 }
 
-export function buildMediaThumbUrl(sha256: string): string {
+export function buildThumbUrl(sha256: string, size?: ThumbSize): string {
   const safeHex = assertSha256Hex(sha256, "thumbSha256");
-  return `${BOWER_MEDIA_SCHEME}://thumb/${safeHex}`;
+  if (size !== undefined && !isThumbSize(size)) {
+    throw new BowerError("VALIDATION_ERROR", `Unsupported thumbnail size: ${String(size)}`, {
+      size,
+      supportedSizes: THUMB_SIZES,
+    });
+  }
+  if (size === undefined || size === DEFAULT_THUMB_SIZE) {
+    return `${BOWER_MEDIA_SCHEME}://thumb/${safeHex}`;
+  }
+  return `${BOWER_MEDIA_SCHEME}://thumb/${safeHex}/${size}`;
+}
+
+export function buildMediaThumbUrl(sha256: string, size?: ThumbSize): string {
+  return buildThumbUrl(sha256, size);
 }

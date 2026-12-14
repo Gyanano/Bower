@@ -13,6 +13,9 @@ import {
   ComponentMetaSchema,
   type FilterInspirationsByColorInput,
   FilterInspirationsByColorInputSchema,
+  type InspirationListPageInput,
+  InspirationListPageInputSchema,
+  type InspirationListPageOutput,
   type InspirationMeta,
   InspirationMetaSchema,
   type ListInspirationsQuery,
@@ -24,6 +27,7 @@ import {
   SearchInspirationsInputSchema,
   type TasteManifest,
   TasteManifestSchema,
+  toInspirationListItem,
   tryParseColorToOklch,
   type VaultCounts,
 } from "@bower/shared";
@@ -74,6 +78,13 @@ export interface IndexedFileStat {
   relPath: string;
   mtimeMs: number;
   sizeBytes: number;
+}
+
+export interface IncrementalReconcilePlan {
+  scannedCount: number;
+  toRemove: IndexedFileRow[];
+  toUpsert: ValidatedVaultEntity[];
+  missingReceipts: ClipReceipt[];
 }
 
 /**
@@ -129,6 +140,8 @@ export class SqliteIndexManager {
   readonly dbPath: string;
   private readonly busyTimeoutMs: number;
   private db: DatabaseSync | null = null;
+  private cachedCounts: VaultCounts | null = null;
+  private schemaMatchedOnOpen = false;
 
   constructor(
     vaultDir: string,
@@ -171,9 +184,12 @@ export class SqliteIndexManager {
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
       `);
-      this.initializeOrMigrateSchema(db);
+      this.schemaMatchedOnOpen = this.initializeOrMigrateSchema(db);
+      this.cachedCounts = this.queryCountsFromDb(db);
       this.db = db;
     } catch (err) {
+      this.cachedCounts = null;
+      this.schemaMatchedOnOpen = false;
       try {
         db.close();
       } catch {
@@ -184,6 +200,8 @@ export class SqliteIndexManager {
   }
 
   close(): void {
+    this.cachedCounts = null;
+    this.schemaMatchedOnOpen = false;
     if (!this.db) {
       return;
     }
@@ -201,14 +219,14 @@ export class SqliteIndexManager {
     return this.db;
   }
 
-  private initializeOrMigrateSchema(db: DatabaseSync): void {
+  private initializeOrMigrateSchema(db: DatabaseSync): boolean {
     const versionRow = db.prepare("PRAGMA user_version").get() as
       | { user_version?: number }
       | undefined;
     const currentVersion = versionRow?.user_version ?? 0;
 
     if (currentVersion === INDEX_SCHEMA_VERSION) {
-      return;
+      return true;
     }
 
     try {
@@ -336,6 +354,7 @@ export class SqliteIndexManager {
         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       ).run(String(INDEX_SCHEMA_VERSION));
       db.exec("COMMIT");
+      return false;
     } catch (err) {
       try {
         db.exec("ROLLBACK");
@@ -358,34 +377,136 @@ export class SqliteIndexManager {
     return row?.journal_mode ?? "unknown";
   }
 
-  getLastReconciledAt(): string | null {
-    const db = this.requireDb();
-    const row = db.prepare("SELECT value FROM index_meta WHERE key = 'last_reconciled_at'").get() as
+  didSchemaMatchOnOpen(): boolean {
+    return this.schemaMatchedOnOpen;
+  }
+
+  private getMetaValue(db: DatabaseSync, key: string): string | null {
+    const row = db.prepare("SELECT value FROM index_meta WHERE key = ?").get(key) as
       | { value?: string }
       | undefined;
     return row?.value ?? null;
   }
 
+  private setMetaValue(db: DatabaseSync, key: string, value: string): void {
+    db.prepare(
+      `INSERT INTO index_meta (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(key, value);
+  }
+
+  isIndexDirty(): boolean {
+    return this.getMetaValue(this.requireDb(), "index_dirty") === "1";
+  }
+
+  setIndexDirty(dirty: boolean): void {
+    const db = this.requireDb();
+    this.setMetaValue(db, "index_dirty", dirty ? "1" : "0");
+  }
+
+  getStoredVaultInstanceKey(): string | null {
+    return this.getMetaValue(this.requireDb(), "vault_instance_key");
+  }
+
+  getLastReconciledAt(): string | null {
+    return this.getMetaValue(this.requireDb(), "last_reconciled_at");
+  }
+
+  private queryCountsFromDb(db: DatabaseSync): VaultCounts {
+    const row = db
+      .prepare(
+        `SELECT
+          (SELECT COUNT(*) FROM inspirations_index) AS inspirations,
+          (SELECT COUNT(*) FROM boards_index) AS boards,
+          (SELECT COUNT(*) FROM tastes_index) AS tastes,
+          (SELECT COUNT(*) FROM components_index) AS components`,
+      )
+      .get() as VaultCounts;
+    return {
+      inspirations: row.inspirations,
+      boards: row.boards,
+      tastes: row.tastes,
+      components: row.components,
+    };
+  }
+
   getCounts(): VaultCounts {
     const db = this.requireDb();
-    const insp = (
-      db.prepare("SELECT COUNT(*) AS count FROM inspirations_index").get() as { count: number }
-    ).count;
-    const boards = (
-      db.prepare("SELECT COUNT(*) AS count FROM boards_index").get() as { count: number }
-    ).count;
-    const tastes = (
-      db.prepare("SELECT COUNT(*) AS count FROM tastes_index").get() as { count: number }
-    ).count;
-    const components = (
-      db.prepare("SELECT COUNT(*) AS count FROM components_index").get() as { count: number }
-    ).count;
-    return {
-      inspirations: insp,
-      boards,
-      tastes,
-      components,
-    };
+    if (this.cachedCounts === null) {
+      this.cachedCounts = this.queryCountsFromDb(db);
+    }
+    return { ...this.cachedCounts };
+  }
+
+  private adjustCachedCount(entityType: IndexedEntityType, delta: number): void {
+    if (this.cachedCounts === null || delta === 0) {
+      return;
+    }
+    switch (entityType) {
+      case "inspiration":
+        this.cachedCounts.inspirations = Math.max(0, this.cachedCounts.inspirations + delta);
+        break;
+      case "board":
+        this.cachedCounts.boards = Math.max(0, this.cachedCounts.boards + delta);
+        break;
+      case "taste":
+        this.cachedCounts.tastes = Math.max(0, this.cachedCounts.tastes + delta);
+        break;
+      case "component":
+        this.cachedCounts.components = Math.max(0, this.cachedCounts.components + delta);
+        break;
+      case "clip_receipt":
+        break;
+    }
+  }
+
+  private entityRowExists(
+    db: DatabaseSync,
+    entityType: IndexedEntityType,
+    entityId: string,
+  ): boolean {
+    let row: { found?: number } | undefined;
+    switch (entityType) {
+      case "inspiration":
+        row = db.prepare("SELECT 1 AS found FROM inspirations_index WHERE id = ?").get(entityId) as
+          | { found?: number }
+          | undefined;
+        break;
+      case "board":
+        row = db.prepare("SELECT 1 AS found FROM boards_index WHERE slug = ?").get(entityId) as
+          | { found?: number }
+          | undefined;
+        break;
+      case "taste":
+        row = db.prepare("SELECT 1 AS found FROM tastes_index WHERE slug = ?").get(entityId) as
+          | { found?: number }
+          | undefined;
+        break;
+      case "component":
+        row = db.prepare("SELECT 1 AS found FROM components_index WHERE slug = ?").get(entityId) as
+          | { found?: number }
+          | undefined;
+        break;
+      case "clip_receipt":
+        row = db
+          .prepare("SELECT 1 AS found FROM clip_receipts_index WHERE client_clip_id = ?")
+          .get(entityId) as { found?: number } | undefined;
+        break;
+    }
+    return row?.found === 1;
+  }
+
+  private getEntityIdFromPayload(payload: ValidatedVaultEntityPayload): string {
+    switch (payload.type) {
+      case "inspiration":
+        return payload.data.id;
+      case "board":
+      case "taste":
+      case "component":
+        return payload.data.slug;
+      case "clip_receipt":
+        return payload.data.clientClipId;
+    }
   }
 
   private runInTransaction<T>(work: (db: DatabaseSync) => T): T {
@@ -396,6 +517,7 @@ export class SqliteIndexManager {
       db.exec("COMMIT");
       return result;
     } catch (err) {
+      this.cachedCounts = null;
       try {
         db.exec("ROLLBACK");
       } catch {
@@ -709,23 +831,34 @@ export class SqliteIndexManager {
     entityType: IndexedEntityType,
     entityId: string,
     relPath?: string,
-  ): void {
+  ): boolean {
+    let deleted = false;
     switch (entityType) {
       case "inspiration":
         db.prepare("DELETE FROM inspiration_colors WHERE inspiration_id = ?").run(entityId);
-        db.prepare("DELETE FROM inspirations_index WHERE id = ?").run(entityId);
+        deleted =
+          Number(db.prepare("DELETE FROM inspirations_index WHERE id = ?").run(entityId).changes) >
+          0;
         break;
       case "board":
-        db.prepare("DELETE FROM boards_index WHERE slug = ?").run(entityId);
+        deleted =
+          Number(db.prepare("DELETE FROM boards_index WHERE slug = ?").run(entityId).changes) > 0;
         break;
       case "taste":
-        db.prepare("DELETE FROM tastes_index WHERE slug = ?").run(entityId);
+        deleted =
+          Number(db.prepare("DELETE FROM tastes_index WHERE slug = ?").run(entityId).changes) > 0;
         break;
       case "component":
-        db.prepare("DELETE FROM components_index WHERE slug = ?").run(entityId);
+        deleted =
+          Number(db.prepare("DELETE FROM components_index WHERE slug = ?").run(entityId).changes) >
+          0;
         break;
       case "clip_receipt":
-        db.prepare("DELETE FROM clip_receipts_index WHERE client_clip_id = ?").run(entityId);
+        deleted =
+          Number(
+            db.prepare("DELETE FROM clip_receipts_index WHERE client_clip_id = ?").run(entityId)
+              .changes,
+          ) > 0;
         break;
     }
     if (entityType !== "clip_receipt") {
@@ -742,6 +875,7 @@ export class SqliteIndexManager {
         entityId,
       );
     }
+    return deleted;
   }
 
   private async syncEntityFile(
@@ -750,12 +884,17 @@ export class SqliteIndexManager {
   ): Promise<void> {
     const stat = await fsp.stat(absPath);
     const relPath = normalizeRelPath(this.vaultDir, absPath);
+    const entityId = this.getEntityIdFromPayload(payload);
     this.runInTransaction((db) => {
+      const existed = this.entityRowExists(db, payload.type, entityId);
       this.upsertEntityRecord(db, payload, {
         relPath,
         mtimeMs: stat.mtimeMs,
         sizeBytes: stat.size,
       });
+      if (!existed) {
+        this.adjustCachedCount(payload.type, 1);
+      }
     });
   }
 
@@ -765,7 +904,9 @@ export class SqliteIndexManager {
 
   removeInspiration(id: string): void {
     this.runInTransaction((db) => {
-      this.deleteEntityRecord(db, "inspiration", id);
+      if (this.deleteEntityRecord(db, "inspiration", id)) {
+        this.adjustCachedCount("inspiration", -1);
+      }
     });
   }
 
@@ -775,7 +916,9 @@ export class SqliteIndexManager {
 
   removeBoard(slug: string): void {
     this.runInTransaction((db) => {
-      this.deleteEntityRecord(db, "board", slug);
+      if (this.deleteEntityRecord(db, "board", slug)) {
+        this.adjustCachedCount("board", -1);
+      }
     });
   }
 
@@ -785,7 +928,9 @@ export class SqliteIndexManager {
 
   removeTaste(slug: string): void {
     this.runInTransaction((db) => {
-      this.deleteEntityRecord(db, "taste", slug);
+      if (this.deleteEntityRecord(db, "taste", slug)) {
+        this.adjustCachedCount("taste", -1);
+      }
     });
   }
 
@@ -795,7 +940,9 @@ export class SqliteIndexManager {
 
   removeComponent(slug: string): void {
     this.runInTransaction((db) => {
-      this.deleteEntityRecord(db, "component", slug);
+      if (this.deleteEntityRecord(db, "component", slug)) {
+        this.adjustCachedCount("component", -1);
+      }
     });
   }
 
@@ -1046,17 +1193,31 @@ export class SqliteIndexManager {
   }
 
   /**
-   * Incrementally reconciles SQLite against Vault SSOT files using `mtime + size`.
+   * Performs a single-pass read-only scan of the Vault, validates changed/new entity files,
+   * detects duplicate IDs and clip-receipt conflicts, and computes the incremental diff.
    */
-  async reconcileFromVault(): Promise<{
-    updated: number;
-    removed: number;
-    reconciledAt: string;
-    counts: VaultCounts;
-  }> {
+  async prepareIncrementalReconcile(): Promise<IncrementalReconcilePlan> {
     const db = this.requireDb();
     const scanned = await this.scanVaultEntities();
     const scannedByRel = new Map(scanned.map((item) => [item.relPath, item]));
+
+    const seenByType = new Map<IndexedEntityType, Set<string>>();
+    for (const item of scanned) {
+      let seen = seenByType.get(item.entityType);
+      if (!seen) {
+        seen = new Set<string>();
+        seenByType.set(item.entityType, seen);
+      }
+      const key = process.platform === "win32" ? item.entityId.toLowerCase() : item.entityId;
+      if (seen.has(key)) {
+        throw new BowerError(
+          "VAULT_CONFLICT_DETECTED",
+          `Duplicate ${item.entityType} identifier detected: "${item.entityId}"`,
+          { entityType: item.entityType, entityId: item.entityId },
+        );
+      }
+      seen.add(key);
+    }
 
     const existingRows = db
       .prepare("SELECT rel_path, entity_type, entity_id, mtime_ms, size_bytes FROM indexed_files")
@@ -1064,10 +1225,7 @@ export class SqliteIndexManager {
     const existingByRel = new Map(existingRows.map((row) => [row.rel_path, row]));
 
     const toRemove = existingRows.filter((row) => !scannedByRel.has(row.rel_path));
-    const toUpsert: Array<{
-      item: ScannedEntityFile;
-      parsed: ValidatedVaultEntityPayload;
-    }> = [];
+    const toUpsert: ValidatedVaultEntity[] = [];
 
     for (const item of scanned) {
       const existing = existingByRel.get(item.relPath);
@@ -1081,36 +1239,222 @@ export class SqliteIndexManager {
       }
     }
 
-    const reconciledAt = new Date().toISOString();
-    const counts = this.runInTransaction((txDb) => {
-      for (const row of toRemove) {
-        this.deleteEntityRecord(txDb, row.entity_type, row.entity_id, row.rel_path);
+    const removedInspirationIds = new Set(
+      toRemove.filter((r) => r.entity_type === "inspiration").map((r) => r.entity_id),
+    );
+    const removedReceiptIds = new Set(
+      toRemove.filter((r) => r.entity_type === "clip_receipt").map((r) => r.entity_id),
+    );
+
+    const effectiveInspirations = new Map<
+      string,
+      { id: string; blobSha256: string; clientClipId: string; createdAt: string }
+    >();
+    const dbClipRows = db
+      .prepare(
+        "SELECT id, blob_sha256, client_clip_id, created_at FROM inspirations_index WHERE client_clip_id IS NOT NULL",
+      )
+      .all() as Array<{
+      id: string;
+      blob_sha256: string;
+      client_clip_id: string;
+      created_at: string;
+    }>;
+    for (const row of dbClipRows) {
+      if (!removedInspirationIds.has(row.id)) {
+        effectiveInspirations.set(row.id, {
+          id: row.id,
+          blobSha256: row.blob_sha256,
+          clientClipId: row.client_clip_id,
+          createdAt: row.created_at,
+        });
       }
-      for (const { item, parsed } of toUpsert) {
+    }
+
+    const effectiveReceipts = new Map<
+      string,
+      { clientClipId: string; contentSha256: string; inspirationId: string }
+    >();
+    const dbReceiptRows = db
+      .prepare("SELECT client_clip_id, content_sha256, inspiration_id FROM clip_receipts_index")
+      .all() as Array<{
+      client_clip_id: string;
+      content_sha256: string;
+      inspiration_id: string;
+    }>;
+    for (const row of dbReceiptRows) {
+      if (!removedReceiptIds.has(row.client_clip_id)) {
+        effectiveReceipts.set(row.client_clip_id, {
+          clientClipId: row.client_clip_id,
+          contentSha256: row.content_sha256,
+          inspirationId: row.inspiration_id,
+        });
+      }
+    }
+
+    for (const entry of toUpsert) {
+      if (entry.parsed.type === "inspiration") {
+        const meta = entry.parsed.data;
+        if (meta.clientClipId) {
+          effectiveInspirations.set(meta.id, {
+            id: meta.id,
+            blobSha256: meta.blobSha256,
+            clientClipId: meta.clientClipId,
+            createdAt: meta.createdAt,
+          });
+        } else {
+          effectiveInspirations.delete(meta.id);
+        }
+      } else if (entry.parsed.type === "clip_receipt") {
+        const receipt = entry.parsed.data;
+        effectiveReceipts.set(receipt.clientClipId, {
+          clientClipId: receipt.clientClipId,
+          contentSha256: receipt.contentSha256,
+          inspirationId: receipt.inspirationId,
+        });
+      }
+    }
+
+    const seenClipIds = new Map<
+      string,
+      { id: string; blobSha256: string; clientClipId: string; createdAt: string }
+    >();
+    for (const insp of effectiveInspirations.values()) {
+      const existingClaim = seenClipIds.get(insp.clientClipId);
+      if (existingClaim && existingClaim.id !== insp.id) {
+        throw new BowerError(
+          "VAULT_CONFLICT_DETECTED",
+          `Duplicate clientClipId "${insp.clientClipId}" claimed by inspirations "${existingClaim.id}" and "${insp.id}"`,
+          {
+            clientClipId: insp.clientClipId,
+            existingInspirationId: existingClaim.id,
+            conflictingInspirationId: insp.id,
+          },
+        );
+      }
+      seenClipIds.set(insp.clientClipId, insp);
+    }
+
+    const missingReceipts: ClipReceipt[] = [];
+    for (const [clientClipId, meta] of seenClipIds.entries()) {
+      const existingReceipt = effectiveReceipts.get(clientClipId);
+      if (existingReceipt) {
+        if (
+          existingReceipt.contentSha256 !== meta.blobSha256 ||
+          existingReceipt.inspirationId !== meta.id
+        ) {
+          throw new BowerError(
+            "VAULT_CONFLICT_DETECTED",
+            `Clip receipt "${clientClipId}" conflicts with inspiration "${meta.id}"`,
+            {
+              clientClipId,
+              receiptInspirationId: existingReceipt.inspirationId,
+              metaInspirationId: meta.id,
+              receiptSha256: existingReceipt.contentSha256,
+              metaSha256: meta.blobSha256,
+            },
+          );
+        }
+        continue;
+      }
+
+      missingReceipts.push(
+        ClipReceiptSchema.parse({
+          schemaVersion: 1,
+          clientClipId,
+          contentSha256: meta.blobSha256,
+          outcome: "created",
+          inspirationId: meta.id,
+          createdAt: meta.createdAt,
+        }),
+      );
+    }
+
+    return {
+      scannedCount: scanned.length,
+      toRemove,
+      toUpsert,
+      missingReceipts,
+    };
+  }
+
+  applyIncrementalReconcile(
+    plan: IncrementalReconcilePlan,
+    options?: {
+      extraUpserts?: readonly ValidatedVaultEntity[];
+      vaultInstanceKey?: string;
+      indexDirty?: boolean;
+    },
+  ): {
+    updated: number;
+    removed: number;
+    reconciledAt: string;
+    counts: VaultCounts;
+  } {
+    const extraUpserts = options?.extraUpserts ?? [];
+    const reconciledAt = new Date().toISOString();
+    const hasRowDeltas =
+      plan.toRemove.length > 0 || plan.toUpsert.length > 0 || extraUpserts.length > 0;
+
+    const counts = this.runInTransaction((txDb) => {
+      for (const row of plan.toRemove) {
+        if (this.deleteEntityRecord(txDb, row.entity_type, row.entity_id, row.rel_path)) {
+          this.adjustCachedCount(row.entity_type, -1);
+        }
+      }
+      for (const { item, parsed } of [...plan.toUpsert, ...extraUpserts]) {
+        const entityId = this.getEntityIdFromPayload(parsed);
+        const existed = this.entityRowExists(txDb, parsed.type, entityId);
         this.upsertEntityRecord(txDb, parsed, {
           relPath: item.relPath,
           mtimeMs: item.mtimeMs,
           sizeBytes: item.sizeBytes,
         });
+        if (!existed) {
+          this.adjustCachedCount(parsed.type, 1);
+        }
       }
-      txDb
-        .prepare(
-          `INSERT INTO index_meta (key, value) VALUES ('last_reconciled_at', ?)
-          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-        )
-        .run(reconciledAt);
+      this.setMetaValue(txDb, "last_reconciled_at", reconciledAt);
+      if (options?.vaultInstanceKey !== undefined) {
+        this.setMetaValue(txDb, "vault_instance_key", options.vaultInstanceKey);
+      }
+      if (options?.indexDirty !== undefined) {
+        this.setMetaValue(txDb, "index_dirty", options.indexDirty ? "1" : "0");
+      }
+      if (hasRowDeltas) {
+        this.cachedCounts = null;
+      }
       return this.getCounts();
     });
 
     return {
-      updated: toUpsert.length,
-      removed: toRemove.length,
+      updated: plan.toUpsert.length + extraUpserts.length,
+      removed: plan.toRemove.length,
       reconciledAt,
       counts,
     };
   }
 
-  replaceAllFromSnapshot(snapshot: readonly ValidatedVaultEntity[]): {
+  /**
+   * Incrementally reconciles SQLite against Vault SSOT files using `mtime + size`.
+   */
+  async reconcileFromVault(): Promise<{
+    updated: number;
+    removed: number;
+    reconciledAt: string;
+    counts: VaultCounts;
+  }> {
+    const plan = await this.prepareIncrementalReconcile();
+    return this.applyIncrementalReconcile(plan);
+  }
+
+  replaceAllFromSnapshot(
+    snapshot: readonly ValidatedVaultEntity[],
+    options?: {
+      vaultInstanceKey?: string;
+      indexDirty?: boolean;
+    },
+  ): {
     rebuiltAt: string;
     counts: VaultCounts;
   } {
@@ -1136,11 +1480,15 @@ export class SqliteIndexManager {
         });
       }
 
-      db.prepare(
-        `INSERT INTO index_meta (key, value) VALUES ('last_reconciled_at', ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      ).run(rebuiltAt);
+      this.setMetaValue(db, "last_reconciled_at", rebuiltAt);
+      if (options?.vaultInstanceKey !== undefined) {
+        this.setMetaValue(db, "vault_instance_key", options.vaultInstanceKey);
+      }
+      if (options?.indexDirty !== undefined) {
+        this.setMetaValue(db, "index_dirty", options.indexDirty ? "1" : "0");
+      }
 
+      this.cachedCounts = null;
       return this.getCounts();
     });
 
@@ -1187,9 +1535,14 @@ export class SqliteIndexManager {
     return row?.found === 1;
   }
 
-  listInspirations(rawQuery?: ListInspirationsQuery): InspirationMeta[] {
-    const query = ListInspirationsQuerySchema.parse(rawQuery ?? {});
-    const db = this.requireDb();
+  private buildInspirationFilterSql(query: {
+    includeDemo: boolean;
+    status?: string;
+    boardSlug?: string;
+    tag?: string;
+    dimension?: string;
+    excludedFromTaste?: boolean;
+  }): { clauses: string[]; whereClause: string; params: Array<string | number> } {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
 
@@ -1218,16 +1571,54 @@ export class SqliteIndexManager {
     }
 
     const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    params.push(query.limit, query.offset);
+    return { clauses, whereClause, params };
+  }
+
+  listInspirations(rawQuery?: ListInspirationsQuery): InspirationMeta[] {
+    const query = ListInspirationsQuerySchema.parse(rawQuery ?? {});
+    const db = this.requireDb();
+    const { whereClause, params } = this.buildInspirationFilterSql(query);
+    const rows = db
+      .prepare(
+        `SELECT i.meta_json FROM inspirations_index i ${whereClause}
+        ORDER BY i.updated_at DESC, i.id ASC LIMIT ? OFFSET ?`,
+      )
+      .all(...params, query.limit, query.offset) as Array<{ meta_json: string }>;
+
+    return rows.map((row) => JSON.parse(row.meta_json) as InspirationMeta);
+  }
+
+  listInspirationsPage(rawInput?: InspirationListPageInput): InspirationListPageOutput {
+    const query = InspirationListPageInputSchema.parse(rawInput ?? {});
+    const db = this.requireDb();
+    const { clauses, whereClause, params } = this.buildInspirationFilterSql(query);
+
+    const total =
+      clauses.length === 0
+        ? this.getCounts().inspirations
+        : (
+            db
+              .prepare(`SELECT COUNT(*) AS count FROM inspirations_index i ${whereClause}`)
+              .get(...params) as { count: number }
+          ).count;
 
     const rows = db
       .prepare(
         `SELECT i.meta_json FROM inspirations_index i ${whereClause}
         ORDER BY i.updated_at DESC, i.id ASC LIMIT ? OFFSET ?`,
       )
-      .all(...params) as Array<{ meta_json: string }>;
+      .all(...params, query.limit, query.offset) as Array<{ meta_json: string }>;
 
-    return rows.map((row) => JSON.parse(row.meta_json) as InspirationMeta);
+    const items = rows.map((row) =>
+      toInspirationListItem(JSON.parse(row.meta_json) as InspirationMeta, query.compact),
+    );
+    const hasMore = query.offset + items.length < total;
+    return {
+      items,
+      total,
+      hasMore,
+      nextOffset: hasMore ? query.offset + items.length : null,
+    };
   }
 
   searchInspirations(rawInput: SearchInspirationsInput): InspirationMeta[] {

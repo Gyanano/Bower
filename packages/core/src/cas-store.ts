@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import path from "node:path";
 import {
   assertSha256Hex,
   BowerError,
@@ -8,6 +9,7 @@ import {
   type ImageMimeType,
   InspirationMetaSchema,
   SHA256_HEX_REGEX,
+  THUMB_SIZES,
 } from "@bower/shared";
 import { readJsonFile, removeFileIfExists, writeFileAtomic } from "./atomic-fs.js";
 import {
@@ -18,9 +20,11 @@ import {
 import {
   assertCanonicalPathInside,
   assertNoSymlinkAlongSegments,
+  assertNoSymlinkAlongSegmentsAsync,
   assertSafeDirectChildEntry,
   resolveCanonicalPath,
   resolveSafeSubdir,
+  verifyExistingFileInsideCanonicalRootAsync,
 } from "./path-boundary.js";
 
 export const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
@@ -182,6 +186,53 @@ export class CasStore {
     return null;
   }
 
+  async findBlobBySha256Async(
+    sha256: string,
+    canonicalBlobsRoot: string,
+  ): Promise<(FoundBlob & { sizeBytes: number; mtimeMs: number }) | null> {
+    const safeSha = assertSha256Hex(sha256, "blobSha256");
+    const shardName = safeSha.slice(0, 2);
+    const shardDir = await assertNoSymlinkAlongSegmentsAsync(canonicalBlobsRoot, [shardName]);
+    let entries: string[];
+    try {
+      entries = await fsp.readdir(shardDir);
+    } catch (err) {
+      const code =
+        typeof err === "object" && err !== null && "code" in err
+          ? (err as { code?: unknown }).code
+          : undefined;
+      if (code === "ENOENT") {
+        return null;
+      }
+      throw err;
+    }
+
+    for (const ext of KNOWN_IMAGE_EXTS) {
+      const fileName = `${safeSha}.${ext}`;
+      if (!entries.includes(fileName)) {
+        continue;
+      }
+      const absPath = path.join(shardDir, fileName);
+      const verified = await verifyExistingFileInsideCanonicalRootAsync(
+        canonicalBlobsRoot,
+        absPath,
+      );
+      if (!verified) {
+        continue;
+      }
+      return {
+        sha256: safeSha,
+        ext,
+        absPath: verified.realPath,
+        relPath: this.getBlobRelPath(safeSha, ext),
+        sizeBytes: verified.sizeBytes,
+        mtimeMs: verified.mtimeMs,
+      };
+    }
+
+    return null;
+  }
+
   async putBlob(bytes: Uint8Array): Promise<StoredBlobResult> {
     if (bytes.byteLength > MAX_IMAGE_BYTES) {
       throw new BowerError("FILE_TOO_LARGE", `Image exceeds ${MAX_IMAGE_BYTES} bytes limit`, {
@@ -325,8 +376,15 @@ export class CasStore {
         if (removed) {
           removedBlobs.push(sha);
           if (options?.cacheDir) {
-            const thumbPath = resolveSafeThumbFilePath(this.vaultDir, options.cacheDir, sha);
-            await removeFileIfExists(thumbPath);
+            for (const thumbSize of THUMB_SIZES) {
+              const thumbPath = resolveSafeThumbFilePath(
+                this.vaultDir,
+                options.cacheDir,
+                sha,
+                thumbSize,
+              );
+              await removeFileIfExists(thumbPath);
+            }
           }
         }
       }

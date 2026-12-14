@@ -3,9 +3,16 @@ import { AI_PROVIDER_IDS } from "./constants.js";
 import { SAFE_ID_REGEX, SAFE_SLUG_REGEX, SHA256_HEX_REGEX } from "./validation.js";
 
 export const SafeSlugSchema = z.string().regex(SAFE_SLUG_REGEX, "Invalid slug");
+export const SlugSchema = SafeSlugSchema;
 export const SafeIdSchema = z.string().regex(SAFE_ID_REGEX, "Invalid id");
 export const Sha256HexSchema = z.string().regex(SHA256_HEX_REGEX, "Invalid sha256 hex digest");
 export const IsoDateTimeSchema = z.iso.datetime({ offset: true });
+export const ThumbSizeSchema = z.union([
+  z.literal(96),
+  z.literal(240),
+  z.literal(480),
+  z.literal(960),
+]);
 
 export const HttpUrlSchema = z.string().refine((value) => {
   try {
@@ -20,6 +27,7 @@ export const AiProviderIdSchema = z.enum(AI_PROVIDER_IDS);
 export type AiProviderId = z.infer<typeof AiProviderIdSchema>;
 
 export const DimensionTagSchema = z.enum(["color", "layout", "texture", "component"]);
+export const DimensionSchema = DimensionTagSchema;
 export type DimensionTag = z.infer<typeof DimensionTagSchema>;
 
 export const InspirationAiAnalysisSchema = z.strictObject({
@@ -123,6 +131,7 @@ export const BoardEntitySchema = z.strictObject({
   updatedAt: IsoDateTimeSchema,
 });
 export type BoardEntity = z.infer<typeof BoardEntitySchema>;
+export type BoardMeta = BoardEntity;
 
 export const NeutralWarmthSchema = z.enum(["cool", "neutral", "warm"]);
 export type NeutralWarmth = z.infer<typeof NeutralWarmthSchema>;
@@ -187,6 +196,7 @@ export const TasteManifestSchema = z.strictObject({
   updatedAt: IsoDateTimeSchema,
 });
 export type TasteManifest = z.infer<typeof TasteManifestSchema>;
+export type TasteSummary = TasteManifest;
 
 export const TasteDetailSchema = z.strictObject({
   manifest: TasteManifestSchema,

@@ -458,3 +458,39 @@ export function adjustLightnessForContrast(
   }
   return darkerEdgeRatio >= lighterEdgeRatio ? darkerEdge : lighterEdge;
 }
+
+const DISPLAY_HEX_CACHE_MAX = 2048;
+const displayHexCache = new Map<string, string>();
+
+/**
+ * Converts an OKLCH or hex color string into a clamped sRGB `#rrggbb` string for display.
+ */
+export function oklchToDisplayHex(raw: string): string {
+  const cached = displayHexCache.get(raw);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const parsed = tryParseColorToOklch(raw);
+  const resolved = parsed
+    ? oklchToHex(parsed)
+    : /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(raw.trim())
+      ? raw.trim()
+      : "#8E8E93";
+
+  if (displayHexCache.size >= DISPLAY_HEX_CACHE_MAX) {
+    const oldestKey = displayHexCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      displayHexCache.delete(oldestKey);
+    }
+  }
+  displayHexCache.set(raw, resolved);
+  return resolved;
+}
+
+/**
+ * Converts a palette of OKLCH color strings into display hex strings while preserving order.
+ */
+export function paletteOklchToDisplayHex(paletteOklch: readonly string[]): string[] {
+  return paletteOklch.map((swatch) => oklchToDisplayHex(swatch));
+}

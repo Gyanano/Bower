@@ -1,19 +1,24 @@
-import fs from "node:fs";
-import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { createReadStream } from "node:fs";
+import { Readable } from "node:stream";
+import type { VaultManager } from "@bower/core";
 import {
-  assertCacheOutsideVault,
-  assertCanonicalPathInside,
-  assertNoSymlinkAlongSegments,
-  resolveSafeSubdir,
-  resolveSafeThumbFilePath,
-  resolveSafeThumbsRoot,
-  type VaultManager,
-} from "@bower/core";
-import { BOWER_MEDIA_SCHEME, BowerError, SHA256_HEX_REGEX } from "@bower/shared";
-import { net, protocol } from "electron";
+  BOWER_MEDIA_SCHEME,
+  BowerError,
+  DEFAULT_THUMB_SIZE,
+  SHA256_HEX_REGEX,
+  type ThumbSize,
+} from "@bower/shared";
+import { protocol } from "electron";
+import type { MainPerfTracker } from "./perf-diagnostics.js";
 
-const MEDIA_PATH_REGEX = /^\/([0-9a-f]{64})$/;
+const BLOB_PATH_REGEX = /^\/([0-9a-f]{64})$/;
+const THUMB_PATH_REGEX = /^\/([0-9a-f]{64})(?:\/(96|240|480|960))?$/;
+const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
+
+export interface MediaProtocolOptions {
+  perfTracker?: MainPerfTracker;
+  waitForBootstrap?: () => Promise<unknown>;
+}
 
 /**
  * Registers privileged flags for `bower-media://` before `app.whenReady()`.
@@ -54,10 +59,49 @@ function errorToHttpStatus(err: unknown): number {
   }
 }
 
+function matchesIfNoneMatch(headerValue: string | null | undefined, etag: string): boolean {
+  if (!headerValue) {
+    return false;
+  }
+  const trimmed = headerValue.trim();
+  if (trimmed === "*") {
+    return true;
+  }
+  return trimmed
+    .split(",")
+    .map((part) => part.trim().replace(/^W\//, ""))
+    .includes(etag);
+}
+
+function createSafeFileWebStream(
+  absPath: string,
+  signal?: AbortSignal,
+): ReadableStream<Uint8Array> {
+  const nodeStream = createReadStream(absPath);
+  if (signal) {
+    if (signal.aborted) {
+      nodeStream.destroy();
+    } else {
+      const onAbort = () => {
+        nodeStream.destroy();
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      nodeStream.once("close", () => {
+        signal.removeEventListener("abort", onAbort);
+      });
+    }
+  }
+  return Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>;
+}
+
 /**
- * Handles `bower-media://blob/<sha256>` and `bower-media://thumb/<sha256>` exclusively.
+ * Handles `bower-media://blob/<sha256>` and `bower-media://thumb/<sha256>[/<96|240|480|960>]`
+ * exclusively with zero synchronous filesystem calls on the request path.
  */
-export function registerMediaProtocolHandler(vaultManager: VaultManager): void {
+export function registerMediaProtocolHandler(
+  vaultManager: VaultManager,
+  options?: MediaProtocolOptions,
+): void {
   protocol.handle(BOWER_MEDIA_SCHEME, async (request) => {
     let url: URL;
     try {
@@ -71,60 +115,91 @@ export function registerMediaProtocolHandler(vaultManager: VaultManager): void {
     }
 
     const kind = url.hostname;
-    const match = MEDIA_PATH_REGEX.exec(url.pathname);
-    const sha256 = match?.[1];
-    if ((kind !== "blob" && kind !== "thumb") || !sha256 || !SHA256_HEX_REGEX.test(sha256)) {
+    if (kind !== "blob" && kind !== "thumb") {
       return new Response("Invalid media resource path", { status: 400 });
     }
 
     try {
-      const vaultStatus = vaultManager.getStatus();
-      if (!vaultStatus.isOpen || !vaultStatus.vaultDir || !vaultStatus.cacheDir) {
-        throw new BowerError("VAULT_NOT_OPEN", "No Vault is currently open");
+      if (!vaultManager.getActiveMediaRoots() && options?.waitForBootstrap) {
+        await options.waitForBootstrap();
       }
 
-      let realFilePath: string;
-      let contentType: string;
+      const ifNoneMatch = request.headers?.get?.("if-none-match");
+      const method = request.method ?? "GET";
 
       if (kind === "blob") {
-        const blobsRoot = resolveSafeSubdir(
-          vaultStatus.vaultDir,
-          ["inspirations", "blobs"],
-          [vaultStatus.cacheDir],
-        );
-        const resolved = vaultManager.resolveBlobFile(sha256);
-        assertNoSymlinkAlongSegments(blobsRoot, [
-          sha256.slice(0, 2),
-          path.basename(resolved.absPath),
-        ]);
-        realFilePath = assertCanonicalPathInside(
-          blobsRoot,
-          fs.realpathSync.native(resolved.absPath),
-        );
-        contentType = resolved.mimeType;
-      } else {
-        assertCacheOutsideVault(vaultStatus.vaultDir, vaultStatus.cacheDir);
-        const thumbsRoot = resolveSafeThumbsRoot(vaultStatus.vaultDir, vaultStatus.cacheDir);
-        const expectedThumbPath = resolveSafeThumbFilePath(
-          vaultStatus.vaultDir,
-          vaultStatus.cacheDir,
-          sha256,
-        );
-        const absThumbPath = await vaultManager.resolveOrGenerateThumbFile(sha256);
-        assertNoSymlinkAlongSegments(thumbsRoot, [sha256.slice(0, 2), `${sha256}_480.webp`]);
-        realFilePath = assertCanonicalPathInside(thumbsRoot, fs.realpathSync.native(absThumbPath));
-        assertCanonicalPathInside(thumbsRoot, expectedThumbPath);
-        contentType = "image/webp";
+        const match = BLOB_PATH_REGEX.exec(url.pathname);
+        const sha256 = match?.[1];
+        if (!sha256 || !SHA256_HEX_REGEX.test(sha256)) {
+          return new Response("Invalid media resource path", { status: 400 });
+        }
+
+        const resolved = await vaultManager.resolveBlobFileAsync(sha256);
+        if (matchesIfNoneMatch(ifNoneMatch, resolved.etag)) {
+          return new Response(null, {
+            status: 304,
+            headers: {
+              ETag: resolved.etag,
+              "Cache-Control": IMMUTABLE_CACHE_CONTROL,
+            },
+          });
+        }
+
+        const headers = new Headers({
+          "Content-Type": resolved.mimeType,
+          "Content-Length": String(resolved.sizeBytes),
+          ETag: resolved.etag,
+          "Cache-Control": IMMUTABLE_CACHE_CONTROL,
+        });
+
+        if (method === "HEAD") {
+          return new Response(null, { status: 200, headers });
+        }
+        return new Response(createSafeFileWebStream(resolved.absPath, request.signal), {
+          status: 200,
+          headers,
+        });
       }
 
-      const fileResponse = await net.fetch(pathToFileURL(realFilePath).href);
-      const headers = new Headers(fileResponse.headers);
-      headers.set("Content-Type", contentType);
-      headers.set("Cache-Control", "public, max-age=31536000, immutable");
-      return new Response(fileResponse.body, {
-        status: fileResponse.status,
-        headers,
+      const match = THUMB_PATH_REGEX.exec(url.pathname);
+      const sha256 = match?.[1];
+      if (!sha256 || !SHA256_HEX_REGEX.test(sha256)) {
+        return new Response("Invalid media resource path", { status: 400 });
+      }
+      const size = (match[2] ? Number(match[2]) : DEFAULT_THUMB_SIZE) as ThumbSize;
+
+      const t0 = performance.now();
+      const thumbEntry = await vaultManager.resolveOrGenerateThumbEntry(sha256, size);
+
+      if (matchesIfNoneMatch(ifNoneMatch, thumbEntry.etag)) {
+        const elapsedMs = performance.now() - t0;
+        options?.perfTracker?.recordMediaHit(elapsedMs, true);
+        return new Response(null, {
+          status: 304,
+          headers: {
+            ETag: thumbEntry.etag,
+            "Cache-Control": IMMUTABLE_CACHE_CONTROL,
+          },
+        });
+      }
+
+      const headers = new Headers({
+        "Content-Type": "image/webp",
+        "Content-Length": String(thumbEntry.sizeBytes),
+        ETag: thumbEntry.etag,
+        "Cache-Control": IMMUTABLE_CACHE_CONTROL,
       });
+
+      const body =
+        method === "HEAD" ? null : createSafeFileWebStream(thumbEntry.thumbAbsPath, request.signal);
+      const response = new Response(body, { status: 200, headers });
+      const elapsedMs = performance.now() - t0;
+      if (thumbEntry.cacheHit) {
+        options?.perfTracker?.recordMediaHit(elapsedMs, false);
+      } else {
+        options?.perfTracker?.recordMediaMiss();
+      }
+      return response;
     } catch (err) {
       const status = errorToHttpStatus(err);
       const message = err instanceof Error ? err.message : "Media error";

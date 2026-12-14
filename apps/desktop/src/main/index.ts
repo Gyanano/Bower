@@ -1,13 +1,22 @@
 import path from "node:path";
-import { VaultManager } from "@bower/core";
-import { BOWER_MEDIA_SCHEME, IPC_CHANNELS, type VaultEvent } from "@bower/shared";
-import { app, BrowserWindow, session } from "electron";
+import { shutdownThumbWorkerPool, VaultManager } from "@bower/core";
+import {
+  APP_THEME_BACKGROUND_COLORS,
+  type AppThemePreference,
+  type AppThemeState,
+  BOWER_MEDIA_SCHEME,
+  IPC_CHANNELS,
+  resolveAppThemeState,
+  type VaultEvent,
+} from "@bower/shared";
+import { app, BrowserWindow, nativeTheme, session } from "electron";
 import { AiJobManager } from "./ai-job-manager.js";
 import { bootstrapDesktopVault, DesktopStartupState } from "./bootstrap.js";
 import { createElectronBridgeCredentialsStore } from "./bridge-credentials.js";
 import { ExtensionBridgeServer } from "./extension-bridge.js";
 import { registerIpcHandlers } from "./ipc-handlers.js";
 import { registerMediaProtocolHandler, registerMediaSchemePrivileges } from "./media-protocol.js";
+import { MainPerfTracker } from "./perf-diagnostics.js";
 import {
   DeepLinkRouter,
   extractDeepLinksFromArgv,
@@ -25,6 +34,7 @@ import { loadStarterDemoImages } from "./starter-demo-loader.js";
 
 registerMediaSchemePrivileges();
 
+const perfTracker = new MainPerfTracker();
 const USER_DATA_DIR_OVERRIDE = process.env.BOWER_USER_DATA_DIR?.trim();
 if (USER_DATA_DIR_OVERRIDE) {
   app.setPath("userData", path.resolve(USER_DATA_DIR_OVERRIDE));
@@ -45,6 +55,14 @@ const vaultManager = new VaultManager({
 const deepLinkRouter = new DeepLinkRouter();
 let aiJobManager: AiJobManager | null = null;
 let extensionBridge: ExtensionBridgeServer | null = null;
+let currentThemePreference: AppThemePreference = "light";
+let currentThemeState: AppThemeState = {
+  theme: "light",
+  resolvedTheme: "light",
+  backgroundColor: APP_THEME_BACKGROUND_COLORS.light,
+};
+let firstPaintReady = false;
+let onFirstPaintReady: (() => void) | null = null;
 
 for (const initialDeepLink of extractDeepLinksFromArgv(process.argv)) {
   deepLinkRouter.enqueue(initialDeepLink);
@@ -87,13 +105,20 @@ function buildContentSecurityPolicy(allowedEntry: AllowedRendererEntry): string 
 
 function installSecurityPolicies(allowedEntry: AllowedRendererEntry): void {
   const csp = buildContentSecurityPolicy(allowedEntry);
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    const responseHeaders = {
-      ...details.responseHeaders,
-      "Content-Security-Policy": [csp],
-    };
-    callback({ responseHeaders });
-  });
+  session.defaultSession.webRequest.onHeadersReceived(
+    { urls: ["http://*/*", "https://*/*", "file://*/*"] },
+    (details, callback) => {
+      if (details.resourceType !== "mainFrame" && details.resourceType !== "subFrame") {
+        callback({});
+        return;
+      }
+      const responseHeaders = {
+        ...details.responseHeaders,
+        "Content-Security-Policy": [csp],
+      };
+      callback({ responseHeaders });
+    },
+  );
 }
 
 function createMainWindow(): BrowserWindow {
@@ -103,7 +128,8 @@ function createMainWindow(): BrowserWindow {
     height: 820,
     minWidth: 960,
     minHeight: 640,
-    show: SMOKE_EXIT_MS <= 0,
+    show: false,
+    backgroundColor: currentThemeState.backgroundColor,
     title: "Bower",
     webPreferences: {
       preload: preloadPath,
@@ -113,6 +139,36 @@ function createMainWindow(): BrowserWindow {
       webSecurity: true,
       spellcheck: false,
     },
+  });
+  perfTracker.markWindowCreated();
+
+  let revealed = false;
+  let revealFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  const revealWindow = () => {
+    if (revealed) {
+      return;
+    }
+    revealed = true;
+    if (revealFallbackTimer) {
+      clearTimeout(revealFallbackTimer);
+      revealFallbackTimer = null;
+    }
+    perfTracker.markReadyToShow();
+    firstPaintReady = true;
+    if (!win.isDestroyed() && SMOKE_EXIT_MS <= 0) {
+      win.show();
+    }
+    onFirstPaintReady?.();
+  };
+
+  win.once("ready-to-show", revealWindow);
+  revealFallbackTimer = setTimeout(revealWindow, 1500);
+  revealFallbackTimer.unref?.();
+  win.once("closed", () => {
+    if (revealFallbackTimer) {
+      clearTimeout(revealFallbackTimer);
+      revealFallbackTimer = null;
+    }
   });
 
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -127,6 +183,7 @@ function createMainWindow(): BrowserWindow {
   });
 
   win.webContents.on("did-finish-load", () => {
+    perfTracker.markDidFinishLoad();
     deepLinkRouter.markDidFinishLoad(win.webContents);
     if (SMOKE_EXIT_MS > 0) {
       setTimeout(() => {
@@ -194,6 +251,11 @@ if (!singleInstanceLock) {
     } catch (err) {
       console.error("[Bower] Failed to close vault manager during shutdown:", err);
     }
+    try {
+      await shutdownThumbWorkerPool();
+    } catch (err) {
+      console.error("[Bower] Failed to shutdown thumbnail worker pool during shutdown:", err);
+    }
   }
 
   app.on("before-quit", (event) => {
@@ -220,6 +282,7 @@ if (!singleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
+    perfTracker.markWhenReady();
     registerDeepLinkProtocol(app);
     installSecurityPolicies(ALLOWED_ENTRY);
 
@@ -239,6 +302,26 @@ if (!singleInstanceLock) {
     ];
     vaultManager.setForbiddenDirs(forbiddenDirs);
 
+    currentThemePreference = await settingsStore.getTheme().catch(() => "light" as const);
+    if (nativeTheme) {
+      nativeTheme.themeSource = currentThemePreference;
+    }
+    currentThemeState = resolveAppThemeState(
+      currentThemePreference,
+      Boolean(nativeTheme?.shouldUseDarkColors),
+    );
+
+    nativeTheme?.on?.("updated", () => {
+      currentThemeState = resolveAppThemeState(
+        currentThemePreference,
+        Boolean(nativeTheme.shouldUseDarkColors),
+      );
+      const activeWin = windowLifecycle.getMainWindow();
+      if (activeWin && !activeWin.isDestroyed()) {
+        activeWin.setBackgroundColor(currentThemeState.backgroundColor);
+      }
+    });
+
     const updateAllGuards = (committedVaultDir: string): void => {
       secretStore.setVaultDirGuard(committedVaultDir);
       settingsStore.setVaultDirGuard(committedVaultDir);
@@ -251,21 +334,6 @@ if (!singleInstanceLock) {
         resourcesPath: process.resourcesPath,
         devBaseDir: __dirname,
       });
-
-    const initialDemoImages = await loadDemoImages();
-    await bootstrapDesktopVault({
-      vaultManager,
-      secretStore,
-      startupState,
-      defaultVaultDir,
-      name: "Bower Vault",
-      forbiddenDirs,
-      seedStarterDemo: true,
-      demoImages: initialDemoImages,
-      onVaultCommitted: updateAllGuards,
-    });
-
-    registerMediaProtocolHandler(vaultManager);
 
     const broadcastVaultEvent = (vaultEvent: VaultEvent): void => {
       const activeWin = windowLifecycle.getMainWindow();
@@ -289,7 +357,62 @@ if (!singleInstanceLock) {
       appVersion: app.getVersion(),
       onVaultEvent: broadcastVaultEvent,
     });
-    await extensionBridge.start();
+
+    let bootstrapSettled = false;
+    let deferredDemoStarted = false;
+    const maybeSeedDeferredStarterDemo = () => {
+      if (deferredDemoStarted || !firstPaintReady || !bootstrapSettled || shutdownStarted) {
+        return;
+      }
+      const status = vaultManager.getStatus();
+      if (
+        !status.isOpen ||
+        status.manifest?.starterDemoSeeded === true ||
+        status.counts.inspirations > 0 ||
+        status.counts.boards > 0 ||
+        status.counts.tastes > 0 ||
+        status.counts.components > 0
+      ) {
+        return;
+      }
+      deferredDemoStarted = true;
+      setImmediate(() => {
+        if (shutdownStarted) {
+          return;
+        }
+        void loadDemoImages()
+          .then((demoImages) => vaultManager.seedStarterDemoIfNeeded({ demoImages }))
+          .catch((err) => {
+            console.error("[Bower] Deferred starter demo seeding failed:", err);
+          });
+      });
+    };
+    onFirstPaintReady = maybeSeedDeferredStarterDemo;
+
+    const bootstrapPromise = bootstrapDesktopVault({
+      vaultManager,
+      secretStore,
+      startupState,
+      defaultVaultDir,
+      name: "Bower Vault",
+      forbiddenDirs,
+      seedStarterDemo: true,
+      deferStarterDemo: true,
+      onVaultCommitted: updateAllGuards,
+    }).finally(() => {
+      bootstrapSettled = true;
+      perfTracker.markVaultReady();
+      maybeSeedDeferredStarterDemo();
+    });
+
+    const extensionBridgeStartPromise = extensionBridge.start().catch((err) => {
+      console.error("[Bower] Failed to start extension bridge server:", err);
+    });
+
+    registerMediaProtocolHandler(vaultManager, {
+      perfTracker,
+      waitForBootstrap: () => bootstrapPromise,
+    });
 
     registerIpcHandlers({
       vaultManager,
@@ -303,6 +426,13 @@ if (!singleInstanceLock) {
       aiJobManager,
       extensionBridge,
       loadDemoImages,
+      waitForBootstrap: () => bootstrapPromise,
+      waitForExtensionBridge: () => extensionBridgeStartPromise,
+      perfTracker,
+      onThemeUpdated: (nextState) => {
+        currentThemePreference = nextState.theme;
+        currentThemeState = nextState;
+      },
     });
 
     windowLifecycle.markBootstrapComplete();
