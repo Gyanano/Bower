@@ -210,6 +210,54 @@ describe("renderer media cards, hover and QuickLook", () => {
     );
     expect(html).toContain("<video");
   });
+
+  it("restores video.src under React.StrictMode double-mount and releases src when closed", () => {
+    const dom = setupMiniDom();
+    try {
+      const videoBlobUrl = `bower-media://blob/${VIDEO_SHA}?v=1-abcdef123456`;
+      const videoPosterUrl = `bower-media://thumb/${VIDEO_SHA}/960?v=1-abcdef123456`;
+      const item = {
+        id: "insp_video_strict",
+        title: "Strict Video",
+        imageUrl: videoBlobUrl,
+        previewUrl: videoPosterUrl,
+        mediaKind: "video" as const,
+        durationMs: 5000,
+      };
+      const renderModal = (open: boolean) => {
+        dom.mount(
+          React.createElement(
+            React.StrictMode,
+            null,
+            React.createElement(QuickLookModal, {
+              open,
+              currentIndex: 0,
+              onClose: () => undefined,
+              onIndexChange: () => undefined,
+              items: [item],
+            }),
+          ),
+        );
+      };
+
+      renderModal(true);
+      const videos = findMiniElements(dom.container, (el) => el.tagName === "VIDEO");
+      expect(videos).toHaveLength(1);
+      const video = videos[0];
+      expect(video?.getAttribute("src")).toBe(videoBlobUrl);
+      expect(video?.src).toBe(videoBlobUrl);
+      expect(video?.srcHistory).toEqual([videoBlobUrl, videoBlobUrl]);
+
+      renderModal(false);
+      expect(video?.getAttribute("src")).toBeNull();
+      expect(video?.src).toBe("");
+
+      dom.unmount();
+      expect(findMiniElements(dom.container, (el) => el.tagName === "VIDEO")).toHaveLength(0);
+    } finally {
+      dom.restore();
+    }
+  });
 });
 
 describe("renderer video file import routing and media filters", () => {

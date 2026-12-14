@@ -523,6 +523,7 @@ export function App() {
     galleryRevisionRef.current += 1;
     activeTasteSlugRef.current = "";
     nextPageOffsetRef.current = null;
+    hasMoreInspirationsRef.current = false;
     needsLoadedPageRecalibrationRef.current = false;
     motionCursorRef.current = createEmptyMotionCursor();
     motionItemsRef.current = [];
@@ -1469,11 +1470,12 @@ export function App() {
         }
         // Fetch just the newly clipped inspiration if not yet in list, without reloading 500 items
         const clipId = classified.event.inspirationId;
+        const clipSession = sessionRef.current;
         if (clipId) {
           void bridge.inspirations
             .get(clipId)
             .then((item) => {
-              if (!item) return;
+              if (!item || !isSameVaultSession(sessionRef.current, clipSession)) return;
               const wasLoaded = inspirationsRef.current.some((p) => p.id === item.id);
               galleryRevisionRef.current += 1;
               setAllInspirations((prev) => {
@@ -2990,7 +2992,11 @@ export function App() {
   }, []);
 
   const handleComponentListUpdated = useCallback(
-    (detail: ComponentDetail, originSession?: VaultSessionRef | null) => {
+    (
+      detail: ComponentDetail,
+      originSession?: VaultSessionRef | null,
+      options?: { listOnly?: boolean },
+    ) => {
       if (originSession && !isSameVaultSession(sessionRef.current, originSession)) {
         return;
       }
@@ -3002,7 +3008,7 @@ export function App() {
         componentsRef.current = next;
         return next;
       });
-      if (selectedComponentSlugRef.current === detail.meta.slug) {
+      if (!options?.listOnly && selectedComponentSlugRef.current === detail.meta.slug) {
         selectedComponentDetailRef.current = detail;
         setSelectedComponentDetail(detail);
       }

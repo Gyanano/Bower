@@ -644,6 +644,27 @@ async function writeComponentPairAtomic(params: {
   }
 }
 
+const READ_ONLY_ERRNO_CODES = new Set(["EPERM", "EACCES", "EROFS"]);
+
+function isReadOnlyWriteError(error: unknown): boolean {
+  if (BowerError.isBowerError(error)) {
+    if (error.code !== "ATOMIC_WRITE_FAILED") {
+      return false;
+    }
+    const errnoCode = error.details?.errnoCode;
+    if (typeof errnoCode === "string" && READ_ONLY_ERRNO_CODES.has(errnoCode)) {
+      return true;
+    }
+    const cause = error.details?.cause;
+    return typeof cause === "string" && /\b(EPERM|EACCES|EROFS)\b/.test(cause);
+  }
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" && READ_ONLY_ERRNO_CODES.has(code);
+  }
+  return false;
+}
+
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function assertOptionalExpectedLock(input: {
@@ -1494,9 +1515,17 @@ export class VaultManager {
       for (const item of missingComponents) {
         const existingComponent = await this.getComponentOnContext(ctx, item.slug);
         if (existingComponent) {
-          await this.backfillComponentInstanceUidLocked(ctx, existingComponent, item.slug, {
-            emitEvent: false,
-          });
+          try {
+            await this.backfillComponentInstanceUidLocked(ctx, existingComponent, item.slug, {
+              emitEvent: false,
+              manageDirtyState: false,
+            });
+          } catch (backfillErr) {
+            if (isReadOnlyWriteError(backfillErr)) {
+              continue;
+            }
+            throw backfillErr;
+          }
         }
       }
       this.refreshOwnedBlobShas(ctx);
@@ -3157,7 +3186,7 @@ export class VaultManager {
     ctx: VaultContext,
     existing: ComponentDetail,
     requestedSlug: string,
-    options?: { emitEvent?: boolean },
+    options?: { emitEvent?: boolean; manageDirtyState?: boolean },
   ): Promise<{ entity: ComponentDetail; backfilled: boolean }> {
     const safeSlug = assertSafeSlug(requestedSlug, "componentSlug");
     if (existing.meta.slug !== safeSlug) {
@@ -3182,12 +3211,18 @@ export class VaultManager {
     const componentDir = assertSafeDirectChildEntry(ctx.vaultDir, "components", safeSlug);
     const metaPath = assertNoSymlinkAlongSegments(componentDir, ["meta.json"]);
     await writeJsonAtomic(metaPath, nextMeta, { rootDir: ctx.vaultDir });
+    if (options?.manageDirtyState !== false) {
+      this.setContextDirtyState(ctx, true);
+    }
     await this.options.testHooks?.beforeComponentIndexSync?.({
       vaultDir: ctx.vaultDir,
       slug: safeSlug,
       instanceUid: nextMeta.instanceUid,
     });
     await ctx.indexManager.syncComponentFile(nextMeta, metaPath);
+    if (options?.manageDirtyState !== false) {
+      this.setContextDirtyState(ctx, false);
+    }
     if (options?.emitEvent !== false) {
       this.emitVaultEvent(ctx, {
         type: "component:upserted",
@@ -3286,12 +3321,9 @@ export class VaultManager {
         if (existing.meta.instanceUid?.trim()) {
           return { entity: existing, backfilled: false };
         }
-        this.setContextDirtyState(ctx, true);
-        const result = await this.backfillComponentInstanceUidLocked(ctx, existing, idOrSlug, {
+        return this.backfillComponentInstanceUidLocked(ctx, existing, idOrSlug, {
           emitEvent: true,
         });
-        this.setContextDirtyState(ctx, false);
-        return result;
       }
       if (entityType === "inspiration") {
         const existing = await this.getInspirationOnContext(ctx, idOrSlug);
@@ -3310,7 +3342,6 @@ export class VaultManager {
         if (existing.instanceUid) {
           return { entity: existing, backfilled: false };
         }
-        this.setContextDirtyState(ctx, true);
         const next = InspirationMetaSchema.parse({
           ...existing,
           instanceUid: crypto.randomUUID(),
@@ -3322,6 +3353,7 @@ export class VaultManager {
           `${next.id}.json`,
         );
         await writeJsonAtomic(metaPath, next, { rootDir: ctx.vaultDir });
+        this.setContextDirtyState(ctx, true);
         await ctx.indexManager.syncInspirationFile(next, metaPath);
         this.setContextDirtyState(ctx, false);
         this.emitVaultEvent(ctx, {
@@ -3354,7 +3386,6 @@ export class VaultManager {
       if (existing.manifest.instanceUid) {
         return { entity: existing, backfilled: false };
       }
-      this.setContextDirtyState(ctx, true);
       const nextManifest = TasteManifestSchema.parse({
         ...existing.manifest,
         instanceUid: crypto.randomUUID(),
@@ -3363,6 +3394,7 @@ export class VaultManager {
       const tasteDir = assertSafeDirectChildEntry(ctx.vaultDir, "tastes", nextManifest.slug);
       const manifestPath = assertNoSymlinkAlongSegments(tasteDir, ["manifest.json"]);
       await writeJsonAtomic(manifestPath, nextManifest, { rootDir: ctx.vaultDir });
+      this.setContextDirtyState(ctx, true);
       await ctx.indexManager.syncTasteFile(nextManifest, manifestPath);
       this.setContextDirtyState(ctx, false);
       this.emitVaultEvent(ctx, {

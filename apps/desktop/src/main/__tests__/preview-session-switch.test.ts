@@ -1,4 +1,4 @@
-import type { Dirent } from "node:fs";
+import fsSync, { type Dirent } from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -404,5 +404,80 @@ describe("Step 4C Codex R1 IPC component backfill & slug validation (B1, B5)", (
       expect(listRes.error.code).toBe("VAULT_TARGET_MISMATCH");
     }
     expect((await fsp.readFile(metaB)).equals(baselineBBytes)).toBe(true);
+  });
+
+  it("[R2-B3] IPC components.list, components.get, and writable components.upsert succeed when one legacy meta.json is read-only, and backfill once writable", async () => {
+    const h = await createPreviewSwitchHarness();
+    const vaultDir = h.vaultManager.getStatus().vaultDir;
+    if (!vaultDir) throw new Error("Expected vaultDir");
+
+    await h.vaultManager.upsertComponent({
+      slug: "ro-ipc-legacy",
+      name: "RO IPC Legacy",
+      category: "surfaces",
+      code: VALID_COMPONENT_SOURCE,
+      createOnly: true,
+      session: h.sessionA,
+    });
+    const metaPath = path.join(vaultDir, "components", "ro-ipc-legacy", "meta.json");
+    const stripped = JSON.parse(await fsp.readFile(metaPath, "utf8")) as Record<string, unknown>;
+    delete stripped.instanceUid;
+    await fsp.writeFile(metaPath, `${JSON.stringify(stripped, null, 2)}\n`, "utf8");
+
+    h.vaultManager.close();
+    fsSync.chmodSync(metaPath, 0o444);
+    try {
+      await h.vaultManager.open(vaultDir, { name: "Vault A", createIfMissing: false });
+      expect(h.vaultManager.isReconcileNeeded()).toBe(false);
+
+      const listRes = await h.invoke<ComponentMeta[]>(IPC_CHANNELS.components.list);
+      expect(listRes.ok).toBe(true);
+      if (listRes.ok) {
+        expect(listRes.data.map((item) => item.slug)).toContain("ro-ipc-legacy");
+      }
+
+      const getRes = await h.invoke<ComponentDetail | null>(IPC_CHANNELS.components.get, {
+        slug: "ro-ipc-legacy",
+      });
+      expect(getRes.ok).toBe(true);
+      if (getRes.ok) {
+        expect(getRes.data?.meta.slug).toBe("ro-ipc-legacy");
+      }
+
+      const upsertRes = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.upsert, {
+        slug: "writable-ipc-comp",
+        name: "Writable IPC Comp",
+        category: "surfaces",
+        code: VALID_COMPONENT_SOURCE,
+        createOnly: true,
+        session: h.vaultManager.getSessionRef(),
+      });
+      expect(upsertRes.ok).toBe(true);
+      expect(h.vaultManager.isReconcileNeeded()).toBe(false);
+
+      fsSync.chmodSync(metaPath, 0o666);
+      const healedGet = await h.invoke<ComponentDetail | null>(IPC_CHANNELS.components.get, {
+        slug: "ro-ipc-legacy",
+      });
+      expect(healedGet.ok).toBe(true);
+      const healedUid = healedGet.ok ? healedGet.data?.meta.instanceUid : undefined;
+      expect(healedUid).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+
+      const stableGet = await h.invoke<ComponentDetail | null>(IPC_CHANNELS.components.get, {
+        slug: "ro-ipc-legacy",
+      });
+      expect(stableGet.ok).toBe(true);
+      if (stableGet.ok) {
+        expect(stableGet.data?.meta.instanceUid).toBe(healedUid);
+      }
+    } finally {
+      try {
+        fsSync.chmodSync(metaPath, 0o666);
+      } catch {
+        // Ignore cleanup permission restore errors.
+      }
+    }
   });
 });

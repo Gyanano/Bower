@@ -1,3 +1,4 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -633,6 +634,126 @@ describe("Step 4C Codex R1 core regressions (B1, B3, B4)", () => {
       expect(verifiedAfterReject?.code).toBe(restoredBar.code);
       expect(verifiedAfterReject?.code).not.toContain("CORRUPTED");
     } finally {
+      vault.close();
+    }
+  });
+
+  it("[R2-B3] read-only legacy component meta.json does not poison needsReconcile or block vault open, list, reconcile, or writable component saves, and heals once permission is restored", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "bower-r2-b3-ro-"));
+    tempDirs.push(root);
+    const vaultDir = path.join(root, "vault");
+    const cacheRoot = path.join(root, "cache");
+
+    const seedVault = new VaultManager({ cacheRootOverride: cacheRoot });
+    await seedVault.open(vaultDir, { name: "R2-B3 ReadOnly Vault", createIfMissing: true });
+    await seedVault.upsertComponent({
+      slug: "readonly-legacy",
+      name: "ReadOnly Legacy",
+      category: "surfaces",
+      code: "export default function ReadOnlyLegacy() { return <div>Legacy</div>; }\n",
+      createOnly: true,
+      session: seedVault.getSessionRef(),
+    });
+    const cacheDir = seedVault.getStatus().cacheDir;
+    seedVault.close();
+    if (!cacheDir) {
+      throw new Error("Expected cacheDir");
+    }
+
+    const metaPath = path.join(vaultDir, "components", "readonly-legacy", "meta.json");
+    const strippedMeta = JSON.parse(await fs.readFile(metaPath, "utf8")) as Record<string, unknown>;
+    delete strippedMeta.instanceUid;
+    await fs.writeFile(metaPath, `${JSON.stringify(strippedMeta, null, 2)}\n`, "utf8");
+
+    const indexer = new SqliteIndexManager(vaultDir, cacheDir);
+    indexer.open();
+    await indexer.rebuildFromVault();
+    indexer.close();
+
+    const vault = new VaultManager({ cacheRootOverride: cacheRoot });
+    fsSync.chmodSync(metaPath, 0o444);
+    try {
+      await vault.open(vaultDir, { createIfMissing: false });
+      expect(vault.isReconcileNeeded()).toBe(false);
+
+      const listed = vault.listComponents();
+      expect(listed.map((item) => item.slug)).toContain("readonly-legacy");
+      expect(listed.find((item) => item.slug === "readonly-legacy")?.instanceUid).toBeUndefined();
+
+      const session = vault.getSessionRef();
+      const writableV1 = await vault.upsertComponent({
+        slug: "writable-card",
+        name: "Writable Card",
+        category: "surfaces",
+        code: "export default function WritableCard() { return <div>Writable v1</div>; }\n",
+        createOnly: true,
+        session,
+      });
+      expect(writableV1.meta.version).toBe(1);
+      const writableV2 = await vault.upsertComponent({
+        slug: "writable-card",
+        name: "Writable Card v2",
+        category: "surfaces",
+        code: "export default function WritableCard() { return <div>Writable v2</div>; }\n",
+        expectedVersion: 1,
+        expectedInstanceUid: writableV1.meta.instanceUid,
+        session,
+      });
+      expect(writableV2.meta.version).toBe(2);
+      expect(vault.isReconcileNeeded()).toBe(false);
+
+      // Even if a direct write targeting the read-only component fails, another writable component still saves cleanly
+      await expect(
+        vault.upsertComponent({
+          slug: "readonly-legacy",
+          name: "ReadOnly Legacy Edited",
+          category: "surfaces",
+          code: "export default function ReadOnlyLegacy() { return <div>Edited</div>; }\n",
+          expectedVersion: 1,
+          session,
+        }),
+      ).rejects.toMatchObject({ code: "ATOMIC_WRITE_FAILED" });
+
+      const writable2 = await vault.upsertComponent({
+        slug: "writable-card-2",
+        name: "Writable Card 2",
+        category: "surfaces",
+        code: "export default function WritableCard2() { return <div>Writable 2</div>; }\n",
+        createOnly: true,
+        session,
+      });
+      expect(writable2.meta.version).toBe(1);
+      expect(vault.isReconcileNeeded()).toBe(false);
+
+      // Restore write permission -> reopening heals UID cleanly ONCE and persists identically
+      fsSync.chmodSync(metaPath, 0o666);
+      vault.close();
+      await vault.open(vaultDir, { createIfMissing: false });
+      expect(vault.isReconcileNeeded()).toBe(false);
+      const healedUid = vault
+        .listComponents()
+        .find((c) => c.slug === "readonly-legacy")?.instanceUid;
+      expect(healedUid).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+      expect((await vault.getComponent("readonly-legacy"))?.meta.instanceUid).toBe(healedUid);
+      const diskAfterHeal = JSON.parse(await fs.readFile(metaPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      expect(diskAfterHeal.instanceUid).toBe(healedUid);
+
+      vault.close();
+      await vault.open(vaultDir, { createIfMissing: false });
+      expect(vault.listComponents().find((c) => c.slug === "readonly-legacy")?.instanceUid).toBe(
+        healedUid,
+      );
+    } finally {
+      try {
+        fsSync.chmodSync(metaPath, 0o666);
+      } catch {
+        // Ignore cleanup permission restore errors.
+      }
       vault.close();
     }
   });

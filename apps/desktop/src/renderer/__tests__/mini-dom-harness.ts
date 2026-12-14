@@ -169,6 +169,18 @@ export class MiniElement extends MiniNode {
   private _dirtyValue = false;
   scrollTop = 0;
   scrollLeft = 0;
+  paused = true;
+
+  pause(): void {
+    this.paused = true;
+  }
+
+  play(): Promise<void> {
+    this.paused = false;
+    return Promise.resolve();
+  }
+
+  load(): void {}
 
   get defaultValue(): string {
     return this._defaultValue;
@@ -217,6 +229,10 @@ export class MiniElement extends MiniNode {
 
   hasAttribute(name: string): boolean {
     return this.attrs.has(name);
+  }
+
+  getAttributeNames(): string[] {
+    return [...this.attrs.keys()];
   }
 
   removeAttribute(name: string): void {

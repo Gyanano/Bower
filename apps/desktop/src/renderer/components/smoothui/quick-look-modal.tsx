@@ -305,16 +305,22 @@ export function QuickLookModal({
     }
   }, [activeItem?.id, open]);
 
+  const resolvedVideoUrl = isVideoActive ? (activeItem?.imageUrl ?? "") : "";
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: activeItem?.id ensures previous video buffer is paused and released on item switch
   React.useEffect(() => {
     const video = videoRef.current;
-    if (!open || !isVideoActive) {
+    if (!open || !isVideoActive || !resolvedVideoUrl) {
       if (video) {
         video.pause();
         video.removeAttribute("src");
         video.load();
       }
       return;
+    }
+    if (video && video.getAttribute("src") !== resolvedVideoUrl) {
+      video.src = resolvedVideoUrl;
+      video.load();
     }
     return () => {
       if (video) {
@@ -323,7 +329,7 @@ export function QuickLookModal({
         video.load();
       }
     };
-  }, [open, isVideoActive, activeItem?.id]);
+  }, [open, isVideoActive, activeItem?.id, resolvedVideoUrl]);
 
   React.useEffect(() => {
     return () => {

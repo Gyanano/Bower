@@ -26,7 +26,11 @@ export interface ComponentsGalleryProps {
   selectedComponent: ComponentDetail | null;
   onSelectComponentSlug: (slug: string) => void;
   onComponentCreated?: (detail: ComponentDetail, originSession?: VaultSessionRef | null) => void;
-  onComponentUpdated?: (detail: ComponentDetail, originSession?: VaultSessionRef | null) => void;
+  onComponentUpdated?: (
+    detail: ComponentDetail,
+    originSession?: VaultSessionRef | null,
+    options?: { listOnly?: boolean },
+  ) => void;
   onCreateManualComponent?: (sourceIds?: readonly string[]) => Promise<void> | void;
   onShowStatusToast: (tone: "success" | "error" | "info", title: string, subtitle?: string) => void;
   onOpenAiKeyDrawer?: (reasonHint?: string) => void;

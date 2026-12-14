@@ -1,9 +1,13 @@
 import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { VaultManager } from "@bower/core";
 import type {
   BowerHostBridge,
   ComponentDetail,
   ComponentMeta,
+  UpsertComponentInput,
   VaultSessionRef,
 } from "@bower/shared";
 import * as React from "react";
@@ -629,10 +633,11 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
 
       let currentSession: VaultSessionRef = sessionA;
       let selectedSlug = "comp-a";
+      let selectedComponentDetail: ComponentDetail | null = detailA1;
       let listState: ComponentMeta[] = [detailA1.meta, detailB1.meta];
       const aiEvents = new Set<(event: unknown) => void>();
 
-      const upsertMock = vi.fn(async () => {
+      const upsertMock = vi.fn(async (_input: UpsertComponentInput) => {
         const res = await upsertGate.promise;
         if (!res) throw new Error("Cancelled");
         return res;
@@ -676,11 +681,18 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
         },
       } as unknown as Partial<BowerHostBridge>;
 
+      const selectSlug = (slug: string) => {
+        selectedSlug = slug;
+        selectedComponentDetail = componentsMap.get(slug) ?? null;
+      };
+
       const renderHarness = () => {
-        const selectedDetail = componentsMap.get(selectedSlug) ?? null;
         dom.mount(
           React.createElement(ComponentStudio, {
-            component: selectedDetail,
+            component:
+              selectedComponentDetail?.meta.slug === selectedSlug
+                ? selectedComponentDetail
+                : (componentsMap.get(selectedSlug) ?? null),
             bridge,
             activeTaste: null,
             tasteOptions: [],
@@ -688,10 +700,10 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
             onSelectTasteSlug: () => undefined,
             onShowStatusToast: () => undefined,
             onSelectComponentSlug: (slug) => {
-              selectedSlug = slug;
+              selectSlug(slug);
               renderHarness();
             },
-            onComponentUpdated: (detail, originSession) => {
+            onComponentUpdated: (detail, originSession, options) => {
               if (
                 originSession &&
                 (originSession.vaultInstanceKey !== currentSession.vaultInstanceKey ||
@@ -704,6 +716,9 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
               listState = listState.map((item) =>
                 item.slug === detail.meta.slug ? detail.meta : item,
               );
+              if (!options?.listOnly && selectedSlug === detail.meta.slug) {
+                selectedComponentDetail = detail;
+              }
               // Decoupled list update: NEVER overwrite selectedSlug!
               renderHarness();
             },
@@ -712,14 +727,26 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
         );
       };
 
+      const findCodeEditor = () => {
+        const editor = findMiniElements(
+          dom.container,
+          (el) =>
+            el.tagName === "TEXTAREA" &&
+            el.getAttribute("data-testid") === "component-code-editor" &&
+            el.getAttribute("aria-label") === "组件 TSX 源码编辑器",
+        )[0];
+        expect(editor).toBeDefined();
+        return editor;
+      };
+
       const setTextareaValue = (text: string) => {
-        const textarea = findMiniElements(dom.container, (el) => el.tagName === "TEXTAREA")[0];
-        expect(textarea).toBeDefined();
+        const textarea = findCodeEditor();
         if (!textarea) return;
         const valueSetter = Object.getOwnPropertyDescriptor(MiniElement.prototype, "value")?.set;
         React.act(() => {
           textarea.dispatchEvent(createMiniDispatchEvent("focusin", { bubbles: true }));
           valueSetter?.call(textarea, text);
+          textarea.dispatchEvent(createMiniDispatchEvent("input", { bubbles: true }));
           textarea.dispatchEvent(createMiniDispatchEvent("keyup", { bubbles: true }));
           textarea.dispatchEvent(createMiniDispatchEvent("focusout", { bubbles: true }));
         });
@@ -747,16 +774,21 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
       // Case 1: Delayed save of A while user switches to B and types an unsaved draft
       renderHarness();
       await flushAct();
+      setTextareaValue("// edited A before save");
       clickButtonByText("保存组件");
       await flushAct();
+      expect(upsertMock.mock.calls[0]?.[0]).toMatchObject({
+        slug: "comp-a",
+        expectedInstanceUid: detailA1.meta.instanceUid,
+        expectedVersion: 1,
+        code: "// edited A before save",
+      });
 
-      selectedSlug = "comp-b";
+      selectSlug("comp-b");
       renderHarness();
       await flushAct();
       setTextareaValue("// unsaved draft on B during save A");
-      expect(findMiniElements(dom.container, (el) => el.tagName === "TEXTAREA")[0]?.value).toBe(
-        "// unsaved draft on B during save A",
-      );
+      expect(findCodeEditor()?.value).toBe("// unsaved draft on B during save A");
 
       const detailA2: ComponentDetail = {
         ...detailA1,
@@ -770,15 +802,13 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
 
       expect(selectedSlug).toBe("comp-b");
       expect(listState.find((c) => c.slug === "comp-a")?.version).toBe(2);
-      expect(findMiniElements(dom.container, (el) => el.tagName === "TEXTAREA")[0]?.value).toBe(
-        "// unsaved draft on B during save A",
-      );
+      expect(findCodeEditor()?.value).toBe("// unsaved draft on B during save A");
 
       // Case 2: Delayed reload of A while user switches to B and keeps unsaved draft
       upsertGate = createDeferredDetail();
       getGate = createDeferredDetail();
       // Trigger a conflict error on A so "重新载入最新" button renders, then switch to B mid-reload
-      selectedSlug = "comp-a";
+      selectSlug("comp-a");
       renderHarness();
       await flushAct();
       upsertMock.mockRejectedValueOnce({
@@ -790,7 +820,7 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
       clickButtonByText("重新载入最新");
       await flushAct();
 
-      selectedSlug = "comp-b";
+      selectSlug("comp-b");
       renderHarness();
       await flushAct();
       setTextareaValue("// unsaved draft on B during reload A");
@@ -807,13 +837,11 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
 
       expect(selectedSlug).toBe("comp-b");
       expect(listState.find((c) => c.slug === "comp-a")?.version).toBe(3);
-      expect(findMiniElements(dom.container, (el) => el.tagName === "TEXTAREA")[0]?.value).toBe(
-        "// unsaved draft on B during reload A",
-      );
+      expect(findCodeEditor()?.value).toBe("// unsaved draft on B during reload A");
 
       // Case 3: Mounted delayed AI adopt of A while user switches to B and edits unsaved draft
       applyProposalGate = createDeferredDetail();
-      selectedSlug = "comp-a";
+      selectSlug("comp-a");
       renderHarness();
       await flushAct();
       await React.act(async () => {
@@ -853,7 +881,7 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
       clickButtonByText("采纳存入我的组件库");
       await flushAct();
 
-      selectedSlug = "comp-b";
+      selectSlug("comp-b");
       renderHarness();
       await flushAct();
       setTextareaValue("// unsaved draft on B during AI adopt A");
@@ -870,9 +898,7 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
 
       expect(selectedSlug).toBe("comp-b");
       expect(listState.find((c) => c.slug === "comp-a")?.version).toBe(4);
-      expect(findMiniElements(dom.container, (el) => el.tagName === "TEXTAREA")[0]?.value).toBe(
-        "// unsaved draft on B during AI adopt A",
-      );
+      expect(findCodeEditor()?.value).toBe("// unsaved draft on B during AI adopt A");
 
       expect(
         isComponentAsyncResultOwned({
@@ -901,19 +927,26 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
 
       // Case 4: Delayed save of A while switching Vault A -> Vault B discards completely
       upsertGate = createDeferredDetail();
-      upsertMock.mockImplementationOnce(async () => {
+      upsertMock.mockImplementationOnce(async (_input: UpsertComponentInput) => {
         const res = await upsertGate.promise;
         if (!res) throw new Error("Cancelled");
         return res;
       });
-      selectedSlug = "comp-a";
+      selectSlug("comp-a");
       renderHarness();
       await flushAct();
+      setTextareaValue("// edited A before vault switch");
       clickButtonByText("保存组件");
       await flushAct();
+      expect(upsertMock.mock.calls[upsertMock.mock.calls.length - 1]?.[0]).toMatchObject({
+        slug: "comp-a",
+        expectedInstanceUid: detailA1.meta.instanceUid,
+        expectedVersion: 4,
+        code: "// edited A before vault switch",
+      });
 
       currentSession = sessionB;
-      selectedSlug = "comp-b";
+      selectSlug("comp-b");
       listState = [detailB1.meta];
       renderHarness();
       await flushAct();
@@ -931,10 +964,462 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
       expect(vaultBListUpdates).toEqual([]);
       expect(listState.map((c) => c.slug)).toEqual(["comp-b"]);
       expect(selectedSlug).toBe("comp-b");
-      expect(findMiniElements(dom.container, (el) => el.tagName === "TEXTAREA")[0]?.value).toBe(
-        "// vault B protected draft",
-      );
+      expect(findCodeEditor()?.value).toBe("// vault B protected draft");
     } finally {
+      dom.restore();
+      resetSandboxPreviewRegistry();
+    }
+  });
+
+  it("[R2-B6] same-component delayed reload keeps draft-base lock pinned at v1 so editing mid-reload cannot overwrite unseen v2 on disk", async () => {
+    resetSandboxPreviewRegistry();
+    const dom = setupMiniDom();
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-r2-b6-reload-"));
+    const vault = new VaultManager({ cacheRootOverride: path.join(root, "cache") });
+    try {
+      await vault.open(path.join(root, "vault"), {
+        name: "R2-B6 Reload Vault",
+        createIfMissing: true,
+      });
+      const session = vault.getSessionRef();
+      const v1 = await vault.upsertComponent({
+        slug: "comp-same-reload",
+        name: "Same Reload",
+        category: "surfaces",
+        code: "export default function CompV1() { return <div>v1</div>; }\n",
+        createOnly: true,
+        session,
+      });
+      const v2Code = "export default function CompV2() { return <div>unseen server v2</div>; }\n";
+      await vault.upsertComponent({
+        slug: "comp-same-reload",
+        name: "Same Reload v2",
+        category: "surfaces",
+        code: v2Code,
+        expectedVersion: 1,
+        expectedInstanceUid: v1.meta.instanceUid,
+        session,
+      });
+
+      let resolveDelayedGet!: (detail: ComponentDetail | null) => void;
+      let useDelayedGet = false;
+      const upsertPayloads: UpsertComponentInput[] = [];
+      const pendingUpserts: Promise<unknown>[] = [];
+      let selectedDetailProp: ComponentDetail | null = v1;
+      let listMeta: ComponentMeta = v1.meta;
+
+      const bridge = {
+        vault: {
+          getStatus: async () => vault.getStatus(),
+        },
+        secrets: {
+          getAiKeyStatus: async () => ({ provider: "gemini", configured: false }),
+        },
+        inspirations: {
+          list: async () => [],
+        },
+        ai: {
+          getSettings: async () => ({ activeProvider: "gemini" }),
+          updateSettings: async () => ({ activeProvider: "gemini" }),
+        },
+        events: {
+          onVaultEvent: () => () => undefined,
+        },
+        components: {
+          compilePreview: vi.fn(async () => ({
+            cacheKey: "4".repeat(64),
+            previewUrl: `bower-sandbox://preview/${"4".repeat(64)}/index.html`,
+            compiledAt: "2026-01-01T00:00:00.000Z",
+            durationMs: 1,
+            bundleBytes: 512,
+            warnings: [],
+          })),
+          get: vi.fn(async (slug: string) => {
+            if (useDelayedGet) {
+              useDelayedGet = false;
+              return new Promise<ComponentDetail | null>((resolve) => {
+                resolveDelayedGet = resolve;
+              });
+            }
+            return vault.getComponent(slug, { session });
+          }),
+          upsert: vi.fn((input: UpsertComponentInput) => {
+            upsertPayloads.push(input);
+            const p = vault.upsertComponent(input);
+            pendingUpserts.push(p.catch(() => undefined));
+            return p;
+          }),
+        },
+      } as unknown as Partial<BowerHostBridge>;
+
+      const renderHarness = () => {
+        dom.mount(
+          React.createElement(ComponentStudio, {
+            component: selectedDetailProp,
+            bridge,
+            activeTaste: null,
+            tasteOptions: [],
+            activeTasteSlug: "",
+            onSelectTasteSlug: () => undefined,
+            onShowStatusToast: () => undefined,
+            onComponentUpdated: (detail, _origin, options) => {
+              listMeta = detail.meta;
+              if (!options?.listOnly) {
+                selectedDetailProp = detail;
+              }
+              renderHarness();
+            },
+            session,
+          }),
+        );
+      };
+
+      const findCodeEditor = () =>
+        findMiniElements(
+          dom.container,
+          (el) =>
+            el.tagName === "TEXTAREA" &&
+            el.getAttribute("data-testid") === "component-code-editor" &&
+            el.getAttribute("aria-label") === "组件 TSX 源码编辑器",
+        )[0];
+
+      const setCodeEditorValue = (text: string) => {
+        const editor = findCodeEditor();
+        expect(editor).toBeDefined();
+        if (!editor) return;
+        const valueSetter = Object.getOwnPropertyDescriptor(MiniElement.prototype, "value")?.set;
+        React.act(() => {
+          editor.dispatchEvent(createMiniDispatchEvent("focusin", { bubbles: true }));
+          valueSetter?.call(editor, text);
+          editor.dispatchEvent(createMiniDispatchEvent("input", { bubbles: true }));
+          editor.dispatchEvent(createMiniDispatchEvent("keyup", { bubbles: true }));
+          editor.dispatchEvent(createMiniDispatchEvent("focusout", { bubbles: true }));
+        });
+      };
+
+      const clickButtonByText = (label: string) => {
+        const btn = findMiniElements(
+          dom.container,
+          (el) => el.tagName === "BUTTON" && el.textContent.includes(label),
+        )[0];
+        expect(btn).toBeDefined();
+        React.act(() => {
+          btn?.dispatchEvent(createMiniDispatchEvent("click", { bubbles: true }));
+        });
+      };
+
+      const flushAct = async () => {
+        await React.act(async () => {
+          await Promise.all(pendingUpserts.splice(0, pendingUpserts.length));
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      };
+
+      renderHarness();
+      await flushAct();
+
+      // 1. Trigger version conflict at v1 so "重新载入最新" appears
+      clickButtonByText("保存组件");
+      await flushAct();
+      expect(dom.container.textContent).toContain("重新载入最新");
+
+      // 2. Click reload with delayed get, and continue editing the v1 code draft before v2 resolves
+      useDelayedGet = true;
+      clickButtonByText("重新载入最新");
+      await flushAct();
+
+      const v1Draft = "export default function UserV1Draft() { return <div>v1 draft</div>; }\n";
+      setCodeEditorValue(v1Draft);
+
+      const latestV2 = await vault.getComponent("comp-same-reload", { session });
+      expect(latestV2?.meta.version).toBe(2);
+      await React.act(async () => {
+        resolveDelayedGet(latestV2);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Simulate App.tsx passing v2 down from list refresh while draft is still dirty
+      selectedDetailProp = latestV2;
+      renderHarness();
+      await flushAct();
+
+      expect(listMeta.version).toBe(2);
+      expect(findCodeEditor()?.value).toBe(v1Draft);
+      expect(dom.container.textContent).toContain("v1");
+      expect(dom.container.textContent).toContain("重新载入后再保存");
+
+      // 3. Clicking Save without confirming reload MUST send expectedVersion === 1 (NOT 2!) and preserve unseen v2 on disk
+      clickButtonByText("保存组件");
+      await flushAct();
+
+      const lastSavePayload = upsertPayloads[upsertPayloads.length - 1];
+      expect(lastSavePayload).toMatchObject({
+        slug: "comp-same-reload",
+        expectedVersion: 1,
+        expectedInstanceUid: v1.meta.instanceUid,
+        code: v1Draft,
+      });
+      const onDisk = await vault.getComponent("comp-same-reload", { session });
+      expect(onDisk?.meta.version).toBe(2);
+      expect(onDisk?.code).toBe(v2Code);
+
+      // 4. Explicit reload without concurrent edits replaces draft cleanly with v2
+      clickButtonByText("重新载入最新");
+      await flushAct();
+      await React.act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        await Promise.resolve();
+      });
+      expect(findCodeEditor()?.value).toBe(v2Code);
+      expect(dom.container.textContent).toContain("v2");
+    } finally {
+      vault.close();
+      await fsp.rm(root, { recursive: true, force: true }).catch(() => undefined);
+      dom.restore();
+      resetSandboxPreviewRegistry();
+    }
+  });
+
+  it("[R2-B6] same-component delayed AI adopt keeps draft-base lock pinned at v1 so editing mid-adopt cannot overwrite unseen AI v2 on disk", async () => {
+    resetSandboxPreviewRegistry();
+    const dom = setupMiniDom();
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-r2-b6-adopt-"));
+    const vault = new VaultManager({ cacheRootOverride: path.join(root, "cache") });
+    try {
+      await vault.open(path.join(root, "vault"), {
+        name: "R2-B6 Adopt Vault",
+        createIfMissing: true,
+      });
+      const session = vault.getSessionRef();
+      const v1 = await vault.upsertComponent({
+        slug: "comp-same-adopt",
+        name: "Same Adopt",
+        category: "surfaces",
+        code: "export default function AdoptV1() { return <div>v1</div>; }\n",
+        createOnly: true,
+        session,
+      });
+
+      const aiV2Code = "export default function AdoptAiV2() { return <div>unseen AI v2</div>; }\n";
+      const aiEvents = new Set<(event: unknown) => void>();
+      const upsertPayloads: UpsertComponentInput[] = [];
+      const pendingOps: Promise<unknown>[] = [];
+      let resolveAdopt!: () => Promise<ComponentDetail>;
+      let selectedDetailProp: ComponentDetail | null = v1;
+      let listMeta: ComponentMeta = v1.meta;
+
+      const bridge = {
+        vault: {
+          getStatus: async () => vault.getStatus(),
+        },
+        secrets: {
+          getAiKeyStatus: async () => ({ provider: "gemini", configured: true }),
+        },
+        inspirations: {
+          list: async () => [],
+        },
+        ai: {
+          getSettings: async () => ({ activeProvider: "gemini" }),
+          updateSettings: async () => ({ activeProvider: "gemini" }),
+        },
+        events: {
+          onVaultEvent: (listener: (event: unknown) => void) => {
+            aiEvents.add(listener);
+            return () => aiEvents.delete(listener);
+          },
+        },
+        components: {
+          compilePreview: vi.fn(async () => ({
+            cacheKey: "5".repeat(64),
+            previewUrl: `bower-sandbox://preview/${"5".repeat(64)}/index.html`,
+            compiledAt: "2026-01-01T00:00:00.000Z",
+            durationMs: 1,
+            bundleBytes: 512,
+            warnings: [],
+          })),
+          get: vi.fn(async (slug: string) => vault.getComponent(slug, { session })),
+          upsert: vi.fn((input: UpsertComponentInput) => {
+            upsertPayloads.push(input);
+            const p = vault.upsertComponent(input);
+            pendingOps.push(p.catch(() => undefined));
+            return p;
+          }),
+          applyAiProposal: vi.fn(
+            () =>
+              new Promise<ComponentDetail>((resolve, reject) => {
+                resolveAdopt = async () => {
+                  try {
+                    const saved = await vault.applyComponentAiProposal({
+                      session,
+                      slug: "comp-same-adopt",
+                      mode: "update",
+                      expectedVersion: 1,
+                      expectedInstanceUid: v1.meta.instanceUid,
+                      jobId: "job_same_adopt",
+                      provider: "gemini",
+                      model: "gemini-2.5-flash",
+                      promptHash: "a".repeat(64),
+                      promptVersion: "v1",
+                      brief: "AI update",
+                      proposal: {
+                        summary: "AI v2",
+                        code: aiV2Code,
+                        runtimeDeps: ["react"],
+                        aestheticTags: ["流畅"],
+                        warnings: [],
+                      },
+                    });
+                    resolve(saved);
+                    return saved;
+                  } catch (err) {
+                    reject(err);
+                    throw err;
+                  }
+                };
+              }),
+          ),
+        },
+      } as unknown as Partial<BowerHostBridge>;
+
+      const renderHarness = () => {
+        dom.mount(
+          React.createElement(ComponentStudio, {
+            component: selectedDetailProp,
+            bridge,
+            activeTaste: null,
+            tasteOptions: [],
+            activeTasteSlug: "",
+            onSelectTasteSlug: () => undefined,
+            onShowStatusToast: () => undefined,
+            onComponentUpdated: (detail, _origin, options) => {
+              listMeta = detail.meta;
+              if (!options?.listOnly) {
+                selectedDetailProp = detail;
+              }
+              renderHarness();
+            },
+            session,
+          }),
+        );
+      };
+
+      const findCodeEditor = () =>
+        findMiniElements(
+          dom.container,
+          (el) =>
+            el.tagName === "TEXTAREA" &&
+            el.getAttribute("data-testid") === "component-code-editor" &&
+            el.getAttribute("aria-label") === "组件 TSX 源码编辑器",
+        )[0];
+
+      const setCodeEditorValue = (text: string) => {
+        const editor = findCodeEditor();
+        expect(editor).toBeDefined();
+        if (!editor) return;
+        const valueSetter = Object.getOwnPropertyDescriptor(MiniElement.prototype, "value")?.set;
+        React.act(() => {
+          editor.dispatchEvent(createMiniDispatchEvent("focusin", { bubbles: true }));
+          valueSetter?.call(editor, text);
+          editor.dispatchEvent(createMiniDispatchEvent("input", { bubbles: true }));
+          editor.dispatchEvent(createMiniDispatchEvent("keyup", { bubbles: true }));
+          editor.dispatchEvent(createMiniDispatchEvent("focusout", { bubbles: true }));
+        });
+      };
+
+      const clickButtonByText = (label: string) => {
+        const btn = findMiniElements(
+          dom.container,
+          (el) => el.tagName === "BUTTON" && el.textContent.includes(label),
+        )[0];
+        expect(btn).toBeDefined();
+        React.act(() => {
+          btn?.dispatchEvent(createMiniDispatchEvent("click", { bubbles: true }));
+        });
+      };
+
+      const flushAct = async () => {
+        await React.act(async () => {
+          await Promise.all(pendingOps.splice(0, pendingOps.length));
+          await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      };
+
+      renderHarness();
+      await flushAct();
+
+      await React.act(async () => {
+        for (const listener of aiEvents) {
+          listener({
+            type: "ai:job:updated",
+            vaultInstanceKey: session.vaultInstanceKey,
+            vaultEpoch: session.vaultEpoch,
+            ts: "2026-01-01T00:00:00.000Z",
+            job: {
+              jobId: "job_same_adopt",
+              kind: "component-replication",
+              status: "succeeded",
+              provider: "gemini",
+              model: "gemini-2.5-flash",
+              vaultInstanceKey: session.vaultInstanceKey,
+              vaultEpoch: session.vaultEpoch,
+              targetIdOrSlug: "comp-same-adopt",
+              targetInstanceUid: v1.meta.instanceUid,
+              targetBaseVersion: 1,
+              sourceInspirationIds: ["insp_01abcdef"],
+              componentReplicationResult: {
+                summary: "AI v2",
+                code: aiV2Code,
+                runtimeDeps: ["react"],
+                aestheticTags: ["流畅"],
+                warnings: [],
+              },
+              createdAt: "2026-01-01T00:00:00.000Z",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            },
+          });
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      clickButtonByText("采纳存入我的组件库");
+      await flushAct();
+
+      const localDraft =
+        "export default function UserLocalDraftDuringAdopt() { return <div>local draft</div>; }\n";
+      setCodeEditorValue(localDraft);
+
+      await React.act(async () => {
+        await resolveAdopt();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(listMeta.version).toBe(2);
+      expect(findCodeEditor()?.value).toBe(localDraft);
+      expect(dom.container.textContent).toContain("重新载入后再保存");
+
+      clickButtonByText("保存组件");
+      await flushAct();
+
+      const lastSavePayload = upsertPayloads[upsertPayloads.length - 1];
+      expect(lastSavePayload).toMatchObject({
+        slug: "comp-same-adopt",
+        expectedVersion: 1,
+        expectedInstanceUid: v1.meta.instanceUid,
+        code: localDraft,
+      });
+      const onDisk = await vault.getComponent("comp-same-adopt", { session });
+      expect(onDisk?.meta.version).toBe(2);
+      expect(onDisk?.code).toBe(aiV2Code);
+    } finally {
+      vault.close();
+      await fsp.rm(root, { recursive: true, force: true }).catch(() => undefined);
       dom.restore();
       resetSandboxPreviewRegistry();
     }

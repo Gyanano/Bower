@@ -834,6 +834,100 @@ export function advancePaginationOffset(
   return Math.max(0, currentOffset + delta);
 }
 
+export interface SessionPaginationCursorGuard {
+  getState: () => {
+    offset: number | null;
+    hasMore: boolean;
+    motion: {
+      sessionKey: string;
+      initialized: boolean;
+      video: { offset: number; hasMore: boolean };
+      gif: { offset: number; hasMore: boolean };
+    };
+  };
+  applyPage: (
+    requestSession: VaultSessionRef | null | undefined,
+    activeSession: VaultSessionRef | null | undefined,
+    page: { nextOffset: number | null; hasMore: boolean; itemCount: number },
+    previousOffset?: number,
+  ) => boolean;
+  advanceForImport: (
+    requestSession: VaultSessionRef | null | undefined,
+    activeSession: VaultSessionRef | null | undefined,
+    delta: number,
+  ) => boolean;
+  initMotion: (
+    requestSession: VaultSessionRef | null | undefined,
+    activeSession: VaultSessionRef | null | undefined,
+    videoPage: { nextOffset: number | null; hasMore: boolean; itemCount: number },
+    gifPage: { nextOffset: number | null; hasMore: boolean; itemCount: number },
+  ) => boolean;
+  resetForVaultTransition: () => void;
+}
+
+export function createSessionPaginationCursorGuard(): SessionPaginationCursorGuard {
+  let offset: number | null = null;
+  let hasMore = false;
+  let motion = {
+    sessionKey: "",
+    initialized: false,
+    video: { offset: 0, hasMore: false },
+    gif: { offset: 0, hasMore: false },
+  };
+  const keyOf = (s: VaultSessionRef | null | undefined) =>
+    s ? `${s.vaultInstanceKey}:${s.vaultEpoch}` : "";
+
+  return {
+    getState: () => ({
+      offset,
+      hasMore,
+      motion: {
+        sessionKey: motion.sessionKey,
+        initialized: motion.initialized,
+        video: { ...motion.video },
+        gif: { ...motion.gif },
+      },
+    }),
+    applyPage: (requestSession, activeSession, page, previousOffset = 0) => {
+      if (!sessionsMatch(requestSession, activeSession)) {
+        return false;
+      }
+      offset = page.nextOffset ?? (page.hasMore ? previousOffset + page.itemCount : null);
+      hasMore = page.hasMore;
+      return true;
+    },
+    advanceForImport: (requestSession, activeSession, delta) => {
+      if (!sessionsMatch(requestSession, activeSession)) {
+        return false;
+      }
+      offset = advancePaginationOffset(offset, delta);
+      return true;
+    },
+    initMotion: (requestSession, activeSession, videoPage, gifPage) => {
+      if (!sessionsMatch(requestSession, activeSession)) {
+        return false;
+      }
+      motion = {
+        sessionKey: keyOf(requestSession),
+        initialized: true,
+        video: { offset: videoPage.nextOffset ?? videoPage.itemCount, hasMore: videoPage.hasMore },
+        gif: { offset: gifPage.nextOffset ?? gifPage.itemCount, hasMore: gifPage.hasMore },
+      };
+      return true;
+    },
+    resetForVaultTransition: () => {
+      offset = null;
+      hasMore = false;
+      motion = {
+        sessionKey: "",
+        initialized: false,
+        video: { offset: 0, hasMore: false },
+        gif: { offset: 0, hasMore: false },
+      };
+    },
+  };
+}
+
 export function removeLoadedInspiration(
   current: readonly InspirationViewItem[],
   currentOffset: number | null,

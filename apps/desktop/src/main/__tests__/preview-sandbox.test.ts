@@ -780,4 +780,73 @@ describe("preview compiler and sandbox protocol", () => {
       (await callSandboxHandler(`bower-sandbox://preview/${compiled.cacheKey}/index.html`)).status,
     ).toBe(200);
   });
+
+  it("writes cache-key.txt marker LAST after all preview assets and avoids partial marker on write failure", async () => {
+    const rootDir = compiler.getPreviewRoot();
+    if (!rootDir) {
+      throw new Error("preview root missing");
+    }
+    const writeOrder: string[] = [];
+    const origRename = fsp.rename.bind(fsp);
+    const partialSource = [
+      'import { useState } from "react";',
+      "export default function PartialOrderGuard() {",
+      "  const [n, setN] = useState(1);",
+      '  return <button type="button" className="px-3 py-1" onClick={() => setN(n + 1)}>{n}</button>;',
+      "}",
+      "",
+    ].join("\n");
+
+    let failIndexOnce = true;
+    const renameSpy = vi.spyOn(fsp, "rename").mockImplementation(async (oldPath, newPath) => {
+      const destName = path.basename(String(newPath));
+      writeOrder.push(destName);
+      if (failIndexOnce && destName === "index.html") {
+        failIndexOnce = false;
+        throw Object.assign(new Error("Simulated index.html EIO"), { code: "EIO" });
+      }
+      return origRename(oldPath, newPath);
+    });
+
+    let expectedCacheKey = "";
+    const entriesBeforeFail = new Set(fs.readdirSync(rootDir));
+    try {
+      await expect(
+        compiler.compile({
+          source: partialSource,
+          runtimeDeps: ["react"],
+          tasteTokensCss: DEFAULT_TASTE_CSS,
+          forceRecompile: true,
+        }),
+      ).rejects.toMatchObject({ code: "ATOMIC_WRITE_FAILED" });
+
+      for (const entryName of fs.readdirSync(rootDir)) {
+        if (!entriesBeforeFail.has(entryName)) {
+          expect(fs.existsSync(path.join(rootDir, entryName, PREVIEW_CACHE_META_FILE))).toBe(false);
+        }
+      }
+
+      writeOrder.length = 0;
+      const compiled = await compiler.compile({
+        source: partialSource,
+        runtimeDeps: ["react"],
+        tasteTokensCss: DEFAULT_TASTE_CSS,
+        forceRecompile: true,
+      });
+      expectedCacheKey = compiled.cacheKey;
+      const entryDir = resolvePreviewCacheEntryDir(rootDir, expectedCacheKey);
+      expect(writeOrder).toEqual([
+        "bundle.js",
+        "tokens.css",
+        "preview-base.css",
+        "index.html",
+        PREVIEW_CACHE_META_FILE,
+      ]);
+      expect(
+        (await fsp.readFile(path.join(entryDir, PREVIEW_CACHE_META_FILE), "utf8")).trim(),
+      ).toBe(expectedCacheKey);
+    } finally {
+      renameSpy.mockRestore();
+    }
+  });
 });

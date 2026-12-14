@@ -996,6 +996,10 @@ export class PreviewCompiler {
 
     this.assertSessionStillActive(startedSession);
     await this.prepareCacheDir(root, entryDirName, startedSession);
+    await this.writeCacheFile(root, cacheDir, "bundle.js", bundle, startedSession);
+    await this.writeCacheFile(root, cacheDir, "tokens.css", normalizedTasteCss, startedSession);
+    await this.writeCacheFile(root, cacheDir, "preview-base.css", previewBaseCss, startedSession);
+    await this.writeCacheFile(root, cacheDir, "index.html", indexHtml, startedSession);
     await this.writeCacheFile(
       root,
       cacheDir,
@@ -1003,10 +1007,6 @@ export class PreviewCompiler {
       `${cacheKey}\n`,
       startedSession,
     );
-    await this.writeCacheFile(root, cacheDir, "bundle.js", bundle, startedSession);
-    await this.writeCacheFile(root, cacheDir, "tokens.css", normalizedTasteCss, startedSession);
-    await this.writeCacheFile(root, cacheDir, "preview-base.css", previewBaseCss, startedSession);
-    await this.writeCacheFile(root, cacheDir, "index.html", indexHtml, startedSession);
     this.assertSessionStillActive(startedSession);
     await this.touchLru(root, entryDirName);
 

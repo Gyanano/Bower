@@ -17,6 +17,7 @@ import {
 import { extractDroppedMediaFiles } from "@/lib/capture-routing";
 import {
   createImportBatchTracker,
+  createSessionPaginationCursorGuard,
   runSessionBoundImageImportBatch,
 } from "@/lib/host-bridge-adapter";
 import {
@@ -324,6 +325,99 @@ describe("P1-1 toast queue dedup & bulk import progress callbacks", () => {
     });
     expect(displayProgress).toEqual({ completed: 0, total: 2, currentName: "vault-b-1.png" });
     expect(importedToVaultB).toEqual([]);
+  });
+
+  it("resets list and motion pagination cursors on vault switch and ignores late Vault A page/import callbacks", async () => {
+    const sessionA: VaultSessionRef = { vaultInstanceKey: "a".repeat(64), vaultEpoch: 1 };
+    const sessionB: VaultSessionRef = { vaultInstanceKey: "b".repeat(64), vaultEpoch: 2 };
+    const cursor = createSessionPaginationCursorGuard();
+    let currentSession: VaultSessionRef = sessionA;
+
+    expect(
+      cursor.applyPage(sessionA, currentSession, { nextOffset: 60, hasMore: true, itemCount: 60 }),
+    ).toBe(true);
+    expect(
+      cursor.initMotion(
+        sessionA,
+        currentSession,
+        { nextOffset: 12, hasMore: true, itemCount: 12 },
+        { nextOffset: 8, hasMore: true, itemCount: 8 },
+      ),
+    ).toBe(true);
+    expect(cursor.getState()).toEqual({
+      offset: 60,
+      hasMore: true,
+      motion: {
+        sessionKey: `${"a".repeat(64)}:1`,
+        initialized: true,
+        video: { offset: 12, hasMore: true },
+        gif: { offset: 8, hasMore: true },
+      },
+    });
+
+    // Switch Vault A -> B mid-import / mid-read -> cursor resets completely
+    currentSession = sessionB;
+    cursor.resetForVaultTransition();
+    expect(cursor.getState()).toEqual({
+      offset: null,
+      hasMore: false,
+      motion: {
+        sessionKey: "",
+        initialized: false,
+        video: { offset: 0, hasMore: false },
+        gif: { offset: 0, hasMore: false },
+      },
+    });
+
+    // Vault B establishes its own page cursor
+    expect(
+      cursor.applyPage(sessionB, currentSession, { nextOffset: 12, hasMore: false, itemCount: 12 }),
+    ).toBe(true);
+
+    // Late Vault A listPage / import / motion callbacks MUST be ignored and never leak into Vault B
+    expect(
+      cursor.applyPage(
+        sessionA,
+        currentSession,
+        { nextOffset: 120, hasMore: true, itemCount: 60 },
+        60,
+      ),
+    ).toBe(false);
+    expect(cursor.advanceForImport(sessionA, currentSession, 5)).toBe(false);
+    expect(
+      cursor.initMotion(
+        sessionA,
+        currentSession,
+        { nextOffset: 24, hasMore: true, itemCount: 12 },
+        { nextOffset: 16, hasMore: true, itemCount: 8 },
+      ),
+    ).toBe(false);
+    expect(cursor.getState()).toEqual({
+      offset: 12,
+      hasMore: false,
+      motion: {
+        sessionKey: "",
+        initialized: false,
+        video: { offset: 0, hasMore: false },
+        gif: { offset: 0, hasMore: false },
+      },
+    });
+
+    // Also verify App.tsx wires resetWorkspaceForTransition and session checks across all pagination/clip paths
+    const appSrc = fs.readFileSync(path.resolve(import.meta.dirname, "../App.tsx"), "utf8");
+    const resetStart = appSrc.indexOf("const resetWorkspaceForTransition = useCallback");
+    const resetEnd = appSrc.indexOf("const refreshWorkspaceData = useCallback");
+    const resetBlock = appSrc.slice(resetStart, resetEnd);
+    expect(resetBlock).toContain("nextPageOffsetRef.current = null;");
+    expect(resetBlock).toContain("hasMoreInspirationsRef.current = false;");
+    expect(resetBlock).toContain("needsLoadedPageRecalibrationRef.current = false;");
+    expect(resetBlock).toContain("motionCursorRef.current = createEmptyMotionCursor();");
+
+    const extClipStart = appSrc.indexOf('classified.category === "extension-clip"');
+    const extClipEnd = appSrc.indexOf('classified.category === "extension-status"');
+    const extClipBlock = appSrc.slice(extClipStart, extClipEnd);
+    expect(extClipBlock).toContain("const clipSession = sessionRef.current;");
+    expect(extClipBlock).toContain("isSameVaultSession(sessionRef.current, clipSession)");
   });
 });
 

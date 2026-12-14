@@ -159,8 +159,10 @@ export async function writeFileAtomic(
     if (BowerError.isBowerError(err)) {
       throw err;
     }
+    const errnoCode = getErrnoCode(err);
     throw new BowerError("ATOMIC_WRITE_FAILED", `Atomic write failed for ${resolvedPath}`, {
       filePath: resolvedPath,
+      ...(errnoCode ? { errnoCode } : {}),
       cause: err instanceof Error ? err.message : String(err),
     });
   }

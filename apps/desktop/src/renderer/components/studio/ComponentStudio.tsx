@@ -302,6 +302,23 @@ export function isComponentAsyncResultOwned(params: {
   return true;
 }
 
+interface DraftBaseLock {
+  slug: string;
+  version: number;
+  instanceUid: string | null;
+}
+
+function toDraftBaseLock(detail: ComponentDetail | null): DraftBaseLock | null {
+  if (!detail) {
+    return null;
+  }
+  return {
+    slug: detail.meta.slug,
+    version: detail.meta.version,
+    instanceUid: detail.meta.instanceUid ?? null,
+  };
+}
+
 export interface ComponentStudioProps {
   component: ComponentDetail | null;
   bridge?: Partial<BowerHostBridge> | null;
@@ -311,7 +328,11 @@ export interface ComponentStudioProps {
   onSelectTasteSlug: (slug: string) => void;
   onShowStatusToast: (tone: "success" | "error" | "info", title: string, subtitle?: string) => void;
   onComponentCreated?: (detail: ComponentDetail, originSession?: VaultSessionRef | null) => void;
-  onComponentUpdated?: (detail: ComponentDetail, originSession?: VaultSessionRef | null) => void;
+  onComponentUpdated?: (
+    detail: ComponentDetail,
+    originSession?: VaultSessionRef | null,
+    options?: { listOnly?: boolean },
+  ) => void;
   onSelectComponentSlug?: (slug: string) => void;
   onOpenAiKeyDrawer?: (reasonHint?: string) => void;
   onCreateManualFromSources?: (sourceIds: string[]) => void;
@@ -342,6 +363,9 @@ export function ComponentStudio({
   prefillSourceId = null,
 }: ComponentStudioProps) {
   const [savedDetail, setSavedDetail] = React.useState<ComponentDetail | null>(component);
+  const [draftBase, setDraftBase] = React.useState<DraftBaseLock | null>(() =>
+    toDraftBaseLock(component),
+  );
   const [draftCode, setDraftCode] = React.useState(component?.code ?? "");
   const [draftName, setDraftName] = React.useState(component?.meta.name ?? "");
   const [draftSummary, setDraftSummary] = React.useState(component?.meta.summary ?? "");
@@ -375,10 +399,18 @@ export function ComponentStudio({
   const reloadTokenRef = React.useRef(0);
   const editGenerationRef = React.useRef(0);
   const draftDirtyRef = React.useRef(false);
+  const draftBaseRef = React.useRef<DraftBaseLock | null>(toDraftBaseLock(component));
+
+  const applyDraftBase = React.useCallback((detail: ComponentDetail | null) => {
+    const next = toDraftBaseLock(detail);
+    draftBaseRef.current = next;
+    setDraftBase(next);
+  }, []);
 
   const componentSessionKey = session ? `${session.vaultInstanceKey}:${session.vaultEpoch}` : "";
-  const componentIdentityKey = `${componentSessionKey}:${component?.meta.slug ?? ""}:${component?.meta.instanceUid ?? ""}`;
+  const componentIdentityKey = `${componentSessionKey}:${component?.meta.slug ?? ""}`;
   const prevIdentityKeyRef = React.useRef(componentIdentityKey);
+  const isSameIdentityRender = prevIdentityKeyRef.current === componentIdentityKey;
   const sessionRef = React.useRef<VaultSessionRef | null>(session);
   sessionRef.current = session;
   const hasExplicitSessionRef = React.useRef(Boolean(session));
@@ -387,13 +419,21 @@ export function ComponentStudio({
   }
 
   const effectiveSavedDetail =
-    savedDetail && component
+    savedDetail && isSameIdentityRender && component
       ? savedDetail.meta.slug === component.meta.slug
         ? savedDetail
         : null
-      : savedDetail && !component && prevIdentityKeyRef.current === componentIdentityKey
+      : savedDetail && !component && isSameIdentityRender
         ? savedDetail
         : null;
+  const effectiveDraftBase: DraftBaseLock | null =
+    isSameIdentityRender && draftBase && component && draftBase.slug === component.meta.slug
+      ? draftBase
+      : component
+        ? toDraftBaseLock(component)
+        : isSameIdentityRender
+          ? draftBase
+          : null;
   const latestDetail = effectiveSavedDetail ?? component;
   const latestDetailRef = React.useRef<ComponentDetail | null>(latestDetail);
   latestDetailRef.current = latestDetail;
@@ -402,7 +442,8 @@ export function ComponentStudio({
   const componentSlug = component?.meta.slug ?? "";
   const componentSlugRef = React.useRef(componentSlug);
   componentSlugRef.current = componentSlug;
-  const componentInstanceUid = component?.meta.instanceUid ?? null;
+  const componentInstanceUid =
+    effectiveDraftBase?.instanceUid ?? component?.meta.instanceUid ?? null;
   const componentInstanceUidRef = React.useRef<string | null>(componentInstanceUid);
   componentInstanceUidRef.current = componentInstanceUid;
 
@@ -476,18 +517,39 @@ export function ComponentStudio({
         originSession: hasExplicitSessionRef.current ? context.originSession : null,
         currentSlug: componentSlugRef.current,
         targetSlug: context.initiatingComponentSlug,
-        currentInstanceUid: componentInstanceUidRef.current,
+        currentInstanceUid: draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
         targetInstanceUid: context.initiatingInstanceUid,
         currentGeneration: editGenerationRef.current,
         expectedGeneration: context.initiatingEditGeneration,
       });
       if (!stillOwned) {
-        onComponentUpdated?.(detail, context.originSession);
+        onComponentUpdated?.(detail, context.originSession, { listOnly: true });
+        const stillSameComponent = isComponentAsyncResultOwned({
+          currentSession: sessionRef.current,
+          originSession: hasExplicitSessionRef.current ? context.originSession : null,
+          currentSlug: componentSlugRef.current,
+          targetSlug: detail.meta.slug,
+          currentInstanceUid: draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
+          targetInstanceUid: context.initiatingInstanceUid,
+        });
+        if (stillSameComponent) {
+          const currentBase = draftBaseRef.current;
+          if (
+            detail.meta.instanceUid &&
+            currentBase?.instanceUid &&
+            detail.meta.instanceUid !== currentBase.instanceUid
+          ) {
+            setSaveError("组件实例已变化，请重新载入后再保存");
+          } else if (!currentBase || detail.meta.version > currentBase.version) {
+            setSaveError(`组件版本已更新（最新 v${detail.meta.version}），请重新载入后再保存`);
+          }
+        }
         return;
       }
       editGenerationRef.current += 1;
       draftDirtyRef.current = false;
       setSavedDetail(detail);
+      applyDraftBase(detail);
       setDraftCode(detail.code);
       setDraftName(detail.meta.name);
       setDraftSummary(detail.meta.summary ?? "");
@@ -527,6 +589,7 @@ export function ComponentStudio({
       setSaving(false);
       setReloadingLatest(false);
       setSavedDetail(component);
+      applyDraftBase(component);
       setDraftCode(component?.code ?? "");
       setDraftName(component?.meta.name ?? "");
       setDraftSummary(component?.meta.summary ?? "");
@@ -548,21 +611,45 @@ export function ComponentStudio({
     if (!component) {
       return;
     }
+    const currentBase = draftBaseRef.current;
+    const incomingVersionChanged = Boolean(
+      currentBase && component.meta.version > currentBase.version,
+    );
+    const incomingInstanceChanged = Boolean(
+      currentBase?.instanceUid &&
+        component.meta.instanceUid &&
+        component.meta.instanceUid !== currentBase.instanceUid,
+    );
+    if (draftDirtyRef.current) {
+      if (incomingInstanceChanged) {
+        setSaveError("组件实例已变化，请重新载入后再保存");
+      } else if (incomingVersionChanged) {
+        setSaveError(`组件版本已更新（最新 v${component.meta.version}），请重新载入后再保存`);
+      }
+      return;
+    }
     setSavedDetail((prev) => {
       if (!prev || prev.meta.slug !== component.meta.slug) {
         return component;
       }
       return component.meta.version >= prev.meta.version ? component : prev;
     });
-    if (!draftDirtyRef.current) {
-      setDraftCode(component.code);
-      setDraftName(component.meta.name);
-      setDraftSummary(component.meta.summary ?? "");
-      setDraftTagsText((component.meta.tags ?? []).join("，"));
-      setPreviewParams(component.meta.previewParams ?? DEFAULT_PREVIEW_PARAMS);
-      setPublication(normalizePublication(component.meta.publication));
+    if (
+      !currentBase ||
+      currentBase.slug !== component.meta.slug ||
+      incomingVersionChanged ||
+      incomingInstanceChanged ||
+      (!currentBase.instanceUid && Boolean(component.meta.instanceUid))
+    ) {
+      applyDraftBase(component);
     }
-  }, [component, componentIdentityKey]);
+    setDraftCode(component.code);
+    setDraftName(component.meta.name);
+    setDraftSummary(component.meta.summary ?? "");
+    setDraftTagsText((component.meta.tags ?? []).join("，"));
+    setPreviewParams(component.meta.previewParams ?? DEFAULT_PREVIEW_PARAMS);
+    setPublication(normalizePublication(component.meta.publication));
+  }, [applyDraftBase, component, componentIdentityKey]);
 
   const compilePreview = bridge?.components?.compilePreview;
 
@@ -748,8 +835,10 @@ export function ComponentStudio({
     if (saving || saveInFlightRef.current || aiState.applyingProposal) {
       return;
     }
-    const targetSlug = displayedDetail.meta.slug;
-    const targetInstanceUid = displayedDetail.meta.instanceUid ?? null;
+    const baseLock = draftBaseRef.current ?? effectiveDraftBase;
+    const targetSlug = baseLock?.slug ?? displayedDetail.meta.slug;
+    const expectedVersion = baseLock?.version ?? displayedDetail.meta.version;
+    const targetInstanceUid = baseLock?.instanceUid ?? displayedDetail.meta.instanceUid ?? null;
     const originSessionSnapshot = sessionRef.current;
     const startGeneration = editGenerationRef.current;
     const saveToken = ++saveTokenRef.current;
@@ -777,8 +866,9 @@ export function ComponentStudio({
         return;
       }
       let effectiveMeta = displayedDetail.meta;
-      if (!effectiveMeta.instanceUid && typeof bridge.components?.get === "function") {
-        const refreshed = await bridge.components.get(effectiveMeta.slug);
+      let expectedInstanceUid = targetInstanceUid;
+      if (!expectedInstanceUid && typeof bridge.components?.get === "function") {
+        const refreshed = await bridge.components.get(targetSlug);
         if (
           originSessionSnapshot &&
           !isSameStudioSession(sessionRef.current, originSessionSnapshot)
@@ -786,15 +876,16 @@ export function ComponentStudio({
           return;
         }
         if (refreshed) {
-          if (refreshed.meta.version !== effectiveMeta.version) {
+          if (refreshed.meta.version !== expectedVersion) {
             throw new Error("组件版本已更新，请重新载入后再保存");
           }
           if (refreshed.meta.instanceUid) {
+            expectedInstanceUid = refreshed.meta.instanceUid;
             effectiveMeta = refreshed.meta;
           }
         }
       }
-      if (!effectiveMeta.instanceUid) {
+      if (!expectedInstanceUid) {
         throw new Error("组件实例信息已变化，请重新载入后再保存");
       }
       const input = buildComponentUpsertInput({
@@ -807,8 +898,8 @@ export function ComponentStudio({
         publication,
         tasteSlug: activeTasteSlug || effectiveMeta.tasteSlug,
         session: resolvedSession,
-        expectedVersion: effectiveMeta.version,
-        expectedInstanceUid: effectiveMeta.instanceUid,
+        expectedVersion,
+        expectedInstanceUid,
         createOnly: false,
       });
       const detail = await bridge.components.upsert(input);
@@ -819,20 +910,23 @@ export function ComponentStudio({
       if (originSessionSnapshot && !sessionRef.current) {
         return;
       }
-      onComponentUpdated?.(detail, effectiveOriginSession);
       const stillSameComponent = isComponentAsyncResultOwned({
         currentSession: sessionRef.current,
         originSession: originSessionSnapshot,
         currentSlug: componentSlugRef.current,
         targetSlug,
-        currentInstanceUid: componentInstanceUidRef.current,
-        targetInstanceUid: effectiveMeta.instanceUid,
+        currentInstanceUid: draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
+        targetInstanceUid: expectedInstanceUid,
       });
       if (stillSameComponent) {
         setSavedDetail(detail);
+        applyDraftBase(detail);
         if (editGenerationRef.current === startGeneration) {
           draftDirtyRef.current = false;
         }
+        onComponentUpdated?.(detail, effectiveOriginSession);
+      } else {
+        onComponentUpdated?.(detail, effectiveOriginSession, { listOnly: true });
       }
       onShowStatusToast("success", "组件已保存", `${detail.meta.name} · v${detail.meta.version}`);
     } catch (error) {
@@ -846,7 +940,8 @@ export function ComponentStudio({
             originSession: originSessionSnapshot,
             currentSlug: componentSlugRef.current,
             targetSlug,
-            currentInstanceUid: componentInstanceUidRef.current,
+            currentInstanceUid:
+              draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
             targetInstanceUid,
           })
         ) {
@@ -937,14 +1032,15 @@ export function ComponentStudio({
         /实例信息已变化|实例已变化|重新载入|version conflict|instanceuid|VERSION_CONFLICT|ENTITY_INSTANCE_MISMATCH/i.test(
           saveError,
         ),
-    ) || !displayedDetail.meta.instanceUid;
+    ) || !(effectiveDraftBase?.instanceUid ?? displayedDetail.meta.instanceUid);
 
   const handleReloadLatest = async () => {
     if (!displayedDetail || typeof bridge?.components?.get !== "function" || reloadingLatest) {
       return;
     }
-    const targetSlug = displayedDetail.meta.slug;
-    const targetInstanceUid = displayedDetail.meta.instanceUid ?? null;
+    const baseLock = draftBaseRef.current ?? effectiveDraftBase;
+    const targetSlug = baseLock?.slug ?? displayedDetail.meta.slug;
+    const targetInstanceUid = baseLock?.instanceUid ?? displayedDetail.meta.instanceUid ?? null;
     const originSessionSnapshot = sessionRef.current;
     const startGeneration = editGenerationRef.current;
     const reloadToken = ++reloadTokenRef.current;
@@ -964,7 +1060,8 @@ export function ComponentStudio({
             originSession: originSessionSnapshot,
             currentSlug: componentSlugRef.current,
             targetSlug,
-            currentInstanceUid: componentInstanceUidRef.current,
+            currentInstanceUid:
+              draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
             targetInstanceUid,
           })
         ) {
@@ -972,23 +1069,44 @@ export function ComponentStudio({
         }
         return;
       }
-      onComponentUpdated?.(latest, originSessionSnapshot);
       const stillOwned = isComponentAsyncResultOwned({
         currentSession: sessionRef.current,
         originSession: originSessionSnapshot,
         currentSlug: componentSlugRef.current,
         targetSlug,
-        currentInstanceUid: componentInstanceUidRef.current,
+        currentInstanceUid: draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
         targetInstanceUid,
         currentGeneration: editGenerationRef.current,
         expectedGeneration: startGeneration,
       });
       if (!stillOwned) {
+        onComponentUpdated?.(latest, originSessionSnapshot, { listOnly: true });
+        const stillSameComponent = isComponentAsyncResultOwned({
+          currentSession: sessionRef.current,
+          originSession: originSessionSnapshot,
+          currentSlug: componentSlugRef.current,
+          targetSlug,
+          currentInstanceUid: draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
+          targetInstanceUid,
+        });
+        if (stillSameComponent) {
+          const currentBase = draftBaseRef.current;
+          if (
+            latest.meta.instanceUid &&
+            currentBase?.instanceUid &&
+            latest.meta.instanceUid !== currentBase.instanceUid
+          ) {
+            setSaveError("组件实例已变化，请重新载入后再保存");
+          } else if (!currentBase || latest.meta.version > currentBase.version) {
+            setSaveError(`组件版本已更新（最新 v${latest.meta.version}），请重新载入后再保存`);
+          }
+        }
         return;
       }
       editGenerationRef.current += 1;
       draftDirtyRef.current = false;
       setSavedDetail(latest);
+      applyDraftBase(latest);
       setDraftCode(latest.code);
       setDraftName(latest.meta.name);
       setDraftSummary(latest.meta.summary ?? "");
@@ -998,6 +1116,7 @@ export function ComponentStudio({
       setSaveError(null);
       setCompileError(null);
       setRefreshNonce((value) => value + 1);
+      onComponentUpdated?.(latest, originSessionSnapshot);
       onShowStatusToast(
         "info",
         "已重新载入最新组件",
@@ -1014,7 +1133,8 @@ export function ComponentStudio({
             originSession: originSessionSnapshot,
             currentSlug: componentSlugRef.current,
             targetSlug,
-            currentInstanceUid: componentInstanceUidRef.current,
+            currentInstanceUid:
+              draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
             targetInstanceUid,
           })
         ) {
@@ -1045,7 +1165,7 @@ export function ComponentStudio({
               {draftName.trim() || displayedDetail.meta.name}
             </h3>
             <span className="rounded-[5px] bg-[var(--bower-host-recess)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--bower-host-ink-2)]">
-              v{displayedDetail.meta.version}
+              v{effectiveDraftBase?.version ?? displayedDetail.meta.version}
             </span>
           </div>
           <p className="mt-0.5 font-mono text-[11px] text-[var(--bower-host-ink-3)]">
@@ -1397,6 +1517,8 @@ export function ComponentStudio({
       <label className="flex flex-col gap-1 text-[11px] text-[var(--bower-host-ink-2)]">
         组件源码
         <textarea
+          aria-label="组件 TSX 源码编辑器"
+          data-testid="component-code-editor"
           value={draftCode}
           spellCheck={false}
           onChange={(event) => updateDraftCode(event.target.value)}
