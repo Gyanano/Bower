@@ -130,6 +130,7 @@ import {
   getStarterDemoBoardSeed,
   getStarterDemoComponentSeeds,
   getStarterDemoTasteSeed,
+  resolveStarterDemoComponentInstanceUid,
   STARTER_DEMO_BOARD_SLUG,
   STARTER_DEMO_COMPONENT_SLUGS,
   STARTER_DEMO_INSPIRATION_IDS,
@@ -1483,6 +1484,17 @@ export class VaultManager {
       }
 
       const { counts } = await ctx.indexManager.rebuildFromVault();
+      const missingComponents = ctx.indexManager
+        .listComponents()
+        .filter((item) => !item.instanceUid?.trim());
+      for (const item of missingComponents) {
+        const existingComponent = await this.getComponentOnContext(ctx, item.slug);
+        if (existingComponent) {
+          await this.backfillComponentInstanceUidLocked(ctx, existingComponent, {
+            emitEvent: false,
+          });
+        }
+      }
       this.refreshOwnedBlobShas(ctx);
       this.clearMediaCaches();
       this.setContextDirtyState(ctx, false);
@@ -2452,6 +2464,7 @@ export class VaultManager {
         if (this.closingCount > 0 || this.activeContext !== switchedCtx) {
           throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
         }
+        const healedComponents = await this.healLegacyComponentInstanceUidsOnContext(switchedCtx);
         if (
           openOptions?.seedStarterDemo &&
           !openOptions?.deferStarterDemo &&
@@ -2472,6 +2485,13 @@ export class VaultManager {
             }
           } catch {
             // Starter demo seeding is auxiliary to an already committed Vault switch.
+          }
+        }
+        if (healedComponents > 0) {
+          try {
+            return this.buildStatus(switchedCtx);
+          } catch {
+            return status;
           }
         }
         return status;
@@ -2803,6 +2823,8 @@ export class VaultManager {
         throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
       }
 
+      const healedComponents = await this.healLegacyComponentInstanceUidsOnContext(candidateCtx);
+
       if (
         openOptions?.seedStarterDemo &&
         !openOptions?.deferStarterDemo &&
@@ -2823,6 +2845,14 @@ export class VaultManager {
           }
         } catch {
           // Starter demo seeding is auxiliary to an already committed Vault open.
+        }
+      }
+
+      if (healedComponents > 0) {
+        try {
+          return this.buildStatus(candidateCtx);
+        } catch {
+          return prebuiltStatus;
         }
       }
 
@@ -3114,6 +3144,67 @@ export class VaultManager {
     return this.getInspirationOnContext(ctx, id);
   }
 
+  private async backfillComponentInstanceUidLocked(
+    ctx: VaultContext,
+    existing: ComponentDetail,
+    options?: { emitEvent?: boolean },
+  ): Promise<{ entity: ComponentDetail; backfilled: boolean }> {
+    if (existing.meta.instanceUid?.trim()) {
+      return { entity: existing, backfilled: false };
+    }
+    const nextMeta = ComponentMetaSchema.parse({
+      ...existing.meta,
+      instanceUid: resolveStarterDemoComponentInstanceUid(existing.meta) ?? crypto.randomUUID(),
+      updatedAt: new Date().toISOString(),
+    });
+    const componentDir = assertSafeDirectChildEntry(ctx.vaultDir, "components", nextMeta.slug);
+    const metaPath = assertNoSymlinkAlongSegments(componentDir, ["meta.json"]);
+    await writeJsonAtomic(metaPath, nextMeta, { rootDir: ctx.vaultDir });
+    await ctx.indexManager.syncComponentFile(nextMeta, metaPath);
+    if (options?.emitEvent !== false) {
+      this.emitVaultEvent(ctx, {
+        type: "component:upserted",
+        ...this.createEventBase(ctx),
+        entity: "component",
+        action: "updated",
+        slug: nextMeta.slug,
+        component: nextMeta,
+        counts: ctx.indexManager.getCounts(),
+        requiresFullRefresh: false,
+      });
+    }
+    return { entity: { meta: nextMeta, code: existing.code }, backfilled: true };
+  }
+
+  private async healLegacyComponentInstanceUidsOnContext(ctx: VaultContext): Promise<number> {
+    if (this.closingCount > 0 || this.activeContext !== ctx || ctx.closed) {
+      return 0;
+    }
+    const missing = ctx.indexManager.listComponents().filter((item) => !item.instanceUid?.trim());
+    if (missing.length === 0) {
+      return 0;
+    }
+    let healed = 0;
+    const session: VaultSessionRef = {
+      vaultInstanceKey: ctx.vaultInstanceKey,
+      vaultEpoch: ctx.vaultEpoch,
+    };
+    for (const item of missing) {
+      if (this.closingCount > 0 || this.activeContext !== ctx || ctx.closed) {
+        break;
+      }
+      try {
+        const result = await this.ensureEntityInstanceUid("component", item.slug, { session });
+        if (result.backfilled) {
+          healed += 1;
+        }
+      } catch {
+        // Best-effort auto-heal; read-only or closed vaults still remain usable.
+      }
+    }
+    return healed;
+  }
+
   /**
    * [B3] Ensures an inspiration or taste has a persisted UUIDv4 `instanceUid`
    * (backfilling Phase 0 legacy entities under the write lock before returning).
@@ -3159,31 +3250,20 @@ export class VaultManager {
             { slug: existing.meta.slug },
           );
         }
-        if (existing.meta.instanceUid) {
+        if (existing.meta.instanceUid?.trim()) {
           return { entity: existing, backfilled: false };
         }
         this.setContextDirtyState(ctx, true);
-        const nextMeta = ComponentMetaSchema.parse({
-          ...existing.meta,
-          instanceUid: crypto.randomUUID(),
-          updatedAt: new Date().toISOString(),
-        });
-        const componentDir = assertSafeDirectChildEntry(ctx.vaultDir, "components", nextMeta.slug);
-        const metaPath = assertNoSymlinkAlongSegments(componentDir, ["meta.json"]);
-        await writeJsonAtomic(metaPath, nextMeta, { rootDir: ctx.vaultDir });
-        await ctx.indexManager.syncComponentFile(nextMeta, metaPath);
-        this.setContextDirtyState(ctx, false);
-        this.emitVaultEvent(ctx, {
-          type: "component:upserted",
-          ...this.createEventBase(ctx),
-          entity: "component",
-          action: "updated",
-          slug: nextMeta.slug,
-          component: nextMeta,
-          counts: ctx.indexManager.getCounts(),
-          requiresFullRefresh: false,
-        });
-        return { entity: { meta: nextMeta, code: existing.code }, backfilled: true };
+        try {
+          const result = await this.backfillComponentInstanceUidLocked(ctx, existing, {
+            emitEvent: true,
+          });
+          this.setContextDirtyState(ctx, false);
+          return result;
+        } catch (err) {
+          this.setContextDirtyState(ctx, false);
+          throw err;
+        }
       }
       if (entityType === "inspiration") {
         const existing = await this.getInspirationOnContext(ctx, idOrSlug);

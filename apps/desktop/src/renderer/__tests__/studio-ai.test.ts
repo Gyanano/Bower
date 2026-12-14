@@ -51,7 +51,11 @@ import {
   isTrimmedAiProposalCode,
   STUDIO_AI_TRIMMED_CODE_PLACEHOLDER,
 } from "@/lib/host-bridge-adapter";
-import { PreviewCompiler } from "../../main/preview-compiler";
+import {
+  formatPreviewSessionPartition,
+  PREVIEW_CACHE_DIR_NAME,
+  PreviewCompiler,
+} from "../../main/preview-compiler";
 
 const SESSION_KEY = "a".repeat(64);
 const SESSION = { vaultInstanceKey: SESSION_KEY, vaultEpoch: 1 };
@@ -1096,11 +1100,13 @@ describe("Studio AI renderer integration", () => {
       expect(compilePromise).not.toBeNull();
       const partitionDir = path.join(
         statusBCacheDir,
-        "component-previews",
-        statusBKey,
-        String(statusB.vaultEpoch),
+        PREVIEW_CACHE_DIR_NAME,
+        formatPreviewSessionPartition(statusBKey, statusB.vaultEpoch),
       );
       expect(await collectFilesRecursive(partitionDir)).toEqual([]);
+      expect(
+        await collectFilesRecursive(path.join(statusBCacheDir, PREVIEW_CACHE_DIR_NAME)),
+      ).toEqual([]);
     } finally {
       await vaultB.close().catch(() => undefined);
       await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });

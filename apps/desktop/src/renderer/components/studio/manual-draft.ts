@@ -9,7 +9,32 @@ export interface BuildManualComponentDraftOptions {
   nowMs?: number;
 }
 
-const MANUAL_COMPONENT_STARTER_CODE = `import { useState } from "react";
+function generateSafeUuid(): string {
+  const cryptoApi = globalThis.crypto;
+  if (typeof cryptoApi?.randomUUID === "function") {
+    try {
+      return cryptoApi.randomUUID();
+    } catch {
+      // Fall through to getRandomValues / Math.random fallback.
+    }
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof cryptoApi?.getRandomValues === "function") {
+    cryptoApi.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function buildManualComponentStarterCode(hasSources: boolean): string {
+  const defaultBadge = hasSources ? "Reference Draft" : "Manual Draft";
+  return `import { useState } from "react";
 import { Check, Sparkles } from "lucide-react";
 
 export interface ComponentProps {
@@ -20,7 +45,7 @@ export interface ComponentProps {
 }
 
 export default function Component({
-  badge = "Manual Draft",
+  badge = "${defaultBadge}",
   title = "Tactile Action Card",
   subtitle = "Edit code, preview params, or Tailwind classes with live sandbox refresh.",
   actionLabel = "Toggle Active State",
@@ -75,6 +100,7 @@ export default function Component({
   );
 }
 `;
+}
 
 function nextUniqueDraftSlug(
   prefix: string,
@@ -93,7 +119,7 @@ function nextUniqueDraftSlug(
       return candidate;
     }
   }
-  return `${base}-${crypto.randomUUID().slice(0, 6)}`;
+  return `${base}-${generateSafeUuid().slice(0, 6)}`;
 }
 
 /**
@@ -115,7 +141,7 @@ export function buildManualComponentDraftInput(
 
   return {
     slug,
-    instanceUid: crypto.randomUUID(),
+    instanceUid: generateSafeUuid(),
     name: options.name?.trim() || defaultName,
     category: "micro-interaction",
     tasteSlug: options.tasteSlug?.trim() || undefined,
@@ -130,18 +156,13 @@ export function buildManualComponentDraftInput(
       viewport: { width: 720, height: 420 },
       background: "taste",
       scale: 1,
-      defaultProps: {
-        badge: hasSources ? "Reference Draft" : "Manual Draft",
-        title: "Tactile Action Card",
-        subtitle: "Edit code, preview params, or Tailwind classes with live sandbox refresh.",
-        actionLabel: "Toggle Active State",
-      },
+      defaultProps: {},
       autoplay: true,
       respectReducedMotion: true,
     },
     status: "draft",
     ...(options.session ? { session: options.session } : {}),
     createOnly: true,
-    code: MANUAL_COMPONENT_STARTER_CODE,
+    code: buildManualComponentStarterCode(hasSources),
   };
 }

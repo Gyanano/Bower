@@ -36,6 +36,7 @@ import {
   hydrateComponentMeta,
   hydrateComponentsList,
 } from "@/lib/host-bridge-adapter";
+import { findMiniElements, MiniIFrameElement, setupMiniDom } from "./mini-dom-harness";
 
 const RENDERER_ROOT = path.resolve(import.meta.dirname, "..");
 const VALID_KEY = "9f2c4d1b7a5e8036c4b2a1908f7e6d5c4b3a291807f6e5d4c3b2a1908f7e6d5c";
@@ -207,6 +208,82 @@ describe("SandboxPreview security contract", () => {
     expect(getActiveSandboxPreviewOwner()).toBeNull();
     expect(getActiveSandboxPreviewOwnerCount()).toBe(0);
     expect(notifications).toBeGreaterThanOrEqual(4);
+  });
+
+  it("preserves resolvedUrl across live-recompile rerenders (StrictMode safe) and clears only on deactivation or unmount", () => {
+    resetSandboxPreviewRegistry();
+    const dom = setupMiniDom();
+    const url1 = `bower-sandbox://preview/${VALID_KEY}/index.html`;
+    const url2 = `bower-sandbox://preview/${"1".repeat(64)}/index.html`;
+    try {
+      dom.mount(
+        React.createElement(
+          React.StrictMode,
+          null,
+          React.createElement(SandboxPreview, {
+            previewUrl: url1,
+            title: "Live Preview",
+            active: true,
+          }),
+        ),
+      );
+      const iframes = findMiniElements(dom.container, (el) => el instanceof MiniIFrameElement);
+      expect(iframes).toHaveLength(1);
+      const iframe = iframes[0] as MiniIFrameElement;
+      expect(iframe.src).toBe(url1);
+
+      const historyLenBeforeRerender = iframe.srcHistory.length;
+      dom.mount(
+        React.createElement(
+          React.StrictMode,
+          null,
+          React.createElement(SandboxPreview, {
+            previewUrl: url2,
+            title: "Live Preview",
+            active: true,
+          }),
+        ),
+      );
+      expect(iframe.src).toBe(url2);
+      expect(iframe.srcHistory.slice(historyLenBeforeRerender)).not.toContain("about:blank");
+
+      dom.mount(
+        React.createElement(
+          React.StrictMode,
+          null,
+          React.createElement(SandboxPreview, {
+            previewUrl: url2,
+            title: "Live Preview",
+            active: false,
+          }),
+        ),
+      );
+      expect(iframe.src).toBe("about:blank");
+      expect(dom.container.textContent).toContain("暂无预览");
+
+      dom.mount(
+        React.createElement(
+          React.StrictMode,
+          null,
+          React.createElement(SandboxPreview, {
+            previewUrl: url1,
+            title: "Live Preview",
+            active: true,
+          }),
+        ),
+      );
+      const remountedIframe = findMiniElements(
+        dom.container,
+        (el) => el instanceof MiniIFrameElement,
+      )[0] as MiniIFrameElement;
+      expect(remountedIframe.src).toBe(url1);
+
+      dom.unmount();
+      expect(remountedIframe.src).toBe("about:blank");
+    } finally {
+      dom.restore();
+      resetSandboxPreviewRegistry();
+    }
   });
 });
 

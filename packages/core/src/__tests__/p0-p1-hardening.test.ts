@@ -12,6 +12,7 @@ import {
   STARTER_DEMO_COMPONENT_UIDS,
   VaultManager,
   validateComponentSource,
+  validateVideoProbeResult,
 } from "../index.js";
 
 const tempDirs: string[] = [];
@@ -83,6 +84,97 @@ describe("P0-1 starter demo determinism & save lifecycle", () => {
       });
       expect(updated.meta.version).toBe(2);
       expect(updated.meta.instanceUid).toBe(loaded.meta.instanceUid);
+    } finally {
+      await vault.close();
+    }
+  });
+
+  it("auto-heals legacy vaults missing component instanceUid on open so load and save succeed cleanly", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "bower-p0-legacy-heal-"));
+    tempDirs.push(root);
+    const vaultDir = path.join(root, "vault");
+    const cacheRoot = path.join(root, "cache");
+    const vault = new VaultManager({ cacheRootOverride: cacheRoot });
+    await vault.open(vaultDir, {
+      name: "Legacy Heal Test",
+      createIfMissing: true,
+      seedStarterDemo: true,
+    });
+    try {
+      await vault.upsertComponent({
+        slug: "legacy-custom-card",
+        name: "Legacy Custom Card",
+        category: "surfaces",
+        code: "export default function Component() { return <div>Legacy</div>; }\n",
+        createOnly: true,
+        session: vault.getSessionRef(),
+      });
+      await vault.close();
+
+      // Strip instanceUid on disk from both starter demo and custom components
+      for (const slug of ["demo-action-bar", "legacy-custom-card"]) {
+        const metaPath = path.join(vaultDir, "components", slug, "meta.json");
+        const raw = JSON.parse(await fs.readFile(metaPath, "utf8")) as Record<string, unknown>;
+        delete raw.instanceUid;
+        await fs.writeFile(metaPath, `${JSON.stringify(raw, null, 2)}\n`, "utf8");
+      }
+
+      const reopened = new VaultManager({ cacheRootOverride: cacheRoot });
+      await reopened.open(vaultDir, { createIfMissing: false });
+      try {
+        const listed = reopened.listComponents();
+        const demoListed = listed.find((c) => c.slug === "demo-action-bar");
+        const customListed = listed.find((c) => c.slug === "legacy-custom-card");
+        expect(demoListed?.instanceUid).toBe(STARTER_DEMO_COMPONENT_UIDS["demo-action-bar"]);
+        expect(customListed?.instanceUid).toMatch(
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+        );
+
+        const loadedDemo = await reopened.getComponent("demo-action-bar");
+        expect(loadedDemo?.meta.instanceUid).toBe(STARTER_DEMO_COMPONENT_UIDS["demo-action-bar"]);
+        if (!loadedDemo) {
+          throw new Error("Expected healed demo-action-bar");
+        }
+
+        const saved = await reopened.upsertComponent({
+          slug: "demo-action-bar",
+          name: "Demo Action Bar Healed",
+          category: loadedDemo.meta.category,
+          tasteSlug: loadedDemo.meta.tasteSlug,
+          sourceInspirationIds: loadedDemo.meta.sourceInspirationIds,
+          summary: loadedDemo.meta.summary,
+          tags: loadedDemo.meta.tags,
+          origin: loadedDemo.meta.origin,
+          runtimeDeps: loadedDemo.meta.runtimeDeps,
+          previewParams: loadedDemo.meta.previewParams,
+          isStarterTemplate: loadedDemo.meta.isStarterTemplate,
+          isDemo: loadedDemo.meta.isDemo,
+          status: loadedDemo.meta.status,
+          session: reopened.getSessionRef(),
+          expectedInstanceUid: loadedDemo.meta.instanceUid,
+          expectedVersion: loadedDemo.meta.version,
+          code: `${loadedDemo.code}\n// legacy healed\n`,
+        });
+        expect(saved.meta.version).toBe(2);
+        expect(saved.meta.instanceUid).toBe(STARTER_DEMO_COMPONENT_UIDS["demo-action-bar"]);
+
+        await reopened.close();
+
+        // Reopen again and confirm healed UID + version persisted stably to disk
+        const thirdOpen = new VaultManager({ cacheRootOverride: cacheRoot });
+        await thirdOpen.open(vaultDir, { createIfMissing: false });
+        try {
+          const persisted = await thirdOpen.getComponent("demo-action-bar");
+          expect(persisted?.meta.version).toBe(2);
+          expect(persisted?.meta.instanceUid).toBe(STARTER_DEMO_COMPONENT_UIDS["demo-action-bar"]);
+          const persistedCustom = await thirdOpen.getComponent("legacy-custom-card");
+          expect(persistedCustom?.meta.instanceUid).toBe(customListed?.instanceUid);
+        } finally {
+          await thirdOpen.close();
+        }
+      } finally {
+        await reopened.close();
+      }
     } finally {
       await vault.close();
     }
@@ -182,5 +274,39 @@ describe("P1-4 multi-frame dark video palette extraction", () => {
       .map((entry) => tryParseColorToOklch(entry))
       .filter((entry) => entry && entry.C > 0.04).length;
     expect(chromaticCount).toBeGreaterThanOrEqual(2);
+  });
+
+  it("skips corrupt sample frames without failing palette extraction and caps validated sample frames to 8", async () => {
+    const tile = await sharp({
+      create: { width: 28, height: 28, channels: 3, background: { r: 236, g: 72, b: 153 } },
+    })
+      .png()
+      .toBuffer();
+    const validFrame = await sharp({
+      create: { width: 120, height: 80, channels: 3, background: { r: 12, g: 12, b: 18 } },
+    })
+      .composite([{ input: tile, left: 40, top: 20 }])
+      .jpeg({ quality: 92 })
+      .toBuffer();
+    const corruptFrame = new Uint8Array([0x00, 0xff, 0x13, 0x37, 0xde, 0xad]);
+
+    const palette = await extractPaletteFromVideoFrames([
+      new Uint8Array(validFrame),
+      corruptFrame,
+      new Uint8Array(validFrame),
+    ]);
+    const chromaticCount = palette
+      .map((entry) => tryParseColorToOklch(entry))
+      .filter((entry) => entry && entry.C > 0.04).length;
+    expect(chromaticCount).toBeGreaterThanOrEqual(1);
+
+    const validated = validateVideoProbeResult({
+      width: 640,
+      height: 360,
+      durationMs: 1200,
+      posterJpeg: new Uint8Array(validFrame),
+      sampleFramesJpeg: Array.from({ length: 12 }, () => new Uint8Array(validFrame)),
+    });
+    expect(validated.sampleFramesJpeg).toHaveLength(8);
   });
 });

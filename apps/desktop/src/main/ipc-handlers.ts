@@ -558,13 +558,34 @@ export function registerIpcHandlers(deps: {
 
   registerTrackedIpc(IPC_CHANNELS.components.list, async () => {
     await ensureBootstrapped();
+    const listed = vaultManager.listComponents();
+    const missing = listed.filter((item) => !item.instanceUid?.trim());
+    if (missing.length === 0) {
+      return listed;
+    }
+    for (const item of missing) {
+      try {
+        await vaultManager.ensureEntityInstanceUid("component", item.slug);
+      } catch {
+        // Best-effort auto-heal for legacy components missing instanceUid.
+      }
+    }
     return vaultManager.listComponents();
   });
 
   registerTrackedIpc(IPC_CHANNELS.components.get, async (_event, rawInput) => {
     await ensureBootstrapped();
     const { slug } = GetComponentInputSchema.parse(rawInput);
-    return vaultManager.getComponent(slug);
+    const detail = await vaultManager.getComponent(slug);
+    if (!detail || detail.meta.instanceUid?.trim()) {
+      return detail;
+    }
+    try {
+      const { entity } = await vaultManager.ensureEntityInstanceUid("component", slug);
+      return entity;
+    } catch {
+      return detail;
+    }
   });
 
   registerTrackedIpc(IPC_CHANNELS.components.upsert, async (_event, rawInput) => {

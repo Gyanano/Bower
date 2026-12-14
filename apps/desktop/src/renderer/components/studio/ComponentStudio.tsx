@@ -88,15 +88,47 @@ function resolveCanvasColorScheme(
   return hostTheme;
 }
 
-function isEditableKeyboardTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) {
+export function isInteractiveKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) {
     return false;
   }
   const tag = target.tagName.toLowerCase();
-  if (tag === "input" || tag === "textarea" || tag === "select") {
+  if (
+    tag === "input" ||
+    tag === "textarea" ||
+    tag === "select" ||
+    tag === "button" ||
+    tag === "a" ||
+    tag === "summary"
+  ) {
     return true;
   }
-  return target.isContentEditable;
+  if (target instanceof HTMLElement && target.isContentEditable) {
+    return true;
+  }
+  if (typeof target.closest === "function") {
+    return Boolean(
+      target.closest(
+        'button, a, summary, [role="button"], [contenteditable=""], [contenteditable="true"]',
+      ),
+    );
+  }
+  return false;
+}
+
+export function shouldIgnoreSpaceVideoShortcut(
+  event: Pick<
+    KeyboardEvent,
+    "defaultPrevented" | "repeat" | "ctrlKey" | "metaKey" | "altKey" | "target"
+  >,
+  activeElement?: Element | null,
+): boolean {
+  if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
+    return true;
+  }
+  return (
+    isInteractiveKeyboardTarget(event.target) || isInteractiveKeyboardTarget(activeElement ?? null)
+  );
 }
 
 export function parseComponentTags(raw: string): string[] {
@@ -478,10 +510,7 @@ export function ComponentStudio({
       if (event.code !== "Space" && event.key !== " ") {
         return;
       }
-      if (
-        isEditableKeyboardTarget(event.target) ||
-        isEditableKeyboardTarget(document.activeElement)
-      ) {
+      if (shouldIgnoreSpaceVideoShortcut(event, document.activeElement)) {
         return;
       }
       const video = refVideoRef.current;
@@ -561,21 +590,33 @@ export function ComponentStudio({
       if (!resolvedSession) {
         throw new Error("本地库尚未就绪，请稍后再试");
       }
-      if (!displayedDetail.meta.instanceUid) {
+      let effectiveMeta = displayedDetail.meta;
+      if (!effectiveMeta.instanceUid && typeof bridge.components?.get === "function") {
+        const refreshed = await bridge.components.get(effectiveMeta.slug);
+        if (refreshed) {
+          if (refreshed.meta.version !== effectiveMeta.version) {
+            throw new Error("组件版本已更新，请重新载入后再保存");
+          }
+          if (refreshed.meta.instanceUid) {
+            effectiveMeta = refreshed.meta;
+          }
+        }
+      }
+      if (!effectiveMeta.instanceUid) {
         throw new Error("组件实例信息已变化，请重新载入后再保存");
       }
       const input = buildComponentUpsertInput({
-        meta: displayedDetail.meta,
+        meta: effectiveMeta,
         code: draftCode,
         name: draftName,
         summary: draftSummary,
         tagsText: draftTagsText,
         previewParams,
         publication,
-        tasteSlug: activeTasteSlug || displayedDetail.meta.tasteSlug,
+        tasteSlug: activeTasteSlug || effectiveMeta.tasteSlug,
         session: resolvedSession,
-        expectedVersion: displayedDetail.meta.version,
-        expectedInstanceUid: displayedDetail.meta.instanceUid,
+        expectedVersion: effectiveMeta.version,
+        expectedInstanceUid: effectiveMeta.instanceUid,
         createOnly: false,
       });
       const detail = await bridge.components.upsert(input);

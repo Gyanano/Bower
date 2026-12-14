@@ -2,7 +2,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { VaultManager } from "@bower/core";
-import { deriveTasteTokens, renderTasteCssVariables } from "@bower/shared";
+import { BowerError, deriveTasteTokens, renderTasteCssVariables } from "@bower/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { exportComponentBundle } from "../component-export.js";
 import { PreviewCompiler, resolvePreviewCacheEntryDir } from "../preview-compiler.js";
@@ -49,6 +49,49 @@ describe("P0-3 offline Tailwind CSS compilation, dark color-scheme & P1-4 Window
     expect(css).toContain(".bg-blue-600");
     expect(css).toContain(".flex");
     expect(css).not.toMatch(/https?:\/\//i);
+  });
+
+  it("preserves utilities on lines containing https:// URLs, prioritizes utilities past 4500 identifiers, and enforces CSS byte cap", async () => {
+    const urlLineSource = [
+      "export default function Component() {",
+      '  const docs = "https://example.com";',
+      '  return <div data-url={docs}>https://example.com <span className="rounded-xl bg-emerald-500">Link</span></div>;',
+      "}",
+      "",
+    ].join("\n");
+    const urlCss = await compileSandboxTailwindCss({
+      source: urlLineSource,
+      assetsDir: SANDBOX_ASSETS_DIR,
+    });
+    expect(urlCss).toContain(".rounded-xl");
+    expect(urlCss).toContain(".bg-emerald-500");
+    expect(urlCss).not.toMatch(/https?:\/\//i);
+
+    const fillerDecls = Array.from({ length: 4500 }, (_, i) => `const ident${i} = ${i};`).join(
+      "\n",
+    );
+    const largeSource = `${fillerDecls}\nexport default function Big() { return <div className="rounded-2xl bg-violet-600" />; }\n`;
+    const largeCss = await compileSandboxTailwindCss({
+      source: largeSource,
+      assetsDir: SANDBOX_ASSETS_DIR,
+    });
+    expect(largeCss).toContain(".rounded-2xl");
+    expect(largeCss).toContain(".bg-violet-600");
+
+    let caught: unknown;
+    try {
+      await compileSandboxTailwindCss({
+        source: TAILWIND_COMPONENT_SOURCE,
+        assetsDir: SANDBOX_ASSETS_DIR,
+        maxCssBytes: 64,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(BowerError.isBowerError(caught)).toBe(true);
+    if (BowerError.isBowerError(caught)) {
+      expect(caught.code).toBe("COMPONENT_COMPILE_FAILED");
+    }
   });
 
   it("compiles Tailwind CSS into preview cache & static offline export with short Windows cache paths and dark color-scheme", async () => {

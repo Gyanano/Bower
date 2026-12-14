@@ -127,32 +127,53 @@ export function ToastCenter({
   const dimTimerRef = React.useRef<number | null>(null);
   const dimRemainingRef = React.useRef(DIMENSION_TOAST_MS);
   const dimStartedAtRef = React.useRef(0);
+  const lastDimKeyRef = React.useRef("");
 
   const undoTimerRef = React.useRef<number | null>(null);
   const undoSecondTickRef = React.useRef<number | null>(null);
   const undoRemainingRef = React.useRef(UNDO_DEMO_TOAST_MS);
   const undoStartedAtRef = React.useRef(0);
+  const lastUndoIdRef = React.useRef("");
+
+  const onDismissDimRef = React.useRef(onDismissDimensionToast);
+  onDismissDimRef.current = onDismissDimensionToast;
+  const onDismissUndoRef = React.useRef(onDismissUndoDemoToast);
+  onDismissUndoRef.current = onDismissUndoDemoToast;
+  const onDismissStatusRef = React.useRef(onDismissStatusToast);
+  onDismissStatusRef.current = onDismissStatusToast;
 
   const dimId = dimensionToast?.id ?? "";
   const dimNonce = dimensionToast?.resetNonce ?? 0;
+  const dimKey = dimId && dimNonce >= 0 ? `${dimId}:${dimNonce}` : "";
 
   React.useEffect(() => {
     if (dimTimerRef.current !== null) {
       window.clearTimeout(dimTimerRef.current);
       dimTimerRef.current = null;
     }
-    if (!dimId || dimNonce < 0) {
+    if (!dimKey) {
+      lastDimKeyRef.current = "";
+      dimRemainingRef.current = DIMENSION_TOAST_MS;
+      dimStartedAtRef.current = 0;
+      setDimHovered((prev) => (prev ? false : prev));
       return;
     }
-    dimRemainingRef.current = DIMENSION_TOAST_MS;
+    if (lastDimKeyRef.current !== dimKey) {
+      lastDimKeyRef.current = dimKey;
+      dimRemainingRef.current = DIMENSION_TOAST_MS;
+      dimStartedAtRef.current = 0;
+    }
     if (dimHovered) {
       return;
     }
+    const remaining = Math.max(300, dimRemainingRef.current);
+    dimRemainingRef.current = remaining;
     dimStartedAtRef.current = Date.now();
     dimTimerRef.current = window.setTimeout(() => {
       dimTimerRef.current = null;
-      onDismissDimensionToast();
-    }, DIMENSION_TOAST_MS);
+      dimStartedAtRef.current = 0;
+      onDismissDimRef.current();
+    }, remaining);
 
     return () => {
       if (dimTimerRef.current !== null) {
@@ -160,30 +181,24 @@ export function ToastCenter({
         dimTimerRef.current = null;
       }
     };
-  }, [dimHovered, dimId, dimNonce, onDismissDimensionToast]);
+  }, [dimHovered, dimKey]);
 
   const handleDimMouseEnter = () => {
     if (!dimensionToast || dimHovered) return;
-    setDimHovered(true);
     if (dimTimerRef.current !== null) {
       window.clearTimeout(dimTimerRef.current);
       dimTimerRef.current = null;
     }
-    const elapsed = Date.now() - dimStartedAtRef.current;
+    const elapsed =
+      dimStartedAtRef.current > 0 ? Math.max(0, Date.now() - dimStartedAtRef.current) : 0;
+    dimStartedAtRef.current = 0;
     dimRemainingRef.current = Math.max(300, dimRemainingRef.current - elapsed);
+    setDimHovered(true);
   };
 
   const handleDimMouseLeave = () => {
     if (!dimensionToast || !dimHovered) return;
     setDimHovered(false);
-    dimStartedAtRef.current = Date.now();
-    if (dimTimerRef.current !== null) {
-      window.clearTimeout(dimTimerRef.current);
-    }
-    dimTimerRef.current = window.setTimeout(() => {
-      dimTimerRef.current = null;
-      onDismissDimensionToast();
-    }, dimRemainingRef.current);
   };
 
   const undoId = undoDemoToast?.id ?? "";
@@ -197,18 +212,30 @@ export function ToastCenter({
       undoSecondTickRef.current = null;
     }
     if (!undoId) {
+      lastUndoIdRef.current = "";
+      undoRemainingRef.current = UNDO_DEMO_TOAST_MS;
+      undoStartedAtRef.current = 0;
+      setUndoHovered((prev) => (prev ? false : prev));
       return;
     }
-    undoRemainingRef.current = UNDO_DEMO_TOAST_MS;
-    setUndoSecondsLeft(Math.ceil(UNDO_DEMO_TOAST_MS / 1000));
+    if (lastUndoIdRef.current !== undoId) {
+      lastUndoIdRef.current = undoId;
+      undoRemainingRef.current = UNDO_DEMO_TOAST_MS;
+      undoStartedAtRef.current = 0;
+      setUndoSecondsLeft(Math.ceil(UNDO_DEMO_TOAST_MS / 1000));
+    }
     if (undoHovered) {
       return;
     }
+    const remaining = Math.max(400, undoRemainingRef.current);
+    undoRemainingRef.current = remaining;
     undoStartedAtRef.current = Date.now();
+    setUndoSecondsLeft(Math.max(1, Math.ceil(remaining / 1000)));
     undoTimerRef.current = window.setTimeout(() => {
       undoTimerRef.current = null;
-      onDismissUndoDemoToast();
-    }, UNDO_DEMO_TOAST_MS);
+      undoStartedAtRef.current = 0;
+      onDismissUndoRef.current();
+    }, remaining);
 
     const scheduleSecondTick = () => {
       const rem = Math.max(0, undoRemainingRef.current - (Date.now() - undoStartedAtRef.current));
@@ -217,7 +244,9 @@ export function ToastCenter({
         undoSecondTickRef.current = window.setTimeout(scheduleSecondTick, 1000);
       }
     };
-    undoSecondTickRef.current = window.setTimeout(scheduleSecondTick, 1000);
+    if (remaining > 1000) {
+      undoSecondTickRef.current = window.setTimeout(scheduleSecondTick, 1000);
+    }
 
     return () => {
       if (undoTimerRef.current !== null) {
@@ -229,11 +258,10 @@ export function ToastCenter({
         undoSecondTickRef.current = null;
       }
     };
-  }, [onDismissUndoDemoToast, undoHovered, undoId]);
+  }, [undoHovered, undoId]);
 
   const handleUndoMouseEnter = () => {
     if (!undoDemoToast || undoHovered) return;
-    setUndoHovered(true);
     if (undoTimerRef.current !== null) {
       window.clearTimeout(undoTimerRef.current);
       undoTimerRef.current = null;
@@ -242,19 +270,17 @@ export function ToastCenter({
       window.clearTimeout(undoSecondTickRef.current);
       undoSecondTickRef.current = null;
     }
-    const elapsed = Date.now() - undoStartedAtRef.current;
+    const elapsed =
+      undoStartedAtRef.current > 0 ? Math.max(0, Date.now() - undoStartedAtRef.current) : 0;
+    undoStartedAtRef.current = 0;
     undoRemainingRef.current = Math.max(400, undoRemainingRef.current - elapsed);
     setUndoSecondsLeft(Math.max(1, Math.ceil(undoRemainingRef.current / 1000)));
+    setUndoHovered(true);
   };
 
   const handleUndoMouseLeave = () => {
     if (!undoDemoToast || !undoHovered) return;
     setUndoHovered(false);
-    undoStartedAtRef.current = Date.now();
-    undoTimerRef.current = window.setTimeout(() => {
-      undoTimerRef.current = null;
-      onDismissUndoDemoToast();
-    }, undoRemainingRef.current);
   };
 
   React.useEffect(() => {
@@ -266,14 +292,14 @@ export function ToastCenter({
       const elapsedMs =
         typeof item.createdAt === "number" ? Math.max(0, Date.now() - item.createdAt) : 0;
       const remainingMs = Math.max(200, durationMs - elapsedMs);
-      return window.setTimeout(() => onDismissStatusToast(item.id), remainingMs);
+      return window.setTimeout(() => onDismissStatusRef.current(item.id), remainingMs);
     });
     return () => {
       for (const t of timers) {
         window.clearTimeout(t);
       }
     };
-  }, [statusToasts, onDismissStatusToast]);
+  }, [statusToasts]);
 
   const visibleStatusToasts = statusToasts.slice(-MAX_VISIBLE_STATUS_TOASTS);
   const progressPercent =

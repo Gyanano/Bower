@@ -117,6 +117,7 @@ export function SandboxPreview({
   const [status, setStatus] = React.useState<SandboxPreviewStatus>("loading");
   const [message, setMessage] = React.useState<string | null>(null);
   const iframeRef = React.useRef<HTMLIFrameElement | null>(null);
+  const resolvedUrlRef = React.useRef<string | null>(null);
 
   const resolvedUrl = React.useMemo(() => {
     if (previewUrl) {
@@ -143,6 +144,7 @@ export function SandboxPreview({
 
   const isActiveOwner =
     shouldParticipate && (activePreviewOwner === null || activePreviewOwner === owner);
+  resolvedUrlRef.current = resolvedUrl;
 
   React.useEffect(() => {
     if (!resolvedUrl) {
@@ -178,7 +180,7 @@ export function SandboxPreview({
 
   React.useEffect(() => {
     const iframe = iframeRef.current;
-    if (!isActiveOwner || !resolvedUrl) {
+    if (!isActiveOwner) {
       if (iframe) {
         try {
           iframe.src = "about:blank";
@@ -187,6 +189,18 @@ export function SandboxPreview({
         }
       }
       return;
+    }
+    const activeUrl = resolvedUrlRef.current;
+    if (
+      iframe &&
+      activeUrl &&
+      (iframe.getAttribute("src") !== activeUrl || iframe.src === "about:blank")
+    ) {
+      try {
+        iframe.src = activeUrl;
+      } catch {
+        // Ignore detached iframe assignment errors.
+      }
     }
     return () => {
       if (iframe) {
@@ -197,7 +211,7 @@ export function SandboxPreview({
         }
       }
     };
-  }, [isActiveOwner, resolvedUrl]);
+  }, [isActiveOwner]);
 
   if (!isActiveOwner || !resolvedUrl) {
     return (

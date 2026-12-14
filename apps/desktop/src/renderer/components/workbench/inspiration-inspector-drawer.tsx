@@ -200,6 +200,15 @@ export function InspirationInspectorDrawer({
   const [deleting, setDeleting] = React.useState(false);
   const [fallback480, setFallback480] = React.useState(false);
   const [copiedBrief, setCopiedBrief] = React.useState(false);
+  const copiedBriefTimerRef = React.useRef<number | null>(null);
+  React.useEffect(() => {
+    return () => {
+      if (copiedBriefTimerRef.current !== null) {
+        window.clearTimeout(copiedBriefTimerRef.current);
+        copiedBriefTimerRef.current = null;
+      }
+    };
+  }, []);
   const [loadedDetail, setLoadedDetail] = React.useState<{
     itemId: string;
     sessionKey: string;
@@ -596,7 +605,13 @@ export function InspirationInspectorDrawer({
     try {
       await navigator.clipboard.writeText(lines.join("\n"));
       setCopiedBrief(true);
-      window.setTimeout(() => setCopiedBrief(false), 1500);
+      if (copiedBriefTimerRef.current !== null) {
+        window.clearTimeout(copiedBriefTimerRef.current);
+      }
+      copiedBriefTimerRef.current = window.setTimeout(() => {
+        copiedBriefTimerRef.current = null;
+        setCopiedBrief(false);
+      }, 1500);
     } catch {
       // Clipboard may be unavailable.
     }

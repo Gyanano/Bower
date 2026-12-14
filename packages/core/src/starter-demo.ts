@@ -556,6 +556,15 @@ export function getStarterDemoComponentSeeds(): StarterDemoComponentSeed[] {
   ];
 }
 
+export function resolveStarterDemoComponentInstanceUid(
+  meta: Pick<ComponentMeta, "slug" | "isDemo">,
+): string | undefined {
+  if (meta.isDemo !== true) {
+    return undefined;
+  }
+  return (STARTER_DEMO_COMPONENT_UIDS as Record<string, string | undefined>)[meta.slug];
+}
+
 export function buildDemoComponentMeta(
   seed: StarterDemoComponentSeed,
   timestamp: string,

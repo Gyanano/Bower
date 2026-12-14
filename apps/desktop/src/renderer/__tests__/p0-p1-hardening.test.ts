@@ -1,11 +1,16 @@
 import type { BowerHostBridge, InspirationMeta, VaultSessionRef } from "@bower/shared";
-import { describe, expect, it } from "vitest";
+import * as React from "react";
+import { describe, expect, it, vi } from "vitest";
+import { shouldIgnoreSpaceVideoShortcut } from "@/components/studio/ComponentStudio";
 import { buildManualComponentDraftInput } from "@/components/studio/manual-draft";
 import {
+  DIMENSION_TOAST_MS,
   enqueueStatusToast,
   inferToastCategory,
   MAX_VISIBLE_STATUS_TOASTS,
   type StatusToastItem,
+  ToastCenter,
+  UNDO_DEMO_TOAST_MS,
 } from "@/components/workbench/toast-center";
 import { extractDroppedMediaFiles } from "@/lib/capture-routing";
 import { runSessionBoundImageImportBatch } from "@/lib/host-bridge-adapter";
@@ -15,6 +20,7 @@ import {
   isTallFullPageDimensions,
 } from "@/lib/media-layout";
 import { aggregateCorpusPalette, deduplicateCorpusSwatches } from "@/lib/taste-helpers";
+import { createMiniDispatchEvent, findMiniElements, setupMiniDom } from "./mini-dom-harness";
 
 describe("P0-2 tall-page classification & reader geometry", () => {
   it("classifies screenshots by aspect ratio >= 2.2 AND height >= 1200", () => {
@@ -234,7 +240,7 @@ describe("P1-5 OKLab swatch deduplication & P0-1 manual draft builder", () => {
     expect(agg).not.toContain("oklch(0.7 0.25 20)");
   });
 
-  it("builds a manual runnable draft with createOnly, UUID instanceUid, and no forbidden CSS/timers", () => {
+  it("builds a manual runnable draft with createOnly, UUID instanceUid, empty defaultProps, and no forbidden CSS/timers", () => {
     const draft = buildManualComponentDraftInput({
       tasteSlug: "my-taste",
       sourceInspirationIds: ["insp_demo_ref", "insp_demo_ref"],
@@ -248,7 +254,213 @@ describe("P1-5 OKLab swatch deduplication & P0-1 manual draft builder", () => {
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
     );
     expect(draft.sourceInspirationIds).toEqual(["insp_demo_ref"]);
-    expect(draft.previewParams?.defaultProps).toBeTruthy();
+    expect(draft.previewParams?.defaultProps).toEqual({});
+    expect(draft.code).toContain('badge = "Reference Draft"');
+    expect(draft.code).toContain('title = "Tactile Action Card"');
     expect(draft.code).not.toMatch(/transition-all|backdrop-blur|setInterval/);
+
+    const standalone = buildManualComponentDraftInput({ nowMs: 1734220800000 });
+    expect(standalone.previewParams?.defaultProps).toEqual({});
+    expect(standalone.code).toContain('badge = "Manual Draft"');
+
+    // Verify safe UUID fallback when crypto.randomUUID is unavailable
+    const cryptoProto = Object.getPrototypeOf(globalThis.crypto) as {
+      randomUUID?: () => string;
+    };
+    const origRandomUuid = cryptoProto.randomUUID;
+    try {
+      cryptoProto.randomUUID = undefined;
+      const fallbackDraft = buildManualComponentDraftInput({ nowMs: 1734220800000 });
+      expect(fallbackDraft.instanceUid).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+    } finally {
+      cryptoProto.randomUUID = origRandomUuid;
+    }
+  });
+});
+
+describe("ToastCenter hover-pause countdown & Space shortcut interactive guard", () => {
+  it("preserves remaining toast countdown across mouseenter and mouseleave without resetting to full duration", () => {
+    vi.useFakeTimers();
+    const dom = setupMiniDom();
+    const onDismissDim = vi.fn();
+    const onDismissUndo = vi.fn();
+    try {
+      dom.mount(
+        React.createElement(ToastCenter, {
+          dimensionToast: {
+            id: "dim-hover-1",
+            inspirationIds: ["insp_1"],
+            selectedDimensions: [],
+            message: "已存到收件箱",
+            actionKind: "none",
+            resetNonce: 0,
+          },
+          onToggleDimension: () => undefined,
+          onDismissDimensionToast: onDismissDim,
+          undoDemoToast: {
+            id: "undo-hover-1",
+            message: "已清空示范素材",
+            vaultInstanceKey: "a".repeat(64),
+            vaultEpoch: 1,
+            clearGeneration: 1,
+          },
+          onUndoClearDemo: () => undefined,
+          onDismissUndoDemoToast: onDismissUndo,
+          statusToasts: [],
+          onDismissStatusToast: () => undefined,
+        }),
+      );
+
+      const statusCards = findMiniElements(
+        dom.container,
+        (el) => el.getAttribute("role") === "status",
+      );
+      const dimCard = statusCards.find((el) => el.textContent.includes("已存到收件箱"));
+      const undoCard = statusCards.find((el) => el.textContent.includes("已清空示范素材"));
+      expect(dimCard).toBeDefined();
+      expect(undoCard).toBeDefined();
+      if (!dimCard || !undoCard) {
+        throw new Error("Expected both dimension and undo toast elements");
+      }
+
+      // Dimension toast (2500ms): run 1500ms -> hover 5000ms -> leave -> should dismiss in ~1000ms (well before 2500ms!)
+      vi.advanceTimersByTime(1500);
+      expect(onDismissDim).not.toHaveBeenCalled();
+
+      React.act(() => {
+        dimCard.dispatchEvent(
+          createMiniDispatchEvent("mouseover", { relatedTarget: dom.doc.body }),
+        );
+      });
+      vi.advanceTimersByTime(5000);
+      expect(onDismissDim).not.toHaveBeenCalled();
+
+      React.act(() => {
+        dimCard.dispatchEvent(createMiniDispatchEvent("mouseout", { relatedTarget: dom.doc.body }));
+      });
+      vi.advanceTimersByTime(900);
+      expect(onDismissDim).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(150);
+      expect(onDismissDim).toHaveBeenCalledTimes(1);
+
+      // Undo toast (5000ms): now at 1500+5000+1050? Wait: it wasn't hovered yet until 1500ms, let's verify!
+      // At t=0 undo started with 5000ms. By now total non-paused elapsed on undo is 1500+5000+1050 so it already fired.
+      // Let's re-mount a fresh undo toast and test undo hover-pause independently!
+      onDismissUndo.mockClear();
+      dom.mount(
+        React.createElement(ToastCenter, {
+          dimensionToast: null,
+          onToggleDimension: () => undefined,
+          onDismissDimensionToast: onDismissDim,
+          undoDemoToast: {
+            id: "undo-hover-2",
+            message: "已清空示范素材二",
+            vaultInstanceKey: "a".repeat(64),
+            vaultEpoch: 1,
+            clearGeneration: 2,
+          },
+          onUndoClearDemo: () => undefined,
+          onDismissUndoDemoToast: onDismissUndo,
+          statusToasts: [],
+          onDismissStatusToast: () => undefined,
+        }),
+      );
+
+      const undoCard2 = findMiniElements(
+        dom.container,
+        (el) => el.getAttribute("role") === "status" && el.textContent.includes("已清空示范素材二"),
+      )[0];
+      expect(undoCard2).toBeDefined();
+      if (!undoCard2) {
+        throw new Error("Expected second undo toast element");
+      }
+
+      expect(UNDO_DEMO_TOAST_MS).toBe(5000);
+      expect(DIMENSION_TOAST_MS).toBe(2500);
+
+      vi.advanceTimersByTime(3200);
+      expect(onDismissUndo).not.toHaveBeenCalled();
+
+      React.act(() => {
+        undoCard2.dispatchEvent(
+          createMiniDispatchEvent("mouseover", { relatedTarget: dom.doc.body }),
+        );
+      });
+      vi.advanceTimersByTime(6000);
+      expect(onDismissUndo).not.toHaveBeenCalled();
+
+      React.act(() => {
+        undoCard2.dispatchEvent(
+          createMiniDispatchEvent("mouseout", { relatedTarget: dom.doc.body }),
+        );
+      });
+      vi.advanceTimersByTime(1700);
+      expect(onDismissUndo).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(200);
+      expect(onDismissUndo).toHaveBeenCalledTimes(1);
+    } finally {
+      dom.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("guards Space video shortcuts against defaultPrevented, repeat, and interactive focused controls", () => {
+    const dom = setupMiniDom();
+    try {
+      const button = dom.doc.createElement("button");
+      const iconInsideButton = dom.doc.createElement("span");
+      button.appendChild(iconInsideButton);
+      const link = dom.doc.createElement("a");
+      const summary = dom.doc.createElement("summary");
+      const roleButton = dom.doc.createElement("div");
+      roleButton.setAttribute("role", "button");
+      const textarea = dom.doc.createElement("textarea");
+      const plainDiv = dom.doc.createElement("div");
+
+      const baseEvent = {
+        defaultPrevented: false,
+        repeat: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+      };
+
+      expect(
+        shouldIgnoreSpaceVideoShortcut(
+          { ...baseEvent, defaultPrevented: true, target: plainDiv as unknown as EventTarget },
+          plainDiv as unknown as Element,
+        ),
+      ).toBe(true);
+      expect(
+        shouldIgnoreSpaceVideoShortcut(
+          { ...baseEvent, repeat: true, target: plainDiv as unknown as EventTarget },
+          plainDiv as unknown as Element,
+        ),
+      ).toBe(true);
+      for (const interactive of [button, iconInsideButton, link, summary, roleButton, textarea]) {
+        expect(
+          shouldIgnoreSpaceVideoShortcut(
+            { ...baseEvent, target: interactive as unknown as EventTarget },
+            plainDiv as unknown as Element,
+          ),
+        ).toBe(true);
+        expect(
+          shouldIgnoreSpaceVideoShortcut(
+            { ...baseEvent, target: plainDiv as unknown as EventTarget },
+            interactive as unknown as Element,
+          ),
+        ).toBe(true);
+      }
+      expect(
+        shouldIgnoreSpaceVideoShortcut(
+          { ...baseEvent, target: plainDiv as unknown as EventTarget },
+          plainDiv as unknown as Element,
+        ),
+      ).toBe(false);
+    } finally {
+      dom.restore();
+    }
   });
 });

@@ -38,6 +38,7 @@ export const THUMB_WIDTH = DEFAULT_THUMB_SIZE;
 export const THUMB_QUALITY = 82;
 export const THUMB_WEBP_EFFORT = 2;
 export const DEFAULT_THUMB_LRU_CAPACITY = 4096;
+export const MAX_VIDEO_SAMPLE_FRAMES = 8;
 
 export interface ImageDimensions {
   width?: number;
@@ -133,9 +134,9 @@ export function validateVideoProbeResult(
     throw new BowerError("MEDIA_PROBE_FAILED", "Video probe returned an empty poster frame");
   }
   const sampleFramesJpeg = Array.isArray(result.sampleFramesJpeg)
-    ? result.sampleFramesJpeg.filter(
-        (frame): frame is Uint8Array => frame instanceof Uint8Array && frame.byteLength > 0,
-      )
+    ? result.sampleFramesJpeg
+        .filter((frame): frame is Uint8Array => frame instanceof Uint8Array && frame.byteLength > 0)
+        .slice(0, MAX_VIDEO_SAMPLE_FRAMES)
     : undefined;
   return {
     width,
@@ -371,6 +372,7 @@ export async function inspectAndGenerateThumb(options: {
   let frameCount: number | undefined;
   let posterSha256: string | undefined;
   let hasAudio: boolean | undefined;
+  let videoPosterFallback: Uint8Array | null = null;
   let videoSampleFrames: Uint8Array[] | null = null;
 
   if (options.sourceKind === "video") {
@@ -393,6 +395,7 @@ export async function inspectAndGenerateThumb(options: {
     durationMs = validated.durationMs;
     posterSha256 = computeSha256(validated.posterJpeg);
     hasAudio = validated.hasAudio;
+    videoPosterFallback = validated.posterJpeg;
     videoSampleFrames =
       validated.sampleFramesJpeg && validated.sampleFramesJpeg.length > 0
         ? validated.sampleFramesJpeg
@@ -436,7 +439,11 @@ export async function inspectAndGenerateThumb(options: {
 
   const palettePromise = shouldExtractPalette
     ? videoSampleFrames
-      ? extractPaletteFromVideoFrames(videoSampleFrames)
+      ? extractPaletteFromVideoFrames(videoSampleFrames).then((palette) =>
+          palette.length === 0 && videoPosterFallback
+            ? extractPaletteFromVideoFrames([videoPosterFallback])
+            : palette,
+        )
       : rootPipeline
           .clone()
           .rotate()

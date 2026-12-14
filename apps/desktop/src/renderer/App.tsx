@@ -298,6 +298,7 @@ export function App() {
   const refreshTrackerRef = useRef(createWorkspaceRefreshTracker());
   const toastSeqRef = useRef(0);
   const pulseTimerRef = useRef<number | null>(null);
+  const activeImportBatchIdRef = useRef(0);
   const themeHydratedRef = useRef(!hasHostBridge());
   const userToggledThemeRef = useRef(false);
   const vaultCountsRef = useRef<VaultStatus["counts"] | undefined>(undefined);
@@ -1868,6 +1869,7 @@ export function App() {
       const activeBoards = boardsRef.current;
       const target = resolveImportTarget(sanitizeScopeForBoards(scope, activeBoards), activeBoards);
       const isBulkBatch = files.length > 1;
+      const batchId = isBulkBatch ? ++activeImportBatchIdRef.current : 0;
       const pendingFlush: InspirationViewItem[] = [];
       const flushedIds = new Set<string>();
       let lastFlushAt = Date.now();
@@ -1911,12 +1913,14 @@ export function App() {
           }
         }
         const incomingIds = new Set(uniqueIncoming.map((item) => item.id));
-        const nextLoaded = [
-          ...uniqueIncoming,
-          ...currentLoaded.filter((item) => !incomingIds.has(item.id)),
-        ];
-        inspirationsRef.current = nextLoaded;
-        setAllInspirations(nextLoaded);
+        setAllInspirations((prev) => {
+          const nextLoaded = [
+            ...uniqueIncoming,
+            ...prev.filter((item) => !incomingIds.has(item.id)),
+          ];
+          inspirationsRef.current = nextLoaded;
+          return nextLoaded;
+        });
       };
 
       try {
@@ -1927,7 +1931,7 @@ export function App() {
           boardSlugs: target.boardSlugs,
           getCurrentSession: () => sessionRef.current,
           onProgress: (progress) => {
-            if (isBulkBatch) {
+            if (isBulkBatch && activeImportBatchIdRef.current === batchId) {
               setImportProgress(progress);
             }
           },
@@ -1994,7 +1998,9 @@ export function App() {
           );
         }
       } finally {
-        setImportProgress(null);
+        if (isBulkBatch && activeImportBatchIdRef.current === batchId) {
+          setImportProgress(null);
+        }
       }
     },
     [pushStatusToast, scope, triggerRibbonPulse, vaultStatus?.isOpen],

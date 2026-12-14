@@ -408,6 +408,8 @@ export function extractPaletteFromMultiFrameRgba(
   return selected.map((item) => item.formatted);
 }
 
+const MAX_PALETTE_VIDEO_FRAMES = 8;
+
 /**
  * Decodes multiple video keyframe buffers at `<= 160x160` RGBA (preserving fine chromatic dots)
  * and extracts a deterministic multi-frame OKLCH palette.
@@ -416,11 +418,14 @@ export async function extractPaletteFromVideoFrames(
   frameBuffers: readonly Uint8Array[],
   options?: { maxColors?: number },
 ): Promise<string[]> {
-  if (frameBuffers.length === 0) {
+  const validFrames = frameBuffers
+    .filter((bytes): bytes is Uint8Array => bytes instanceof Uint8Array && bytes.byteLength > 0)
+    .slice(0, MAX_PALETTE_VIDEO_FRAMES);
+  if (validFrames.length === 0) {
     return [];
   }
-  const decoded = await Promise.all(
-    frameBuffers.map(async (bytes) => {
+  const settled = await Promise.allSettled(
+    validFrames.map(async (bytes) => {
       const { data, info } = await sharp(Buffer.from(bytes), SHARP_SAFE_OPTIONS)
         .rotate()
         .resize({ width: 160, height: 160, fit: "inside", withoutEnlargement: true })
@@ -434,6 +439,15 @@ export async function extractPaletteFromVideoFrames(
       };
     }),
   );
+  const decoded: Array<{ rgba: Uint8Array; width: number; height: number }> = [];
+  for (const result of settled) {
+    if (result.status === "fulfilled" && result.value.width > 0 && result.value.height > 0) {
+      decoded.push(result.value);
+    }
+  }
+  if (decoded.length === 0) {
+    return [];
+  }
   return extractPaletteFromMultiFrameRgba(decoded, options);
 }
 

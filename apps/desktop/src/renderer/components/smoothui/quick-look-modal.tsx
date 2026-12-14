@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion, useMotionValue, useReducedMotion } from "motion/react";
 import * as React from "react";
+import { shouldIgnoreSpaceVideoShortcut } from "@/components/studio/ComponentStudio";
 import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
 import { resolveMediaKindForBlobUrl } from "@/lib/host-bridge-adapter";
 import {
@@ -142,6 +143,11 @@ export function QuickLookModal({
   const [stageSize, setStageSize] = React.useState({ width: 960, height: 640 });
   const [isDragging, setIsDragging] = React.useState(false);
   const [copiedHex, setCopiedHex] = React.useState<string | null>(null);
+  const [imageErrorState, setImageErrorState] = React.useState<{
+    itemId: string;
+    failedPrimarySrc: string | null;
+    failedFallbackSrc: string | null;
+  } | null>(null);
 
   // Drive drag panning through Framer MotionValues so pointermove triggers 0 React re-renders.
   const panX = useMotionValue(0);
@@ -269,6 +275,7 @@ export function QuickLookModal({
     setZoom(1);
     setShowOriginal(false);
     setTallMode("fit-width");
+    setImageErrorState(null);
     panX.set(0);
     panY.set(0);
     setIsDragging(false);
@@ -289,7 +296,7 @@ export function QuickLookModal({
         img.removeAttribute("src");
       }
     }
-  }, [safeIndex, open]);
+  }, [safeIndex, activeItem?.id, open]);
 
   React.useEffect(() => {
     return () => {
@@ -340,19 +347,13 @@ export function QuickLookModal({
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
 
-    const isEditableElement = (target: EventTarget | null) => {
-      if (!(target instanceof HTMLElement)) return false;
-      const tag = target.tagName.toLowerCase();
-      return tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
-    };
-
     const handleKeyDown = (event: KeyboardEvent) => {
       const actions = keyActionsRef.current;
       if (event.key === "Escape") {
         event.preventDefault();
         actions.onClose();
       } else if (actions.isVideoActive && (event.code === "Space" || event.key === " ")) {
-        if (isEditableElement(event.target) || isEditableElement(document.activeElement)) {
+        if (shouldIgnoreSpaceVideoShortcut(event, document.activeElement)) {
           return;
         }
         const video = videoRef.current;
@@ -496,13 +497,53 @@ export function QuickLookModal({
       !isGifActive &&
       !isTallPageActive,
   );
-  const displayImageSrc = activeItem
+  const primaryImageSrc = activeItem
     ? isGifActive || isTallPageActive
       ? activeItem.imageUrl
       : showOriginal || !activeItem.previewUrl
         ? activeItem.imageUrl
         : activeItem.previewUrl
     : "";
+  const fallbackImageSrc =
+    activeItem?.previewUrl && activeItem.previewUrl !== primaryImageSrc
+      ? activeItem.previewUrl
+      : "";
+  const matchedErrorState =
+    imageErrorState && activeItem && imageErrorState.itemId === activeItem.id
+      ? imageErrorState
+      : null;
+  const primaryFailed = Boolean(
+    matchedErrorState && primaryImageSrc && matchedErrorState.failedPrimarySrc === primaryImageSrc,
+  );
+  const fallbackFailed = Boolean(
+    matchedErrorState &&
+      fallbackImageSrc &&
+      matchedErrorState.failedFallbackSrc === fallbackImageSrc,
+  );
+  const displayImageSrc =
+    primaryFailed && fallbackImageSrc && !fallbackFailed ? fallbackImageSrc : primaryImageSrc;
+  const isImageLoadFailed = Boolean(
+    activeItem && primaryImageSrc && primaryFailed && (!fallbackImageSrc || fallbackFailed),
+  );
+
+  const handleImageError = React.useCallback(() => {
+    if (!activeItem || !primaryImageSrc) {
+      return;
+    }
+    setImageErrorState((prev) => {
+      const base =
+        prev && prev.itemId === activeItem.id
+          ? prev
+          : { itemId: activeItem.id, failedPrimarySrc: null, failedFallbackSrc: null };
+      if (base.failedPrimarySrc !== primaryImageSrc) {
+        return { ...base, failedPrimarySrc: primaryImageSrc };
+      }
+      if (fallbackImageSrc && base.failedFallbackSrc !== fallbackImageSrc) {
+        return { ...base, failedFallbackSrc: fallbackImageSrc };
+      }
+      return base;
+    });
+  }, [activeItem, fallbackImageSrc, primaryImageSrc]);
 
   const tallRenderWidth = isTallPageActive
     ? computeTallPageRenderWidth({
@@ -761,6 +802,21 @@ export function QuickLookModal({
                   className="max-h-full max-w-full rounded-[10px] border border-white/12 object-contain shadow-2xl select-none"
                 />
               </div>
+            ) : isImageLoadFailed ? (
+              <div
+                role="alert"
+                data-quicklook-image-error="true"
+                className="flex flex-col items-center justify-center gap-2 rounded-[12px] border border-white/15 bg-[#161619] px-6 py-5 text-center text-white/80"
+              >
+                <span className="text-[14px] font-medium">
+                  {language === "zh-CN" ? "图片加载失败" : "Failed to load image"}
+                </span>
+                <span className="text-[12px] text-white/55">
+                  {language === "zh-CN"
+                    ? "无法读取当前媒体资源，请切换其他素材或重新导入"
+                    : "Unable to load this media asset."}
+                </span>
+              </div>
             ) : isTallPageActive ? (
               <div
                 ref={tallScrollRef}
@@ -769,10 +825,11 @@ export function QuickLookModal({
               >
                 <img
                   ref={imgRef}
-                  key={`${activeItem.id}:tall:${tallMode}`}
+                  key={`${activeItem.id}:tall:${tallMode}:${displayImageSrc}`}
                   src={displayImageSrc}
                   alt={resolvedTitle}
                   decoding="async"
+                  onError={handleImageError}
                   onLoad={(event) => {
                     const w = event.currentTarget.naturalWidth;
                     const h = event.currentTarget.naturalHeight;
@@ -831,10 +888,11 @@ export function QuickLookModal({
                 <AnimatePresence mode="wait" initial={false}>
                   <motion.img
                     ref={imgRef}
-                    key={`${activeItem.id}:${isGifActive ? "gif" : showOriginal ? "orig" : "prev"}`}
+                    key={`${activeItem.id}:${isGifActive ? "gif" : showOriginal ? "orig" : "prev"}:${displayImageSrc}`}
                     src={displayImageSrc}
                     alt={resolvedTitle}
                     decoding="async"
+                    onError={handleImageError}
                     onLoad={(event) => {
                       const w = event.currentTarget.naturalWidth;
                       const h = event.currentTarget.naturalHeight;
