@@ -32,7 +32,13 @@ import {
   formatPromptForVariant,
 } from "@/components/smoothui/copy-prompt-button";
 import { openQuickLookExternalUrl, QuickLookModal } from "@/components/smoothui/quick-look-modal";
-import { Switch } from "@/components/ui";
+import {
+  Button,
+  ConfirmDialog,
+  PanelErrorBoundary,
+  SegmentedControl,
+  Switch,
+} from "@/components/ui";
 import {
   AiDiffDrawer,
   buildApplyProposalInput,
@@ -42,7 +48,11 @@ import {
 import { AiKeyDrawer } from "@/components/workbench/ai-key-drawer";
 import { GallerySearchInput } from "@/components/workbench/gallery-search-input";
 import { InspirationCard } from "@/components/workbench/inspiration-card";
-import { InspirationWorkspace } from "@/components/workbench/inspiration-workspace";
+import {
+  computeColumnCount,
+  estimateGalleryRowHeight,
+  InspirationWorkspace,
+} from "@/components/workbench/inspiration-workspace";
 import { LiveSpecimenSuite } from "@/components/workbench/live-specimens";
 import { LivingTasteRibbon } from "@/components/workbench/living-taste-ribbon";
 import { PairingCardModal } from "@/components/workbench/pairing-card-modal";
@@ -66,13 +76,16 @@ import {
   resolveDeepLinkNavigation,
 } from "@/lib/deep-link-controller";
 import {
+  advancePaginationOffset,
   applyIncrementalVaultEvent,
   getHostTheme,
   getPerfDiagnostics,
+  hydrateCrossPageMatches,
   hydrateInspiration,
   type InspirationViewItem,
   importImageBinary,
   listInspirationsPage,
+  mergeInspirationsForDisplay,
   getThumbUrl as resolveAdapterThumbUrl,
   syncHostTheme,
 } from "@/lib/host-bridge-adapter";
@@ -87,6 +100,7 @@ import {
   evaluateOpenAiKeySaveGuard,
   extractPersonalRulesForEditor,
   formatTasteSaveError,
+  mergePreservedSourceInspirationIds,
   resolveActiveTasteForSession,
   resolveBoundAiKeyDraft,
   summarizeContrastAudit,
@@ -2138,5 +2152,425 @@ describe("Stage 2c Renderer Acceptance", () => {
 
     const viteCfg = fs.readFileSync(path.resolve(RENDERER_ROOT, "../../vite.config.ts"), "utf8");
     expect(viteCfg).toContain("sourcemap: false");
+  });
+
+  it("18. [P-012 / UI-B1] Light (Dir A) & Dark (Dir B) semantic fg/bg pairs all meet WCAG AA >= 4.5:1", () => {
+    const globalsCss = fs.readFileSync(path.join(RENDERER_ROOT, "styles/globals.css"), "utf8");
+
+    const parseCssBlockVars = (blockPattern: RegExp): Record<string, string> => {
+      const match = blockPattern.exec(globalsCss);
+      if (!match?.[1]) {
+        throw new Error(`Missing CSS theme block for ${blockPattern}`);
+      }
+      const vars: Record<string, string> = {};
+      for (const lineMatch of match[1].matchAll(/(--bower-host-[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+        const key = lineMatch[1];
+        const value = lineMatch[2];
+        if (key && value) {
+          vars[key] = value.trim();
+        }
+      }
+      return vars;
+    };
+
+    const parseColor = (raw: string): { r: number; g: number; b: number; a: number } => {
+      const hexMatch = /^#([0-9a-f]{6})$/i.exec(raw.trim());
+      if (hexMatch?.[1]) {
+        const h = hexMatch[1];
+        return {
+          r: Number.parseInt(h.slice(0, 2), 16),
+          g: Number.parseInt(h.slice(2, 4), 16),
+          b: Number.parseInt(h.slice(4, 6), 16),
+          a: 1,
+        };
+      }
+      const rgbaMatch =
+        /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(
+          raw.trim(),
+        );
+      if (rgbaMatch) {
+        return {
+          r: Number(rgbaMatch[1]),
+          g: Number(rgbaMatch[2]),
+          b: Number(rgbaMatch[3]),
+          a: rgbaMatch[4] !== undefined ? Number(rgbaMatch[4]) : 1,
+        };
+      }
+      throw new Error(`Unsupported CSS color format in contrast test: ${raw}`);
+    };
+
+    const compositeOver = (
+      fg: { r: number; g: number; b: number; a: number },
+      bg: { r: number; g: number; b: number; a: number },
+    ) => ({
+      r: fg.r * fg.a + bg.r * (1 - fg.a),
+      g: fg.g * fg.a + bg.g * (1 - fg.a),
+      b: fg.b * fg.a + bg.b * (1 - fg.a),
+      a: 1,
+    });
+
+    const relativeLuminance = (c: { r: number; g: number; b: number }) => {
+      const toLinear = (v: number) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * toLinear(c.r) + 0.7152 * toLinear(c.g) + 0.0722 * toLinear(c.b);
+    };
+
+    const contrastRatio = (
+      fg: { r: number; g: number; b: number },
+      bg: { r: number; g: number; b: number },
+    ) => {
+      const la = relativeLuminance(fg);
+      const lb = relativeLuminance(bg);
+      return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    };
+
+    const lightVars = parseCssBlockVars(/:root,\s*\[data-theme="light"\]\s*\{([\s\S]*?)\}/);
+    const darkVars = parseCssBlockVars(/\.dark,\s*\[data-theme="dark"\]\s*\{([\s\S]*?)\}/);
+
+    expect(darkVars["--bower-host-ink-3"]?.toLowerCase()).toBe("#8a8a94");
+    expect(parseColor(darkVars["--bower-host-danger-soft"] ?? "").a).toBeCloseTo(0.1, 4);
+
+    const assertThemeContrast = (themeName: string, vars: Record<string, string>) => {
+      const canvas = parseColor(vars["--bower-host-canvas"] ?? "");
+      const surface = parseColor(vars["--bower-host-surface"] ?? "");
+      const hover = parseColor(vars["--bower-host-surface-hover"] ?? "");
+      const well = parseColor(vars["--bower-host-well"] ?? "");
+
+      const ink = parseColor(vars["--bower-host-ink"] ?? "");
+      const ink2 = parseColor(vars["--bower-host-ink-2"] ?? "");
+      const ink3 = parseColor(vars["--bower-host-ink-3"] ?? "");
+      const accent = parseColor(vars["--bower-host-accent"] ?? "");
+      const accentFg = parseColor(vars["--bower-host-accent-fg"] ?? "");
+      const accentSoft = compositeOver(parseColor(vars["--bower-host-accent-soft"] ?? ""), surface);
+      const accentSoftInk = parseColor(vars["--bower-host-accent-soft-ink"] ?? "");
+      const danger = parseColor(vars["--bower-host-danger"] ?? "");
+      const dangerFg = parseColor(vars["--bower-host-danger-fg"] ?? "");
+      const dangerSoftRaw = parseColor(vars["--bower-host-danger-soft"] ?? "");
+      const success = parseColor(vars["--bower-host-success"] ?? "");
+      const successSoft = compositeOver(
+        parseColor(vars["--bower-host-success-soft"] ?? ""),
+        surface,
+      );
+      const warning = parseColor(vars["--bower-host-warning"] ?? "");
+      const warningSoft = compositeOver(
+        parseColor(vars["--bower-host-warning-soft"] ?? ""),
+        surface,
+      );
+
+      const checks: Array<
+        [string, { r: number; g: number; b: number }, { r: number; g: number; b: number }]
+      > = [
+        ["ink / canvas", ink, canvas],
+        ["ink / surface", ink, surface],
+        ["ink-2 / canvas", ink2, canvas],
+        ["ink-2 / surface", ink2, surface],
+        ["ink-3 / canvas", ink3, canvas],
+        ["ink-3 / surface", ink3, surface],
+        ["ink-3 / surface-hover", ink3, hover],
+        ["ink-3 / well", ink3, well],
+        ["accent-fg / accent", accentFg, accent],
+        ["accent-soft-ink / accent-soft", accentSoftInk, accentSoft],
+        ["danger / canvas", danger, canvas],
+        ["danger / surface", danger, surface],
+        ["danger / danger-soft(canvas)", danger, compositeOver(dangerSoftRaw, canvas)],
+        ["danger / danger-soft(surface)", danger, compositeOver(dangerSoftRaw, surface)],
+        ["danger / danger-soft(hover)", danger, compositeOver(dangerSoftRaw, hover)],
+        ["danger / danger-soft(well)", danger, compositeOver(dangerSoftRaw, well)],
+        ["danger-fg / danger", dangerFg, danger],
+        ["success / canvas", success, canvas],
+        ["success / success-soft", success, successSoft],
+        ["warning / warning-soft", warning, warningSoft],
+      ];
+
+      for (const [label, fg, bg] of checks) {
+        expect(contrastRatio(fg, bg), `${themeName}: ${label}`).toBeGreaterThanOrEqual(4.5);
+      }
+    };
+
+    assertThemeContrast("Direction A Light", lightVars);
+    assertThemeContrast("Direction B Dark", darkVars);
+  });
+
+  it("19. [P-012 / UI-NB1..NB4] Pagination cursor stability, full scopeCounts, cross-page search hydration, and stable memo card callbacks", async () => {
+    // [UI-NB1] Unknown updated item never prepends; created tracks offsetDelta=1; deleted tracks -1/0
+    const baseItem = (id: string, boardSlugs: string[] = []): InspirationMeta => ({
+      id,
+      blobSha256: "d".repeat(64),
+      mimeType: "image/webp",
+      ext: "webp",
+      sizeBytes: 1024,
+      title: `Item ${id}`,
+      notes: "",
+      boardSlugs,
+      tags: [],
+      dimensions: ["color"],
+      captureSource: "manual",
+      paletteOklch: ["oklch(0.55 0.2 255)"],
+      status: "active",
+      createdAt: "2026-12-14T00:00:00.000Z",
+      updatedAt: "2026-12-14T00:00:00.000Z",
+    });
+
+    const page1Loaded = Array.from({ length: 60 }, (_, idx) =>
+      hydrateInspiration(baseItem(`insp_${idx}`)),
+    );
+    let nextOffset: number | null = 60;
+
+    // 1. `updated` for unloaded insp_120 must NOT prepend or alter offset
+    const unknownUpdatePatch = applyIncrementalVaultEvent(
+      { inspirations: page1Loaded, boards: [], tastes: [], components: [] },
+      {
+        type: "inspiration:updated",
+        vaultInstanceKey: "a".repeat(64),
+        vaultEpoch: 1,
+        ts: "2026-12-14T00:00:00.000Z",
+        entity: "inspiration",
+        action: "updated",
+        id: "insp_120",
+        inspiration: baseItem("insp_120"),
+        counts: { inspirations: 150, boards: 0, tastes: 1, components: 0 },
+        requiresFullRefresh: false,
+      },
+    );
+    expect(unknownUpdatePatch.handled).toBe(false);
+    expect(unknownUpdatePatch.needsFullRefresh).toBe(false);
+    expect(unknownUpdatePatch.nextInspirations).toBeUndefined();
+    expect(unknownUpdatePatch.offsetDelta).toBeUndefined();
+
+    // 2. 3 created events shift nextOffset from 60 -> 63 so page 2 starts at 63 without skipping items 60..62
+    let currentList = page1Loaded;
+    for (let c = 0; c < 3; c += 1) {
+      const created = applyIncrementalVaultEvent(
+        { inspirations: currentList, boards: [], tastes: [], components: [] },
+        {
+          type: "inspiration:created",
+          vaultInstanceKey: "a".repeat(64),
+          vaultEpoch: 1,
+          ts: "2026-12-14T00:00:00.000Z",
+          entity: "inspiration",
+          action: "created",
+          id: `insp_new_${c}`,
+          inspiration: baseItem(`insp_new_${c}`),
+          counts: { inspirations: 151 + c, boards: 0, tastes: 1, components: 0 },
+          requiresFullRefresh: false,
+        },
+      );
+      expect(created.handled).toBe(true);
+      expect(created.offsetDelta).toBe(1);
+      if (created.nextInspirations) {
+        currentList = created.nextInspirations;
+      }
+      nextOffset = advancePaginationOffset(nextOffset, created.offsetDelta ?? 0);
+    }
+    expect(nextOffset).toBe(63);
+    expect(currentList).toHaveLength(63);
+
+    // Deleting an unloaded item leaves loaded page offset unchanged; deleting a loaded item decrements by 1
+    const unloadedDelete = applyIncrementalVaultEvent(
+      { inspirations: currentList, boards: [], tastes: [], components: [] },
+      {
+        type: "inspiration:deleted",
+        vaultInstanceKey: "a".repeat(64),
+        vaultEpoch: 1,
+        ts: "2026-12-14T00:00:00.000Z",
+        entity: "inspiration",
+        action: "deleted",
+        id: "insp_unloaded_99",
+        counts: { inspirations: 152, boards: 0, tastes: 1, components: 0 },
+        requiresFullRefresh: false,
+      },
+    );
+    expect(unloadedDelete.offsetDelta).toBe(0);
+    expect(unloadedDelete.nextInspirations).toBeUndefined();
+
+    const loadedDelete = applyIncrementalVaultEvent(
+      { inspirations: currentList, boards: [], tastes: [], components: [] },
+      {
+        type: "inspiration:deleted",
+        vaultInstanceKey: "a".repeat(64),
+        vaultEpoch: 1,
+        ts: "2026-12-14T00:00:00.000Z",
+        entity: "inspiration",
+        action: "deleted",
+        id: "insp_0",
+        counts: { inspirations: 151, boards: 0, tastes: 1, components: 0 },
+        requiresFullRefresh: false,
+      },
+    );
+    expect(loadedDelete.offsetDelta).toBe(-1);
+    nextOffset = advancePaginationOffset(nextOffset, loadedDelete.offsetDelta ?? 0);
+    expect(nextOffset).toBe(62);
+
+    // [UI-NB2] Authoritative counts beyond page 1 + non-truncating sourceInspirationIds
+    const { bridge } = createMockBowerHostBridge({ seedStarterDemo: false });
+    await bridge.boards.upsert({ slug: "editorial", name: "Editorial" });
+    for (let i = 0; i < 75; i += 1) {
+      await bridge.inspirations.importImage({
+        bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, i]),
+        title: i === 70 ? "Rare Obsidian Lighthouse Match" : `Gallery Shot ${i}`,
+        boardSlugs: i % 3 === 0 ? ["editorial"] : [],
+      });
+    }
+    const status75 = await bridge.vault.getStatus();
+    expect(status75.scopeCounts).toEqual({
+      all: 75,
+      inbox: 50,
+      personalTotal: 75,
+      personalEvidence: 75,
+      byBoard: { editorial: 25 },
+    });
+
+    const firstPage60 = await listInspirationsPage(bridge, { limit: 60, offset: 0 });
+    expect(firstPage60.items).toHaveLength(60);
+    expect(firstPage60.hasMore).toBe(true);
+    expect(firstPage60.nextOffset).toBe(60);
+
+    const existing300Ids = Array.from({ length: 300 }, (_, i) => `insp_full_${i}`);
+    const preservedIds = mergePreservedSourceInspirationIds({
+      existingIds: existing300Ids,
+      loadedIds: firstPage60.items.map((item) => item.id),
+      hasUnloadedPages: firstPage60.hasMore,
+    });
+    expect(preservedIds.length).toBe(360);
+    for (const id of existing300Ids) {
+      expect(preservedIds).toContain(id);
+    }
+
+    // [UI-NB3] Cross-page search hit on item #70 (beyond first 60 loaded) is hydrated & rendered, never false empty state
+    const loadedMap = new Map(firstPage60.items.map((item) => [item.id, item]));
+    const searchHits = await bridge.inspirations.search({
+      query: "Obsidian Lighthouse",
+      limit: 200,
+    });
+    expect(searchHits).toHaveLength(1);
+    expect(loadedMap.has(searchHits[0]?.id ?? "")).toBe(false);
+
+    const hydratedCrossPage = await hydrateCrossPageMatches(bridge, loadedMap, searchHits);
+    expect(hydratedCrossPage).toHaveLength(1);
+    const supplementalMap = new Map(hydratedCrossPage.map((item) => [item.id, item]));
+    const displaySource = mergeInspirationsForDisplay(firstPage60.items, supplementalMap, true);
+    const matchedDisplay = displaySource.filter((item) =>
+      searchHits.some((hit) => hit.id === item.id),
+    );
+    expect(matchedDisplay).toHaveLength(1);
+    expect(matchedDisplay[0]?.title).toBe("Rare Obsidian Lighthouse Match");
+
+    // [UI-NB4] App.tsx card callbacks read latest state via refs so InspirationCard memo stays intact
+    const appSrc = fs.readFileSync(path.join(RENDERER_ROOT, "App.tsx"), "utf8");
+    expect(appSrc).toContain("displayedInspirationsRef.current");
+    expect(appSrc).toContain("activeTasteRecordRef.current");
+    expect(appSrc).toContain("personalCorpusRef.current");
+    expect(appSrc).toContain("const handleOpenQuickLookByItem = useCallback(");
+    expect(appSrc).toContain("const handleQuickSetCardAccent = useCallback(");
+  });
+
+  it("20. [P-012 / UI-NB5..NB15 / CORE-NB10] 3-col gallery geometry, calm-card shadow, ErrorBoundary, ConfirmDialog catch, clean copy & meta CSP", async () => {
+    // [UI-NB5 & NB6] 3-column layout and exact inner-well row height estimate
+    expect(computeColumnCount(1060)).toBe(3);
+    expect(computeColumnCount(960)).toBe(3);
+    expect(computeColumnCount(720)).toBe(2);
+    expect(computeColumnCount(480)).toBe(1);
+    expect(estimateGalleryRowHeight(338)).toBe(Math.round((338 - 18) * 0.75 + 52 + 22));
+
+    const globalsCss = fs.readFileSync(path.join(RENDERER_ROOT, "styles/globals.css"), "utf8");
+    expect(globalsCss).toContain("--bower-host-card-shadow-hover");
+    expect(globalsCss).toContain(".calm-card:hover");
+    expect(globalsCss).not.toContain("transition-shadow");
+
+    // [UI-NB7] PanelErrorBoundary fallback renders cleanly & App wraps all 7 lazy overlays
+    const derivedErrorState = PanelErrorBoundary.getDerivedStateFromError(
+      new Error("Chunk load failed"),
+    );
+    expect(derivedErrorState).toEqual({
+      hasError: true,
+      errorMessage: "Chunk load failed",
+    });
+    const boundary = new PanelErrorBoundary({
+      panelName: "偏好与设置",
+      variant: "inline",
+      onClose: () => undefined,
+    });
+    boundary.state = {
+      hasError: true,
+      errorMessage: derivedErrorState.errorMessage ?? "Chunk load failed",
+      retryKey: 0,
+    };
+    const fallbackHtml = renderToStaticMarkup(boundary.render() as React.ReactElement);
+    expect(fallbackHtml).toContain("偏好与设置暂时无法加载");
+    expect(fallbackHtml).toContain("Chunk load failed");
+    expect(fallbackHtml).toContain("重试");
+    expect(fallbackHtml).toContain("关闭");
+
+    const appSrc = fs.readFileSync(path.join(RENDERER_ROOT, "App.tsx"), "utf8");
+    const boundaryCount = (appSrc.match(/<PanelErrorBoundary\b/g) ?? []).length;
+    expect(boundaryCount).toBe(7);
+
+    // [UI-NB9] ConfirmDialog source catches rejected onConfirm & renders inline error alert
+    const confirmSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/ui/confirm-dialog.tsx"),
+      "utf8",
+    );
+    expect(confirmSrc).toContain("await Promise.resolve(onConfirm())");
+    expect(confirmSrc).toContain("catch (error)");
+    expect(confirmSrc).toContain('role="alert"');
+    const confirmWithErrorHtml = renderToStaticMarkup(
+      React.createElement(ConfirmDialog, {
+        open: true,
+        onOpenChange: () => undefined,
+        title: "确认移除",
+        description: "移除后不可恢复",
+        errorMessage: "主进程拒绝删除",
+        onConfirm: () => undefined,
+      }),
+    );
+    expect(confirmWithErrorHtml).toContain("主进程拒绝删除");
+
+    // [UI-NB11 / NB13 / NB14] Dead export removed, engineering jargon cleaned, lg button converged to 36px (h-9)
+    const tasteHelpersSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "lib/taste-helpers.ts"),
+      "utf8",
+    );
+    expect(tasteHelpersSrc).not.toContain("tokensToScopedCssVars");
+    expect(appSrc).toContain("已重新整理本地搜索");
+    expect(appSrc).toContain("桌面服务暂未就绪");
+    expect(appSrc).not.toContain("检索索引重建完成");
+    expect(appSrc).not.toContain("初始化桌面连接失败");
+
+    const hostBridgeSrc = fs.readFileSync(path.join(RENDERER_ROOT, "lib/host-bridge.ts"), "utf8");
+    expect(hostBridgeSrc).not.toContain("Electron desktop host");
+    expect(hostBridgeSrc).toContain("桌面服务暂未就绪");
+
+    const buttonLgHtml = renderToStaticMarkup(
+      React.createElement(Button, { size: "lg" }, "Primary CTA"),
+    );
+    expect(buttonLgHtml).toContain("h-9");
+    expect(buttonLgHtml).not.toContain("h-10");
+
+    const segSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/ui/segmented-control.tsx"),
+      "utf8",
+    );
+    expect(segSrc).not.toContain("layoutId?: string");
+    const segHtml = renderToStaticMarkup(
+      React.createElement(SegmentedControl, {
+        options: [
+          { value: "a", label: "A" },
+          { value: "b", label: "B" },
+        ],
+        value: "a",
+        onValueChange: () => undefined,
+      }),
+    );
+    expect(segHtml).toContain('role="radiogroup"');
+
+    // [CORE-NB10] index.html defines meta CSP without frame-ancestors
+    const indexHtml = fs.readFileSync(path.join(RENDERER_ROOT, "index.html"), "utf8");
+    expect(indexHtml).toContain('http-equiv="Content-Security-Policy"');
+    expect(indexHtml).toContain("default-src 'self'");
+    expect(indexHtml).toContain("script-src 'self'");
+    expect(indexHtml).toContain("img-src 'self' bower-media: data: blob:");
+    expect(indexHtml).not.toContain("frame-ancestors");
   });
 });

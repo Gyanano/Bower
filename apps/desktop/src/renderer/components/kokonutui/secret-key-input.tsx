@@ -32,7 +32,6 @@ export interface ModelPresetInputProps {
   presets?: ReadonlyArray<ModelPresetOption>;
   placeholder?: string;
   disabled?: boolean;
-  layoutId?: string;
   ariaLabel?: string;
   className?: string;
 }

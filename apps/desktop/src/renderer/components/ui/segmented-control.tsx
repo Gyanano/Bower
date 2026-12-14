@@ -15,7 +15,6 @@ export interface SegmentedControlProps<T extends string = string> {
   options: ReadonlyArray<SegmentedControlOption<T>>;
   value: T;
   onValueChange: (value: T) => void;
-  layoutId?: string;
   size?: "sm" | "md";
   fullWidth?: boolean;
   ariaLabel?: string;

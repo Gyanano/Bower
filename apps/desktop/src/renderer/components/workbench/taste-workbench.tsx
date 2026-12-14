@@ -49,6 +49,7 @@ import {
   deriveTasteTokensCached,
   extractPersonalRulesForEditor,
   isSameVaultSession,
+  mergePreservedSourceInspirationIds,
   summarizeContrastAudit,
 } from "@/lib/taste-helpers";
 import { cn } from "@/lib/utils";
@@ -65,6 +66,7 @@ export interface TasteWorkbenchProps {
   onSelectTasteSlug: (slug: string) => void;
   boards: readonly BoardEntity[];
   allInspirations: readonly InspirationMeta[];
+  hasMoreInspirations?: boolean;
   activeBoardSlug: string | null;
   corpusScope: TasteCorpusScope;
   onCorpusScopeChange: (scope: TasteCorpusScope) => void;
@@ -131,6 +133,7 @@ export function TasteWorkbench({
   onSelectTasteSlug,
   boards,
   allInspirations,
+  hasMoreInspirations = false,
   activeBoardSlug,
   corpusScope,
   onCorpusScopeChange,
@@ -362,7 +365,11 @@ export function TasteWorkbench({
             slug: targetSlug,
             name: targetName,
             summary: activeTaste?.manifest.summary ?? "基于当前灵感自动提炼的个人设计规范。",
-            sourceInspirationIds: corpusInspirations.map((i) => i.id),
+            sourceInspirationIds: mergePreservedSourceInspirationIds({
+              existingIds: activeTaste?.manifest.sourceInspirationIds,
+              loadedIds: corpusInspirations.map((i) => i.id),
+              hasUnloadedPages: hasMoreInspirations,
+            }),
             tags: activeTaste?.manifest.tags ?? [],
             isDemo: activeTaste?.manifest.isDemo,
             swatchOverrides: nextOverrides,
@@ -391,6 +398,7 @@ export function TasteWorkbench({
       corpusInspirations,
       currentTargetSlug,
       elevationScale,
+      hasMoreInspirations,
       neutralWarmth,
       onSaveTaste,
       onShowStatusToast,

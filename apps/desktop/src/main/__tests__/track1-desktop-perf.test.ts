@@ -23,7 +23,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { DesktopStartupState } from "../bootstrap.js";
 import { registerIpcHandlers } from "../ipc-handlers.js";
 import { registerMediaProtocolHandler } from "../media-protocol.js";
-import { MainPerfTracker } from "../perf-diagnostics.js";
+import { estimatePayloadBytes, MainPerfTracker } from "../perf-diagnostics.js";
 import {
   clearTrustedIpcFrameCache,
   isTrustedIpcEvent,
@@ -181,7 +181,7 @@ describe("Track 1 Desktop Performance, Theme Persistence, Media LRU & Security C
       expect(diag.hits).toBeGreaterThanOrEqual(100);
       expect(diag.hitP95Ms).toBeLessThan(3);
 
-      // Post-warm [S1] junction on shard must still return 403
+      // Post-warm [S1] junction on shard must still return 403 without leaking local paths
       const statusA = vaultA.getStatus();
       if (!statusA.cacheDir) throw new Error("Expected cacheDir");
       const externalDir = path.join(root, "external");
@@ -192,6 +192,17 @@ describe("Track 1 Desktop Performance, Theme Persistence, Media LRU & Security C
       fs.symlinkSync(externalDir, shardDir, process.platform === "win32" ? "junction" : "dir");
       const traversalRes = await handler(new Request(`bower-media://thumb/${sha}/240`));
       expect(traversalRes.status).toBe(403);
+      const traversalBody = await traversalRes.text();
+      expect(traversalBody).toBe("Forbidden");
+      expect(traversalBody).not.toContain(root);
+      expect(traversalBody).not.toContain(statusA.cacheDir);
+
+      // [CORE-NB09] 404 response does not leak local paths
+      const missingRes = await handler(new Request(`bower-media://blob/${"f".repeat(64)}`));
+      expect(missingRes.status).toBe(404);
+      const missingBody = await missingRes.text();
+      expect(missingBody).toBe("Not Found");
+      expect(missingBody).not.toContain(root);
 
       // Cross-vault switch clears LRU
       await vaultA.open(path.join(root, "vault-b"), { name: "Vault B", createIfMissing: true });
@@ -435,5 +446,32 @@ describe("Track 1 Desktop Performance, Theme Persistence, Media LRU & Security C
       ),
     ).toBe(true);
     expect(existsSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("[CORE-NB07] estimates large 500-item listPage IPC payloads via bounded sampling in O(1)/bounded time", () => {
+    const payload = {
+      total: 500,
+      hasMore: true,
+      nextOffset: 500,
+      items: Array.from({ length: 500 }, (_, i) => ({
+        id: `insp_${i}`,
+        title: `Sample Item ${i}`,
+        notes: "N".repeat(200),
+        paletteOklch: ["oklch(0.55 0.2 255)", "oklch(0.75 0.1 80)"],
+        paletteHex: ["#3366CC", "#DDCC99"],
+        nested: { deep: { array: Array.from({ length: 50 }, (__, j) => `deep-${j}`) } },
+      })),
+    };
+    const t0 = performance.now();
+    const estimated = estimatePayloadBytes(payload);
+    const elapsedMs = performance.now() - t0;
+    expect(estimated).toBeGreaterThan(10_000);
+    expect(elapsedMs).toBeLessThan(20);
+
+    const tracker = new MainPerfTracker();
+    tracker.recordIpcCall(IPC_CHANNELS.inspirations.listPage, payload);
+    const diag = tracker.getDiagnostics();
+    expect(diag.ipc.totalCalls).toBe(1);
+    expect(diag.ipc.totalBytes).toBe(estimated);
   });
 });

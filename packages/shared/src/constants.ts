@@ -37,6 +37,8 @@ export const AI_PROVIDER_IDS = ["openai-compatible", "gemini"] as const;
 export const THUMB_SIZES = [96, 240, 480, 960] as const;
 export type ThumbSize = (typeof THUMB_SIZES)[number];
 export const DEFAULT_THUMB_SIZE: ThumbSize = 480;
+export const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
+export const MAX_IMAGE_BASE64_CHARS = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 64;
 
 export function isThumbSize(value: unknown): value is ThumbSize {
   return value === 96 || value === 240 || value === 480 || value === 960;

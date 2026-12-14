@@ -290,34 +290,19 @@ export function summarizeContrastAudit(derived: DerivedTasteResult): ContrastGua
   };
 }
 
-function toCssVarSegment(key: string): string {
-  return key
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-}
-
 /**
- * Converts DTCG Taste tokens into scoped CSS custom property pairs for live specimen previewing.
+ * Preserves existing `sourceInspirationIds` when paginated pages remain unloaded so saving
+ * a style never truncates a 300-item taste manifest to the first 60 loaded items.
  */
-export function tokensToScopedCssVars(tokens: DesignTokensDtcg): Record<string, string> {
-  const vars: Record<string, string> = {};
-  const groups = [
-    ["color", tokens.color],
-    ["spacing", tokens.spacing],
-    ["radius", tokens.radius],
-    ["elevation", tokens.elevation],
-    ["typography", tokens.typography],
-    ["motion", tokens.motion],
-  ] as const;
-
-  for (const [groupName, group] of groups) {
-    for (const [key, leaf] of Object.entries(group)) {
-      vars[`--bower-${groupName}-${toCssVarSegment(key)}`] = String(leaf.$value);
-    }
+export function mergePreservedSourceInspirationIds(params: {
+  existingIds: readonly string[] | undefined;
+  loadedIds: readonly string[];
+  hasUnloadedPages: boolean;
+}): string[] {
+  if (!params.hasUnloadedPages) {
+    return [...new Set(params.loadedIds)];
   }
-  return vars;
+  return [...new Set([...(params.existingIds ?? []), ...params.loadedIds])];
 }
 
 const DERIVED_TASTE_CACHE_MAX = 128;

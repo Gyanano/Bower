@@ -8,6 +8,7 @@ import {
   IPC_CHANNELS,
   resolveAppThemeState,
   type VaultEvent,
+  type VaultSessionRef,
 } from "@bower/shared";
 import { app, BrowserWindow, nativeTheme, session } from "electron";
 import { AiJobManager } from "./ai-job-manager.js";
@@ -178,6 +179,37 @@ function createMainWindow(): BrowserWindow {
     }
   });
 
+  const smokeConsoleErrors: Array<{
+    level: string;
+    message: string;
+    line: number;
+    sourceId: string;
+  }> = [];
+  const smokeLoadFailures: Array<{
+    errorCode: number;
+    errorDescription: string;
+    validatedURL: string;
+  }> = [];
+  if (SMOKE_EXIT_MS > 0) {
+    win.webContents.on("console-message", (details) => {
+      if (
+        details.level === "error" ||
+        details.level === "warning" ||
+        /Content Security Policy|CSP/i.test(details.message)
+      ) {
+        smokeConsoleErrors.push({
+          level: details.level,
+          message: details.message,
+          line: details.lineNumber,
+          sourceId: details.sourceId,
+        });
+      }
+    });
+    win.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL) => {
+      smokeLoadFailures.push({ errorCode, errorDescription, validatedURL });
+    });
+  }
+
   win.webContents.on("did-start-loading", () => {
     deepLinkRouter.resetReadiness(win.webContents);
   });
@@ -187,16 +219,30 @@ function createMainWindow(): BrowserWindow {
     deepLinkRouter.markDidFinishLoad(win.webContents);
     if (SMOKE_EXIT_MS > 0) {
       setTimeout(() => {
-        const status = vaultManager.getStatus();
+        let vaultSummary: {
+          isOpen: boolean;
+          counts: { inspirations: number; boards: number; tastes: number; components: number };
+        } = {
+          isOpen: false,
+          counts: { inspirations: 0, boards: 0, tastes: 0, components: 0 },
+        };
+        try {
+          const status = vaultManager.getStatus();
+          vaultSummary = {
+            isOpen: status.isOpen,
+            counts: status.counts,
+          };
+        } catch (err) {
+          console.error("[Bower] Smoke vault status diagnostic failed:", err);
+        }
         console.info(
           "[Bower] smoke diagnostics:",
           JSON.stringify({
             theme: currentThemeState,
             perf: perfTracker.getDiagnostics(vaultManager.getThumbCacheStats()),
-            vault: {
-              isOpen: status.isOpen,
-              counts: status.counts,
-            },
+            vault: vaultSummary,
+            consoleErrors: smokeConsoleErrors,
+            loadFailures: smokeLoadFailures,
           }),
         );
         app.quit();
@@ -264,7 +310,7 @@ if (!singleInstanceLock) {
       console.error("[Bower] Failed to close vault manager during shutdown:", err);
     }
     try {
-      await shutdownThumbWorkerPool();
+      await shutdownThumbWorkerPool({ permanent: true });
     } catch (err) {
       console.error("[Bower] Failed to shutdown thumbnail worker pool during shutdown:", err);
     }
@@ -376,9 +422,16 @@ if (!singleInstanceLock) {
       if (deferredDemoStarted || !firstPaintReady || !bootstrapSettled || shutdownStarted) {
         return;
       }
-      const status = vaultManager.getStatus();
+      let status: ReturnType<VaultManager["getStatus"]>;
+      try {
+        status = vaultManager.getStatus();
+      } catch (err) {
+        console.error("[Bower] Deferred starter demo status check failed:", err);
+        return;
+      }
       if (
         !status.isOpen ||
+        !status.vaultInstanceKey ||
         status.manifest?.starterDemoSeeded === true ||
         status.counts.inspirations > 0 ||
         status.counts.boards > 0 ||
@@ -387,13 +440,19 @@ if (!singleInstanceLock) {
       ) {
         return;
       }
+      const expectedSession: VaultSessionRef = {
+        vaultInstanceKey: status.vaultInstanceKey,
+        vaultEpoch: status.vaultEpoch,
+      };
       deferredDemoStarted = true;
       setImmediate(() => {
         if (shutdownStarted) {
           return;
         }
         void loadDemoImages()
-          .then((demoImages) => vaultManager.seedStarterDemoIfNeeded({ demoImages }))
+          .then((demoImages) =>
+            vaultManager.seedDeferredStarterDemoIfNeeded(expectedSession, { demoImages }),
+          )
           .catch((err) => {
             console.error("[Bower] Deferred starter demo seeding failed:", err);
           });

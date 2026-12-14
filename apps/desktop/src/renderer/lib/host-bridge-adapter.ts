@@ -10,6 +10,7 @@ import {
   type InspirationListItem,
   type InspirationListPageInput,
   type InspirationMeta,
+  type InspirationScopeCounts,
   type InspirationStatus,
   oklchToDisplayHex,
   type PerfDiagnostics,
@@ -70,6 +71,8 @@ export interface IncrementalWorkspaceState {
   tastes: readonly TasteManifest[];
   components: readonly ComponentMeta[];
   counts?: VaultCounts;
+  scopeCounts?: InspirationScopeCounts;
+  activeBoardSlug?: string;
 }
 
 export interface IncrementalPatchResult {
@@ -80,6 +83,8 @@ export interface IncrementalPatchResult {
   nextTastes?: TasteManifest[];
   nextComponents?: ComponentMeta[];
   nextCounts?: VaultCounts;
+  nextScopeCounts?: InspirationScopeCounts;
+  offsetDelta?: number;
   shouldPulseRibbon?: boolean;
   createdInspirationId?: string;
   updatedInspiration?: InspirationViewItem;
@@ -256,6 +261,9 @@ function isBinaryPayloadRejectedError(error: unknown): boolean {
       ? (error as { code: string }).code
       : "";
   const message = error instanceof Error ? error.message : String(error);
+  if (/not exceeding|exceeds|FILE_TOO_LARGE/i.test(message)) {
+    return false;
+  }
   return (
     code === "VALIDATION_ERROR" ||
     /unrecognized|bytesBase64|filePath|bytes|strict|invalid_type/i.test(message)
@@ -352,26 +360,114 @@ export async function getPerfDiagnostics(
   }
 }
 
+export function advancePaginationOffset(
+  currentOffset: number | null,
+  delta: number,
+): number | null {
+  if (currentOffset === null) {
+    return null;
+  }
+  return Math.max(0, currentOffset + delta);
+}
+
+/**
+ * Hydrates cross-page search or filter hits that were not yet loaded into the initial page,
+ * fetching full items via `inspirations.get` only when only IDs are supplied.
+ */
+export async function hydrateCrossPageMatches(
+  bridge: Pick<BowerHostBridge, "inspirations">,
+  loadedById: ReadonlyMap<string, InspirationViewItem>,
+  matchedItemsOrIds: readonly (InspirationMeta | string)[],
+): Promise<InspirationViewItem[]> {
+  const results: InspirationViewItem[] = [];
+  const missingIds: string[] = [];
+
+  for (const entry of matchedItemsOrIds) {
+    if (typeof entry === "string") {
+      if (!loadedById.has(entry)) {
+        missingIds.push(entry);
+      }
+      continue;
+    }
+    const existing = loadedById.get(entry.id);
+    if (!existing) {
+      results.push(hydrateInspiration(entry));
+    }
+  }
+
+  if (missingIds.length > 0 && typeof bridge.inspirations.get === "function") {
+    const fetched = await Promise.all(
+      missingIds.map((id) => bridge.inspirations.get(id).catch(() => null)),
+    );
+    for (const item of fetched) {
+      if (item) {
+        results.push(hydrateInspiration(item));
+      }
+    }
+  }
+
+  return results;
+}
+
+export function mergeInspirationsForDisplay(
+  loaded: readonly InspirationViewItem[],
+  supplementalById: ReadonlyMap<string, InspirationViewItem>,
+  useSupplemental: boolean,
+): InspirationViewItem[] {
+  if (!useSupplemental || supplementalById.size === 0) {
+    return loaded as InspirationViewItem[];
+  }
+  const seen = new Set<string>(loaded.map((item) => item.id));
+  const merged = [...loaded];
+  for (const [id, item] of supplementalById.entries()) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
 function patchInspirationArray(
   current: readonly InspirationViewItem[],
   incoming: InspirationMeta,
   mode: "created" | "updated",
-): { next: InspirationViewItem[]; hydrated: InspirationViewItem } {
+  activeBoardSlug?: string,
+): {
+  next: InspirationViewItem[];
+  hydrated: InspirationViewItem;
+  inserted: boolean;
+  matched: boolean;
+} {
   const existingIdx = current.findIndex((item) => item.id === incoming.id);
   const existing = existingIdx >= 0 ? current[existingIdx] : undefined;
   const hydrated = hydrateInspiration(incoming, existing);
   if (existingIdx >= 0) {
     if (hydrated === existing) {
-      return { next: current as InspirationViewItem[], hydrated };
+      return {
+        next: current as InspirationViewItem[],
+        hydrated,
+        inserted: false,
+        matched: true,
+      };
     }
     const copy = current.slice();
     copy[existingIdx] = hydrated;
-    return { next: copy, hydrated };
+    return { next: copy, hydrated, inserted: false, matched: true };
   }
   if (mode === "created") {
-    return { next: [hydrated, ...current], hydrated };
+    if (activeBoardSlug && !incoming.boardSlugs.includes(activeBoardSlug)) {
+      return {
+        next: current as InspirationViewItem[],
+        hydrated,
+        inserted: false,
+        matched: false,
+      };
+    }
+    return { next: [hydrated, ...current], hydrated, inserted: true, matched: false };
   }
-  return { next: [hydrated, ...current], hydrated };
+  // Never prepend unknown `updated` items into loaded pages (preserves pagination order & offsets).
+  return { next: current as InspirationViewItem[], hydrated, inserted: false, matched: false };
 }
 
 function patchBySlug<T extends { slug: string }>(current: readonly T[], incoming: T): T[] {
@@ -392,11 +488,14 @@ export function applyIncrementalVaultEvent(
   state: IncrementalWorkspaceState,
   event: VaultEvent,
 ): IncrementalPatchResult {
+  const nextScopeCounts = "scopeCounts" in event ? event.scopeCounts : undefined;
+
   if (event.type === "vault:reconciled") {
     return {
       handled: false,
       needsFullRefresh: true,
       nextCounts: event.counts,
+      ...(nextScopeCounts ? { nextScopeCounts } : {}),
     };
   }
 
@@ -419,6 +518,7 @@ export function applyIncrementalVaultEvent(
       handled: false,
       needsFullRefresh: true,
       nextCounts: event.counts,
+      ...(nextScopeCounts ? { nextScopeCounts } : {}),
     };
   }
 
@@ -429,14 +529,37 @@ export function applyIncrementalVaultEvent(
       event.action === "created")
   ) {
     if (!event.inspiration) {
-      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
+      return {
+        handled: false,
+        needsFullRefresh: true,
+        nextCounts: event.counts,
+        ...(nextScopeCounts ? { nextScopeCounts } : {}),
+      };
     }
-    const patched = patchInspirationArray(state.inspirations, event.inspiration, "created");
+    const patched = patchInspirationArray(
+      state.inspirations,
+      event.inspiration,
+      "created",
+      state.activeBoardSlug,
+    );
+    if (!patched.inserted && !patched.matched) {
+      return {
+        handled: false,
+        needsFullRefresh: false,
+        nextCounts: event.counts,
+        ...(nextScopeCounts ? { nextScopeCounts } : {}),
+        shouldPulseRibbon: true,
+        createdInspirationId: patched.hydrated.id,
+        updatedInspiration: patched.hydrated,
+      };
+    }
     return {
       handled: true,
       needsFullRefresh: false,
       nextInspirations: patched.next,
       nextCounts: event.counts,
+      ...(nextScopeCounts ? { nextScopeCounts } : {}),
+      offsetDelta: patched.inserted ? 1 : 0,
       shouldPulseRibbon: true,
       createdInspirationId: patched.hydrated.id,
       updatedInspiration: patched.hydrated,
@@ -450,14 +573,29 @@ export function applyIncrementalVaultEvent(
       event.action === "updated")
   ) {
     if (!event.inspiration) {
-      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
+      return {
+        handled: false,
+        needsFullRefresh: true,
+        nextCounts: event.counts,
+        ...(nextScopeCounts ? { nextScopeCounts } : {}),
+      };
     }
     const patched = patchInspirationArray(state.inspirations, event.inspiration, "updated");
+    if (!patched.matched) {
+      return {
+        handled: false,
+        needsFullRefresh: false,
+        nextCounts: event.counts,
+        ...(nextScopeCounts ? { nextScopeCounts } : {}),
+        updatedInspiration: patched.hydrated,
+      };
+    }
     return {
       handled: true,
       needsFullRefresh: false,
       nextInspirations: patched.next,
       nextCounts: event.counts,
+      ...(nextScopeCounts ? { nextScopeCounts } : {}),
       updatedInspiration: patched.hydrated,
     };
   }
@@ -470,13 +608,23 @@ export function applyIncrementalVaultEvent(
   ) {
     const deletedId = event.id;
     if (!deletedId) {
-      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
+      return {
+        handled: false,
+        needsFullRefresh: true,
+        nextCounts: event.counts,
+        ...(nextScopeCounts ? { nextScopeCounts } : {}),
+      };
     }
+    const wasLoaded = state.inspirations.some((item) => item.id === deletedId);
     return {
       handled: true,
       needsFullRefresh: false,
-      nextInspirations: state.inspirations.filter((item) => item.id !== deletedId),
+      ...(wasLoaded
+        ? { nextInspirations: state.inspirations.filter((item) => item.id !== deletedId) }
+        : {}),
       nextCounts: event.counts,
+      ...(nextScopeCounts ? { nextScopeCounts } : {}),
+      offsetDelta: wasLoaded ? -1 : 0,
       deletedInspirationId: deletedId,
     };
   }
@@ -488,13 +636,19 @@ export function applyIncrementalVaultEvent(
       (event.action === "created" || event.action === "updated"))
   ) {
     if (!event.board) {
-      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
+      return {
+        handled: false,
+        needsFullRefresh: true,
+        nextCounts: event.counts,
+        ...(nextScopeCounts ? { nextScopeCounts } : {}),
+      };
     }
     return {
       handled: true,
       needsFullRefresh: false,
       nextBoards: patchBySlug(state.boards, event.board),
       nextCounts: event.counts,
+      ...(nextScopeCounts ? { nextScopeCounts } : {}),
     };
   }
 
@@ -504,7 +658,12 @@ export function applyIncrementalVaultEvent(
   ) {
     const slug = event.slug;
     if (!slug) {
-      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
+      return {
+        handled: false,
+        needsFullRefresh: true,
+        nextCounts: event.counts,
+        ...(nextScopeCounts ? { nextScopeCounts } : {}),
+      };
     }
     return {
       handled: true,
@@ -516,6 +675,7 @@ export function applyIncrementalVaultEvent(
           : item,
       ),
       nextCounts: event.counts,
+      ...(nextScopeCounts ? { nextScopeCounts } : {}),
     };
   }
 
@@ -528,13 +688,19 @@ export function applyIncrementalVaultEvent(
     const tastePayload =
       event.type === "taste:upserted" ? (event.tasteSummary ?? event.taste) : event.tasteSummary;
     if (!tastePayload) {
-      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
+      return {
+        handled: false,
+        needsFullRefresh: true,
+        nextCounts: event.counts,
+        ...(nextScopeCounts ? { nextScopeCounts } : {}),
+      };
     }
     return {
       handled: true,
       needsFullRefresh: false,
       nextTastes: patchBySlug(state.tastes, tastePayload),
       nextCounts: event.counts,
+      ...(nextScopeCounts ? { nextScopeCounts } : {}),
       upsertedTasteSlug: tastePayload.slug,
     };
   }
@@ -545,13 +711,19 @@ export function applyIncrementalVaultEvent(
   ) {
     const slug = event.slug;
     if (!slug) {
-      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
+      return {
+        handled: false,
+        needsFullRefresh: true,
+        nextCounts: event.counts,
+        ...(nextScopeCounts ? { nextScopeCounts } : {}),
+      };
     }
     return {
       handled: true,
       needsFullRefresh: false,
       nextTastes: state.tastes.filter((t) => t.slug !== slug),
       nextCounts: event.counts,
+      ...(nextScopeCounts ? { nextScopeCounts } : {}),
       deletedTasteSlug: slug,
     };
   }
@@ -563,13 +735,19 @@ export function applyIncrementalVaultEvent(
       (event.action === "created" || event.action === "updated"))
   ) {
     if (!event.component) {
-      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
+      return {
+        handled: false,
+        needsFullRefresh: true,
+        nextCounts: event.counts,
+        ...(nextScopeCounts ? { nextScopeCounts } : {}),
+      };
     }
     return {
       handled: true,
       needsFullRefresh: false,
       nextComponents: patchBySlug(state.components, event.component),
       nextCounts: event.counts,
+      ...(nextScopeCounts ? { nextScopeCounts } : {}),
     };
   }
 
@@ -579,13 +757,19 @@ export function applyIncrementalVaultEvent(
   ) {
     const slug = event.slug;
     if (!slug) {
-      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
+      return {
+        handled: false,
+        needsFullRefresh: true,
+        nextCounts: event.counts,
+        ...(nextScopeCounts ? { nextScopeCounts } : {}),
+      };
     }
     return {
       handled: true,
       needsFullRefresh: false,
       nextComponents: state.components.filter((c) => c.slug !== slug),
       nextCounts: event.counts,
+      ...(nextScopeCounts ? { nextScopeCounts } : {}),
     };
   }
 
@@ -593,5 +777,6 @@ export function applyIncrementalVaultEvent(
     handled: false,
     needsFullRefresh: true,
     nextCounts: event.counts,
+    ...(nextScopeCounts ? { nextScopeCounts } : {}),
   };
 }

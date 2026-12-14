@@ -272,7 +272,7 @@ export function CommandPalette({
       list.push({
         id: "action-rebuild-index",
         group: actionsGroup,
-        title: labels?.rebuildIndex ?? (isZh ? "重建本地搜索索引" : "Rebuild Search Index"),
+        title: labels?.rebuildIndex ?? (isZh ? "重新整理搜索内容" : "Refresh Search Content"),
         subtitle: isZh ? "刷新全部作品与画板检索记录" : "Refresh local search records",
         keywords: "rebuild index rescan 重建 索引",
         icon: <RefreshCw className="size-4 text-[var(--bower-host-ink-3)]" />,

@@ -18,6 +18,7 @@ import {
   type InspirationListPageOutput,
   type InspirationMeta,
   InspirationMetaSchema,
+  type InspirationScopeCounts,
   type ListInspirationsQuery,
   ListInspirationsQuerySchema,
   oklabDistanceSquared,
@@ -436,6 +437,43 @@ export class SqliteIndexManager {
       this.cachedCounts = this.queryCountsFromDb(db);
     }
     return { ...this.cachedCounts };
+  }
+
+  getScopeCounts(): InspirationScopeCounts {
+    const db = this.requireDb();
+    const summary = db
+      .prepare(
+        `SELECT
+          COUNT(*) AS all_count,
+          COALESCE(SUM(CASE WHEN is_demo = 0 AND json_array_length(board_slugs_json) = 0 THEN 1 ELSE 0 END), 0) AS inbox_count,
+          COALESCE(SUM(CASE WHEN is_demo = 0 THEN 1 ELSE 0 END), 0) AS personal_total,
+          COALESCE(SUM(CASE WHEN is_demo = 0 AND excluded_from_taste = 0 THEN 1 ELSE 0 END), 0) AS personal_evidence
+        FROM inspirations_index`,
+      )
+      .get() as {
+      all_count: number;
+      inbox_count: number;
+      personal_total: number;
+      personal_evidence: number;
+    };
+    const boardRows = db
+      .prepare(
+        `SELECT j.value AS slug, COUNT(*) AS count
+         FROM inspirations_index i, json_each(i.board_slugs_json) j
+         GROUP BY j.value`,
+      )
+      .all() as Array<{ slug: string; count: number }>;
+    const byBoard: Record<string, number> = {};
+    for (const row of boardRows) {
+      byBoard[row.slug] = row.count;
+    }
+    return {
+      all: summary.all_count,
+      inbox: summary.inbox_count,
+      personalTotal: summary.personal_total,
+      personalEvidence: summary.personal_evidence,
+      byBoard,
+    };
   }
 
   private adjustCachedCount(entityType: IndexedEntityType, delta: number): void {

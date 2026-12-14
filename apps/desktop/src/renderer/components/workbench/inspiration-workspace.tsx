@@ -11,6 +11,7 @@ export interface InspirationWorkspaceProps {
   scope: CaptureScope;
   boards: readonly BoardEntity[];
   items: readonly InspirationViewItem[];
+  totalCount?: number;
   loading: boolean;
   hasMore?: boolean;
   loadingMore?: boolean;
@@ -34,18 +35,25 @@ export interface InspirationWorkspaceProps {
   scrollElementRef?: React.RefObject<HTMLElement | null>;
 }
 
-const GRID_GAP_PX = 20;
+const GRID_GAP_PX = 22;
 
-function computeColumnCount(widthPx: number): number {
-  if (widthPx >= 1020) return 4;
-  if (widthPx >= 620) return 3;
-  return 2;
+export function computeColumnCount(widthPx: number): number {
+  if (widthPx >= 960) return 3;
+  if (widthPx >= 640) return 2;
+  return 1;
+}
+
+export function estimateGalleryRowHeight(cardWidth: number): number {
+  // Inner image well width = cardWidth - 18px (2*1px border + 2*8px card padding)
+  const wellWidth = Math.max(120, cardWidth - 18);
+  return Math.round(wellWidth * 0.75 + 52 + GRID_GAP_PX);
 }
 
 export function InspirationWorkspace({
   scope,
   boards,
   items,
+  totalCount,
   loading,
   hasMore = false,
   loadingMore = false,
@@ -70,29 +78,53 @@ export function InspirationWorkspace({
 }: InspirationWorkspaceProps) {
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const gridHostRef = React.useRef<HTMLDivElement | null>(null);
-  const [containerWidth, setContainerWidth] = React.useState(960);
+  const [containerWidth, setContainerWidth] = React.useState(1060);
+  const [scrollMargin, setScrollMargin] = React.useState(0);
+
+  const measureGeometry = React.useCallback(() => {
+    const el = gridHostRef.current;
+    if (!el) {
+      return;
+    }
+    if (el.clientWidth > 0) {
+      setContainerWidth(el.clientWidth);
+    }
+    const scrollEl = scrollElementRef?.current;
+    if (scrollEl) {
+      const nextMargin = Math.max(
+        0,
+        Math.round(
+          el.getBoundingClientRect().top -
+            scrollEl.getBoundingClientRect().top +
+            scrollEl.scrollTop,
+        ),
+      );
+      setScrollMargin((prev) => (prev === nextMargin ? prev : nextMargin));
+    } else {
+      const fallbackMargin = Math.max(0, el.offsetTop);
+      setScrollMargin((prev) => (prev === fallbackMargin ? prev : fallbackMargin));
+    }
+  }, [scrollElementRef]);
 
   React.useEffect(() => {
     const el = gridHostRef.current;
-    if (!el || typeof ResizeObserver === "undefined") {
+    if (!el) {
       return;
     }
-    const updateWidth = () => {
-      const nextWidth = el.clientWidth;
-      if (nextWidth > 0) {
-        setContainerWidth(nextWidth);
-      }
-    };
-    updateWidth();
+    measureGeometry();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (entry && entry.contentRect.width > 0) {
         setContainerWidth(Math.round(entry.contentRect.width));
       }
+      measureGeometry();
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [measureGeometry]);
 
   const activeBoard = React.useMemo(() => {
     if (scope.kind !== "board") return null;
@@ -115,10 +147,16 @@ export function InspirationWorkspace({
     ? (DIMENSION_ITEMS.find((d) => d.id === dimensionFilter)?.label ?? dimensionFilter)
     : null;
 
+  const layoutTrigger = `${hasActiveFilters}:${viewingDemo}:${items.length === 0}`;
+  React.useEffect(() => {
+    if (layoutTrigger) {
+      measureGeometry();
+    }
+  }, [layoutTrigger, measureGeometry]);
+
   const columnCount = computeColumnCount(containerWidth);
   const cardWidth = Math.max(180, (containerWidth - GRID_GAP_PX * (columnCount - 1)) / columnCount);
-  // Exact constant row height: 4:3 image well + 16px card vertical padding + 34px footer + 2px border + row gap
-  const estimatedRowHeight = Math.round(cardWidth * 0.75 + 52 + GRID_GAP_PX);
+  const estimatedRowHeight = estimateGalleryRowHeight(cardWidth);
 
   const rows = React.useMemo(() => {
     const grouped: InspirationViewItem[][] = [];
@@ -132,8 +170,11 @@ export function InspirationWorkspace({
     count: rows.length,
     getScrollElement: () => scrollElementRef?.current ?? null,
     estimateSize: () => estimatedRowHeight,
+    scrollMargin,
     overscan: 2,
   });
+
+  const displayCount = hasActiveFilters ? items.length : (totalCount ?? items.length);
 
   const virtualRows = rowVirtualizer.getVirtualItems();
 
@@ -171,7 +212,7 @@ export function InspirationWorkspace({
             {scopeTitle}
           </h1>
           <span className="font-mono text-[12px] tabular-nums text-[var(--bower-host-ink-3)]">
-            {items.length} 项
+            {displayCount} 项
           </span>
           {viewingDemo && (
             <span className="rounded-[6px] bg-[var(--bower-host-accent-soft)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--bower-host-accent-soft-ink)]">
@@ -226,8 +267,8 @@ export function InspirationWorkspace({
       {/* Gallery Body */}
       <div ref={gridHostRef} className="min-w-0">
         {loading && items.length === 0 ? (
-          <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4">
-            {[1, 2, 3, 4].map((idx) => (
+          <div className="grid grid-cols-1 gap-[22px] sm:grid-cols-2 lg:grid-cols-3">
+            {[1, 2, 3].map((idx) => (
               <div
                 key={idx}
                 className="aspect-[4/3] rounded-[var(--bower-host-card-radius)] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)]"
@@ -281,7 +322,7 @@ export function InspirationWorkspace({
         ) : virtualRows.length === 0 ? (
           /* Initial paint / SSR fallback renders visible rows cleanly before ResizeObserver measures */
           <div
-            className="grid gap-5"
+            className="grid gap-[22px]"
             style={{ gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))` }}
           >
             {rows
@@ -311,9 +352,9 @@ export function InspirationWorkspace({
                   key={virtualRow.key}
                   data-index={virtualRow.index}
                   ref={rowVirtualizer.measureElement}
-                  className="cv-auto absolute top-0 left-0 grid w-full pb-5"
+                  className="cv-auto absolute top-0 left-0 grid w-full pb-[22px]"
                   style={{
-                    transform: `translateY(${virtualRow.start}px)`,
+                    transform: `translateY(${virtualRow.start - rowVirtualizer.options.scrollMargin}px)`,
                     gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))`,
                     columnGap: `${GRID_GAP_PX}px`,
                   }}

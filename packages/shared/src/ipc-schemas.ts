@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { paletteOklchToDisplayHex } from "./color-oklch.js";
-import { APP_THEME_BACKGROUND_COLORS } from "./constants.js";
+import {
+  APP_THEME_BACKGROUND_COLORS,
+  MAX_IMAGE_BASE64_CHARS,
+  MAX_IMAGE_BYTES,
+} from "./constants.js";
 import type { BowerErrorCode } from "./errors.js";
 import {
   AiProviderIdSchema,
@@ -156,6 +160,15 @@ export const VaultCountsSchema = z.strictObject({
 });
 export type VaultCounts = z.infer<typeof VaultCountsSchema>;
 
+export const InspirationScopeCountsSchema = z.strictObject({
+  all: z.number().int().nonnegative(),
+  inbox: z.number().int().nonnegative(),
+  personalTotal: z.number().int().nonnegative(),
+  personalEvidence: z.number().int().nonnegative(),
+  byBoard: z.record(z.string(), z.number().int().nonnegative()),
+});
+export type InspirationScopeCounts = z.infer<typeof InspirationScopeCountsSchema>;
+
 export interface VaultStatus {
   isOpen: boolean;
   vaultDir: string | null;
@@ -163,6 +176,7 @@ export interface VaultStatus {
   indexDbPath: string | null;
   manifest: VaultManifest | null;
   counts: VaultCounts;
+  scopeCounts?: InspirationScopeCounts;
   lastReconciledAt: string | null;
   vaultInstanceKey: string;
   vaultEpoch: number;
@@ -320,14 +334,16 @@ function toBinaryUint8Array(value: unknown): Uint8Array | null {
 }
 
 export const BinaryImageBytesSchema = z
-  .custom<Uint8Array>(
-    (value) => toBinaryUint8Array(value) !== null,
-    "Image bytes must be a non-empty Uint8Array or ArrayBuffer",
-  )
+  .custom<Uint8Array>((value) => {
+    const converted = toBinaryUint8Array(value);
+    return converted !== null && converted.byteLength <= MAX_IMAGE_BYTES;
+  }, `Image bytes must be a non-empty Uint8Array or ArrayBuffer not exceeding ${MAX_IMAGE_BYTES} bytes`)
   .transform((value) => {
     const converted = toBinaryUint8Array(value);
-    if (!converted) {
-      throw new Error("Image bytes must be a non-empty Uint8Array or ArrayBuffer");
+    if (!converted || converted.byteLength > MAX_IMAGE_BYTES) {
+      throw new Error(
+        `Image bytes must be a non-empty Uint8Array or ArrayBuffer not exceeding ${MAX_IMAGE_BYTES} bytes`,
+      );
     }
     return converted;
   });
@@ -335,7 +351,7 @@ export const BinaryImageBytesSchema = z
 export const ImportImageInputSchema = z
   .strictObject({
     filePath: z.string().min(1).optional(),
-    bytesBase64: z.string().min(1).optional(),
+    bytesBase64: z.string().min(1).max(MAX_IMAGE_BASE64_CHARS).optional(),
     bytes: BinaryImageBytesSchema.optional(),
     fileName: z.string().max(255).optional(),
     title: z.string().trim().min(1).max(200).optional(),
@@ -700,6 +716,7 @@ const incrementalMutationCommonFields = {
   tasteSummary: TasteManifestSchema.optional(),
   component: ComponentMetaSchema.optional(),
   counts: VaultCountsSchema.optional(),
+  scopeCounts: InspirationScopeCountsSchema.optional(),
   requiresFullRefresh: z.boolean().optional(),
 };
 
@@ -799,6 +816,7 @@ export const VaultEventSchema = z.discriminatedUnion("type", [
     ts: IsoDateTimeSchema,
     backfilledReceipts: z.number().int().nonnegative(),
     counts: VaultCountsSchema,
+    scopeCounts: InspirationScopeCountsSchema.optional(),
     entity: VaultEventEntitySchema.optional(),
     action: VaultEventActionSchema.optional(),
     requiresFullRefresh: z.boolean().optional(),

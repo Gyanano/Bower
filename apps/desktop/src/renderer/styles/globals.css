@@ -43,6 +43,7 @@
 
   --bower-host-danger: #b42318;
   --bower-host-danger-hover: #912018;
+  --bower-host-danger-fg: #ffffff;
   --bower-host-danger-soft: #fdeceb;
   --bower-host-success: #146c43;
   --bower-host-success-soft: #e6f4ec;
@@ -50,6 +51,7 @@
   --bower-host-warning-soft: #fef3c7;
 
   --bower-host-card-shadow: 0 1px 2px rgba(26, 28, 27, 0.04);
+  --bower-host-card-shadow-hover: 0 6px 18px rgba(0, 43, 107, 0.08);
   --bower-host-pill-shadow: 0 1px 2px rgba(26, 28, 27, 0.08), 0 0 0 0.5px rgba(0, 43, 107, 0.12);
   --bower-host-elevated-shadow:
     0 18px 44px rgba(26, 28, 27, 0.16), 0 2px 6px rgba(26, 28, 27, 0.06);
@@ -86,7 +88,7 @@
 
   --bower-host-ink: #f4f4f5;
   --bower-host-ink-2: #a6a6af;
-  --bower-host-ink-3: #7e7e88;
+  --bower-host-ink-3: #8a8a94;
 
   --bower-host-border: rgba(255, 255, 255, 0.085);
   --bower-host-border-strong: rgba(255, 255, 255, 0.18);
@@ -104,15 +106,18 @@
   --bower-host-selected-ring: inset 0 0 0 1.5px rgba(244, 244, 245, 0.72);
   --bower-host-ring: rgba(244, 244, 245, 0.32);
 
-  --bower-host-danger: #f04438;
-  --bower-host-danger-hover: #ff5b4f;
-  --bower-host-danger-soft: rgba(240, 68, 56, 0.16);
+  --bower-host-danger: #ff6b5f;
+  --bower-host-danger-hover: #ff8076;
+  --bower-host-danger-fg: #111112;
+  --bower-host-danger-soft: rgba(240, 68, 56, 0.1);
   --bower-host-success: #32d583;
   --bower-host-success-soft: rgba(50, 213, 131, 0.14);
   --bower-host-warning: #fdb022;
   --bower-host-warning-soft: rgba(253, 176, 34, 0.16);
 
   --bower-host-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --bower-host-card-shadow-hover:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 8px 22px rgba(0, 0, 0, 0.45);
   --bower-host-pill-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 1px 3px rgba(0, 0, 0, 0.45);
   --bower-host-elevated-shadow: 0 22px 48px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.36);
   --bower-host-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.07);
@@ -248,6 +253,18 @@
   .cv-auto {
     content-visibility: auto;
     contain-intrinsic-size: auto 260px;
+  }
+
+  .calm-card {
+    box-shadow: var(--bower-host-card-shadow);
+    transition:
+      transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .calm-card:hover {
+    box-shadow: var(--bower-host-card-shadow-hover);
+    transform: translateY(-1px);
   }
 
   .taste-ribbon-pulse {

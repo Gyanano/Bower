@@ -46,6 +46,7 @@ import {
   type InspirationListPageOutput,
   type InspirationMeta,
   InspirationMetaSchema,
+  type InspirationScopeCounts,
   isThumbSize,
   type ListInspirationsQuery,
   type RebuildIndexResult,
@@ -71,6 +72,7 @@ import {
   type VaultManifest,
   VaultManifestSchema,
   type VaultSessionRef,
+  VaultSessionRefSchema,
   type VaultStatus,
 } from "@bower/shared";
 import { AsyncMutex } from "./async-mutex.js";
@@ -962,6 +964,7 @@ export class VaultManager {
         action: "reconciled",
         backfilledReceipts,
         counts,
+        scopeCounts: ctx.indexManager.getScopeCounts(),
         requiresFullRefresh: true,
       });
     } catch (err) {
@@ -989,6 +992,7 @@ export class VaultManager {
         indexDbPath: null,
         manifest: null,
         counts: { inspirations: 0, boards: 0, tastes: 0, components: 0 },
+        scopeCounts: { all: 0, inbox: 0, personalTotal: 0, personalEvidence: 0, byBoard: {} },
         lastReconciledAt: null,
         vaultInstanceKey: "",
         vaultEpoch: 0,
@@ -999,6 +1003,7 @@ export class VaultManager {
     return this.buildCommittedStatus({
       ctx,
       counts: ctx.indexManager.getCounts(),
+      scopeCounts: ctx.indexManager.getScopeCounts(),
       lastReconciledAt: ctx.indexManager.getLastReconciledAt(),
     });
   }
@@ -1006,8 +1011,17 @@ export class VaultManager {
   private buildCommittedStatus(params: {
     ctx: VaultContext;
     counts: VaultStatus["counts"];
+    scopeCounts?: InspirationScopeCounts;
     lastReconciledAt: string | null;
   }): VaultStatus {
+    let scopeCounts = params.scopeCounts;
+    if (!scopeCounts) {
+      try {
+        scopeCounts = params.ctx.indexManager.getScopeCounts();
+      } catch {
+        scopeCounts = undefined;
+      }
+    }
     return {
       isOpen: true,
       vaultDir: params.ctx.vaultDir,
@@ -1015,6 +1029,7 @@ export class VaultManager {
       indexDbPath: params.ctx.indexManager.dbPath,
       manifest: params.ctx.manifest,
       counts: params.counts,
+      ...(scopeCounts ? { scopeCounts } : {}),
       lastReconciledAt: params.lastReconciledAt,
       vaultInstanceKey: params.ctx.vaultInstanceKey,
       vaultEpoch: params.ctx.vaultEpoch,
@@ -2197,8 +2212,18 @@ export class VaultManager {
    * Seeds starter demo assets only for fresh unseeded empty vaults when none of the fixed
    * starter seed targets are occupied by user assets.
    */
-  async seedStarterDemoIfNeeded(options?: { demoImages?: StarterDemoImagesMap }): Promise<boolean> {
+  async seedStarterDemoIfNeeded(options?: {
+    demoImages?: StarterDemoImagesMap;
+    expectedSession?: VaultSessionRef;
+  }): Promise<boolean> {
     return this.runWriteWithContextLock(async (ctx) => {
+      if (
+        options?.expectedSession &&
+        (ctx.vaultInstanceKey !== options.expectedSession.vaultInstanceKey ||
+          ctx.vaultEpoch !== options.expectedSession.vaultEpoch)
+      ) {
+        return false;
+      }
       if (ctx.manifest.starterDemoSeeded === true) {
         return false;
       }
@@ -2230,10 +2255,42 @@ export class VaultManager {
         entity: "vault",
         action: "demo-restored",
         counts: ctx.indexManager.getCounts(),
+        scopeCounts: ctx.indexManager.getScopeCounts(),
         requiresFullRefresh: true,
       });
       return true;
     });
+  }
+
+  /**
+   * Executes deferred starter-demo seeding only if the active Vault still matches the
+   * exact `{ vaultInstanceKey, vaultEpoch }` pinned when first-paint scheduling ran.
+   */
+  async seedDeferredStarterDemoIfNeeded(
+    expectedSession: VaultSessionRef,
+    options?: { demoImages?: StarterDemoImagesMap },
+  ): Promise<boolean> {
+    const parsedSession = VaultSessionRefSchema.parse(expectedSession);
+    const active = this.activeContext;
+    if (
+      !active ||
+      active.closed ||
+      active.vaultInstanceKey !== parsedSession.vaultInstanceKey ||
+      active.vaultEpoch !== parsedSession.vaultEpoch
+    ) {
+      return false;
+    }
+    try {
+      return await this.seedStarterDemoIfNeeded({
+        demoImages: options?.demoImages,
+        expectedSession: parsedSession,
+      });
+    } catch (err) {
+      if (BowerError.isBowerError(err) && err.code === "VAULT_NOT_OPEN") {
+        return false;
+      }
+      throw err;
+    }
   }
 
   /**
@@ -2342,11 +2399,25 @@ export class VaultManager {
   async rebuildIndex(): Promise<RebuildIndexResult> {
     return this.runWithContextLock(async (ctx) => {
       const start = performance.now();
+      let emittedReconciled = false;
       if (ctx.needsReconcile) {
         await this.reconcileAuthoritativeState(ctx);
+        emittedReconciled = true;
       }
       const { rebuiltAt, counts } = await ctx.indexManager.rebuildFromVault();
       const durationMs = Math.round((performance.now() - start) * 100) / 100;
+      if (!emittedReconciled) {
+        this.emitVaultEvent(ctx, {
+          type: "vault:reconciled",
+          ...this.createEventBase(ctx),
+          entity: "vault",
+          action: "reconciled",
+          backfilledReceipts: 0,
+          counts,
+          scopeCounts: ctx.indexManager.getScopeCounts(),
+          requiresFullRefresh: true,
+        });
+      }
       return {
         rebuiltAt,
         durationMs,
@@ -2472,6 +2543,7 @@ export class VaultManager {
           id: next.id,
           inspiration: toInspirationListItem(next, false),
           counts: ctx.indexManager.getCounts(),
+          scopeCounts: ctx.indexManager.getScopeCounts(),
           requiresFullRefresh: false,
         });
         return { entity: next, backfilled: true };
@@ -2629,6 +2701,7 @@ export class VaultManager {
         this.setContextDirtyState(ctx, false);
 
         const latestCounts = ctx.indexManager.getCounts();
+        const latestScopeCounts = ctx.indexManager.getScopeCounts();
         this.emitVaultEvent(ctx, {
           type: "inspiration:created",
           ...this.createEventBase(ctx),
@@ -2637,6 +2710,7 @@ export class VaultManager {
           id: meta.id,
           inspiration: toInspirationListItem(meta, false),
           counts: latestCounts,
+          scopeCounts: latestScopeCounts,
           requiresFullRefresh: false,
         });
         if (createdPersonalTaste) {
@@ -2649,6 +2723,7 @@ export class VaultManager {
             taste: createdPersonalTaste.manifest,
             tasteSummary: createdPersonalTaste.manifest,
             counts: latestCounts,
+            scopeCounts: latestScopeCounts,
             requiresFullRefresh: false,
           });
         }
@@ -2899,6 +2974,7 @@ export class VaultManager {
         this.warmThumbLruFromGeneration(ctx, stored.sha256, thumbResult);
 
         const latestCounts = ctx.indexManager.getCounts();
+        const latestScopeCounts = ctx.indexManager.getScopeCounts();
         this.emitVaultEvent(ctx, {
           type: "inspiration:created",
           ...this.createEventBase(ctx),
@@ -2907,6 +2983,7 @@ export class VaultManager {
           id: meta.id,
           inspiration: toInspirationListItem(meta, false),
           counts: latestCounts,
+          scopeCounts: latestScopeCounts,
           requiresFullRefresh: false,
         });
         if (createdPersonalTaste) {
@@ -2919,6 +2996,7 @@ export class VaultManager {
             taste: createdPersonalTaste.manifest,
             tasteSummary: createdPersonalTaste.manifest,
             counts: latestCounts,
+            scopeCounts: latestScopeCounts,
             requiresFullRefresh: false,
           });
         }
@@ -3011,6 +3089,7 @@ export class VaultManager {
       id: next.id,
       inspiration: toInspirationListItem(next, false),
       counts: ctx.indexManager.getCounts(),
+      scopeCounts: ctx.indexManager.getScopeCounts(),
       requiresFullRefresh: false,
     });
     return next;
@@ -3075,6 +3154,7 @@ export class VaultManager {
 
       this.setContextDirtyState(ctx, false);
       const latestCounts = ctx.indexManager.getCounts();
+      const latestScopeCounts = ctx.indexManager.getScopeCounts();
       if (updatedItems.length <= 20) {
         const base = this.createEventBase(ctx);
         for (const updated of updatedItems) {
@@ -3086,6 +3166,7 @@ export class VaultManager {
             id: updated.id,
             inspiration: toInspirationListItem(updated, false),
             counts: latestCounts,
+            scopeCounts: latestScopeCounts,
             requiresFullRefresh: false,
           });
         }
@@ -3096,6 +3177,7 @@ export class VaultManager {
           entity: "inspiration",
           action: "batch-updated",
           counts: latestCounts,
+          scopeCounts: latestScopeCounts,
           requiresFullRefresh: true,
         });
       }
@@ -3181,6 +3263,7 @@ export class VaultManager {
         id: next.id,
         inspiration: toInspirationListItem(next, false),
         counts: ctx.indexManager.getCounts(),
+        scopeCounts: ctx.indexManager.getScopeCounts(),
         requiresFullRefresh: false,
       });
       return next;
@@ -3226,6 +3309,7 @@ export class VaultManager {
         action: "deleted",
         id: safeId,
         counts: ctx.indexManager.getCounts(),
+        scopeCounts: ctx.indexManager.getScopeCounts(),
         requiresFullRefresh: false,
       });
 
@@ -3284,6 +3368,7 @@ export class VaultManager {
         slug: board.slug,
         board,
         counts: ctx.indexManager.getCounts(),
+        scopeCounts: ctx.indexManager.getScopeCounts(),
         requiresFullRefresh: false,
       });
       return board;
@@ -3369,6 +3454,7 @@ export class VaultManager {
         action: "deleted",
         slug: safeSlug,
         counts: ctx.indexManager.getCounts(),
+        scopeCounts: ctx.indexManager.getScopeCounts(),
         requiresFullRefresh: refIndex > 0,
       });
 
@@ -3915,6 +4001,7 @@ export class VaultManager {
         entity: "vault",
         action: "demo-cleared",
         counts: ctx.indexManager.getCounts(),
+        scopeCounts: ctx.indexManager.getScopeCounts(),
         requiresFullRefresh: true,
       });
 
@@ -3994,6 +4081,7 @@ export class VaultManager {
         entity: "vault",
         action: "demo-restored",
         counts: ctx.indexManager.getCounts(),
+        scopeCounts: ctx.indexManager.getScopeCounts(),
         requiresFullRefresh: true,
       });
 

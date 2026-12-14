@@ -61,22 +61,20 @@ export const GallerySearchInput = React.memo(function GallerySearchInput({
   const hasFilters = Boolean(draft.trim() || dimensionFilter || activeColorFilter);
 
   const toggleSearchExpand = () => {
-    setExpanded((prev) => {
-      const next = !prev;
-      if (next) {
-        window.setTimeout(() => inputRef.current?.focus(), 20);
-      } else {
-        setFilterOpen(false);
-        if (draft) {
-          setDraft("");
-          lastCommittedRef.current = "";
-          React.startTransition(() => {
-            onCommitQuery("");
-          });
-        }
-      }
-      return next;
-    });
+    const next = !expanded;
+    setExpanded(next);
+    if (next) {
+      window.setTimeout(() => inputRef.current?.focus(), 20);
+      return;
+    }
+    setFilterOpen(false);
+    if (draft) {
+      setDraft("");
+      lastCommittedRef.current = "";
+      React.startTransition(() => {
+        onCommitQuery("");
+      });
+    }
   };
 
   return (

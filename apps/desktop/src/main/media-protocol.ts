@@ -59,6 +59,21 @@ function errorToHttpStatus(err: unknown): number {
   }
 }
 
+function statusToSanitizedMessage(status: number): string {
+  switch (status) {
+    case 400:
+      return "Bad Request";
+    case 403:
+      return "Forbidden";
+    case 404:
+      return "Not Found";
+    case 503:
+      return "Service Unavailable";
+    default:
+      return "Internal Server Error";
+  }
+}
+
 function matchesIfNoneMatch(headerValue: string | null | undefined, etag: string): boolean {
   if (!headerValue) {
     return false;
@@ -202,8 +217,16 @@ export function registerMediaProtocolHandler(
       return response;
     } catch (err) {
       const status = errorToHttpStatus(err);
-      const message = err instanceof Error ? err.message : "Media error";
-      return new Response(message, { status });
+      console.error("[Bower] Media protocol error:", {
+        status,
+        url: request.url,
+        code: BowerError.isBowerError(err) ? err.code : "INTERNAL_ERROR",
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return new Response(statusToSanitizedMessage(status), {
+        status,
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+      });
     }
   });
 }

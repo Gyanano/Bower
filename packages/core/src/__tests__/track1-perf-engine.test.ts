@@ -16,6 +16,7 @@ import {
   getThumbWorkerPoolStats,
   SqliteIndexManager,
   shutdownThumbWorkerPool,
+  ThumbWorkerPool,
   VaultManager,
 } from "../index.js";
 import { cleanupTestEnvironment, createSamplePng, createTempWorkspace } from "./test-fixtures.js";
@@ -339,6 +340,126 @@ describe("Track 1 Core Performance Engine (P0-1 / P0-3 / P0-5 / P1-7 / P2-14)", 
       expect(replaceSpy).toHaveBeenCalledTimes(1);
       expect(dirtyReopenVault.getStatus().counts.inspirations).toBe(5);
       await dirtyReopenVault.close();
+    } finally {
+      await vault.close();
+    }
+  });
+
+  it("[CORE-NB02] permanent ThumbWorkerPool shutdown rejects late transcode calls without reviving workers", async () => {
+    const workspace = await createTempWorkspace();
+    const pool = new ThumbWorkerPool();
+    const sourcePath = path.join(workspace.vaultDir, "source.png");
+    const destPath = path.join(workspace.cacheRoot, "out.webp");
+    await fsp.mkdir(path.dirname(sourcePath), { recursive: true });
+    await fsp.mkdir(path.dirname(destPath), { recursive: true });
+    await fsp.writeFile(sourcePath, await createSamplePng({ width: 120, height: 90 }));
+
+    const first = await pool.transcode({ sourcePath, destPath, size: 96, quality: 80 });
+    expect(first.workerThreadId).toBeGreaterThan(0);
+    expect(pool.getStats().activeWorkers).toBe(1);
+
+    // Non-permanent shutdown remains reusable (for unit tests)
+    await pool.shutdown();
+    expect(pool.getStats().activeWorkers).toBe(0);
+    const second = await pool.transcode({ sourcePath, destPath, size: 96, quality: 80 });
+    expect(second.workerThreadId).toBeGreaterThan(0);
+
+    // Permanent shutdown forbids worker revival
+    await pool.shutdown({ permanent: true });
+    expect(pool.getStats().activeWorkers).toBe(0);
+    await expect(
+      pool.transcode({ sourcePath, destPath, size: 96, quality: 80 }),
+    ).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+    expect(pool.getStats().activeWorkers).toBe(0);
+  });
+
+  it("[CORE-NB04 & UI-NB2] pins deferred starter demo to originating session and computes full 75-item scopeCounts", async () => {
+    const workspaceA = await createTempWorkspace();
+    const workspaceB = await createTempWorkspace();
+    const vault = new VaultManager({ cacheRootOverride: workspaceA.cacheRoot });
+
+    try {
+      const statusA = await vault.open(workspaceA.vaultDir, {
+        name: "Vault A",
+        createIfMissing: true,
+        seedStarterDemo: true,
+        deferStarterDemo: true,
+      });
+      const sessionA = {
+        vaultInstanceKey: statusA.vaultInstanceKey,
+        vaultEpoch: statusA.vaultEpoch,
+      };
+
+      // Switch to empty Vault B before deferred demo runs for Vault A
+      const statusB = await vault.open(workspaceB.vaultDir, {
+        name: "Vault B",
+        createIfMissing: true,
+        seedStarterDemo: true,
+        deferStarterDemo: true,
+      });
+      const sessionB = {
+        vaultInstanceKey: statusB.vaultInstanceKey,
+        vaultEpoch: statusB.vaultEpoch,
+      };
+
+      const staleResult = await vault.seedDeferredStarterDemoIfNeeded(sessionA);
+      expect(staleResult).toBe(false);
+      expect(vault.getStatus().counts.inspirations).toBe(0);
+
+      const liveResult = await vault.seedDeferredStarterDemoIfNeeded(sessionB);
+      expect(liveResult).toBe(true);
+      expect(vault.getStatus().counts.inspirations).toBe(5);
+
+      // [UI-NB2] Add 70 personal items (60 on board-alpha, 10 inbox, 5 excluded) -> total 75 with 5 demo
+      await vault.upsertBoard({ slug: "board-alpha", name: "Board Alpha" });
+      const nowIso = "2026-12-14T01:00:00.000Z";
+      for (let i = 0; i < 70; i += 1) {
+        const id = `insp_scope_${String(i).padStart(3, "0")}`;
+        const meta: InspirationMeta = InspirationMetaSchema.parse({
+          id,
+          instanceUid: crypto.randomUUID(),
+          blobSha256: crypto.createHash("sha256").update(`scope-blob-${i}`).digest("hex"),
+          mimeType: "image/webp",
+          ext: "webp",
+          sizeBytes: 2048,
+          width: 800,
+          height: 600,
+          title: `Scope Item ${i}`,
+          notes: "",
+          captureSource: "manual",
+          boardSlugs: i < 60 ? ["board-alpha"] : [],
+          tags: [],
+          paletteOklch: ["oklch(0.55 0.2 255)"],
+          excludedFromTaste: i >= 65,
+          status: "active",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        await fsp.writeFile(
+          path.join(workspaceB.vaultDir, "inspirations", "meta", `${id}.json`),
+          JSON.stringify(meta),
+          "utf8",
+        );
+      }
+      await vault.rebuildIndex();
+
+      const page1 = vault.listInspirationsPage({ offset: 0, limit: 60, compact: true });
+      expect(page1.items).toHaveLength(60);
+      expect(page1.total).toBe(75);
+      expect(page1.hasMore).toBe(true);
+      expect(page1.nextOffset).toBe(60);
+
+      const fullStatus = vault.getStatus();
+      expect(fullStatus.scopeCounts).toEqual({
+        all: 75,
+        inbox: 10,
+        personalTotal: 70,
+        personalEvidence: 65,
+        byBoard: {
+          "starter-demo": 5,
+          "board-alpha": 60,
+        },
+      });
     } finally {
       await vault.close();
     }

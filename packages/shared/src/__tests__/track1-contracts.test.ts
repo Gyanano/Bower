@@ -6,6 +6,8 @@ import {
   createMockBowerHostBridge,
   ImportImageInputSchema,
   InspirationListPageInputSchema,
+  MAX_IMAGE_BASE64_CHARS,
+  MAX_IMAGE_BYTES,
   oklchToDisplayHex,
   paletteOklchToDisplayHex,
   resolveAppThemeState,
@@ -119,6 +121,23 @@ describe("Track 1 frozen contracts C1-C5", () => {
         clientClipId: "clip_forbidden",
       }).success,
     ).toBe(false);
+
+    // [CORE-NB08] Front-loaded byte/base64 size caps in schema before decode/clone
+    const oversizedBytes = new Uint8Array(MAX_IMAGE_BYTES + 1);
+    expect(ImportImageInputSchema.safeParse({ bytes: oversizedBytes }).success).toBe(false);
+    expect(
+      ImportImageInputSchema.safeParse({ bytes: new Uint8Array(MAX_IMAGE_BYTES) }).success,
+    ).toBe(true);
+    expect(
+      ImportImageInputSchema.safeParse({
+        bytesBase64: "A".repeat(MAX_IMAGE_BASE64_CHARS + 1),
+      }).success,
+    ).toBe(false);
+    expect(
+      ImportImageInputSchema.safeParse({
+        bytesBase64: "A".repeat(MAX_IMAGE_BASE64_CHARS),
+      }).success,
+    ).toBe(true);
   });
 
   it("C5: resolves theme background colors and supports new MockBowerHostBridge APIs", async () => {

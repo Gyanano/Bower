@@ -56,7 +56,7 @@ export function PairingCardModal({
         if (!nextOpen) onClose();
       }}
       title="配对浏览器扩展"
-      description={`1 步配对 · 本地端口 ${bridgeStatus?.port ?? 39482}`}
+      description={`1 步配对 · 浏览器扩展连接端口 ${bridgeStatus?.port ?? 39482}`}
       ariaLabel="配对浏览器扩展"
       side="center"
       size="sm"

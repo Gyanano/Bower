@@ -8,6 +8,7 @@ import {
   type ImageExt,
   type ImageMimeType,
   InspirationMetaSchema,
+  MAX_IMAGE_BYTES,
   SHA256_HEX_REGEX,
   THUMB_SIZES,
 } from "@bower/shared";
@@ -27,7 +28,8 @@ import {
   verifyExistingFileInsideCanonicalRootAsync,
 } from "./path-boundary.js";
 
-export const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
+export { MAX_IMAGE_BYTES };
+
 const KNOWN_IMAGE_EXTS: readonly ImageExt[] = ["png", "jpg", "jpeg", "webp", "gif", "avif"];
 const BLOB_FILE_REGEX = /^([0-9a-f]{64})\.(png|jpg|jpeg|webp|gif|avif)$/;
 

@@ -42,8 +42,8 @@ export const InspirationCard = React.memo(function InspirationCard({
   return (
     <article
       className={cn(
-        "group relative flex min-w-0 flex-col rounded-[var(--bower-host-card-radius)] border bg-[var(--bower-host-surface)] p-2 shadow-[var(--bower-host-card-shadow)]",
-        "transition-[border-color,transform] duration-150 hover:-translate-y-[1px] hover:border-[var(--bower-host-border-strong)]",
+        "group calm-card relative flex min-w-0 flex-col rounded-[var(--bower-host-card-radius)] border bg-[var(--bower-host-surface)] p-2",
+        "hover:border-[var(--bower-host-border-strong)]",
         isSelected
           ? "border-[var(--bower-host-accent)] ring-1 ring-[var(--bower-host-accent)]"
           : "border-[var(--bower-host-border)]",

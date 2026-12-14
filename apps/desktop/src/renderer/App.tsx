@@ -38,7 +38,7 @@ import * as React from "react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CommandPaletteNavItem } from "@/components/smoothui/command-palette";
 import type { QuickLookItem } from "@/components/smoothui/quick-look-modal";
-import { Button, Drawer } from "@/components/ui";
+import { Button, Drawer, PanelErrorBoundary } from "@/components/ui";
 import type { PendingDistillationProposal } from "@/components/workbench/ai-diff-drawer";
 import { BoardPickerPopover } from "@/components/workbench/board-picker-popover";
 import { GallerySearchInput } from "@/components/workbench/gallery-search-input";
@@ -70,14 +70,17 @@ import {
 } from "@/lib/deep-link-controller";
 import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
 import {
+  advancePaginationOffset,
   applyIncrementalVaultEvent,
   getHostTheme,
   getOrComputePaletteHex,
   type HostTheme,
+  hydrateCrossPageMatches,
   hydrateInspiration,
   type InspirationViewItem,
   importImageBinary,
   listInspirationsPage,
+  mergeInspirationsForDisplay,
   getThumbUrl as resolveThumbUrl,
   syncHostTheme,
   type ThumbSize,
@@ -92,6 +95,7 @@ import {
   deriveTasteTokensCached,
   isInboxInspiration,
   isSameVaultSession,
+  mergePreservedSourceInspirationIds,
   resolveActiveTasteForSession,
   resolveBoundAiKeyDraft,
 } from "@/lib/taste-helpers";
@@ -188,6 +192,10 @@ export function App() {
   const [colorMatches, setColorMatches] = useState<Map<string, ColorFilteredInspirationItem>>(
     new Map(),
   );
+  const [supplementalItemsById, setSupplementalItemsById] = useState<
+    Map<string, InspirationViewItem>
+  >(() => new Map());
+  const [loadingFilterResults, setLoadingFilterResults] = useState(false);
   const [loadingGallery, setLoadingGallery] = useState(false);
 
   // Taste corpus scope
@@ -234,6 +242,11 @@ export function App() {
   const themeHydratedRef = useRef(!hasHostBridge());
   const userToggledThemeRef = useRef(false);
   const vaultCountsRef = useRef<VaultStatus["counts"] | undefined>(undefined);
+  const scopeCountsRef = useRef<VaultStatus["scopeCounts"] | undefined>(undefined);
+  const nextPageOffsetRef = useRef<number | null>(null);
+  const displayedInspirationsRef = useRef<readonly InspirationViewItem[]>([]);
+  const personalCorpusRef = useRef<readonly InspirationViewItem[]>([]);
+  const hasMoreInspirationsRef = useRef(false);
 
   inspirationsRef.current = allInspirations;
   boardsRef.current = boards;
@@ -241,6 +254,8 @@ export function App() {
   componentsRef.current = components;
   activeTasteRecordRef.current = activeTasteRecord;
   vaultCountsRef.current = vaultStatus?.counts;
+  scopeCountsRef.current = vaultStatus?.scopeCounts;
+  hasMoreInspirationsRef.current = hasMoreInspirations;
 
   const currentSession: VaultSessionRef | null = useMemo(() => {
     if (!vaultStatus?.isOpen || !vaultStatus.vaultInstanceKey) {
@@ -414,6 +429,7 @@ export function App() {
   const resetWorkspaceForTransition = useCallback(() => {
     refreshTrackerRef.current.beginTransition();
     activeTasteSlugRef.current = "";
+    nextPageOffsetRef.current = null;
     setWorkspaceReady(false);
     setBoards([]);
     setAllInspirations([]);
@@ -430,6 +446,8 @@ export function App() {
     setInspectorId(null);
     setFilteredIdsBySearch(null);
     setColorMatches(new Map());
+    setSupplementalItemsById(new Map());
+    setLoadingFilterResults(false);
     setKeyDrafts({ "openai-compatible": null, gemini: null });
   }, []);
 
@@ -519,8 +537,11 @@ export function App() {
         setVaultStatus(status);
         setStartupState((prev) => (status.isOpen ? { status: "ready", vault: status } : prev));
         setBoards(boardList);
+        inspirationsRef.current = inspPage.items;
+        nextPageOffsetRef.current = inspPage.nextOffset ?? inspPage.items.length;
         setAllInspirations(inspPage.items);
         setHasMoreInspirations(inspPage.hasMore);
+        setSupplementalItemsById(new Map());
         setTastes(tasteList);
         setComponents(compList);
         setAiSettings(settings);
@@ -570,6 +591,7 @@ export function App() {
     }
     const bridge = getHostBridge();
     const requestSession = sessionRef.current;
+    const requestOffset = nextPageOffsetRef.current ?? inspirationsRef.current.length;
     setLoadingMoreInspirations(true);
     try {
       const prevById = new Map(inspirationsRef.current.map((item) => [item.id, item]));
@@ -578,7 +600,7 @@ export function App() {
         {
           includeDemo: true,
           limit: INITIAL_PAGE_LIMIT,
-          offset: inspirationsRef.current.length,
+          offset: requestOffset,
           compact: true,
         },
         prevById,
@@ -586,10 +608,14 @@ export function App() {
       if (!isSameVaultSession(sessionRef.current, requestSession)) {
         return;
       }
+      nextPageOffsetRef.current =
+        page.nextOffset ?? (page.hasMore ? requestOffset + page.items.length : null);
       setAllInspirations((prev) => {
         const seen = new Set(prev.map((item) => item.id));
         const appended = page.items.filter((item) => !seen.has(item.id));
-        return appended.length > 0 ? [...prev, ...appended] : prev;
+        const next = appended.length > 0 ? [...prev, ...appended] : prev;
+        inspirationsRef.current = next;
+        return next;
       });
       setHasMoreInspirations(page.hasMore);
     } catch {
@@ -624,7 +650,7 @@ export function App() {
         setVaultStatus(null);
       }
     } catch (error) {
-      pushStatusToast("error", "初始化桌面连接失败", describeError(error));
+      pushStatusToast("error", "桌面服务暂未就绪", describeError(error));
     }
   }, [pushStatusToast, refreshWorkspaceData, resetWorkspaceForTransition]);
 
@@ -741,16 +767,66 @@ export function App() {
     const bridge = getHostBridge();
     const trimmedQuery = searchQuery.trim();
     const boardSlug = scopeKind === "board" ? scopeBoardSlug : undefined;
+    const needsCrossPageScope =
+      !trimmedQuery &&
+      !activeColorOklch &&
+      hasMoreInspirations &&
+      (dimensionFilter !== null || scopeKind === "board" || scopeKind === "inbox");
 
     if (!trimmedQuery && !activeColorOklch) {
       setFilteredIdsBySearch(null);
       setColorMatches(new Map());
-      return;
+      if (!needsCrossPageScope) {
+        setSupplementalItemsById(new Map());
+        setLoadingFilterResults(false);
+        return;
+      }
+      let cancelled = false;
+      setLoadingFilterResults(true);
+      void listInspirationsPage(bridge, {
+        ...(boardSlug ? { boardSlug } : {}),
+        ...(dimensionFilter ? { dimension: dimensionFilter } : {}),
+        includeDemo: scopeKind !== "inbox",
+        limit: 200,
+        offset: 0,
+        compact: true,
+      })
+        .then((page) => {
+          if (cancelled) return;
+          const loadedById = new Map(inspirationsRef.current.map((item) => [item.id, item]));
+          const nextMap = new Map<string, InspirationViewItem>();
+          for (const item of page.items) {
+            if (scopeKind === "inbox" && !isInboxInspiration(item)) {
+              continue;
+            }
+            if (!loadedById.has(item.id)) {
+              nextMap.set(item.id, item);
+            }
+          }
+          setSupplementalItemsById(nextMap);
+        })
+        .catch((error) => {
+          if (!cancelled) {
+            pushStatusToast("error", "筛选查询失败", describeError(error));
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setLoadingFilterResults(false);
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
     }
 
     let cancelled = false;
+    setLoadingFilterResults(true);
     const timer = window.setTimeout(async () => {
       try {
+        const supplementalCandidates: InspirationViewItem[] = [];
+        const loadedById = new Map(inspirationsRef.current.map((item) => [item.id, item]));
+
         if (trimmedQuery) {
           const matched = await bridge.inspirations.search({
             query: trimmedQuery,
@@ -759,6 +835,10 @@ export function App() {
           });
           if (!cancelled) {
             setFilteredIdsBySearch(new Set(matched.map((item) => item.id)));
+            if (matched.length > 0) {
+              const hydrated = await hydrateCrossPageMatches(bridge, loadedById, matched);
+              supplementalCandidates.push(...hydrated);
+            }
           }
         } else if (!cancelled) {
           setFilteredIdsBySearch(null);
@@ -778,13 +858,33 @@ export function App() {
               nextMap.set(entry.inspiration.id, entry);
             }
             setColorMatches(nextMap);
+            if (matches.length > 0) {
+              const hydrated = await hydrateCrossPageMatches(
+                bridge,
+                loadedById,
+                matches.map((entry) => entry.inspiration),
+              );
+              supplementalCandidates.push(...hydrated);
+            }
           }
         } else if (!cancelled) {
           setColorMatches(new Map());
         }
+
+        if (!cancelled) {
+          const nextSupplemental = new Map<string, InspirationViewItem>();
+          for (const item of supplementalCandidates) {
+            nextSupplemental.set(item.id, item);
+          }
+          setSupplementalItemsById(nextSupplemental);
+        }
       } catch (error) {
         if (!cancelled) {
           pushStatusToast("error", "筛选查询失败", describeError(error));
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingFilterResults(false);
         }
       }
     }, 90);
@@ -796,6 +896,7 @@ export function App() {
   }, [
     activeColorOklch,
     dimensionFilter,
+    hasMoreInspirations,
     pushStatusToast,
     scopeBoardSlug,
     scopeKind,
@@ -892,6 +993,7 @@ export function App() {
             .get(clipId)
             .then((item) => {
               if (!item) return;
+              const wasLoaded = inspirationsRef.current.some((p) => p.id === item.id);
               setAllInspirations((prev) => {
                 const existingIdx = prev.findIndex((p) => p.id === item.id);
                 const hydrated = hydrateInspiration(
@@ -902,10 +1004,16 @@ export function App() {
                   if (hydrated === prev[existingIdx]) return prev;
                   const copy = prev.slice();
                   copy[existingIdx] = hydrated;
+                  inspirationsRef.current = copy;
                   return copy;
                 }
-                return [hydrated, ...prev];
+                const next = [hydrated, ...prev];
+                inspirationsRef.current = next;
+                return next;
               });
+              if (!wasLoaded) {
+                nextPageOffsetRef.current = advancePaginationOffset(nextPageOffsetRef.current, 1);
+              }
               triggerRibbonPulse();
             })
             .catch(() => undefined);
@@ -944,6 +1052,15 @@ export function App() {
                   const copy = prev.slice();
                   copy[idx] = hydrated;
                   return copy;
+                });
+                setSupplementalItemsById((prev) => {
+                  const existing = prev.get(updated.id);
+                  if (!existing) return prev;
+                  const hydrated = hydrateInspiration(updated, existing);
+                  if (hydrated === existing) return prev;
+                  const next = new Map(prev);
+                  next.set(updated.id, hydrated);
+                  return next;
                 });
               })
               .catch(() => undefined);
@@ -989,6 +1106,7 @@ export function App() {
           tastes: tastesRef.current,
           components: componentsRef.current,
           counts: vaultCountsRef.current,
+          scopeCounts: scopeCountsRef.current,
         },
         classified.event,
       );
@@ -998,13 +1116,49 @@ export function App() {
         return;
       }
 
-      if (patch.nextInspirations) setAllInspirations(patch.nextInspirations);
+      if (patch.nextInspirations) {
+        inspirationsRef.current = patch.nextInspirations;
+        setAllInspirations(patch.nextInspirations);
+      }
+      if (patch.offsetDelta) {
+        nextPageOffsetRef.current = advancePaginationOffset(
+          nextPageOffsetRef.current,
+          patch.offsetDelta,
+        );
+      }
+      if (patch.updatedInspiration) {
+        const updatedItem = patch.updatedInspiration;
+        setSupplementalItemsById((prev) => {
+          if (!prev.has(updatedItem.id)) return prev;
+          const next = new Map(prev);
+          next.set(updatedItem.id, hydrateInspiration(updatedItem, prev.get(updatedItem.id)));
+          return next;
+        });
+      }
+      if (patch.deletedInspirationId) {
+        const deletedId = patch.deletedInspirationId;
+        setSupplementalItemsById((prev) => {
+          if (!prev.has(deletedId)) return prev;
+          const next = new Map(prev);
+          next.delete(deletedId);
+          return next;
+        });
+      }
       if (patch.nextBoards) setBoards(patch.nextBoards);
       if (patch.nextTastes) setTastes(patch.nextTastes);
       if (patch.nextComponents) setComponents(patch.nextComponents);
-      if (patch.nextCounts) {
+      if (patch.nextCounts || patch.nextScopeCounts) {
         const nextCounts = patch.nextCounts;
-        setVaultStatus((prev) => (prev ? { ...prev, counts: nextCounts } : prev));
+        const nextScopeCounts = patch.nextScopeCounts;
+        setVaultStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...(nextCounts ? { counts: nextCounts } : {}),
+                ...(nextScopeCounts ? { scopeCounts: nextScopeCounts } : {}),
+              }
+            : prev,
+        );
       }
       if (patch.shouldPulseRibbon) {
         triggerRibbonPulse();
@@ -1018,13 +1172,22 @@ export function App() {
     triggerRibbonPulse,
   ]);
 
-  // Derived scope counts & filtered items
+  // Derived authoritative scope counts & filtered items (never truncated by 60-item page size)
+  const authoritativeScopeCounts = vaultStatus?.scopeCounts;
+  const allCount =
+    authoritativeScopeCounts?.all ?? vaultStatus?.counts.inspirations ?? allInspirations.length;
+
   const inboxCount = useMemo(
-    () => allInspirations.filter((item) => isInboxInspiration(item)).length,
-    [allInspirations],
+    () =>
+      authoritativeScopeCounts?.inbox ??
+      allInspirations.filter((item) => isInboxInspiration(item)).length,
+    [allInspirations, authoritativeScopeCounts],
   );
 
   const boardCounts = useMemo(() => {
+    if (authoritativeScopeCounts) {
+      return new Map<string, number>(Object.entries(authoritativeScopeCounts.byBoard));
+    }
     const map = new Map<string, number>();
     for (const item of allInspirations) {
       for (const slug of item.boardSlugs) {
@@ -1032,12 +1195,15 @@ export function App() {
       }
     }
     return map;
-  }, [allInspirations]);
+  }, [allInspirations, authoritativeScopeCounts]);
 
   const hasDemoBoard = useMemo(() => boards.some((b) => isDemoBoard(b)), [boards]);
   const hasAnyPersonalItems = useMemo(
-    () => allInspirations.some((item) => item.isDemo !== true),
-    [allInspirations],
+    () =>
+      authoritativeScopeCounts
+        ? authoritativeScopeCounts.personalTotal > 0
+        : allInspirations.some((item) => item.isDemo !== true),
+    [allInspirations, authoritativeScopeCounts],
   );
 
   const isViewingDemo = useMemo(() => {
@@ -1046,8 +1212,17 @@ export function App() {
     return isDemoBoard(b);
   }, [boards, scope]);
 
+  const useSupplementalForDisplay = Boolean(
+    searchQuery.trim() || activeColorFilter || dimensionFilter || scope.kind !== "all",
+  );
+
   const displayedInspirations = useMemo(() => {
-    let list = allInspirations.filter((item) => {
+    const mergedSource = mergeInspirationsForDisplay(
+      allInspirations,
+      supplementalItemsById,
+      useSupplementalForDisplay,
+    );
+    let list = mergedSource.filter((item) => {
       if (scope.kind === "inbox") {
         if (!isInboxInspiration(item)) return false;
       } else if (scope.kind === "board") {
@@ -1080,16 +1255,29 @@ export function App() {
     dimensionFilter,
     filteredIdsBySearch,
     scope,
+    supplementalItemsById,
+    useSupplementalForDisplay,
   ]);
+  displayedInspirationsRef.current = displayedInspirations;
+
+  const activeScopeTotalCount =
+    scope.kind === "all"
+      ? allCount
+      : scope.kind === "inbox"
+        ? inboxCount
+        : (boardCounts.get(scope.slug) ?? displayedInspirations.length);
 
   // Living Ribbon palette dots (aggregated from personal corpus, precomputed HEX)
   const personalCorpus = useMemo(
     () => allInspirations.filter((item) => item.isDemo !== true),
     [allInspirations],
   );
+  personalCorpusRef.current = personalCorpus;
   const ribbonEvidenceCount = useMemo(
-    () => personalCorpus.filter((item) => item.excludedFromTaste !== true).length,
-    [personalCorpus],
+    () =>
+      authoritativeScopeCounts?.personalEvidence ??
+      personalCorpus.filter((item) => item.excludedFromTaste !== true).length,
+    [authoritativeScopeCounts, personalCorpus],
   );
   const ribbonPaletteDots = useMemo<RibbonColorDot[]>(() => {
     const rawColors = aggregateCorpusPalette(personalCorpus, 5);
@@ -1139,13 +1327,23 @@ export function App() {
       }
 
       // Immediately patch local state & pulse Living Taste Ribbon (zero full-vault reload)
+      const existingIds = new Set(inspirationsRef.current.map((item) => item.id));
+      const newlyAddedCount = importedItems.filter((item) => !existingIds.has(item.id)).length;
+      if (newlyAddedCount > 0) {
+        nextPageOffsetRef.current = advancePaginationOffset(
+          nextPageOffsetRef.current,
+          newlyAddedCount,
+        );
+      }
       setAllInspirations((prev) => {
         const byId = new Map(prev.map((item) => [item.id, item]));
         for (const item of importedItems) {
           byId.set(item.id, item);
         }
         const importedIds = new Set(importedItems.map((i) => i.id));
-        return [...importedItems, ...prev.filter((item) => !importedIds.has(item.id))];
+        const next = [...importedItems, ...prev.filter((item) => !importedIds.has(item.id))];
+        inspirationsRef.current = next;
+        return next;
       });
       triggerRibbonPulse();
 
@@ -1360,7 +1558,6 @@ export function App() {
       try {
         const res = await getHostBridge().vault.restoreDemoBoard(restoreInput);
         setUndoDemoToast(null);
-        await refreshWorkspaceData();
         if (res.restored) {
           setScope({ kind: "board", slug: STARTER_DEMO_BOARD_SLUG });
           pushStatusToast("success", "已重新载入演练板");
@@ -1374,7 +1571,7 @@ export function App() {
         setBusyAction(null);
       }
     },
-    [currentSession, pushStatusToast, refreshWorkspaceData],
+    [currentSession, pushStatusToast],
   );
 
   // Boards CRUD (incremental local patch)
@@ -1399,20 +1596,35 @@ export function App() {
   const handleDeleteBoard = useCallback(
     async (slug: string) => {
       if (!hasHostBridge()) return;
-      await getHostBridge().boards.delete(slug);
-      setBoards((prev) => prev.filter((b) => b.slug !== slug));
-      setAllInspirations((prev) =>
-        prev.map((item) =>
-          item.boardSlugs.includes(slug)
-            ? { ...item, boardSlugs: item.boardSlugs.filter((s) => s !== slug) }
-            : item,
-        ),
-      );
-      if (scope.kind === "board" && scope.slug === slug) {
-        setScope({ kind: "all" });
+      try {
+        await getHostBridge().boards.delete(slug);
+        setBoards((prev) => prev.filter((b) => b.slug !== slug));
+        setAllInspirations((prev) =>
+          prev.map((item) =>
+            item.boardSlugs.includes(slug)
+              ? { ...item, boardSlugs: item.boardSlugs.filter((s) => s !== slug) }
+              : item,
+          ),
+        );
+        setSupplementalItemsById((prev) => {
+          if (prev.size === 0) return prev;
+          const next = new Map(prev);
+          for (const [id, item] of prev.entries()) {
+            if (item.boardSlugs.includes(slug)) {
+              next.set(id, { ...item, boardSlugs: item.boardSlugs.filter((s) => s !== slug) });
+            }
+          }
+          return next;
+        });
+        if (scope.kind === "board" && scope.slug === slug) {
+          setScope({ kind: "all" });
+        }
+      } catch (error) {
+        pushStatusToast("error", "删除画板失败", describeError(error));
+        throw error;
       }
     },
-    [scope],
+    [pushStatusToast, scope],
   );
 
   // Inspiration mutations (incremental local patch, zero full refresh)
@@ -1422,17 +1634,43 @@ export function App() {
     setAllInspirations((prev) =>
       prev.map((item) => (item.id === updated.id ? hydrateInspiration(updated, item) : item)),
     );
+    setSupplementalItemsById((prev) => {
+      const existing = prev.get(updated.id);
+      if (!existing) return prev;
+      const next = new Map(prev);
+      next.set(updated.id, hydrateInspiration(updated, existing));
+      return next;
+    });
   }, []);
 
   const handleDeleteInspiration = useCallback(
     async (id: string) => {
       if (!hasHostBridge()) return;
-      await getHostBridge().inspirations.delete({ id });
-      setAllInspirations((prev) => prev.filter((item) => item.id !== id));
-      if (inspectorId === id) {
-        setInspectorId(null);
+      const wasLoaded = inspirationsRef.current.some((item) => item.id === id);
+      try {
+        await getHostBridge().inspirations.delete({ id });
+        if (wasLoaded) {
+          nextPageOffsetRef.current = advancePaginationOffset(nextPageOffsetRef.current, -1);
+        }
+        setAllInspirations((prev) => {
+          const next = prev.filter((item) => item.id !== id);
+          inspirationsRef.current = next;
+          return next;
+        });
+        setSupplementalItemsById((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Map(prev);
+          next.delete(id);
+          return next;
+        });
+        if (inspectorId === id) {
+          setInspectorId(null);
+        }
+        pushStatusToast("info", "已移除灵感");
+      } catch (error) {
+        pushStatusToast("error", "移除灵感失败", describeError(error));
+        throw error;
       }
-      pushStatusToast("info", "已移除灵感");
     },
     [inspectorId, pushStatusToast],
   );
@@ -1504,12 +1742,14 @@ export function App() {
     [pushStatusToast],
   );
 
-  // Quick accent injection directly from Ribbon or Card hover button
+  // Quick accent injection directly from Ribbon or Card hover button (stable refs preserve InspirationCard memo)
   const handleQuickSetAccentColor = useCallback(
     async (colorValue: string) => {
-      if (!hasHostBridge() || !currentSession) return;
-      const targetTaste = activeTasteDetail;
-      const palette = aggregateCorpusPalette(personalCorpus);
+      const activeSession = sessionRef.current;
+      if (!hasHostBridge() || !activeSession) return;
+      const targetTaste = activeTasteRecordRef.current?.detail ?? null;
+      const corpus = personalCorpusRef.current;
+      const palette = aggregateCorpusPalette(corpus);
       const overrides: TasteSwatchOverrides = {
         ...targetTaste?.manifest.swatchOverrides,
         primary: colorValue,
@@ -1525,11 +1765,15 @@ export function App() {
 
       try {
         await handleSaveTaste({
-          session: currentSession,
+          session: activeSession,
           slug: targetTaste?.manifest.slug ?? DEFAULT_PERSONAL_TASTE_SLUG,
           name: targetTaste?.manifest.name ?? DEFAULT_PERSONAL_TASTE_NAME,
           summary: targetTaste?.manifest.summary ?? "基于当前灵感实时提炼的个人风格。",
-          sourceInspirationIds: personalCorpus.map((i) => i.id),
+          sourceInspirationIds: mergePreservedSourceInspirationIds({
+            existingIds: targetTaste?.manifest.sourceInspirationIds,
+            loadedIds: corpus.map((i) => i.id),
+            hasUnloadedPages: hasMoreInspirationsRef.current,
+          }),
           tags: targetTaste?.manifest.tags ?? [],
           isDemo: targetTaste?.manifest.isDemo,
           swatchOverrides: overrides,
@@ -1545,14 +1789,7 @@ export function App() {
         pushStatusToast("error", "更新主色失败", describeError(error));
       }
     },
-    [
-      activeTasteDetail,
-      currentSession,
-      handleSaveTaste,
-      personalCorpus,
-      pushStatusToast,
-      triggerRibbonPulse,
-    ],
+    [handleSaveTaste, pushStatusToast, triggerRibbonPulse],
   );
 
   const handleQuickSetCardAccent = useCallback(
@@ -1765,14 +2002,13 @@ export function App() {
     setBusyAction("rebuild");
     try {
       await getHostBridge().vault.rebuildIndex();
-      await refreshWorkspaceData();
-      pushStatusToast("success", "检索索引重建完成");
+      pushStatusToast("success", "已重新整理本地搜索");
     } catch (error) {
-      pushStatusToast("error", "重建索引失败", describeError(error));
+      pushStatusToast("error", "整理搜索内容失败", describeError(error));
     } finally {
       setBusyAction(null);
     }
-  }, [pushStatusToast, refreshWorkspaceData]);
+  }, [pushStatusToast]);
 
   // Multi-size thumb URL helpers
   const getThumbForSize = useCallback(
@@ -1823,8 +2059,13 @@ export function App() {
   }, [boardNameBySlug, displayedInspirations, getBlobUrl, getThumbForSize, quickLookOpen]);
 
   const inspectorItem = useMemo(
-    () => (inspectorId ? (allInspirations.find((item) => item.id === inspectorId) ?? null) : null),
-    [allInspirations, inspectorId],
+    () =>
+      inspectorId
+        ? (allInspirations.find((item) => item.id === inspectorId) ??
+          supplementalItemsById.get(inspectorId) ??
+          null)
+        : null,
+    [allInspirations, inspectorId, supplementalItemsById],
   );
 
   const activeImageAnalysisJob = useMemo(() => {
@@ -1900,14 +2141,11 @@ export function App() {
     setInspectorId(item.id);
   }, []);
 
-  const handleOpenQuickLookByItem = useCallback(
-    (item: InspirationViewItem | { id: string }) => {
-      const idx = displayedInspirations.findIndex((x) => x.id === item.id);
-      setQuickLookIndex(Math.max(idx, 0));
-      setQuickLookOpen(true);
-    },
-    [displayedInspirations],
-  );
+  const handleOpenQuickLookByItem = useCallback((item: InspirationViewItem | { id: string }) => {
+    const idx = displayedInspirationsRef.current.findIndex((x) => x.id === item.id);
+    setQuickLookIndex(Math.max(idx, 0));
+    setQuickLookOpen(true);
+  }, []);
 
   const handleClearAllFilters = useCallback(() => {
     setSearchQuery("");
@@ -1980,7 +2218,7 @@ export function App() {
           <BoardPickerPopover
             scope={scope}
             boards={boards}
-            allCount={allInspirations.length}
+            allCount={allCount}
             inboxCount={inboxCount}
             boardCounts={boardCounts}
             onSelectScope={setScope}
@@ -2063,7 +2301,10 @@ export function App() {
       )}
 
       {/* Independent Scroll Main Stage (Zero pb-24 dead zone) */}
-      <main ref={mainScrollRef} className="min-h-0 flex-1 overflow-y-auto px-6 py-6 md:px-9">
+      <main
+        ref={mainScrollRef}
+        className="relative min-h-0 flex-1 overflow-y-auto px-6 py-6 md:px-9"
+      >
         <div className="mx-auto flex max-w-[1060px] flex-col gap-6">
           {bridgeAvailable && startupState?.status === "error" ? (
             <section
@@ -2132,8 +2373,9 @@ export function App() {
                 scope={scope}
                 boards={boards}
                 items={displayedInspirations}
-                loading={loadingGallery}
-                hasMore={hasMoreInspirations}
+                totalCount={activeScopeTotalCount}
+                loading={loadingGallery || loadingFilterResults}
+                hasMore={!(searchQuery.trim() || activeColorFilter) && hasMoreInspirations}
                 loadingMore={loadingMoreInspirations}
                 onLoadMore={() => void loadMoreInspirations()}
                 searchQuery={searchQuery}
@@ -2186,6 +2428,7 @@ export function App() {
           onSelectTasteSlug={setActiveTasteSlug}
           boards={boards}
           allInspirations={allInspirations}
+          hasMoreInspirations={hasMoreInspirations}
           activeBoardSlug={tasteCorpusBoardSlug}
           corpusScope={tasteCorpusScope}
           onCorpusScopeChange={setTasteCorpusScope}
@@ -2239,75 +2482,82 @@ export function App() {
         side="right"
         size="lg"
       >
-        <Suspense fallback={null}>
-          {settingsDrawerOpen && (
-            <SettingsView
-              bridgeAvailable={bridgeAvailable}
-              appInfo={appInfo}
-              vaultStatus={vaultStatus}
-              hasDemoBoard={hasDemoBoard}
-              aiSettings={aiSettings}
-              keyStatuses={keyStatuses}
-              keyDrafts={keyDrafts}
-              keyBusyProviders={keyBusyProviders}
-              onKeyDraftChange={handleKeyDraftChange}
-              onSaveKey={handleSaveKey}
-              onClearKey={handleClearKey}
-              onUpdateAiSettings={async (input) => {
-                if (!hasHostBridge()) return;
-                if (input.openaiCompatible !== undefined) {
-                  setKeyDrafts((prev) => ({ ...prev, "openai-compatible": null }));
-                }
-                try {
-                  const updated = await getHostBridge().ai.updateSettings(input);
-                  setAiSettings(updated);
-                  pushStatusToast("success", "已更新 AI 模型设置");
-                } catch (error) {
+        <PanelErrorBoundary
+          panelName="偏好与设置"
+          variant="inline"
+          onClose={() => setSettingsDrawerOpen(false)}
+        >
+          <Suspense fallback={null}>
+            {settingsDrawerOpen && (
+              <SettingsView
+                bridgeAvailable={bridgeAvailable}
+                appInfo={appInfo}
+                vaultStatus={vaultStatus}
+                hasDemoBoard={hasDemoBoard}
+                aiSettings={aiSettings}
+                keyStatuses={keyStatuses}
+                keyDrafts={keyDrafts}
+                keyBusyProviders={keyBusyProviders}
+                onKeyDraftChange={handleKeyDraftChange}
+                onSaveKey={handleSaveKey}
+                onClearKey={handleClearKey}
+                onUpdateAiSettings={async (input) => {
+                  if (!hasHostBridge()) return;
                   if (input.openaiCompatible !== undefined) {
                     setKeyDrafts((prev) => ({ ...prev, "openai-compatible": null }));
                   }
-                  pushStatusToast("error", "更新 AI 模型设置失败", describeError(error));
-                  throw error;
-                }
-              }}
-              extensionStatus={extensionStatus}
-              onSaveBridgePort={async (port) => {
-                if (!hasHostBridge()) return;
-                try {
-                  const next = await getHostBridge().extensionBridge.setPort(port);
-                  setExtensionStatus(next);
-                  pushStatusToast("success", `扩展端口已更新为 ${port}`);
-                } catch (error) {
-                  pushStatusToast("error", "更新端口失败", describeError(error));
-                }
-              }}
-              onCopyPairingCode={async () => {
-                if (!hasHostBridge()) return;
-                const res = await requestAndCopyPairingCode(getHostBridge());
-                if (res.ok) {
-                  pushStatusToast("success", "配对码已复制", "请切回浏览器扩展粘贴完成配对");
-                } else {
-                  pushStatusToast("error", "复制配对码失败", res.error);
-                }
-              }}
-              onRotatePairingToken={async () => {
-                if (!hasHostBridge()) return;
-                try {
-                  await getHostBridge().extensionBridge.rotatePairingToken();
-                  pushStatusToast("success", "配对密钥已重置", "旧扩展会话已失效，请重新配对");
-                } catch (error) {
-                  pushStatusToast("error", "重置配对密钥失败", describeError(error));
-                }
-              }}
-              onOpenPairingModal={() => setPairingModalOpen(true)}
-              onOpenVault={handleOpenVault}
-              onRebuildIndex={handleRebuildIndex}
-              onRestoreDemoBoard={() => handleRestoreDemoBoard()}
-              onOpenAiKeyDrawer={() => setKeyDrawerOpen(true)}
-              busyAction={busyAction}
-            />
-          )}
-        </Suspense>
+                  try {
+                    const updated = await getHostBridge().ai.updateSettings(input);
+                    setAiSettings(updated);
+                    pushStatusToast("success", "已更新 AI 模型设置");
+                  } catch (error) {
+                    if (input.openaiCompatible !== undefined) {
+                      setKeyDrafts((prev) => ({ ...prev, "openai-compatible": null }));
+                    }
+                    pushStatusToast("error", "更新 AI 模型设置失败", describeError(error));
+                    throw error;
+                  }
+                }}
+                extensionStatus={extensionStatus}
+                onSaveBridgePort={async (port) => {
+                  if (!hasHostBridge()) return;
+                  try {
+                    const next = await getHostBridge().extensionBridge.setPort(port);
+                    setExtensionStatus(next);
+                    pushStatusToast("success", `扩展端口已更新为 ${port}`);
+                  } catch (error) {
+                    pushStatusToast("error", "更新端口失败", describeError(error));
+                  }
+                }}
+                onCopyPairingCode={async () => {
+                  if (!hasHostBridge()) return;
+                  const res = await requestAndCopyPairingCode(getHostBridge());
+                  if (res.ok) {
+                    pushStatusToast("success", "配对码已复制", "请切回浏览器扩展粘贴完成配对");
+                  } else {
+                    pushStatusToast("error", "复制配对码失败", res.error);
+                  }
+                }}
+                onRotatePairingToken={async () => {
+                  if (!hasHostBridge()) return;
+                  try {
+                    await getHostBridge().extensionBridge.rotatePairingToken();
+                    pushStatusToast("success", "配对密钥已重置", "旧扩展会话已失效，请重新配对");
+                  } catch (error) {
+                    pushStatusToast("error", "重置配对密钥失败", describeError(error));
+                    throw error;
+                  }
+                }}
+                onOpenPairingModal={() => setPairingModalOpen(true)}
+                onOpenVault={handleOpenVault}
+                onRebuildIndex={handleRebuildIndex}
+                onRestoreDemoBoard={() => handleRestoreDemoBoard()}
+                onOpenAiKeyDrawer={() => setKeyDrawerOpen(true)}
+                busyAction={busyAction}
+              />
+            )}
+          </Suspense>
+        </PanelErrorBoundary>
       </Drawer>
 
       {/* Slide-out Drawer: 组件风格示例库 */}
@@ -2320,125 +2570,167 @@ export function App() {
         side="right"
         size="lg"
       >
-        <Suspense fallback={null}>
-          {componentsDrawerOpen && (
-            <ComponentsGallery
-              tastes={tastes}
-              activeTaste={activeTasteDetail}
-              activeTasteSlug={activeTasteSlug}
-              onSelectTasteSlug={setActiveTasteSlug}
-              components={components}
-              selectedComponent={selectedComponentDetail}
-              onSelectComponentSlug={setSelectedComponentSlug}
-              onShowStatusToast={(tone, title, subtitle) => pushStatusToast(tone, title, subtitle)}
-              hostTheme={theme}
-            />
-          )}
-        </Suspense>
+        <PanelErrorBoundary
+          panelName="组件风格示例库"
+          variant="inline"
+          onClose={() => setComponentsDrawerOpen(false)}
+        >
+          <Suspense fallback={null}>
+            {componentsDrawerOpen && (
+              <ComponentsGallery
+                tastes={tastes}
+                activeTaste={activeTasteDetail}
+                activeTasteSlug={activeTasteSlug}
+                onSelectTasteSlug={setActiveTasteSlug}
+                components={components}
+                selectedComponent={selectedComponentDetail}
+                onSelectComponentSlug={setSelectedComponentSlug}
+                onShowStatusToast={(tone, title, subtitle) =>
+                  pushStatusToast(tone, title, subtitle)
+                }
+                hostTheme={theme}
+              />
+            )}
+          </Suspense>
+        </PanelErrorBoundary>
       </Drawer>
 
       {/* QuickLook Fullscreen Preview */}
-      <Suspense fallback={null}>
-        {quickLookOpen && (
-          <QuickLookModal
-            open={quickLookOpen}
-            items={quickLookItems}
-            currentIndex={quickLookIndex}
-            onClose={() => setQuickLookOpen(false)}
-            onIndexChange={setQuickLookIndex}
-            language="zh-CN"
-            onOpenInspector={(item) => setInspectorId(item.id)}
-            onColorCopied={(hex) => pushStatusToast("success", `已复制色值 ${hex.toUpperCase()}`)}
-            onPromptCopied={() => pushStatusToast("success", "已复制 AI 参考简报")}
-            onOpenExternal={
-              hasHostBridge() ? (url) => getHostBridge().app.openExternal(url) : undefined
-            }
-            onExternalError={(msg) => pushStatusToast("error", "打开来源链接失败", msg)}
-          />
-        )}
-      </Suspense>
+      {quickLookOpen && (
+        <PanelErrorBoundary
+          panelName="大图预览"
+          variant="overlay"
+          onClose={() => setQuickLookOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <QuickLookModal
+              open={quickLookOpen}
+              items={quickLookItems}
+              currentIndex={quickLookIndex}
+              onClose={() => setQuickLookOpen(false)}
+              onIndexChange={setQuickLookIndex}
+              language="zh-CN"
+              onOpenInspector={(item) => setInspectorId(item.id)}
+              onColorCopied={(hex) => pushStatusToast("success", `已复制色值 ${hex.toUpperCase()}`)}
+              onPromptCopied={() => pushStatusToast("success", "已复制 AI 参考简报")}
+              onOpenExternal={
+                hasHostBridge() ? (url) => getHostBridge().app.openExternal(url) : undefined
+              }
+              onExternalError={(msg) => pushStatusToast("error", "打开来源链接失败", msg)}
+            />
+          </Suspense>
+        </PanelErrorBoundary>
+      )}
 
       {/* On-Demand AI Key Configuration Drawer */}
-      <Suspense fallback={null}>
-        {keyDrawerOpen && (
-          <AiKeyDrawer
-            open={keyDrawerOpen}
-            onClose={() => {
-              pendingAiRetryRef.current = null;
-              setKeyDrawerOpen(false);
-              setKeyDrawerReason(null);
-            }}
-            aiSettings={aiSettings}
-            keyStatuses={keyStatuses}
-            vaultOpen={Boolean(vaultStatus?.isOpen)}
-            reasonHint={keyDrawerReason}
-            onSaveConfig={handleSaveKeyDrawerConfig}
-            onDeleteKey={handleClearKey}
-          />
-        )}
-      </Suspense>
+      {keyDrawerOpen && (
+        <PanelErrorBoundary
+          panelName="AI 密钥设置"
+          variant="overlay"
+          onClose={() => {
+            pendingAiRetryRef.current = null;
+            setKeyDrawerOpen(false);
+            setKeyDrawerReason(null);
+          }}
+        >
+          <Suspense fallback={null}>
+            <AiKeyDrawer
+              open={keyDrawerOpen}
+              onClose={() => {
+                pendingAiRetryRef.current = null;
+                setKeyDrawerOpen(false);
+                setKeyDrawerReason(null);
+              }}
+              aiSettings={aiSettings}
+              keyStatuses={keyStatuses}
+              vaultOpen={Boolean(vaultStatus?.isOpen)}
+              reasonHint={keyDrawerReason}
+              onSaveConfig={handleSaveKeyDrawerConfig}
+              onDeleteKey={handleClearKey}
+            />
+          </Suspense>
+        </PanelErrorBoundary>
+      )}
 
       {/* AI Distillation Diff Proposal Drawer */}
-      <Suspense fallback={null}>
-        {diffDrawerOpen && (
-          <AiDiffDrawer
-            open={diffDrawerOpen}
-            onClose={() => setDiffDrawerOpen(false)}
-            taste={activeTasteDetail}
-            pendingProposal={
-              pendingDistillation &&
-              pendingDistillation.targetSlug === activeTasteSlug &&
-              isSameVaultSession(pendingDistillation.targetSession, currentSession)
-                ? pendingDistillation
-                : null
-            }
-            session={currentSession}
-            onApplyProposal={handleApplyAiProposal}
-          />
-        )}
-      </Suspense>
+      {diffDrawerOpen && (
+        <PanelErrorBoundary
+          panelName="AI 风格建议"
+          variant="overlay"
+          onClose={() => setDiffDrawerOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <AiDiffDrawer
+              open={diffDrawerOpen}
+              onClose={() => setDiffDrawerOpen(false)}
+              taste={activeTasteDetail}
+              pendingProposal={
+                pendingDistillation &&
+                pendingDistillation.targetSlug === activeTasteSlug &&
+                isSameVaultSession(pendingDistillation.targetSession, currentSession)
+                  ? pendingDistillation
+                  : null
+              }
+              session={currentSession}
+              onApplyProposal={handleApplyAiProposal}
+            />
+          </Suspense>
+        </PanelErrorBoundary>
+      )}
 
       {/* Extension Pairing Card (bower://pair) */}
-      <Suspense fallback={null}>
-        {pairingModalOpen && (
-          <PairingCardModal
-            open={pairingModalOpen}
-            onClose={() => setPairingModalOpen(false)}
-            bridgeStatus={extensionStatus}
-            onCopyPairingCode={async () => {
-              if (!hasHostBridge()) {
-                return { ok: false, error: "桌面端未就绪" };
-              }
-              return requestAndCopyPairingCode(getHostBridge());
-            }}
-          />
-        )}
-      </Suspense>
+      {pairingModalOpen && (
+        <PanelErrorBoundary
+          panelName="浏览器扩展配对"
+          variant="overlay"
+          onClose={() => setPairingModalOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <PairingCardModal
+              open={pairingModalOpen}
+              onClose={() => setPairingModalOpen(false)}
+              bridgeStatus={extensionStatus}
+              onCopyPairingCode={async () => {
+                if (!hasHostBridge()) {
+                  return { ok: false, error: "桌面端未就绪" };
+                }
+                return requestAndCopyPairingCode(getHostBridge());
+              }}
+            />
+          </Suspense>
+        </PanelErrorBoundary>
+      )}
 
       {/* Ctrl+K Command Palette */}
-      <Suspense fallback={null}>
-        <CommandPalette
-          open={paletteOpen}
-          onOpenChange={setPaletteOpen}
-          navItems={paletteNavItems}
-          boards={paletteBoards}
-          inspirations={paletteInspirations}
-          theme={theme}
-          language="zh-CN"
-          onPasteUpload={() => collectInputRef.current?.click()}
-          onNavigate={(href) => {
-            if (href.startsWith("/taste")) setTuneDrawerOpen(true);
-            else if (href.startsWith("/components")) setComponentsDrawerOpen(true);
-            else if (href.startsWith("/settings")) setSettingsDrawerOpen(true);
-            else setScope({ kind: "all" });
-          }}
-          onFilterBoard={(slug) => setScope({ kind: "board", slug })}
-          onSelectInspiration={(item) => setInspectorId(item.id)}
-          onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
-          onRebuildIndex={() => void handleRebuildIndex()}
-          onOpenExtensionInstaller={() => setPairingModalOpen(true)}
-        />
-      </Suspense>
+      <PanelErrorBoundary
+        panelName="快速命令面板"
+        variant={paletteOpen ? "overlay" : "inline"}
+        onClose={() => setPaletteOpen(false)}
+      >
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            onOpenChange={setPaletteOpen}
+            navItems={paletteNavItems}
+            boards={paletteBoards}
+            inspirations={paletteInspirations}
+            theme={theme}
+            language="zh-CN"
+            onPasteUpload={() => collectInputRef.current?.click()}
+            onNavigate={(href) => {
+              if (href.startsWith("/taste")) setTuneDrawerOpen(true);
+              else if (href.startsWith("/components")) setComponentsDrawerOpen(true);
+              else if (href.startsWith("/settings")) setSettingsDrawerOpen(true);
+              else setScope({ kind: "all" });
+            }}
+            onFilterBoard={(slug) => setScope({ kind: "board", slug })}
+            onSelectInspiration={(item) => setInspectorId(item.id)}
+            onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+            onRebuildIndex={() => void handleRebuildIndex()}
+            onOpenExtensionInstaller={() => setPairingModalOpen(true)}
+          />
+        </Suspense>
+      </PanelErrorBoundary>
 
       <ToastCenter
         dimensionToast={dimensionToast}

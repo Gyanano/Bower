@@ -25,6 +25,10 @@ export interface ThumbWorkerPoolStats {
   completedJobs: number;
 }
 
+export interface ShutdownThumbWorkerPoolOptions {
+  permanent?: boolean;
+}
+
 interface WorkerOutboundSuccess {
   id: number;
   ok: true;
@@ -165,16 +169,16 @@ function resolveSharpModulePath(): string {
   }
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   if (typeof resourcesPath === "string" && resourcesPath.length > 0) {
-    const unpackedSharp = path.join(
-      resourcesPath,
-      "app.asar.unpacked",
-      "node_modules",
-      "sharp",
-      "dist",
-      "index.cjs",
-    );
-    if (fs.existsSync(unpackedSharp)) {
-      return unpackedSharp;
+    try {
+      const unpackedManifest = path.join(resourcesPath, "app.asar.unpacked", "package.json");
+      const resolvedUnpacked = preferAsarUnpackedPath(
+        createRequire(unpackedManifest).resolve("sharp"),
+      );
+      if (fs.existsSync(resolvedUnpacked)) {
+        return resolvedUnpacked;
+      }
+    } catch {
+      // Fallback to workspace manifest candidates below.
     }
   }
   const candidates = [
@@ -192,12 +196,13 @@ function resolveSharpModulePath(): string {
   throw new BowerError("INTERNAL_ERROR", "Unable to locate sharp module for thumbnail worker");
 }
 
-class ThumbWorkerPool {
+export class ThumbWorkerPool {
   private readonly slots: PoolWorkerSlot[] = [];
   private nextJobId = 1;
   private completedJobs = 0;
   private cachedSharpPath: string | null = null;
   private shuttingDown = false;
+  private permanentlyClosed = false;
 
   private getSharpPath(): string {
     if (!this.cachedSharpPath) {
@@ -313,6 +318,9 @@ class ThumbWorkerPool {
   }
 
   async transcode(request: ThumbTranscodeRequest): Promise<ThumbTranscodeResponse> {
+    if (this.permanentlyClosed) {
+      throw new BowerError("INTERNAL_ERROR", "Thumbnail worker pool is permanently shut down");
+    }
     if (this.shuttingDown) {
       this.shuttingDown = false;
     }
@@ -349,8 +357,11 @@ class ThumbWorkerPool {
     };
   }
 
-  async shutdown(): Promise<void> {
+  async shutdown(options?: ShutdownThumbWorkerPoolOptions): Promise<void> {
     this.shuttingDown = true;
+    if (options?.permanent) {
+      this.permanentlyClosed = true;
+    }
     const current = this.slots.splice(0, this.slots.length);
     await Promise.all(
       current.map(async (slot) => {
@@ -383,6 +394,8 @@ export function getThumbWorkerPoolStats(): ThumbWorkerPoolStats {
   return sharedThumbWorkerPool.getStats();
 }
 
-export async function shutdownThumbWorkerPool(): Promise<void> {
-  await sharedThumbWorkerPool.shutdown();
+export async function shutdownThumbWorkerPool(
+  options?: ShutdownThumbWorkerPoolOptions,
+): Promise<void> {
+  await sharedThumbWorkerPool.shutdown(options);
 }

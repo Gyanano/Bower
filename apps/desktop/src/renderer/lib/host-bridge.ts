@@ -6,10 +6,7 @@ export function hasHostBridge(): boolean {
 
 export function getHostBridge(): BowerHostBridge {
   if (typeof window === "undefined" || !window.bowerBridge) {
-    throw new BowerError(
-      "IPC_ERROR",
-      "window.bowerBridge is unavailable outside the Electron desktop host",
-    );
+    throw new BowerError("IPC_ERROR", "桌面服务暂未就绪");
   }
   return window.bowerBridge;
 }

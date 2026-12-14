@@ -38,6 +38,7 @@ import {
   type InspirationListPageInput,
   InspirationListPageInputSchema,
   type InspirationMeta,
+  type InspirationScopeCounts,
   type ListAiJobsInput,
   type ListInspirationsQuery,
   normalizeBowerPlatform,
@@ -287,6 +288,34 @@ export function createMockBowerHostBridge(options?: {
     }
   };
 
+  const computeScopeCounts = (): InspirationScopeCounts => {
+    let inbox = 0;
+    let personalTotal = 0;
+    let personalEvidence = 0;
+    const byBoard: Record<string, number> = {};
+    for (const item of inspirations.values()) {
+      if (item.isDemo !== true) {
+        personalTotal += 1;
+        if (item.boardSlugs.length === 0) {
+          inbox += 1;
+        }
+        if (item.excludedFromTaste !== true) {
+          personalEvidence += 1;
+        }
+      }
+      for (const slug of item.boardSlugs) {
+        byBoard[slug] = (byBoard[slug] ?? 0) + 1;
+      }
+    }
+    return {
+      all: inspirations.size,
+      inbox,
+      personalTotal,
+      personalEvidence,
+      byBoard,
+    };
+  };
+
   const buildStatus = (): VaultStatus => ({
     isOpen: vaultOpen,
     vaultDir: vaultOpen ? "/mock/bower-vault" : null,
@@ -299,6 +328,9 @@ export function createMockBowerHostBridge(options?: {
       tastes: tastes.size,
       components: components.size,
     },
+    scopeCounts: vaultOpen
+      ? computeScopeCounts()
+      : { all: 0, inbox: 0, personalTotal: 0, personalEvidence: 0, byBoard: {} },
     lastReconciledAt: vaultOpen ? nowIso() : null,
     vaultInstanceKey: vaultOpen ? DEFAULT_INSTANCE_KEY : "",
     vaultEpoch: vaultOpen ? vaultEpoch : 0,
@@ -394,11 +426,26 @@ export function createMockBowerHostBridge(options?: {
         return status;
       },
       selectVaultDirectory: async () => ({ canceled: false, vaultDir: "/mock/bower-vault" }),
-      rebuildIndex: async () => ({
-        rebuiltAt: nowIso(),
-        durationMs: 1,
-        counts: buildStatus().counts,
-      }),
+      rebuildIndex: async () => {
+        const status = buildStatus();
+        emitVaultEvent({
+          type: "vault:reconciled",
+          vaultInstanceKey: status.vaultInstanceKey,
+          vaultEpoch: status.vaultEpoch,
+          ts: nowIso(),
+          backfilledReceipts: 0,
+          counts: status.counts,
+          scopeCounts: status.scopeCounts,
+          entity: "vault",
+          action: "reconciled",
+          requiresFullRefresh: true,
+        });
+        return {
+          rebuiltAt: nowIso(),
+          durationMs: 1,
+          counts: status.counts,
+        };
+      },
       clearDemoBoard: async (input: ClearDemoBoardInput): Promise<ClearDemoBoardResult> => {
         const parsed = ClearDemoBoardInputSchema.parse(input);
         assertSession(parsed.session);
@@ -501,6 +548,18 @@ export function createMockBowerHostBridge(options?: {
         for (const t of fixtures.tastes) tastes.set(t.manifest.slug, t);
         for (const c of fixtures.components) components.set(c.meta.slug, c);
         demoClearGeneration += 1;
+        const status = buildStatus();
+        emitVaultEvent({
+          type: "entity-mutation",
+          vaultInstanceKey: status.vaultInstanceKey,
+          vaultEpoch: status.vaultEpoch,
+          ts: nowIso(),
+          entity: "vault",
+          action: "demo-restored",
+          counts: status.counts,
+          scopeCounts: status.scopeCounts,
+          requiresFullRefresh: true,
+        });
         return {
           restored: true,
           restoredBoardSlugs: fixtures.boards.map((b) => b.slug),

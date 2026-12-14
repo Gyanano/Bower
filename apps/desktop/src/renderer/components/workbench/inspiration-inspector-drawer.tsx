@@ -53,14 +53,34 @@ export function InspirationInspectorDrawer({
   const [confirmDeleteOpen, setConfirmDeleteOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
   const [fallback480, setFallback480] = React.useState(false);
+  const lastItemIdRef = React.useRef<string | null>(null);
+  const titleDirtyRef = React.useRef(false);
+  const notesDirtyRef = React.useRef(false);
 
   React.useEffect(() => {
-    if (!item) return;
-    setTitleDraft(item.title);
-    setNotesDraft(item.notes);
-    setTagDraft("");
-    setFallback480(false);
-    setConfirmDeleteOpen(false);
+    if (!item) {
+      lastItemIdRef.current = null;
+      titleDirtyRef.current = false;
+      notesDirtyRef.current = false;
+      return;
+    }
+    if (lastItemIdRef.current !== item.id) {
+      lastItemIdRef.current = item.id;
+      titleDirtyRef.current = false;
+      notesDirtyRef.current = false;
+      setTitleDraft(item.title);
+      setNotesDraft(item.notes);
+      setTagDraft("");
+      setFallback480(false);
+      setConfirmDeleteOpen(false);
+      return;
+    }
+    if (!titleDirtyRef.current) {
+      setTitleDraft(item.title);
+    }
+    if (!notesDirtyRef.current) {
+      setNotesDraft(item.notes);
+    }
   }, [item]);
 
   const customBoards = React.useMemo(() => boards.filter((b) => !isDemoBoard(b)), [boards]);
@@ -81,10 +101,13 @@ export function InspirationInspectorDrawer({
   const commitMetaFields = async () => {
     const cleanTitle = titleDraft.trim();
     if (!cleanTitle) {
+      titleDirtyRef.current = false;
       setTitleDraft(item.title);
       return;
     }
     if (cleanTitle === item.title && notesDraft === item.notes) {
+      titleDirtyRef.current = false;
+      notesDirtyRef.current = false;
       return;
     }
     setSaving(true);
@@ -94,6 +117,8 @@ export function InspirationInspectorDrawer({
         title: cleanTitle,
         notes: notesDraft,
       });
+      titleDirtyRef.current = false;
+      notesDirtyRef.current = false;
     } finally {
       setSaving(false);
     }
@@ -241,7 +266,10 @@ export function InspirationInspectorDrawer({
                 id="inspector-title"
                 inputSize="sm"
                 value={titleDraft}
-                onChange={(e) => setTitleDraft(e.target.value)}
+                onChange={(e) => {
+                  titleDirtyRef.current = true;
+                  setTitleDraft(e.target.value);
+                }}
                 onBlur={() => void commitMetaFields()}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
@@ -263,7 +291,10 @@ export function InspirationInspectorDrawer({
                 id="inspector-notes"
                 rows={3}
                 value={notesDraft}
-                onChange={(e) => setNotesDraft(e.target.value)}
+                onChange={(e) => {
+                  notesDirtyRef.current = true;
+                  setNotesDraft(e.target.value);
+                }}
                 onBlur={() => void commitMetaFields()}
                 placeholder="记录这张参考图的配色、排版或交互亮点…"
                 className="resize-none"

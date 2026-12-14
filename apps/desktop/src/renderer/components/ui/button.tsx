@@ -16,14 +16,14 @@ const HEIGHT_BY_SIZE: Record<ButtonSize, string> = {
   xs: "h-7 px-2.5 text-[12px] rounded-[7px]",
   sm: "h-8 px-3 text-[12.5px] rounded-[8px]",
   md: "h-9 px-3.5 text-[13px] rounded-[8px]",
-  lg: "h-10 px-4 text-[13.5px] rounded-[9px]",
+  lg: "h-9 px-4 text-[13.5px] rounded-[9px]",
 };
 
 const ICON_SIZE_BY_SIZE: Record<ButtonSize, string> = {
   xs: "size-7 p-0 rounded-[7px]",
   sm: "size-8 p-0 rounded-[8px]",
   md: "size-9 p-0 rounded-[8px]",
-  lg: "size-10 p-0 rounded-[9px]",
+  lg: "size-9 p-0 rounded-[9px]",
 };
 
 const VARIANT_STYLES: Record<ButtonVariant, string> = {
@@ -34,7 +34,7 @@ const VARIANT_STYLES: Record<ButtonVariant, string> = {
     "bg-transparent text-[var(--bower-host-ink-2)] border-transparent hover:bg-[var(--bower-host-accent-soft)]/70 hover:text-[var(--bower-host-ink)] active:bg-[var(--bower-host-recess)]",
   icon: "bg-transparent text-[var(--bower-host-ink-2)] border-transparent hover:bg-[var(--bower-host-accent-soft)]/70 hover:text-[var(--bower-host-ink)] active:bg-[var(--bower-host-recess)]",
   dangerSoft:
-    "bg-[var(--bower-host-danger-soft)] text-[var(--bower-host-danger)] border-transparent hover:bg-[var(--bower-host-danger)] hover:text-white active:bg-[var(--bower-host-danger-hover)] active:text-white",
+    "bg-[var(--bower-host-danger-soft)] text-[var(--bower-host-danger)] border-transparent hover:bg-[var(--bower-host-danger)] hover:text-[var(--bower-host-danger-fg)] active:bg-[var(--bower-host-danger-hover)] active:text-[var(--bower-host-danger-fg)]",
 };
 
 const SELECTED_STYLES: Record<ButtonVariant, string> = {
@@ -44,7 +44,7 @@ const SELECTED_STYLES: Record<ButtonVariant, string> = {
   ghost:
     "bg-[var(--bower-host-selected-bg)] text-[var(--bower-host-selected-ink)] shadow-[var(--bower-host-selected-ring)]",
   icon: "bg-[var(--bower-host-selected-bg)] text-[var(--bower-host-selected-ink)] shadow-[var(--bower-host-selected-ring)]",
-  dangerSoft: "bg-[var(--bower-host-danger)] text-white",
+  dangerSoft: "bg-[var(--bower-host-danger)] text-[var(--bower-host-danger-fg)]",
 };
 
 export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(function Button(

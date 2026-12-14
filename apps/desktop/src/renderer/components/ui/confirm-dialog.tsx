@@ -1,6 +1,6 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { AlertTriangle } from "lucide-react";
-import type * as React from "react";
+import * as React from "react";
 import { Button } from "./button";
 
 export interface ConfirmDialogProps {
@@ -12,6 +12,8 @@ export interface ConfirmDialogProps {
   cancelLabel?: string;
   tone?: "danger" | "primary";
   busy?: boolean;
+  errorMessage?: string | null;
+  onError?: (error: unknown) => void;
   onConfirm: () => void | Promise<void>;
   children?: React.ReactNode;
 }
@@ -25,12 +27,45 @@ export function ConfirmDialog({
   cancelLabel = "取消",
   tone = "danger",
   busy = false,
+  errorMessage = null,
+  onError,
   onConfirm,
   children,
 }: ConfirmDialogProps) {
+  const [submitting, setSubmitting] = React.useState(false);
+  const [localError, setLocalError] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (!open) {
+      setLocalError(null);
+      setSubmitting(false);
+    }
+  }, [open]);
+
   if (!open) {
     return null;
   }
+
+  const isBusy = busy || submitting;
+  const resolvedError = errorMessage ?? localError;
+
+  const handleConfirm = async () => {
+    if (isBusy) {
+      return;
+    }
+    setSubmitting(true);
+    setLocalError(null);
+    try {
+      await Promise.resolve(onConfirm());
+      onOpenChange(false);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      setLocalError(msg || "操作未能完成，请重试");
+      onError?.(error);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const content = (
     <>
@@ -62,20 +97,25 @@ export function ConfirmDialog({
 
         {children && <div className="mt-3">{children}</div>}
 
+        {resolvedError && (
+          <div
+            role="alert"
+            className="mt-3 rounded-[8px] border border-[var(--bower-host-danger)]/35 bg-[var(--bower-host-danger-soft)] px-3 py-2 text-[12px] text-[var(--bower-host-danger)]"
+          >
+            {resolvedError}
+          </div>
+        )}
+
         <div className="mt-5 flex items-center justify-end gap-2">
-          <Button variant="soft" size="sm" disabled={busy} onClick={() => onOpenChange(false)}>
+          <Button variant="soft" size="sm" disabled={isBusy} onClick={() => onOpenChange(false)}>
             {cancelLabel}
           </Button>
           <Button
             variant={tone === "danger" ? "dangerSoft" : "primary"}
             size="sm"
-            loading={busy}
+            loading={isBusy}
             className="min-w-[88px]"
-            onClick={() => {
-              void Promise.resolve(onConfirm()).then(() => {
-                onOpenChange(false);
-              });
-            }}
+            onClick={() => void handleConfirm()}
           >
             {confirmLabel}
           </Button>
@@ -85,7 +125,7 @@ export function ConfirmDialog({
   );
 
   return (
-    <Dialog.Root open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
+    <Dialog.Root open={open} onOpenChange={(next) => !isBusy && onOpenChange(next)}>
       {typeof document !== "undefined" ? <Dialog.Portal>{content}</Dialog.Portal> : content}
     </Dialog.Root>
   );

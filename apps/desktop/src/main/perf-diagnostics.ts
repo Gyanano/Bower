@@ -1,6 +1,9 @@
 import type { PerfDiagnostics } from "@bower/shared";
 
 const MAX_MEDIA_HIT_SAMPLES = 512;
+const MAX_ESTIMATE_DEPTH = 2;
+const MAX_ESTIMATE_ARRAY_SAMPLE = 8;
+const MAX_ESTIMATE_OBJECT_KEYS = 16;
 
 function percentile(values: readonly number[], p: number): number {
   if (values.length === 0) {
@@ -15,7 +18,7 @@ function roundMs(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
 
-function estimatePayloadBytes(value: unknown, depth = 0): number {
+export function estimatePayloadBytes(value: unknown, depth = 0): number {
   if (value === null || value === undefined) {
     return 4;
   }
@@ -31,25 +34,37 @@ function estimatePayloadBytes(value: unknown, depth = 0): number {
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
     return value.byteLength;
   }
-  if (depth >= 8) {
-    return 32;
+  if (depth >= MAX_ESTIMATE_DEPTH) {
+    return 64;
   }
   if (Array.isArray(value)) {
-    let total = 8;
-    for (let i = 0; i < value.length; i += 1) {
-      total += estimatePayloadBytes(value[i], depth + 1);
+    const len = value.length;
+    if (len === 0) {
+      return 8;
     }
-    return total;
+    const sampleCount = Math.min(len, MAX_ESTIMATE_ARRAY_SAMPLE);
+    let sampleSum = 0;
+    for (let i = 0; i < sampleCount; i += 1) {
+      sampleSum += estimatePayloadBytes(value[i], depth + 1);
+    }
+    return Math.round(8 + (sampleSum / sampleCount) * len);
   }
   if (typeof value === "object") {
-    let total = 8;
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v === undefined) {
+    const entries = Object.entries(value as Record<string, unknown>);
+    const totalKeys = entries.length;
+    if (totalKeys === 0) {
+      return 8;
+    }
+    const sampleLimit = Math.min(totalKeys, MAX_ESTIMATE_OBJECT_KEYS);
+    let sampleSum = 0;
+    for (let i = 0; i < sampleLimit; i += 1) {
+      const entry = entries[i];
+      if (!entry || entry[1] === undefined) {
         continue;
       }
-      total += k.length * 2 + 4 + estimatePayloadBytes(v, depth + 1);
+      sampleSum += entry[0].length * 2 + 4 + estimatePayloadBytes(entry[1], depth + 1);
     }
-    return total;
+    return Math.round(8 + (sampleSum / sampleLimit) * totalKeys);
   }
   return 16;
 }
