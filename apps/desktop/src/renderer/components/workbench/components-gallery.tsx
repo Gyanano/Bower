@@ -1,8 +1,9 @@
 import type { ComponentDetail, ComponentMeta, TasteDetail, TasteManifest } from "@bower/shared";
-import { Boxes, Code2, Sparkles } from "lucide-react";
+import { Boxes, Sparkles } from "lucide-react";
 import * as React from "react";
 import { CopyPromptButton } from "@/components/smoothui/copy-prompt-button";
 import { SmoothSelect } from "@/components/smoothui/smooth-select";
+import { ComponentStudio } from "@/components/studio/ComponentStudio";
 import { SegmentedControl } from "@/components/ui";
 import { LiveSpecimenSuite } from "@/components/workbench/live-specimens";
 import { buildTasteExportPayload, deriveTasteTokensCached } from "@/lib/taste-helpers";
@@ -32,6 +33,10 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
   hostTheme = "light",
 }: ComponentsGalleryProps) {
   const [reviewBg, setReviewBg] = React.useState<"light" | "dark">(hostTheme);
+  const hostBridge = React.useMemo(
+    () => (typeof window !== "undefined" && window.bowerBridge ? window.bowerBridge : null),
+    [],
+  );
 
   React.useEffect(() => {
     setReviewBg(hostTheme);
@@ -125,7 +130,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
             <span>当前暂无已保存组件模板；上方 3 个活体示例组件可随时结合你的风格预览与复制。</span>
           </div>
         ) : (
-          <div className="grid gap-4 lg:grid-cols-[0.85fr_1.15fr]">
+          <div className="grid gap-4 lg:grid-cols-[0.7fr_1.3fr]">
             <div className="space-y-2">
               {components.map((comp) => {
                 const selected = selectedComponent?.meta.slug === comp.slug;
@@ -162,29 +167,25 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
               })}
             </div>
 
-            <div className="space-y-2 rounded-[9px] bg-[var(--bower-host-well)] p-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex min-w-0 items-center gap-1.5 font-mono text-[12px] font-medium text-[var(--bower-host-ink)]">
-                  <Code2 className="size-3.5 shrink-0 text-[var(--bower-host-accent)]" />
-                  <span className="truncate">
-                    {selectedComponent?.meta.name ?? "选择左侧组件查看代码"}
+            <div className="min-w-0 space-y-2 rounded-[9px] bg-[var(--bower-host-well)] p-3">
+              {selectedComponent ? (
+                <ComponentStudio
+                  component={selectedComponent}
+                  bridge={hostBridge}
+                  activeTaste={activeTaste}
+                  tasteOptions={tastes}
+                  activeTasteSlug={activeTasteSlug}
+                  onSelectTasteSlug={onSelectTasteSlug}
+                  onShowStatusToast={onShowStatusToast}
+                  hostTheme={hostTheme}
+                />
+              ) : (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[12px] font-medium text-[var(--bower-host-ink)]">
+                    选择左侧组件查看预览、源码与复制
                   </span>
-                </span>
-                {selectedComponent && (
-                  <CopyPromptButton
-                    variant="compact"
-                    label="复制代码"
-                    copiedLabel="已复制"
-                    size="xs"
-                    text={selectedComponent.code}
-                    onCopied={() => onShowStatusToast("success", "已复制组件源码")}
-                    onCopyError={(msg) => onShowStatusToast("error", "复制失败", msg)}
-                  />
-                )}
-              </div>
-              <pre className="max-h-60 overflow-auto rounded-[7px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] p-3 font-mono text-[11px] leading-relaxed text-[var(--bower-host-ink-2)]">
-                {selectedComponent?.code ?? "// 请从左侧选择组件模板"}
-              </pre>
+                </div>
+              )}
             </div>
           </div>
         )}

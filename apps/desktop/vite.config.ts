@@ -11,8 +11,8 @@ function relaxDevCspMeta(): Plugin {
         return html;
       }
       return html.replace(
-        "script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' bower-media: data: blob:; media-src 'self' bower-media: blob:; font-src 'self' data:; connect-src 'self';",
-        "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' bower-media: data: blob:; media-src 'self' bower-media: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:5173 ws://127.0.0.1:5173;",
+        "script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' bower-media: data: blob:; media-src 'self' bower-media: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' bower-sandbox:;",
+        "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' bower-media: data: blob:; media-src 'self' bower-media: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:5173 ws://127.0.0.1:5173; frame-src 'self' bower-sandbox:;",
       );
     },
   };

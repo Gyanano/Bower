@@ -12,6 +12,8 @@ asarUnpack:
   - "**/node_modules/@img/**"
   - "**/node_modules/detect-libc/**"
   - "**/node_modules/semver/**"
+  - "**/node_modules/esbuild/**"
+  - "**/node_modules/@esbuild/**"
 compression: normal
 
 files:

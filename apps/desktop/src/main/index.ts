@@ -5,6 +5,7 @@ import {
   type AppThemePreference,
   type AppThemeState,
   BOWER_MEDIA_SCHEME,
+  BOWER_SANDBOX_SCHEME,
   IPC_CHANNELS,
   resolveAppThemeState,
   type VaultEvent,
@@ -18,6 +19,7 @@ import { ExtensionBridgeServer } from "./extension-bridge.js";
 import { registerIpcHandlers } from "./ipc-handlers.js";
 import { registerMediaProtocolHandler, registerMediaSchemePrivileges } from "./media-protocol.js";
 import { MainPerfTracker } from "./perf-diagnostics.js";
+import { PreviewCompiler } from "./preview-compiler.js";
 import {
   DeepLinkRouter,
   extractDeepLinksFromArgv,
@@ -25,6 +27,11 @@ import {
   registerDeepLinkProtocol,
 } from "./protocol.js";
 import { createElectronSecretStore } from "./safe-storage.js";
+import {
+  installSandboxNetworkGuard,
+  registerSandboxProtocolHandler,
+  registerSandboxSchemePrivileges,
+} from "./sandbox-protocol.js";
 import {
   type AllowedRendererEntry,
   isAllowedNavigationUrl,
@@ -34,6 +41,7 @@ import { AppSettingsStore } from "./settings-store.js";
 import { loadStarterDemoImages } from "./starter-demo-loader.js";
 
 registerMediaSchemePrivileges();
+registerSandboxSchemePrivileges();
 
 const perfTracker = new MainPerfTracker();
 const USER_DATA_DIR_OVERRIDE = process.env.BOWER_USER_DATA_DIR?.trim();
@@ -99,6 +107,7 @@ function buildContentSecurityPolicy(allowedEntry: AllowedRendererEntry): string 
     `media-src 'self' ${BOWER_MEDIA_SCHEME}: blob:`,
     "font-src 'self' data:",
     `connect-src ${connectSources.join(" ")}`,
+    `frame-src 'self' ${BOWER_SANDBOX_SCHEME}:`,
     "object-src 'none'",
     "base-uri 'self'",
     "frame-ancestors 'none'",
@@ -486,6 +495,17 @@ if (!singleInstanceLock) {
       waitForBootstrap: () => bootstrapPromise,
     });
 
+    const previewCompiler = new PreviewCompiler({
+      vaultManager,
+      assetsDir: path.join(__dirname, "sandbox-assets"),
+    });
+    registerSandboxProtocolHandler({
+      resolvePreviewRoot: () => previewCompiler.getPreviewRoot(),
+      allowedEntry: ALLOWED_ENTRY,
+      waitForBootstrap: () => bootstrapPromise,
+    });
+    installSandboxNetworkGuard(session.defaultSession);
+
     registerIpcHandlers({
       vaultManager,
       secretStore,
@@ -498,6 +518,7 @@ if (!singleInstanceLock) {
       aiJobManager,
       extensionBridge,
       loadDemoImages,
+      previewCompiler,
       waitForBootstrap: () => bootstrapPromise,
       waitForExtensionBridge: () => extensionBridgeStartPromise,
       perfTracker,
