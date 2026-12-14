@@ -37,7 +37,6 @@ import {
   DEFAULT_PERSONAL_TASTE_NAME,
   DEFAULT_PERSONAL_TASTE_SLUG,
   isDemoBoard,
-  STARTER_DEMO_TASTE_SLUG,
 } from "@/lib/capture-routing";
 import {
   aggregateCorpusPalette,
@@ -46,6 +45,7 @@ import {
   cleanDesignMdForExport,
   commitTasteSaveWithRollback,
   extractPersonalRulesForEditor,
+  isSameVaultSession,
   summarizeContrastAudit,
 } from "@/lib/taste-helpers";
 import { cn, oklchToDisplayHex } from "@/lib/utils";
@@ -55,6 +55,8 @@ export type TasteCorpusScope = "board" | "all-personal";
 export interface TasteWorkbenchProps {
   tastes: readonly TasteManifest[];
   activeTaste: TasteDetail | null;
+  activeTasteSession?: VaultSessionRef | null;
+  isLoadingTaste?: boolean;
   activeTasteSlug: string;
   onSelectTasteSlug: (slug: string) => void;
   boards: readonly BoardEntity[];
@@ -66,6 +68,7 @@ export interface TasteWorkbenchProps {
   session: VaultSessionRef | null;
   getThumbUrl: (sha256: string) => string;
   onSaveTaste: (input: {
+    session: VaultSessionRef;
     slug: string;
     name: string;
     summary: string;
@@ -114,6 +117,8 @@ const WARMTH_OPTIONS: ReadonlyArray<{ value: NeutralWarmth; label: string }> = [
 export function TasteWorkbench({
   tastes,
   activeTaste,
+  activeTasteSession,
+  isLoadingTaste = false,
   activeTasteSlug,
   onSelectTasteSlug,
   boards,
@@ -122,6 +127,7 @@ export function TasteWorkbench({
   corpusScope,
   onCorpusScopeChange,
   onSelectCorpusBoardSlug,
+  session,
   getThumbUrl,
   onSaveTaste,
   onToggleInspirationNoise,
@@ -141,6 +147,7 @@ export function TasteWorkbench({
   const [dontDraft, setDontDraft] = React.useState("");
   const saveSeqRef = React.useRef(0);
   const [optimisticPatch, setOptimisticPatch] = React.useState<{
+    sessionKey: string;
     slug: string;
     spacingScale?: SpacingScale;
     radiusScale?: RadiusScale;
@@ -159,8 +166,40 @@ export function TasteWorkbench({
     [allInspirations],
   );
 
-  const isDemoTaste =
-    activeTaste?.manifest.isDemo === true || activeTasteSlug === STARTER_DEMO_TASTE_SLUG;
+  const selectedTasteManifest = tastes.find((t) => t.slug === activeTasteSlug);
+  const isDemoTaste = activeTaste
+    ? activeTaste.manifest.isDemo === true
+    : selectedTasteManifest?.isDemo === true;
+
+  const activeSessionKey = session ? `${session.vaultInstanceKey}:${session.vaultEpoch}` : "";
+  const resolvedSaveSession =
+    !activeTasteSlug && tastes.length === 0
+      ? session
+      : activeTasteSession !== undefined
+        ? activeTasteSession
+        : session;
+  const canPersistTaste = React.useMemo(() => {
+    if (!session || isLoadingTaste) {
+      return false;
+    }
+    if (!activeTasteSlug) {
+      return tastes.length === 0;
+    }
+    if (!activeTaste || !resolvedSaveSession) {
+      return false;
+    }
+    return (
+      isSameVaultSession(resolvedSaveSession, session) &&
+      activeTaste.manifest.slug === activeTasteSlug
+    );
+  }, [activeTaste, activeTasteSlug, isLoadingTaste, resolvedSaveSession, session, tastes.length]);
+
+  React.useEffect(() => {
+    setOptimisticPatch((prev) =>
+      prev && (prev.sessionKey !== activeSessionKey || prev.slug !== activeTasteSlug) ? null : prev,
+    );
+    setSelectedSwatchPopover(null);
+  }, [activeSessionKey, activeTasteSlug]);
 
   // Strict corpus isolation: Demo Taste ONLY reads demo inspirations; Personal Taste ONLY reads isDemo !== true.
   const resolvedBoardSlug =
@@ -198,7 +237,9 @@ export function TasteWorkbench({
 
   const currentTargetSlug = activeTaste?.manifest.slug ?? DEFAULT_PERSONAL_TASTE_SLUG;
   const scopedOptimisticPatch =
-    optimisticPatch?.slug === currentTargetSlug ? optimisticPatch : null;
+    optimisticPatch?.sessionKey === activeSessionKey && optimisticPatch?.slug === currentTargetSlug
+      ? optimisticPatch
+      : null;
   const currentTokens = activeTaste?.tokens;
   const spacingScale: SpacingScale =
     scopedOptimisticPatch?.spacingScale ?? currentTokens?.spacingScale ?? "balanced";
@@ -247,7 +288,12 @@ export function TasteWorkbench({
     swatchOverrides?: TasteSwatchOverrides;
     customNotes?: string;
   }): Promise<boolean> => {
+    if (!canPersistTaste || !resolvedSaveSession) {
+      return false;
+    }
     const saveSeq = ++saveSeqRef.current;
+    const targetSessionKey = activeSessionKey;
+    const targetSession = resolvedSaveSession;
     const targetSlug = currentTargetSlug;
     const targetName = activeTaste?.manifest.name ?? DEFAULT_PERSONAL_TASTE_NAME;
     const nextSpacing = patch.spacingScale ?? spacingScale;
@@ -268,7 +314,9 @@ export function TasteWorkbench({
     return commitTasteSaveWithRollback({
       applyOptimistic: () => {
         setOptimisticPatch((prev) => ({
-          ...(prev?.slug === targetSlug ? prev : { slug: targetSlug }),
+          ...(prev?.sessionKey === targetSessionKey && prev?.slug === targetSlug
+            ? prev
+            : { sessionKey: targetSessionKey, slug: targetSlug }),
           ...(patch.spacingScale !== undefined ? { spacingScale: patch.spacingScale } : {}),
           ...(patch.radiusScale !== undefined ? { radiusScale: patch.radiusScale } : {}),
           ...(patch.elevationScale !== undefined ? { elevationScale: patch.elevationScale } : {}),
@@ -280,6 +328,7 @@ export function TasteWorkbench({
       },
       save: () =>
         onSaveTaste({
+          session: targetSession,
           slug: targetSlug,
           name: targetName,
           summary: activeTaste?.manifest.summary ?? "基于当前灵感语料实时推演的设计基线。",
@@ -296,7 +345,9 @@ export function TasteWorkbench({
         if (saveSeq !== saveSeqRef.current) {
           return;
         }
-        setOptimisticPatch((prev) => (prev?.slug === targetSlug ? null : prev));
+        setOptimisticPatch((prev) =>
+          prev?.sessionKey === targetSessionKey && prev?.slug === targetSlug ? null : prev,
+        );
       },
       onErrorToast: (title, subtitle) => onShowStatusToast("error", title, subtitle),
     });
@@ -304,7 +355,7 @@ export function TasteWorkbench({
 
   const handleConfirmRule = async (kind: "do" | "dont") => {
     const raw = (kind === "do" ? doDraft : dontDraft).trim();
-    if (!raw || !activeTaste) return;
+    if (!canPersistTaste || !raw || !activeTaste) return;
     const nextDo =
       kind === "do" && !personalRules.doRules.includes(raw)
         ? [...personalRules.doRules, raw]
@@ -325,7 +376,7 @@ export function TasteWorkbench({
   };
 
   const handleRemoveRule = async (kind: "do" | "dont", index: number) => {
-    if (!activeTaste) return;
+    if (!canPersistTaste || !activeTaste) return;
     const nextDo =
       kind === "do"
         ? personalRules.doRules.filter((_, idx) => idx !== index)
@@ -360,8 +411,8 @@ export function TasteWorkbench({
     customBoards.find((b) => b.slug === resolvedBoardSlug)?.name ?? "当前 Board";
   const hasAnyOverride = Boolean(swatchOverrides?.primary || swatchOverrides?.background);
 
-  // Clean empty state when neither personal inspirations nor demo taste exist
-  if (!activeTaste && personalInspirations.length === 0) {
+  // Clean empty state when neither tastes nor personal inspirations exist (never flash during load)
+  if (!activeTaste && !isLoadingTaste && tastes.length === 0 && personalInspirations.length === 0) {
     return (
       <section className="smooth-card mx-auto max-w-2xl rounded-2xl p-8 text-center">
         <div className="mx-auto flex size-12 items-center justify-center rounded-2xl border border-border bg-surface text-primary">
@@ -468,7 +519,9 @@ export function TasteWorkbench({
           ) : (
             <button
               type="button"
-              disabled={distillingBusy || activeEvidenceCount === 0 || !activeTaste}
+              disabled={
+                distillingBusy || activeEvidenceCount === 0 || !activeTaste || !canPersistTaste
+              }
               onClick={() => {
                 if (activeTaste) {
                   void onTriggerDistillation(
@@ -513,8 +566,9 @@ export function TasteWorkbench({
               {hasAnyOverride && (
                 <button
                   type="button"
+                  disabled={!canPersistTaste}
                   onClick={() => void persistUpdate({ swatchOverrides: {} })}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-[11.5px] font-medium hover:bg-muted"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 text-[11.5px] font-medium hover:bg-muted disabled:pointer-events-none disabled:opacity-45"
                 >
                   <RotateCcw className="size-3" />
                   <span>恢复自动聚合</span>
@@ -596,6 +650,7 @@ export function TasteWorkbench({
                           <div key={oklch} className="relative">
                             <button
                               type="button"
+                              disabled={!canPersistTaste}
                               onClick={() =>
                                 setSelectedSwatchPopover(
                                   isPopoverOpen ? null : { inspId: insp.id, oklch },
@@ -603,13 +658,14 @@ export function TasteWorkbench({
                               }
                               title={`选择 ${hex.toUpperCase()}`}
                               aria-label={`选择色块 ${hex.toUpperCase()}`}
-                              className="size-5 cursor-pointer rounded-md border border-black/15 transition-transform hover:scale-110 dark:border-white/20"
+                              className="size-5 cursor-pointer rounded-md border border-black/15 transition-transform hover:scale-110 disabled:pointer-events-none disabled:opacity-50 dark:border-white/20"
                               style={{ backgroundColor: hex }}
                             />
                             {isPopoverOpen && (
                               <div className="absolute bottom-7 left-0 z-30 flex w-36 flex-col gap-1 rounded-xl border border-border-strong bg-popover p-1.5 text-[11.5px] shadow-xl">
                                 <button
                                   type="button"
+                                  disabled={!canPersistTaste}
                                   onClick={() => {
                                     setSelectedSwatchPopover(null);
                                     void persistUpdate({
@@ -619,12 +675,13 @@ export function TasteWorkbench({
                                       },
                                     });
                                   }}
-                                  className="cursor-pointer rounded-lg px-2 py-1 text-left font-medium hover:bg-accent"
+                                  className="cursor-pointer rounded-lg px-2 py-1 text-left font-medium hover:bg-accent disabled:opacity-45"
                                 >
                                   设为主色
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={!canPersistTaste}
                                   onClick={() => {
                                     setSelectedSwatchPopover(null);
                                     void persistUpdate({
@@ -634,7 +691,7 @@ export function TasteWorkbench({
                                       },
                                     });
                                   }}
-                                  className="cursor-pointer rounded-lg px-2 py-1 text-left font-medium hover:bg-accent"
+                                  className="cursor-pointer rounded-lg px-2 py-1 text-left font-medium hover:bg-accent disabled:opacity-45"
                                 >
                                   设为背景基准色
                                 </button>
@@ -663,7 +720,7 @@ export function TasteWorkbench({
               <div className="space-y-1.5">
                 <span className="text-[11.5px] font-medium text-muted-foreground">间距倍率</span>
                 <SegmentedControl
-                  options={SPACING_OPTIONS}
+                  options={SPACING_OPTIONS.map((opt) => ({ ...opt, disabled: !canPersistTaste }))}
                   value={spacingScale}
                   onValueChange={(next) => void persistUpdate({ spacingScale: next })}
                   size="sm"
@@ -675,7 +732,7 @@ export function TasteWorkbench({
               <div className="space-y-1.5">
                 <span className="text-[11.5px] font-medium text-muted-foreground">圆角阶梯</span>
                 <SegmentedControl
-                  options={RADIUS_OPTIONS}
+                  options={RADIUS_OPTIONS.map((opt) => ({ ...opt, disabled: !canPersistTaste }))}
                   value={radiusScale}
                   onValueChange={(next) => void persistUpdate({ radiusScale: next })}
                   size="sm"
@@ -687,7 +744,7 @@ export function TasteWorkbench({
               <div className="space-y-1.5">
                 <span className="text-[11.5px] font-medium text-muted-foreground">层级样式</span>
                 <SegmentedControl
-                  options={ELEVATION_OPTIONS}
+                  options={ELEVATION_OPTIONS.map((opt) => ({ ...opt, disabled: !canPersistTaste }))}
                   value={elevationScale}
                   onValueChange={(next) => void persistUpdate({ elevationScale: next })}
                   size="sm"
@@ -699,7 +756,7 @@ export function TasteWorkbench({
               <div className="space-y-1.5">
                 <span className="text-[11.5px] font-medium text-muted-foreground">中性底色温</span>
                 <SegmentedControl
-                  options={WARMTH_OPTIONS}
+                  options={WARMTH_OPTIONS.map((opt) => ({ ...opt, disabled: !canPersistTaste }))}
                   value={neutralWarmth}
                   onValueChange={(next) => void persistUpdate({ neutralWarmth: next })}
                   size="sm"
@@ -813,9 +870,10 @@ export function TasteWorkbench({
                       <span className="leading-snug">{rule}</span>
                       <button
                         type="button"
+                        disabled={!canPersistTaste}
                         onClick={() => void handleRemoveRule("do", idx)}
                         aria-label="删除 Do 规则"
-                        className="mt-0.5 cursor-pointer text-muted-foreground hover:text-destructive"
+                        className="mt-0.5 cursor-pointer text-muted-foreground hover:text-destructive disabled:opacity-40"
                       >
                         <Trash2 className="size-3" />
                       </button>
@@ -825,6 +883,7 @@ export function TasteWorkbench({
                 <div className="flex items-center gap-1.5">
                   <input
                     type="text"
+                    disabled={!canPersistTaste}
                     value={doDraft}
                     onChange={(e) => setDoDraft(e.target.value)}
                     onKeyDown={(e) => {
@@ -835,11 +894,11 @@ export function TasteWorkbench({
                     }}
                     placeholder="例如：保持焦点卡片充足留白"
                     aria-label="新增 Personal Do 规则"
-                    className="smooth-well h-7.5 min-w-0 flex-1 rounded-lg px-2 text-[11.5px] outline-none placeholder:text-muted-foreground/70"
+                    className="smooth-well h-7.5 min-w-0 flex-1 rounded-lg px-2 text-[11.5px] outline-none placeholder:text-muted-foreground/70 disabled:opacity-50"
                   />
                   <button
                     type="button"
-                    disabled={!doDraft.trim() || !activeTaste}
+                    disabled={!canPersistTaste || !doDraft.trim() || !activeTaste}
                     onClick={() => void handleConfirmRule("do")}
                     aria-label="添加 Do 规则"
                     className="flex size-7.5 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-primary text-primary-foreground disabled:opacity-40"
@@ -862,9 +921,10 @@ export function TasteWorkbench({
                       <span className="leading-snug">{rule}</span>
                       <button
                         type="button"
+                        disabled={!canPersistTaste}
                         onClick={() => void handleRemoveRule("dont", idx)}
                         aria-label="删除 Don't 规则"
-                        className="mt-0.5 cursor-pointer text-muted-foreground hover:text-destructive"
+                        className="mt-0.5 cursor-pointer text-muted-foreground hover:text-destructive disabled:opacity-40"
                       >
                         <Trash2 className="size-3" />
                       </button>
@@ -874,6 +934,7 @@ export function TasteWorkbench({
                 <div className="flex items-center gap-1.5">
                   <input
                     type="text"
+                    disabled={!canPersistTaste}
                     value={dontDraft}
                     onChange={(e) => setDontDraft(e.target.value)}
                     onKeyDown={(e) => {
@@ -884,11 +945,11 @@ export function TasteWorkbench({
                     }}
                     placeholder="例如：避免同屏堆叠高饱和强对比色"
                     aria-label="新增 Personal Don't 规则"
-                    className="smooth-well h-7.5 min-w-0 flex-1 rounded-lg px-2 text-[11.5px] outline-none placeholder:text-muted-foreground/70"
+                    className="smooth-well h-7.5 min-w-0 flex-1 rounded-lg px-2 text-[11.5px] outline-none placeholder:text-muted-foreground/70 disabled:opacity-50"
                   />
                   <button
                     type="button"
-                    disabled={!dontDraft.trim() || !activeTaste}
+                    disabled={!canPersistTaste || !dontDraft.trim() || !activeTaste}
                     onClick={() => void handleConfirmRule("dont")}
                     aria-label="添加 Don't 规则"
                     className="flex size-7.5 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-primary text-primary-foreground disabled:opacity-40"

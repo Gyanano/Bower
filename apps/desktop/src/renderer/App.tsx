@@ -4,7 +4,6 @@ import {
   type AiProviderId,
   type AiSettings,
   AiSettingsSchema,
-  type AiTasteDistillationProposal,
   type AppInfo,
   type ApplyTasteAiProposalInput,
   type BoardEntity,
@@ -38,7 +37,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CommandPalette, type CommandPaletteNavItem } from "@/components/smoothui/command-palette";
 import { type QuickLookItem, QuickLookModal } from "@/components/smoothui/quick-look-modal";
 import { SegmentedControl } from "@/components/smoothui/segmented-control";
-import { AiDiffDrawer } from "@/components/workbench/ai-diff-drawer";
+import {
+  AiDiffDrawer,
+  type PendingDistillationProposal,
+} from "@/components/workbench/ai-diff-drawer";
 import { AiKeyDrawer } from "@/components/workbench/ai-key-drawer";
 import { ComponentsGallery } from "@/components/workbench/components-gallery";
 import { InspirationInspectorDrawer } from "@/components/workbench/inspiration-inspector-drawer";
@@ -72,17 +74,16 @@ import {
   resolveDeepLinkNavigation,
 } from "@/lib/deep-link-controller";
 import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
-import { isInboxInspiration } from "@/lib/taste-helpers";
+import {
+  type BoundTasteDetail,
+  isInboxInspiration,
+  isSameVaultSession,
+  resolveActiveTasteForSession,
+} from "@/lib/taste-helpers";
 import { fileToBase64, oklchToDisplayHex, slugifyBoardName } from "@/lib/utils";
 import { classifyVaultEvent } from "@/lib/vault-events";
 
 type Theme = "light" | "dark";
-
-interface PendingDistillationState {
-  tasteSlug: string;
-  proposal: AiTasteDistillationProposal;
-  sourceInspirationIds: string[];
-}
 
 const THEME_OPTIONS = [
   { value: "light" as const, label: "浅色" },
@@ -119,7 +120,8 @@ export function App() {
   const [allInspirations, setAllInspirations] = useState<InspirationMeta[]>([]);
   const [tastes, setTastes] = useState<TasteManifest[]>([]);
   const [activeTasteSlug, setActiveTasteSlug] = useState<string>("");
-  const [activeTasteDetail, setActiveTasteDetail] = useState<TasteDetail | null>(null);
+  const [activeTasteRecord, setActiveTasteRecord] = useState<BoundTasteDetail | null>(null);
+  const [loadingActiveTaste, setLoadingActiveTaste] = useState(false);
   const [components, setComponents] = useState<ComponentMeta[]>([]);
   const [selectedComponentSlug, setSelectedComponentSlug] = useState<string>("");
   const [selectedComponentDetail, setSelectedComponentDetail] = useState<ComponentDetail | null>(
@@ -165,9 +167,8 @@ export function App() {
     {},
   );
   const [aiJobsById, setAiJobsById] = useState<Record<string, AiJobRecord>>({});
-  const [pendingDistillation, setPendingDistillation] = useState<PendingDistillationState | null>(
-    null,
-  );
+  const [pendingDistillation, setPendingDistillation] =
+    useState<PendingDistillationProposal | null>(null);
   const [extensionStatus, setExtensionStatus] = useState<ExtensionBridgeStatus | null>(null);
 
   // Toasts & drag overlay
@@ -194,6 +195,22 @@ export function App() {
   useEffect(() => {
     sessionRef.current = currentSession;
   }, [currentSession]);
+
+  const activeTasteManifest = useMemo(
+    () => tastes.find((t) => t.slug === activeTasteSlug) ?? null,
+    [activeTasteSlug, tastes],
+  );
+  const resolvedTasteRecord = useMemo(
+    () =>
+      resolveActiveTasteForSession(
+        activeTasteRecord,
+        currentSession,
+        activeTasteSlug,
+        activeTasteManifest?.instanceUid ?? null,
+      ),
+    [activeTasteManifest?.instanceUid, activeTasteRecord, activeTasteSlug, currentSession],
+  );
+  const activeTasteDetail = resolvedTasteRecord?.detail ?? null;
 
   const pushStatusToast = useCallback(
     (
@@ -342,30 +359,58 @@ export function App() {
     void loadVaultSnapshot();
   }, [loadVaultSnapshot]);
 
-  // Keep activeTasteDetail loaded whenever activeTasteSlug or its version updates
-  const activeTasteVersion = tastes.find((t) => t.slug === activeTasteSlug)?.version ?? 0;
+  // Keep activeTasteDetail loaded with strict (session, slug, instanceUid) provenance
+  const activeTasteVersion = activeTasteManifest?.version ?? 0;
+  const activeTasteInstanceUid = activeTasteManifest?.instanceUid ?? null;
   useEffect(() => {
-    if (!hasHostBridge() || !activeTasteSlug || activeTasteVersion < 0) {
-      setActiveTasteDetail(null);
+    if (!hasHostBridge() || !currentSession || !activeTasteSlug || activeTasteVersion < 0) {
+      setActiveTasteRecord(null);
+      setLoadingActiveTaste(false);
       return;
     }
+    const requestSession = currentSession;
     let cancelled = false;
+    setActiveTasteRecord(null);
+    setLoadingActiveTaste(true);
     void getHostBridge()
       .tastes.get(activeTasteSlug)
       .then((detail) => {
-        if (!cancelled) {
-          setActiveTasteDetail(detail);
+        if (cancelled || !isSameVaultSession(sessionRef.current, requestSession)) {
+          return;
         }
+        if (!detail || detail.manifest.slug !== activeTasteSlug) {
+          setActiveTasteRecord(null);
+          return;
+        }
+        if (
+          activeTasteInstanceUid &&
+          detail.manifest.instanceUid &&
+          detail.manifest.instanceUid !== activeTasteInstanceUid
+        ) {
+          setActiveTasteRecord(null);
+          return;
+        }
+        setActiveTasteRecord({
+          session: requestSession,
+          slug: detail.manifest.slug,
+          instanceUid: detail.manifest.instanceUid ?? null,
+          detail,
+        });
       })
       .catch(() => {
+        if (!cancelled && isSameVaultSession(sessionRef.current, requestSession)) {
+          setActiveTasteRecord(null);
+        }
+      })
+      .finally(() => {
         if (!cancelled) {
-          setActiveTasteDetail(null);
+          setLoadingActiveTaste(false);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [activeTasteSlug, activeTasteVersion]);
+  }, [activeTasteInstanceUid, activeTasteSlug, activeTasteVersion, currentSession]);
 
   // Keep selectedComponentDetail loaded whenever selectedComponentSlug or its version updates
   const selectedComponentVersion =
@@ -519,6 +564,7 @@ export function App() {
       }
 
       if (classified.category === "vault-switched") {
+        setActiveTasteRecord(null);
         setPendingDistillation(null);
         setDiffDrawerOpen(false);
         setInspectorId(null);
@@ -527,6 +573,7 @@ export function App() {
       }
 
       if (classified.category === "vault-closed") {
+        setActiveTasteRecord(null);
         setPendingDistillation(null);
         setDiffDrawerOpen(false);
         setInspectorId(null);
@@ -541,7 +588,11 @@ export function App() {
 
       if (classified.category === "extension-clip") {
         void refreshWorkspaceData();
-        pushStatusToast("success", "已通过浏览器扩展同步新剪藏", "已即时加入 Inbox");
+        if (classified.event.kind === "clip:deduped") {
+          pushStatusToast("info", "剪藏内容已存在，已自动去重", "保留现有灵感记录，未重复入库");
+        } else {
+          pushStatusToast("success", "已通过浏览器扩展同步新剪藏", "已即时加入 Inbox");
+        }
         return;
       }
 
@@ -568,7 +619,14 @@ export function App() {
           if (job.status === "succeeded" && job.tasteDistillationResult) {
             const result = job.tasteDistillationResult;
             setPendingDistillation({
-              tasteSlug: job.targetIdOrSlug,
+              jobId: job.jobId,
+              targetSession: {
+                vaultInstanceKey: job.vaultInstanceKey,
+                vaultEpoch: job.vaultEpoch,
+              },
+              targetSlug: job.targetIdOrSlug,
+              targetInstanceUid: job.targetInstanceUid,
+              baseVersion: job.targetBaseVersion ?? 1,
               proposal: result,
               sourceInspirationIds: job.sourceInspirationIds,
             });
@@ -964,6 +1022,7 @@ export function App() {
   // Taste mutations
   const handleSaveTaste = useCallback(
     async (input: {
+      session: VaultSessionRef;
       slug: string;
       name: string;
       summary: string;
@@ -976,27 +1035,40 @@ export function App() {
       expectedInstanceUid?: string;
       expectedVersion?: number;
     }) => {
-      if (!hasHostBridge()) return;
+      if (!hasHostBridge() || !isSameVaultSession(input.session, sessionRef.current)) {
+        return;
+      }
       try {
-        const saved = await getHostBridge().tastes.upsert({
-          ...input,
-          session: currentSession ?? undefined,
-        });
-        setActiveTasteDetail(saved);
+        const saved = await getHostBridge().tastes.upsert(input);
+        if (isSameVaultSession(sessionRef.current, input.session)) {
+          setActiveTasteRecord({
+            session: input.session,
+            slug: saved.manifest.slug,
+            instanceUid: saved.manifest.instanceUid ?? null,
+            detail: saved,
+          });
+        }
         await refreshWorkspaceData();
       } catch (error) {
         await refreshWorkspaceData().catch(() => undefined);
         throw error;
       }
     },
-    [currentSession, refreshWorkspaceData],
+    [refreshWorkspaceData],
   );
 
   const handleApplyAiProposal = useCallback(
     async (input: ApplyTasteAiProposalInput) => {
       if (!hasHostBridge()) return;
       const updated = await getHostBridge().tastes.applyAiProposal(input);
-      setActiveTasteDetail(updated);
+      if (isSameVaultSession(sessionRef.current, input.session)) {
+        setActiveTasteRecord({
+          session: input.session,
+          slug: updated.manifest.slug,
+          instanceUid: updated.manifest.instanceUid ?? null,
+          detail: updated,
+        });
+      }
       setPendingDistillation(null);
       await refreshWorkspaceData();
       pushStatusToast("success", "已采纳 AI 审美提案并写入 DESIGN.md");
@@ -1059,10 +1131,11 @@ export function App() {
           inspirationIds: ids,
         });
         setAiJobsById((prev) => ({ ...prev, [job.jobId]: job }));
+        void refreshWorkspaceData();
         pushStatusToast("info", "AI 审美蒸馏已在后台运行", "可继续切换浏览，完成后顶部会通知");
       });
     },
-    [currentSession, pushStatusToast, runWithKeyCheck],
+    [currentSession, pushStatusToast, refreshWorkspaceData, runWithKeyCheck],
   );
 
   const handleSaveKeyDrawerConfig = useCallback(
@@ -1136,6 +1209,9 @@ export function App() {
         vaultDir: startupState.vaultDir,
         createIfMissing: true,
       });
+      setActiveTasteRecord(null);
+      setPendingDistillation(null);
+      setDiffDrawerOpen(false);
       setVaultStatus(next);
       setStartupState({ status: "ready", vault: next });
       await refreshWorkspaceData();
@@ -1157,6 +1233,9 @@ export function App() {
           vaultDir: picked.vaultDir,
           createIfMissing: true,
         });
+        setActiveTasteRecord(null);
+        setPendingDistillation(null);
+        setDiffDrawerOpen(false);
         setVaultStatus(next);
         setStartupState({ status: "ready", vault: next });
         await refreshWorkspaceData();
@@ -1514,6 +1593,8 @@ export function App() {
             <TasteWorkbench
               tastes={tastes}
               activeTaste={activeTasteDetail}
+              activeTasteSession={resolvedTasteRecord?.session ?? null}
+              isLoadingTaste={loadingActiveTaste}
               activeTasteSlug={activeTasteSlug}
               onSelectTasteSlug={setActiveTasteSlug}
               boards={boards}
@@ -1531,7 +1612,9 @@ export function App() {
               onTriggerDistillation={handleTriggerTasteDistillation}
               distillingBusy={distillingBusy}
               hasPendingProposal={
-                Boolean(pendingDistillation) && pendingDistillation?.tasteSlug === activeTasteSlug
+                Boolean(pendingDistillation) &&
+                pendingDistillation?.targetSlug === activeTasteSlug &&
+                isSameVaultSession(pendingDistillation?.targetSession, currentSession)
               }
               onOpenProposalDiff={() => setDiffDrawerOpen(true)}
               onShowStatusToast={(tone, title, subtitle) => pushStatusToast(tone, title, subtitle)}
@@ -1679,10 +1762,13 @@ export function App() {
         open={diffDrawerOpen}
         onClose={() => setDiffDrawerOpen(false)}
         taste={activeTasteDetail}
-        proposal={
-          pendingDistillation?.tasteSlug === activeTasteSlug ? pendingDistillation.proposal : null
+        pendingProposal={
+          pendingDistillation &&
+          pendingDistillation.targetSlug === activeTasteSlug &&
+          isSameVaultSession(pendingDistillation.targetSession, currentSession)
+            ? pendingDistillation
+            : null
         }
-        sourceInspirationIds={pendingDistillation?.sourceInspirationIds ?? []}
         session={currentSession}
         onApplyProposal={handleApplyAiProposal}
       />

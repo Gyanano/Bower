@@ -16,7 +16,12 @@ import type { BrowserWindow } from "electron";
 import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
 import { bootstrapDesktopVault, DesktopStartupState } from "../bootstrap.js";
-import { DeepLinkRouter, extractDeepLinksFromArgv, MAX_DEEP_LINK_QUEUE_SIZE } from "../protocol.js";
+import {
+  DeepLinkRouter,
+  extractDeepLinksFromArgv,
+  MAX_DEEP_LINK_QUEUE_SIZE,
+  MainWindowLifecycleCoordinator,
+} from "../protocol.js";
 import { loadStarterDemoImages, resolveStarterDemoResourceDir } from "../starter-demo-loader.js";
 
 function createMockCipher(): SecretCipher {
@@ -279,5 +284,59 @@ describe("Starter demo WebP loader and fresh vault bootstrap seeding", () => {
     } finally {
       vaultManager.close();
     }
+  });
+});
+
+describe("[STD-B3] MainWindowLifecycleCoordinator single-window bootstrap & sender-bound readiness", () => {
+  it("queues pre-bootstrap second-instance and open-url events, spawns exactly 1 window after bootstrap, ignores foreign senders, and delivers FIFO once each", () => {
+    const router = new DeepLinkRouter();
+    const createdWindows: Array<ReturnType<typeof createFakeBrowserWindow>> = [];
+
+    const lifecycle = new MainWindowLifecycleCoordinator<BrowserWindow>({
+      deepLinkRouter: router,
+      createWindow: () => {
+        const fake = createFakeBrowserWindow();
+        createdWindows.push(fake);
+        return fake.win;
+      },
+    });
+
+    // Deliver two deep links BEFORE bootstrap finishes (second-instance + open-url)
+    lifecycle.handleSecondInstance(["electron", ".", "bower://inspiration/insp_01"]);
+    lifecycle.handleOpenUrl("bower://pair");
+    expect(createdWindows).toHaveLength(0);
+    expect(router.getPendingCount()).toBe(2);
+
+    // Complete bootstrap -> exactly 1 main window created; subsequent activate/ensure calls stay idempotent
+    const firstWindow = lifecycle.markBootstrapComplete();
+    expect(createdWindows).toHaveLength(1);
+    expect(lifecycle.ensureMainWindow()).toBe(firstWindow);
+    lifecycle.handleActivate();
+    expect(createdWindows).toHaveLength(1);
+
+    const w = createdWindows[0];
+    if (!w) throw new Error("Expected created fake window");
+    expect(w.sentLinks).toHaveLength(0);
+
+    // Readiness signals from any sender other than current mainWindow.webContents MUST be ignored
+    const foreignSender = { send: () => undefined };
+    router.markDidFinishLoad(w.win.webContents);
+    router.markHandshakeReady(foreignSender);
+    expect(w.sentLinks).toHaveLength(0);
+    expect(router.getPendingCount()).toBe(2);
+
+    // Genuine sender completes handshake -> FIFO delivery of both buffered links once each
+    router.markHandshakeReady(w.win.webContents);
+    expect(createdWindows).toHaveLength(1);
+    expect(w.sentLinks.map((l) => l.rawUrl)).toEqual([
+      "bower://inspiration/insp_01",
+      "bower://pair",
+    ]);
+    expect(router.getPendingCount()).toBe(0);
+
+    // Repeating readiness signals does not double-deliver
+    router.markDidFinishLoad(w.win.webContents);
+    router.markHandshakeReady(w.win.webContents);
+    expect(w.sentLinks).toHaveLength(2);
   });
 });

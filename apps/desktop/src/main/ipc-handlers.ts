@@ -1,6 +1,7 @@
 import {
   assertSafeOpenAiCompatibleEndpoint,
   type EncryptedFileSecretStore,
+  GEMINI_ALLOWED_ORIGIN,
   normalizePathForComparison,
   resolveCanonicalPath,
   type StarterDemoImagesMap,
@@ -149,6 +150,13 @@ export function registerIpcHandlers(deps: {
     lastError: null,
   });
 
+  const collectProtectedDirs = (): string[] => [
+    secretStore.credentialsDir,
+    ...(settingsStore ? [settingsStore.userDataDir] : []),
+    ...(bridgeCredentialsStore ? [bridgeCredentialsStore.credentialsDir] : []),
+    ...(aiKeyOriginStore ? [aiKeyOriginStore.credentialsDir] : []),
+  ];
+
   const updateVaultGuards = (committedVaultDir: string): void => {
     secretStore.setVaultDirGuard(committedVaultDir);
     settingsStore?.setVaultDirGuard(committedVaultDir);
@@ -176,8 +184,8 @@ export function registerIpcHandlers(deps: {
     },
   );
 
-  registerIpc(IPC_CHANNELS.app.signalDeepLinkReady, getMainWindow, allowedEntry, () => {
-    deepLinkRouter?.markHandshakeReady();
+  registerIpc(IPC_CHANNELS.app.signalDeepLinkReady, getMainWindow, allowedEntry, (event) => {
+    deepLinkRouter?.markHandshakeReady(event.sender);
   });
 
   registerIpc(IPC_CHANNELS.vault.getStatus, getMainWindow, allowedEntry, () =>
@@ -200,6 +208,7 @@ export function registerIpcHandlers(deps: {
           createIfMissing: input.createIfMissing,
           name: input.name,
           credentialsDir: secretStore.credentialsDir,
+          forbiddenDirs: collectProtectedDirs(),
           seedStarterDemo: true,
           demoImages,
           onCommit: updateVaultGuards,
@@ -347,6 +356,9 @@ export function registerIpcHandlers(deps: {
 
   registerIpc(IPC_CHANNELS.tastes.upsert, getMainWindow, allowedEntry, (_event, rawInput) => {
     const input = UpsertTasteInputSchema.parse(rawInput);
+    if (!input.session) {
+      throw new BowerError("VALIDATION_ERROR", "Vault session is required for tastes.upsert");
+    }
     return vaultManager.upsertTaste(input);
   });
 
@@ -401,17 +413,19 @@ export function registerIpcHandlers(deps: {
     async (_event, rawInput) => {
       assertVaultOpenForSecretMutation(vaultManager);
       const { provider, apiKey } = SetAiApiKeyInputSchema.parse(rawInput);
-      if (provider === "openai-compatible" && settingsStore && aiKeyOriginStore) {
-        const aiSettings = await settingsStore.getAiSettings();
+      if (provider === "openai-compatible") {
+        const aiSettings = settingsStore ? await settingsStore.getAiSettings() : fallbackAiSettings;
         const safeEndpoint = assertSafeOpenAiCompatibleEndpoint(
           aiSettings.openaiCompatible.baseUrl,
           { allowLocalLoopback: aiSettings.openaiCompatible.allowLocalLoopback },
         );
-        const result = await secretStore.setAiApiKey(provider, apiKey);
-        await aiKeyOriginStore.setBoundOrigin("openai-compatible", safeEndpoint.origin);
-        return result;
+        return secretStore.setAiApiKey(provider, apiKey, {
+          boundOrigin: safeEndpoint.origin,
+        });
       }
-      return secretStore.setAiApiKey(provider, apiKey);
+      return secretStore.setAiApiKey(provider, apiKey, {
+        boundOrigin: GEMINI_ALLOWED_ORIGIN,
+      });
     },
   );
 
@@ -422,9 +436,7 @@ export function registerIpcHandlers(deps: {
     async (_event, rawInput) => {
       assertVaultOpenForSecretMutation(vaultManager);
       const { provider } = DeleteAiApiKeyInputSchema.parse(rawInput);
-      const result = await secretStore.deleteAiApiKey(provider);
-      await aiKeyOriginStore?.deleteBoundOrigin(provider);
-      return result;
+      return secretStore.deleteAiApiKey(provider);
     },
   );
 
@@ -454,16 +466,6 @@ export function registerIpcHandlers(deps: {
           },
         });
         return fallbackAiSettings;
-      }
-
-      if (input.openaiCompatible?.baseUrl !== undefined && aiKeyOriginStore) {
-        const currentSettings = await settingsStore.getAiSettings();
-        const keyStatus = await secretStore.getAiKeyStatus("openai-compatible");
-        const existingBoundOrigin = await aiKeyOriginStore.getBoundOrigin("openai-compatible");
-        if (keyStatus.configured && !existingBoundOrigin) {
-          const previousOrigin = new URL(currentSettings.openaiCompatible.baseUrl).origin;
-          await aiKeyOriginStore.setBoundOrigin("openai-compatible", previousOrigin);
-        }
       }
 
       return settingsStore.updateAiSettings(input);

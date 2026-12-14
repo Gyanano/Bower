@@ -28,8 +28,7 @@ export interface ResolvedImportTarget {
 }
 
 export function isDemoBoard(board: Pick<BoardEntity, "slug" | "isDemo"> | undefined): boolean {
-  if (!board) return false;
-  return board.isDemo === true || board.slug === STARTER_DEMO_BOARD_SLUG;
+  return board?.isDemo === true;
 }
 
 /**
@@ -41,7 +40,7 @@ export function resolveImportTarget(
 ): ResolvedImportTarget {
   if (scope.kind === "board") {
     const matchedBoard = boards.find((board) => board.slug === scope.slug);
-    if (matchedBoard?.isDemo === true || scope.slug === STARTER_DEMO_BOARD_SLUG) {
+    if (matchedBoard?.isDemo === true) {
       return {
         boardSlugs: [],
         redirectedFromDemo: true,

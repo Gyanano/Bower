@@ -265,6 +265,19 @@ async function startNodeCryptoBridgeServer(options: {
         res.end(JSON.stringify({ ok: false, error: { code: "VALIDATION_ERROR", message: "Clip ID mismatch" } }));
         return;
       }
+      if (decoded.meta.targetVaultInstanceKey !== targetVault) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: "BRIDGE_AUTH_FAILED",
+              message: "Authenticated frame targetVaultInstanceKey mismatch",
+            },
+          }),
+        );
+        return;
+      }
 
       if (options.simulateVaultMismatch || targetVault !== vaultInstanceKey) {
         const errEnv = sess.cryptoSession.encrypt({
@@ -441,6 +454,19 @@ describe("WebCrypto mutual-auth & bidirectional AEAD bridge client", () => {
     });
     expect(clip1.outcome).toBe("created");
     expect(clip1.inspirationId).toBe("insp_1");
+
+    // [SPEC-B1a] Frame metadata conflicting with targetVaultInstanceKey is rejected cleanly before upload
+    await expect(
+      client.uploadClip(paired.pairing, {
+        targetVaultInstanceKey: srv.vaultInstanceKey!,
+        meta: {
+          clientClipId: "clip_mismatch_meta",
+          contentSha256: sha,
+          targetVaultInstanceKey: "b".repeat(64),
+        },
+        rawBytes: SAMPLE_PNG,
+      }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
 
     const clip2 = await client.uploadClip(paired.pairing, {
       targetVaultInstanceKey: srv.vaultInstanceKey!,

@@ -5,8 +5,13 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { computeSha256, type SecretCipher, VaultManager } from "@bower/core";
-import { BridgeSseEventSchema, type VaultEvent } from "@bower/shared";
+import {
+  computeSha256,
+  type SecretCipher,
+  VaultManager,
+  type VaultManagerOptions,
+} from "@bower/core";
+import { BowerError, BridgeSseEventSchema, type VaultEvent } from "@bower/shared";
 import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
 import { createMockChrome } from "../../../../../browser-extension/tests/helpers/mock-chrome.js";
@@ -200,7 +205,9 @@ afterEach(async () => {
   }
 });
 
-async function createRealBridgeStack() {
+async function createRealBridgeStack(options?: {
+  vaultTestHooks?: VaultManagerOptions["testHooks"];
+}) {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-bridge-e2e-"));
   const cacheRoot = path.join(root, "cache");
   const vaultDir = path.join(root, "vault-a");
@@ -208,7 +215,11 @@ async function createRealBridgeStack() {
   const credentialsDir = path.join(userDataDir, "credentials");
 
   const vaultEvents: VaultEvent[] = [];
-  const vaultManager = new VaultManager({ cacheRootOverride: cacheRoot, credentialsDir });
+  const vaultManager = new VaultManager({
+    cacheRootOverride: cacheRoot,
+    credentialsDir,
+    testHooks: options?.vaultTestHooks,
+  });
   vaultManager.onVaultEvent((ev) => vaultEvents.push(ev));
   const statusA = await vaultManager.open(vaultDir, { name: "Vault Alpha", createIfMissing: true });
 
@@ -341,13 +352,20 @@ describe("[Stage 3] Real Loopback ExtensionBridgeServer <-> extension/lib/bridge
     expect(fs.existsSync(thumbPath)).toBe(true);
 
     expect(
-      stack.vaultEvents.some(
+      stack.vaultEvents.filter(
         (ev) =>
           ev.type === "extension:activity" &&
           ev.kind === "clip:created" &&
           ev.clientClipId === clientClipId,
       ),
-    ).toBe(true);
+    ).toHaveLength(1);
+    expect(
+      stack.vaultEvents.filter(
+        (ev) =>
+          ev.type === "extension:activity" &&
+          (ev.kind === "clip:created" || ev.kind === "clip:deduped"),
+      ),
+    ).toHaveLength(1);
 
     // 4. Exact same-session sequence replay MUST be rejected (401 BRIDGE_AUTH_FAILED)
     expect(capturedClipReqs).toHaveLength(1);
@@ -365,7 +383,7 @@ describe("[Stage 3] Real Loopback ExtensionBridgeServer <-> extension/lib/bridge
     expect(replayJson.ok).toBe(false);
     expect(replayJson.error.code).toBe("BRIDGE_AUTH_FAILED");
 
-    // 5. New session + same clientClipId -> idempotent hit, zero duplicate meta/receipt files
+    // 5. New session + same clientClipId -> idempotent hit, zero duplicate meta/receipt files, zero extension:activity
     client.resetSession();
     const receipt2 = await client.uploadClip(paired.pairing, {
       targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
@@ -380,6 +398,13 @@ describe("[Stage 3] Real Loopback ExtensionBridgeServer <-> extension/lib/bridge
     expect(receipt2.alreadyExists).toBe(true);
     expect(receipt2.inspirationId).toBe(receipt1.inspirationId);
     expect(stack.vaultManager.listInspirations({ includeDemo: false })).toHaveLength(1);
+    expect(
+      stack.vaultEvents.filter(
+        (ev) =>
+          ev.type === "extension:activity" &&
+          (ev.kind === "clip:created" || ev.kind === "clip:deduped"),
+      ),
+    ).toHaveLength(1);
 
     const metaFiles = await fsp.readdir(path.join(stack.vaultDir, "inspirations", "meta"));
     const receiptFiles = await fsp.readdir(
@@ -731,5 +756,153 @@ describe("[Stage 3] Real Loopback ExtensionBridgeServer <-> extension/lib/bridge
         expect(entry.url).not.toContain("session/open");
       }
     }
+  });
+
+  it("[SPEC-B1a][SPEC-NB7] rejects header-tampered cross-vault clip frames with 403 BRIDGE_AUTH_FAILED and emits extension:activity only for non-idempotent new/deduped clips", async () => {
+    const { BridgeClient } = await loadRealExtensionModules();
+    let failReceipt = false;
+    const stack = await createRealBridgeStack({
+      vaultTestHooks: {
+        beforeClipReceiptWrite: () => {
+          if (failReceipt) {
+            throw new BowerError("ATOMIC_WRITE_FAILED", "Injected E2E receipt write failure");
+          }
+        },
+      },
+    });
+
+    // Part A [SPEC-B1a]: capture unused AEAD clip targeting Vault A, switch to Vault B (same vaultId),
+    // tamper X-Bower-Target-Vault header to Vault B, and assert 403 BRIDGE_AUTH_FAILED + zero Vault B writes.
+    const heldClipReqs: CapturedWireRequest[] = [];
+    const baseFetch = createExtensionFetch();
+    const interceptingFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/v1/clips")) {
+        const headers = new Headers(init?.headers ?? {});
+        headers.set("Origin", VALID_EXTENSION_ORIGIN);
+        const flatHeaders: Record<string, string> = {};
+        headers.forEach((v, k) => {
+          flatHeaders[k.toLowerCase()] = v;
+        });
+        const bodyBytes =
+          init?.body instanceof Uint8Array
+            ? new Uint8Array(init.body)
+            : init?.body instanceof ArrayBuffer
+              ? new Uint8Array(init.body)
+              : new Uint8Array(0);
+        heldClipReqs.push({ url, method: "POST", headers: flatHeaders, bodyBytes });
+        return new Response(JSON.stringify({ ok: false, error: { code: "INTERCEPTED" } }), {
+          status: 599,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return baseFetch(input, init);
+    };
+
+    const interceptClient = new BridgeClient({ fetchImpl: interceptingFetch });
+    const pairedA = await interceptClient.pairWithCode(stack.pairingCodeInfo.pairingCode);
+    const webpTamper = new Uint8Array(await createSampleWebp([45, 110, 210]));
+    await expect(
+      interceptClient.uploadClip(pairedA.pairing, {
+        targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+        meta: {
+          clientClipId: "clip_spec_b1a_tamper",
+          contentSha256: await computeSha256(webpTamper),
+          title: "Bound To A",
+        },
+        rawBytes: webpTamper,
+      }),
+    ).rejects.toBeDefined();
+    const heldClipReq = heldClipReqs[0];
+    expect(heldClipReq).toBeDefined();
+    if (!heldClipReq) throw new Error("Expected held clip request");
+
+    const vaultDirB = path.join(stack.root, "vault-b-same-id-tamper");
+    await fsp.mkdir(vaultDirB, { recursive: true });
+    await fsp.copyFile(path.join(stack.vaultDir, "vault.json"), path.join(vaultDirB, "vault.json"));
+    const statusB = await stack.vaultManager.open(vaultDirB, {
+      createIfMissing: false,
+      credentialsDir: stack.credentialsDir,
+    });
+
+    const tamperedRes = await globalThis.fetch(heldClipReq.url, {
+      method: "POST",
+      headers: {
+        ...heldClipReq.headers,
+        "x-bower-target-vault": statusB.vaultInstanceKey,
+      },
+      body: heldClipReq.bodyBytes,
+    });
+    expect(tamperedRes.status).toBe(403);
+    const tamperedJson = (await tamperedRes.json()) as { ok: boolean; error: { code: string } };
+    expect(tamperedJson.ok).toBe(false);
+    expect(tamperedJson.error.code).toBe("BRIDGE_AUTH_FAILED");
+    expect(stack.vaultManager.listInspirations({ includeDemo: true })).toHaveLength(0);
+
+    // Switch back to Vault A for [SPEC-NB7] activity accounting
+    await stack.vaultManager.open(stack.vaultDir, {
+      createIfMissing: false,
+      credentialsDir: stack.credentialsDir,
+    });
+    const client = new BridgeClient({ fetchImpl: createExtensionFetch() });
+    const paired = await client.pairWithCode(stack.pairingCodeInfo.pairingCode);
+
+    // 1. Fresh clip -> 1 clip:created extension:activity
+    stack.vaultEvents.length = 0;
+    const webp1 = new Uint8Array(await createSampleWebp([180, 90, 45]));
+    const sha1 = await computeSha256(webp1);
+    const createdRes = await client.uploadClip(paired.pairing, {
+      targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+      meta: { clientClipId: "clip_nb7_created", contentSha256: sha1, title: "NB7 First" },
+      rawBytes: webp1,
+    });
+    expect(createdRes.outcome).toBe("created");
+    expect(createdRes.idempotentHit).toBe(false);
+    expect(stack.vaultEvents.filter((ev) => ev.type === "extension:activity")).toHaveLength(1);
+    expect(stack.vaultEvents.find((ev) => ev.type === "extension:activity")).toMatchObject({
+      kind: "clip:created",
+      clientClipId: "clip_nb7_created",
+    });
+
+    // 2. Genuine new clientClipId with identical bytes -> 1 clip:deduped extension:activity
+    stack.vaultEvents.length = 0;
+    const dedupRes = await client.uploadClip(paired.pairing, {
+      targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+      meta: { clientClipId: "clip_nb7_deduped", contentSha256: sha1, title: "NB7 Dedup" },
+      rawBytes: webp1,
+    });
+    expect(dedupRes.outcome).toBe("deduped_existing");
+    expect(dedupRes.idempotentHit).toBe(false);
+    expect(stack.vaultEvents.filter((ev) => ev.type === "extension:activity")).toHaveLength(1);
+    expect(stack.vaultEvents.find((ev) => ev.type === "extension:activity")).toMatchObject({
+      kind: "clip:deduped",
+      clientClipId: "clip_nb7_deduped",
+    });
+
+    // 3. B4 receipt fault recovery replay -> emits vault:reconciled and ZERO extension:activity
+    stack.vaultEvents.length = 0;
+    failReceipt = true;
+    const webp2 = new Uint8Array(await createSampleWebp([30, 155, 195]));
+    const sha2 = await computeSha256(webp2);
+    await expect(
+      client.uploadClip(paired.pairing, {
+        targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+        meta: { clientClipId: "clip_nb7_b4_heal", contentSha256: sha2, title: "NB7 B4 Heal" },
+        rawBytes: webp2,
+      }),
+    ).rejects.toMatchObject({ name: "BridgeError", code: "BRIDGE_REQUEST_FAILED" });
+    expect(stack.vaultEvents.filter((ev) => ev.type === "extension:activity")).toHaveLength(0);
+
+    failReceipt = false;
+    const healRes = await client.uploadClip(paired.pairing, {
+      targetVaultInstanceKey: stack.statusA.vaultInstanceKey,
+      meta: { clientClipId: "clip_nb7_b4_heal", contentSha256: sha2, title: "NB7 B4 Heal" },
+      rawBytes: webp2,
+    });
+    expect(healRes.idempotentHit).toBe(true);
+    expect(stack.vaultEvents.some((ev) => ev.type === "vault:reconciled")).toBe(true);
+    expect(stack.vaultEvents.filter((ev) => ev.type === "extension:activity")).toHaveLength(0);
+    expect(stack.vaultManager.listInspirations({ includeDemo: false })).toHaveLength(2);
   });
 });

@@ -54,8 +54,10 @@ interface BridgeSession {
   readonly serverNonceHex: string;
   readonly createdAtMs: number;
   readonly expiresAtMs: number;
+  readonly credentialsGeneration: number;
   readonly crypto: BridgeSessionCrypto;
   authenticated: boolean;
+  revoked: boolean;
   lastSeenClientSeq: number;
 }
 
@@ -170,6 +172,7 @@ export class ExtensionBridgeServer {
   private activeBodyReads = 0;
   private inFlightBodyBytes = 0;
   private sseClientSeq = 0;
+  private credentialsGeneration = 0;
 
   constructor(options: ExtensionBridgeServerOptions) {
     this.vaultManager = options.vaultManager;
@@ -349,6 +352,10 @@ export class ExtensionBridgeServer {
   }
 
   private destroyAllSessionsAndSse(): void {
+    this.credentialsGeneration += 1;
+    for (const sess of this.sessions.values()) {
+      sess.revoked = true;
+    }
     for (const client of [...this.sseClients]) {
       this.disconnectSseClient(client);
     }
@@ -862,6 +869,22 @@ export class ExtensionBridgeServer {
     return false;
   }
 
+  private isSessionActive(session: BridgeSession, origin?: string): boolean {
+    if (session.revoked || session.credentialsGeneration !== this.credentialsGeneration) {
+      return false;
+    }
+    if (session.expiresAtMs <= Date.now()) {
+      return false;
+    }
+    if (this.sessions.get(session.sessionId) !== session) {
+      return false;
+    }
+    if (origin !== undefined && session.origin !== origin) {
+      return false;
+    }
+    return true;
+  }
+
   private getAuthenticatedSession(sessionId: string, origin: string): BridgeSession | null {
     const session = this.sessions.get(sessionId);
     if (!session) {
@@ -871,7 +894,7 @@ export class ExtensionBridgeServer {
       this.sessions.delete(sessionId);
       return null;
     }
-    if (!session.authenticated || session.origin !== origin) {
+    if (!this.isSessionActive(session, origin) || !session.authenticated) {
       return null;
     }
     return session;
@@ -889,13 +912,12 @@ export class ExtensionBridgeServer {
   }
 
   private sendSseEventToClient(client: SseClientRecord, validatedJson: string): void {
-    const now = Date.now();
+    const { res } = client;
     if (
-      client.session.expiresAtMs <= now ||
-      !this.sessions.has(client.session.sessionId) ||
-      client.res.destroyed ||
-      client.res.writableEnded ||
-      client.res.writableLength > this.sseBackpressureBytes
+      !this.isSessionActive(client.session) ||
+      res.destroyed ||
+      res.writableEnded ||
+      res.writableLength > this.sseBackpressureBytes
     ) {
       this.disconnectSseClient(client);
       return;
@@ -1071,11 +1093,21 @@ export class ExtensionBridgeServer {
     origin: string,
     corsHeaders: Record<string, string>,
   ): Promise<void> {
+    const challengeGeneration = this.credentialsGeneration;
     const creds = this.credentials ?? (await this.credentialsStore.loadOrCreate());
     this.credentials = creds;
 
     const rawBody = await this.readJsonControlBody(req, res, corsHeaders);
     if (rawBody === null) {
+      return;
+    }
+    if (challengeGeneration !== this.credentialsGeneration) {
+      this.sendPlainJson(
+        res,
+        401,
+        { ok: false, error: { code: "BRIDGE_AUTH_FAILED", message: "Bridge credentials rotated" } },
+        corsHeaders,
+      );
       return;
     }
 
@@ -1139,8 +1171,10 @@ export class ExtensionBridgeServer {
       serverNonceHex: challenge.serverNonceHex,
       createdAtMs: now,
       expiresAtMs: now + this.sessionTtlMs,
+      credentialsGeneration: challengeGeneration,
       crypto: new BridgeSessionCrypto(challenge.sessionId, keys),
       authenticated: false,
+      revoked: false,
       lastSeenClientSeq: 0,
     });
 
@@ -1187,12 +1221,7 @@ export class ExtensionBridgeServer {
     }
 
     const session = this.sessions.get(parsed.data.sessionId);
-    if (
-      !session ||
-      session.expiresAtMs <= Date.now() ||
-      session.authenticated ||
-      session.origin !== origin
-    ) {
+    if (!session || !this.isSessionActive(session, origin) || session.authenticated) {
       if (session && session.expiresAtMs <= Date.now()) {
         this.sessions.delete(session.sessionId);
       }
@@ -1238,6 +1267,21 @@ export class ExtensionBridgeServer {
     let pairedAt = nowIso;
     if (pathname === "/v1/pair/verify") {
       await this.settingsStore.setPairedExtensionOrigin(origin, nowIso);
+      if (!this.isSessionActive(session, origin)) {
+        this.sendPlainJson(
+          res,
+          401,
+          {
+            ok: false,
+            error: {
+              code: "BRIDGE_AUTH_FAILED",
+              message: "Bridge session revoked during verification",
+            },
+          },
+          corsHeaders,
+        );
+        return;
+      }
       const vaultStatus = this.vaultManager.getStatus();
       if (vaultStatus.isOpen && this.onVaultEvent) {
         this.onVaultEvent({
@@ -1402,6 +1446,24 @@ export class ExtensionBridgeServer {
       return;
     }
 
+    if (
+      !this.isSessionActive(session, origin) ||
+      !session.authenticated ||
+      !Number.isSafeInteger(seq) ||
+      seq <= session.lastSeenClientSeq
+    ) {
+      this.sendPlainJson(
+        res,
+        401,
+        {
+          ok: false,
+          error: { code: "BRIDGE_AUTH_FAILED", message: "Bridge session revoked or expired" },
+        },
+        corsHeaders,
+      );
+      return;
+    }
+
     if (body.byteLength < 12 + 16) {
       this.sendPlainJson(
         res,
@@ -1478,6 +1540,36 @@ export class ExtensionBridgeServer {
       return;
     }
 
+    if (decodedClip.meta.targetVaultInstanceKey !== targetVaultHeader.value) {
+      this.sendPlainJson(
+        res,
+        403,
+        {
+          ok: false,
+          error: {
+            code: "BRIDGE_AUTH_FAILED",
+            message:
+              "Authenticated clip frame targetVaultInstanceKey does not match X-Bower-Target-Vault",
+          },
+        },
+        corsHeaders,
+      );
+      return;
+    }
+
+    if (!this.isSessionActive(session, origin) || !session.authenticated) {
+      this.sendPlainJson(
+        res,
+        401,
+        {
+          ok: false,
+          error: { code: "BRIDGE_AUTH_FAILED", message: "Bridge session revoked before commit" },
+        },
+        corsHeaders,
+      );
+      return;
+    }
+
     const currentStatus = this.vaultManager.getStatus();
     if (!capturedStatus.isOpen || !currentStatus.isOpen) {
       sendEncryptedClipJson(503, {
@@ -1488,8 +1580,8 @@ export class ExtensionBridgeServer {
     }
 
     if (
-      capturedStatus.vaultInstanceKey !== targetVaultHeader.value ||
-      currentStatus.vaultInstanceKey !== targetVaultHeader.value ||
+      capturedStatus.vaultInstanceKey !== decodedClip.meta.targetVaultInstanceKey ||
+      currentStatus.vaultInstanceKey !== decodedClip.meta.targetVaultInstanceKey ||
       capturedStatus.vaultEpoch !== currentStatus.vaultEpoch
     ) {
       sendEncryptedClipJson(409, {
@@ -1506,6 +1598,10 @@ export class ExtensionBridgeServer {
 
     try {
       const result = await this.vaultManager.importExtensionClip({
+        expectedSession: {
+          vaultInstanceKey: currentStatus.vaultInstanceKey,
+          vaultEpoch: currentStatus.vaultEpoch,
+        },
         clientClipId: decodedClip.meta.clientClipId,
         bytes: decodedClip.rawBytes,
         expectedSha256: decodedClip.meta.contentSha256,
@@ -1522,14 +1618,13 @@ export class ExtensionBridgeServer {
       const syncedAt = new Date().toISOString();
       this.lastClipAt = syncedAt;
       const isCreated = !result.idempotentHit && result.outcome === "created";
-      const isDeletedReplay = result.idempotentHit && result.inspiration === null;
       this.broadcastSseEvent({
         type: "clip:synced",
         vaultOpen: true,
         syncedCountDelta: isCreated ? 1 : 0,
         ts: syncedAt,
       });
-      if (this.onVaultEvent && !isDeletedReplay) {
+      if (this.onVaultEvent && !result.idempotentHit) {
         this.onVaultEvent({
           type: "extension:activity",
           vaultInstanceKey: currentStatus.vaultInstanceKey,
@@ -1669,8 +1764,7 @@ export class ExtensionBridgeServer {
 
     const heartbeatTimer = setInterval(() => {
       if (
-        clientRecord.session.expiresAtMs <= Date.now() ||
-        !this.sessions.has(clientRecord.session.sessionId) ||
+        !this.isSessionActive(clientRecord.session) ||
         res.destroyed ||
         res.writableEnded ||
         res.writableLength > this.sseBackpressureBytes

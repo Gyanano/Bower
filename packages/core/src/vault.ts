@@ -84,6 +84,7 @@ import {
 } from "./cas-store.js";
 import {
   assertCanonicalPathInside,
+  assertDirectoriesDisjoint,
   assertNoSymlinkAlongSegments,
   assertOptionalRealDirectory,
   assertOptionalRegularFile,
@@ -146,6 +147,8 @@ export interface OpenVaultOptions {
   createIfMissing?: boolean;
   name?: string;
   credentialsDir?: string;
+  forbiddenDirs?: readonly string[];
+  validateVaultDir?: (canonicalVaultDir: string) => void;
   onCommit?: (vaultDir: string) => void;
   seedStarterDemo?: boolean;
   demoImages?: StarterDemoImagesMap;
@@ -154,11 +157,14 @@ export interface OpenVaultOptions {
 export interface VaultManagerOptions {
   cacheRootOverride?: string;
   credentialsDir?: string;
+  forbiddenDirs?: readonly string[];
+  validateVaultDir?: (canonicalVaultDir: string) => void;
   busyTimeoutMs?: number;
   testHooks?: VaultManagerTestHooks;
 }
 
 export interface ImportExtensionClipInput {
+  expectedSession?: VaultSessionRef;
   clientClipId: string;
   bytes: Uint8Array;
   expectedSha256?: string;
@@ -420,9 +426,41 @@ export class VaultManager {
   private activeContext: VaultContext | null = null;
   private vaultEpochCounter = 0;
   private closingCount = 0;
+  private forbiddenDirs: string[];
 
   constructor(options?: VaultManagerOptions) {
     this.options = options ?? {};
+    this.forbiddenDirs = (this.options.forbiddenDirs ?? []).map((dir) => resolveCanonicalPath(dir));
+  }
+
+  setForbiddenDirs(dirs: readonly string[]): void {
+    this.forbiddenDirs = dirs.map((dir) => resolveCanonicalPath(dir));
+  }
+
+  private validateCandidateVaultBoundaries(
+    resolvedVault: string,
+    options?: {
+      credentialsDir?: string;
+      forbiddenDirs?: readonly string[];
+      validateVaultDir?: (canonicalVaultDir: string) => void;
+      cacheDir?: string;
+    },
+  ): void {
+    const credentialsDir = options?.credentialsDir ?? this.options.credentialsDir;
+    if (credentialsDir) {
+      assertCredentialsOutsideVault(resolvedVault, credentialsDir);
+    }
+    for (const dir of this.forbiddenDirs) {
+      assertDirectoriesDisjoint(resolvedVault, dir, "Protected application directory");
+    }
+    for (const dir of options?.forbiddenDirs ?? []) {
+      assertDirectoriesDisjoint(resolvedVault, dir, "Protected application directory");
+    }
+    this.options.validateVaultDir?.(resolvedVault);
+    options?.validateVaultDir?.(resolvedVault);
+    if (options?.cacheDir) {
+      assertCacheOutsideVault(resolvedVault, options.cacheDir);
+    }
   }
 
   onVaultEvent(listener: (event: VaultEvent) => void): () => void {
@@ -586,6 +624,90 @@ export class VaultManager {
     return receiptPath;
   }
 
+  private async inspectClipReceiptConsistency(vaultDir: string): Promise<ClipReceipt[]> {
+    this.validateVaultLayoutPaths(vaultDir);
+    const allInspirations = await this.readAllInspirationsFromSsot(vaultDir);
+    const seenClipIds = new Map<string, InspirationMeta>();
+    for (const meta of allInspirations) {
+      if (!meta.clientClipId) {
+        continue;
+      }
+      const existingClaim = seenClipIds.get(meta.clientClipId);
+      if (existingClaim && existingClaim.id !== meta.id) {
+        throw new BowerError(
+          "VAULT_CONFLICT_DETECTED",
+          `Multiple inspirations claim clientClipId "${meta.clientClipId}": "${existingClaim.id}" and "${meta.id}"`,
+          {
+            clientClipId: meta.clientClipId,
+            existingId: existingClaim.id,
+            conflictingId: meta.id,
+          },
+        );
+      }
+      seenClipIds.set(meta.clientClipId, meta);
+    }
+
+    const existingReceipts = await this.readAllClipReceiptsFromSsot(vaultDir);
+    const receiptByClipId = new Map(existingReceipts.map((r) => [r.clientClipId, r]));
+    const missingReceipts: ClipReceipt[] = [];
+
+    for (const [clientClipId, meta] of seenClipIds.entries()) {
+      const existingReceipt = receiptByClipId.get(clientClipId);
+      if (existingReceipt) {
+        if (
+          existingReceipt.contentSha256 !== meta.blobSha256 ||
+          existingReceipt.inspirationId !== meta.id
+        ) {
+          throw new BowerError(
+            "VAULT_CONFLICT_DETECTED",
+            `Clip receipt "${clientClipId}" conflicts with inspiration "${meta.id}"`,
+            {
+              clientClipId,
+              receiptInspirationId: existingReceipt.inspirationId,
+              metaInspirationId: meta.id,
+              receiptSha256: existingReceipt.contentSha256,
+              metaSha256: meta.blobSha256,
+            },
+          );
+        }
+        continue;
+      }
+
+      missingReceipts.push(
+        ClipReceiptSchema.parse({
+          schemaVersion: 1,
+          clientClipId,
+          contentSha256: meta.blobSha256,
+          outcome: "created",
+          inspirationId: meta.id,
+          createdAt: meta.createdAt,
+        }),
+      );
+    }
+
+    return missingReceipts;
+  }
+
+  private async tryRepairMissingClipReceiptsOnOpen(
+    ctx: VaultContext,
+    missingReceipts: readonly ClipReceipt[],
+  ): Promise<boolean> {
+    if (missingReceipts.length === 0) {
+      return false;
+    }
+    for (const receipt of missingReceipts) {
+      try {
+        await this.writeClipReceiptOnContext(ctx, receipt);
+      } catch (err) {
+        if (BowerError.isBowerError(err) && err.code === "VAULT_CONFLICT_DETECTED") {
+          throw err;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * [B4] Reconciles authoritative Vault state after an interrupted multi-step write:
    * - Detects conflicting `clientClipId` claims without overwriting originals
@@ -606,60 +728,8 @@ export class VaultManager {
         ctx.manifest = VaultManifestSchema.parse(await readJsonFile(manifestPath));
       }
 
-      const allInspirations = await this.readAllInspirationsFromSsot(ctx.vaultDir);
-      const seenClipIds = new Map<string, InspirationMeta>();
-      for (const meta of allInspirations) {
-        if (!meta.clientClipId) {
-          continue;
-        }
-        const existingClaim = seenClipIds.get(meta.clientClipId);
-        if (existingClaim && existingClaim.id !== meta.id) {
-          throw new BowerError(
-            "VAULT_CONFLICT_DETECTED",
-            `Multiple inspirations claim clientClipId "${meta.clientClipId}": "${existingClaim.id}" and "${meta.id}"`,
-            {
-              clientClipId: meta.clientClipId,
-              existingId: existingClaim.id,
-              conflictingId: meta.id,
-            },
-          );
-        }
-        seenClipIds.set(meta.clientClipId, meta);
-      }
-
-      const existingReceipts = await this.readAllClipReceiptsFromSsot(ctx.vaultDir);
-      const receiptByClipId = new Map(existingReceipts.map((r) => [r.clientClipId, r]));
-
-      for (const [clientClipId, meta] of seenClipIds.entries()) {
-        const existingReceipt = receiptByClipId.get(clientClipId);
-        if (existingReceipt) {
-          if (
-            existingReceipt.contentSha256 !== meta.blobSha256 ||
-            existingReceipt.inspirationId !== meta.id
-          ) {
-            throw new BowerError(
-              "VAULT_CONFLICT_DETECTED",
-              `Clip receipt "${clientClipId}" conflicts with inspiration "${meta.id}"`,
-              {
-                clientClipId,
-                receiptInspirationId: existingReceipt.inspirationId,
-                metaInspirationId: meta.id,
-                receiptSha256: existingReceipt.contentSha256,
-                metaSha256: meta.blobSha256,
-              },
-            );
-          }
-          continue;
-        }
-
-        const backfilled = ClipReceiptSchema.parse({
-          schemaVersion: 1,
-          clientClipId,
-          contentSha256: meta.blobSha256,
-          outcome: "created",
-          inspirationId: meta.id,
-          createdAt: meta.createdAt,
-        });
+      const missingReceipts = await this.inspectClipReceiptConsistency(ctx.vaultDir);
+      for (const backfilled of missingReceipts) {
         await this.writeClipReceiptOnContext(ctx, backfilled);
         backfilledReceipts += 1;
       }
@@ -1120,9 +1190,14 @@ export class VaultManager {
       }
       const resolvedVault = resolveCanonicalPath(vaultDir);
       const credentialsDir = openOptions?.credentialsDir ?? this.options.credentialsDir;
-      if (credentialsDir) {
-        assertCredentialsOutsideVault(resolvedVault, credentialsDir);
-      }
+
+      // [STD-B1] Enforce ALL directory boundary and symlink checks BEFORE any mkdir,
+      // manifest write, cache write, or active-context mutation.
+      this.validateCandidateVaultBoundaries(resolvedVault, {
+        credentialsDir,
+        forbiddenDirs: openOptions?.forbiddenDirs,
+        validateVaultDir: openOptions?.validateVaultDir,
+      });
 
       // [S1b] Validate every planned layout path BEFORE any mkdir or file write.
       this.validateVaultLayoutPaths(resolvedVault);
@@ -1173,10 +1248,16 @@ export class VaultManager {
           cacheRootOverride: this.options.cacheRootOverride,
         }),
       );
-      assertCacheOutsideVault(resolvedVault, cacheDir);
+      this.validateCandidateVaultBoundaries(resolvedVault, {
+        credentialsDir,
+        forbiddenDirs: openOptions?.forbiddenDirs,
+        validateVaultDir: openOptions?.validateVaultDir,
+        cacheDir,
+      });
 
-      // Read-only SSOT scan + conflict check BEFORE any disk or index mutation.
+      // Read-only SSOT scan, clip-receipt alignment check, and conflict check BEFORE any disk/SQLite mutation.
       await SqliteIndexManager.readValidatedVaultSnapshot(resolvedVault);
+      const missingReceipts = await this.inspectClipReceiptConsistency(resolvedVault);
 
       const vaultInstanceKey = computeVaultInstanceKey(manifest.vaultId, resolvedVault);
       const previousCtx = this.activeContext;
@@ -1196,13 +1277,16 @@ export class VaultManager {
                   : "Previous vault closed before switch completed",
               );
             }
-            if (credentialsDir) {
-              assertCredentialsOutsideVault(resolvedVault, credentialsDir);
-            }
+            this.validateCandidateVaultBoundaries(resolvedVault, {
+              credentialsDir,
+              forbiddenDirs: openOptions?.forbiddenDirs,
+              validateVaultDir: openOptions?.validateVaultDir,
+              cacheDir,
+            });
             this.validateVaultLayoutPaths(resolvedVault);
-            assertCacheOutsideVault(resolvedVault, cacheDir);
 
             const snapshot = await SqliteIndexManager.readValidatedVaultSnapshot(resolvedVault);
+            const verifiedMissing = await this.inspectClipReceiptConsistency(resolvedVault);
             if (this.closingCount > 0) {
               throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
             }
@@ -1212,11 +1296,13 @@ export class VaultManager {
               await writeJsonAtomic(manifestPath, manifest, { rootDir: resolvedVault });
             }
 
-            if (credentialsDir) {
-              assertCredentialsOutsideVault(resolvedVault, credentialsDir);
-            }
+            this.validateCandidateVaultBoundaries(resolvedVault, {
+              credentialsDir,
+              forbiddenDirs: openOptions?.forbiddenDirs,
+              validateVaultDir: openOptions?.validateVaultDir,
+              cacheDir,
+            });
             this.validateVaultLayoutPaths(resolvedVault);
-            assertCacheOutsideVault(resolvedVault, cacheDir);
             if (this.closingCount > 0) {
               throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
             }
@@ -1239,8 +1325,7 @@ export class VaultManager {
               throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
             }
 
-            this.vaultEpochCounter += 1;
-            const candidateEpoch = this.vaultEpochCounter;
+            const candidateEpoch = this.vaultEpochCounter + 1;
             const candidateCtx: VaultContext = {
               vaultDir: resolvedVault,
               cacheDir,
@@ -1254,9 +1339,21 @@ export class VaultManager {
               mutex: new AsyncMutex(),
               closed: false,
             };
+
+            try {
+              candidateCtx.needsReconcile = await this.tryRepairMissingClipReceiptsOnOpen(
+                candidateCtx,
+                verifiedMissing,
+              );
+              openOptions?.onCommit?.(resolvedVault);
+            } catch (err) {
+              candidateIndex.close();
+              throw err;
+            }
+
+            this.vaultEpochCounter = candidateEpoch;
             previousCtx.closed = true;
             this.activeContext = candidateCtx;
-            openOptions?.onCommit?.(resolvedVault);
             try {
               previousCtx.indexManager.close();
             } catch {
@@ -1283,7 +1380,7 @@ export class VaultManager {
         if (this.closingCount > 0) {
           throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
         }
-        if (openOptions?.seedStarterDemo) {
+        if (openOptions?.seedStarterDemo && !this.activeContext?.needsReconcile) {
           await this.seedStarterDemoIfNeeded({ demoImages: openOptions.demoImages });
           return this.getStatus();
         }
@@ -1300,8 +1397,13 @@ export class VaultManager {
         await writeJsonAtomic(manifestPath, manifest, { rootDir: resolvedVault });
       }
 
+      this.validateCandidateVaultBoundaries(resolvedVault, {
+        credentialsDir,
+        forbiddenDirs: openOptions?.forbiddenDirs,
+        validateVaultDir: openOptions?.validateVaultDir,
+        cacheDir,
+      });
       this.validateVaultLayoutPaths(resolvedVault);
-      assertCacheOutsideVault(resolvedVault, cacheDir);
 
       const casStore = new CasStore(resolvedVault);
       const indexManager = new SqliteIndexManager(resolvedVault, cacheDir, {
@@ -1320,8 +1422,7 @@ export class VaultManager {
         throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
       }
 
-      this.vaultEpochCounter += 1;
-      const candidateEpoch = this.vaultEpochCounter;
+      const candidateEpoch = this.vaultEpochCounter + 1;
       const candidateCtx: VaultContext = {
         vaultDir: resolvedVault,
         cacheDir,
@@ -1336,6 +1437,16 @@ export class VaultManager {
         closed: false,
       };
 
+      try {
+        candidateCtx.needsReconcile = await this.tryRepairMissingClipReceiptsOnOpen(
+          candidateCtx,
+          missingReceipts,
+        );
+      } catch (err) {
+        candidateCtx.indexManager.close();
+        throw err;
+      }
+
       if (previousCtx && !previousCtx.closed) {
         await previousCtx.mutex.runExclusive(
           async () => {
@@ -1349,6 +1460,7 @@ export class VaultManager {
               candidateCtx.indexManager.close();
               throw err;
             }
+            this.vaultEpochCounter = candidateEpoch;
             previousCtx.closed = true;
             this.activeContext = candidateCtx;
             try {
@@ -1384,6 +1496,7 @@ export class VaultManager {
           candidateCtx.indexManager.close();
           throw err;
         }
+        this.vaultEpochCounter = candidateEpoch;
         this.activeContext = candidateCtx;
         this.emitVaultEvent(candidateCtx, {
           type: "vault:switched",
@@ -1398,7 +1511,7 @@ export class VaultManager {
         throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
       }
 
-      if (openOptions?.seedStarterDemo) {
+      if (openOptions?.seedStarterDemo && !candidateCtx.needsReconcile) {
         await this.seedStarterDemoIfNeeded({ demoImages: openOptions.demoImages });
       }
 
@@ -1585,19 +1698,25 @@ export class VaultManager {
   async ensureEntityInstanceUid(
     entityType: "inspiration",
     idOrSlug: string,
-    options?: { rejectDemoForAi?: boolean },
+    options?: { rejectDemoForAi?: boolean; session?: VaultSessionRef },
   ): Promise<{ entity: InspirationMeta; backfilled: boolean }>;
   async ensureEntityInstanceUid(
     entityType: "taste",
     idOrSlug: string,
-    options?: { rejectDemoForAi?: boolean },
+    options?: { rejectDemoForAi?: boolean; session?: VaultSessionRef },
   ): Promise<{ entity: TasteDetail; backfilled: boolean }>;
   async ensureEntityInstanceUid(
     entityType: "inspiration" | "taste",
     idOrSlug: string,
-    options?: { rejectDemoForAi?: boolean },
+    options?: { rejectDemoForAi?: boolean; session?: VaultSessionRef },
   ): Promise<{ entity: InspirationMeta | TasteDetail; backfilled: boolean }> {
-    return this.runWriteWithContextLock(async (ctx) => {
+    return this.runWithContextLock(async (ctx) => {
+      if (options?.session) {
+        this.assertSessionMatches(ctx, options.session);
+      }
+      if (ctx.needsReconcile) {
+        await this.reconcileAuthoritativeState(ctx);
+      }
       if (entityType === "inspiration") {
         const existing = await this.getInspirationOnContext(ctx, idOrSlug);
         if (!existing) {
@@ -1629,6 +1748,11 @@ export class VaultManager {
         await writeJsonAtomic(metaPath, next, { rootDir: ctx.vaultDir });
         await ctx.indexManager.syncInspirationFile(next, metaPath);
         ctx.needsReconcile = false;
+        this.emitVaultEvent(ctx, {
+          type: "inspiration:updated",
+          ...this.createEventBase(ctx),
+          inspiration: next,
+        });
         return { entity: next, backfilled: true };
       }
 
@@ -1659,6 +1783,11 @@ export class VaultManager {
       await writeJsonAtomic(manifestPath, nextManifest, { rootDir: ctx.vaultDir });
       await ctx.indexManager.syncTasteFile(nextManifest, manifestPath);
       ctx.needsReconcile = false;
+      this.emitVaultEvent(ctx, {
+        type: "taste:upserted",
+        ...this.createEventBase(ctx),
+        taste: nextManifest,
+      });
       return {
         entity: {
           manifest: nextManifest,
@@ -1818,7 +1947,13 @@ export class VaultManager {
       }
     }
 
-    return this.runWriteWithContextLock(async (ctx) => {
+    return this.runWithContextLock(async (ctx) => {
+      if (rawInput.expectedSession) {
+        this.assertSessionMatches(ctx, rawInput.expectedSession);
+      }
+      if (ctx.needsReconcile) {
+        await this.reconcileAuthoritativeState(ctx);
+      }
       const receiptPath = assertSafeDirectChildEntry(
         ctx.vaultDir,
         ["inspirations", "clip-receipts"],
@@ -1840,15 +1975,6 @@ export class VaultManager {
         }
         const existingInsp = await this.getInspirationOnContext(ctx, existingReceipt.inspirationId);
         await ctx.indexManager.syncClipReceiptFile(existingReceipt, receiptPath);
-        if (existingInsp) {
-          this.emitVaultEvent(ctx, {
-            type: "extension:activity",
-            ...this.createEventBase(ctx),
-            kind: "clip:deduped",
-            inspirationId: existingReceipt.inspirationId,
-            clientClipId,
-          });
-        }
         return {
           inspiration: existingInsp,
           inspirationId: existingReceipt.inspirationId,
@@ -1884,13 +2010,6 @@ export class VaultManager {
           });
           await this.writeClipReceiptOnContext(ctx, receipt);
           ctx.needsReconcile = false;
-          this.emitVaultEvent(ctx, {
-            type: "extension:activity",
-            ...this.createEventBase(ctx),
-            kind: "clip:deduped",
-            inspirationId: verifiedExisting.id,
-            clientClipId,
-          });
           return {
             inspiration: verifiedExisting,
             inspirationId: verifiedExisting.id,
@@ -1989,13 +2108,6 @@ export class VaultManager {
           taste: createdPersonalTaste.manifest,
         });
       }
-      this.emitVaultEvent(ctx, {
-        type: "extension:activity",
-        ...this.createEventBase(ctx),
-        kind: "clip:created",
-        inspirationId: meta.id,
-        clientClipId,
-      });
 
       return {
         inspiration: meta,
@@ -2072,8 +2184,11 @@ export class VaultManager {
     rawInput: BatchUpdateInspirationDimensionsInput,
   ): Promise<BatchUpdateInspirationDimensionsResult> {
     const input = BatchUpdateInspirationDimensionsInputSchema.parse(rawInput);
-    return this.runWriteWithContextLock(async (ctx) => {
+    return this.runWithContextLock(async (ctx) => {
       this.assertSessionMatches(ctx, input.session);
+      if (ctx.needsReconcile) {
+        await this.reconcileAuthoritativeState(ctx);
+      }
 
       const uniqueIds = [...new Set(input.inspirationIds)];
       const existingItems: InspirationMeta[] = [];
@@ -2142,8 +2257,11 @@ export class VaultManager {
     rawInput: ApplyInspirationAiAnalysisInput,
   ): Promise<InspirationMeta> {
     const input = ApplyInspirationAiAnalysisInputSchema.parse(rawInput);
-    return this.runWriteWithContextLock(async (ctx) => {
+    return this.runWithContextLock(async (ctx) => {
       this.assertSessionMatches(ctx, input.session);
+      if (ctx.needsReconcile) {
+        await this.reconcileAuthoritativeState(ctx);
+      }
       const existing = await this.getInspirationOnContext(ctx, input.inspirationId);
       if (!existing) {
         throw new BowerError(
@@ -2410,9 +2528,12 @@ export class VaultManager {
 
   async upsertTaste(rawInput: UpsertTasteInput): Promise<TasteDetail> {
     const input = UpsertTasteInputSchema.parse(rawInput);
-    return this.runWriteWithContextLock(async (ctx) => {
+    return this.runWithContextLock(async (ctx) => {
       if (input.session) {
         this.assertSessionMatches(ctx, input.session);
+      }
+      if (ctx.needsReconcile) {
+        await this.reconcileAuthoritativeState(ctx);
       }
 
       const existing = await this.getTasteOnContext(ctx, input.slug);
@@ -2497,8 +2618,11 @@ export class VaultManager {
    */
   async applyTasteAiProposal(rawInput: ApplyTasteAiProposalInput): Promise<TasteDetail> {
     const input = ApplyTasteAiProposalInputSchema.parse(rawInput);
-    return this.runWriteWithContextLock(async (ctx) => {
+    return this.runWithContextLock(async (ctx) => {
       this.assertSessionMatches(ctx, input.session);
+      if (ctx.needsReconcile) {
+        await this.reconcileAuthoritativeState(ctx);
+      }
 
       const existing = await this.getTasteOnContext(ctx, input.slug);
       if (!existing) {
@@ -2961,8 +3085,14 @@ export class VaultManager {
     });
   }
 
-  resolveBlobFile(sha256: string): { absPath: string; mimeType: ImageMimeType; ext: ImageExt } {
+  resolveBlobFile(
+    sha256: string,
+    expectedSession?: VaultSessionRef,
+  ): { absPath: string; mimeType: ImageMimeType; ext: ImageExt } {
     const ctx = this.requireActiveContext();
+    if (expectedSession) {
+      this.assertSessionMatches(ctx, expectedSession);
+    }
     const safeSha = assertSha256Hex(sha256, "blobSha256");
     const found = ctx.casStore.findBlobBySha256(safeSha);
     if (!found) {

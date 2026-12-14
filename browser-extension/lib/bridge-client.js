@@ -422,7 +422,7 @@ function validateSseEventPayload(payload) {
   return payload;
 }
 
-function buildStrictClipMeta(meta) {
+function buildStrictClipMeta(meta, targetVaultInstanceKey) {
   if (!meta || typeof meta !== "object") {
     throw new BridgeError("VALIDATION_ERROR", "Clip metadata is required");
   }
@@ -432,9 +432,22 @@ function buildStrictClipMeta(meta) {
   if (!SHA256_HEX_REGEX.test(meta.contentSha256)) {
     throw new BridgeError("VALIDATION_ERROR", "Invalid contentSha256");
   }
+  if (!SHA256_HEX_REGEX.test(targetVaultInstanceKey)) {
+    throw new BridgeError("VALIDATION_ERROR", "Missing or invalid targetVaultInstanceKey");
+  }
+  if (
+    meta.targetVaultInstanceKey !== undefined &&
+    meta.targetVaultInstanceKey !== targetVaultInstanceKey
+  ) {
+    throw new BridgeError(
+      "VALIDATION_ERROR",
+      "Clip metadata targetVaultInstanceKey conflicts with upload target",
+    );
+  }
   const strict = {
     clientClipId: meta.clientClipId,
     contentSha256: meta.contentSha256,
+    targetVaultInstanceKey,
     captureSource: "extension",
     boardSlugs: [],
     tags: [],
@@ -754,7 +767,7 @@ export class BridgeClient {
     if (!SHA256_HEX_REGEX.test(targetVaultInstanceKey)) {
       throw new BridgeError("VALIDATION_ERROR", "Missing or invalid targetVaultInstanceKey");
     }
-    const strictMeta = buildStrictClipMeta(meta);
+    const strictMeta = buildStrictClipMeta(meta, targetVaultInstanceKey);
     const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
 
     const session = await this.ensureAuthenticatedSession(pairingConfig);

@@ -1,14 +1,20 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { VaultManager } from "@bower/core";
 import {
+  type AiTasteDistillationProposal,
   type BoardEntity,
   type BowerDeepLink,
   createMockBowerHostBridge,
   deriveTasteTokens,
+  type InspirationMeta,
   RADIUS_TABLE,
   renderTasteCssVariables,
+  type TasteDetail,
   type VaultEvent,
+  type VaultSessionRef,
 } from "@bower/shared";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -19,9 +25,20 @@ import {
   formatPromptForVariant,
 } from "@/components/smoothui/copy-prompt-button";
 import { openQuickLookExternalUrl, QuickLookModal } from "@/components/smoothui/quick-look-modal";
-import { PairingCardModal } from "@/components/workbench/pairing-card-modal";
-import { ContrastGuardBadge, RADIUS_OPTIONS } from "@/components/workbench/taste-workbench";
 import {
+  AiDiffDrawer,
+  buildApplyProposalInput,
+  evaluateProposalStaleness,
+  type PendingDistillationProposal,
+} from "@/components/workbench/ai-diff-drawer";
+import { PairingCardModal } from "@/components/workbench/pairing-card-modal";
+import {
+  ContrastGuardBadge,
+  RADIUS_OPTIONS,
+  TasteWorkbench,
+} from "@/components/workbench/taste-workbench";
+import {
+  isDemoBoard,
   resolveImportTarget,
   STARTER_DEMO_BOARD_SLUG,
   shouldIgnoreGlobalPasteEvent,
@@ -32,10 +49,13 @@ import {
   resolveDeepLinkNavigation,
 } from "@/lib/deep-link-controller";
 import {
+  type BoundTasteDetail,
   buildTasteExportPayload,
   cleanDesignMdForExport,
   commitTasteSaveWithRollback,
+  extractPersonalRulesForEditor,
   formatTasteSaveError,
+  resolveActiveTasteForSession,
   summarizeContrastAudit,
 } from "@/lib/taste-helpers";
 import { classifyVaultEvent } from "@/lib/vault-events";
@@ -535,6 +555,407 @@ describe("Stage 2c Renderer Acceptance", () => {
       expect(content).not.toMatch(/from\s+["']electron["']/);
       expect(content).not.toMatch(/from\s+["']node:/);
       expect(content).not.toMatch(/from\s+["']@bower\/core["']/);
+    }
+  });
+
+  it("6. [STD-B2] clears activeTasteDetail on cross-vault switch even with matching slug/version and disables TasteWorkbench writes across mismatched/loading sessions", () => {
+    const sessionA: VaultSessionRef = { vaultInstanceKey: "a".repeat(64), vaultEpoch: 1 };
+    const sessionB: VaultSessionRef = { vaultInstanceKey: "b".repeat(64), vaultEpoch: 2 };
+    const derivedA = deriveTasteTokens({ paletteOklch: ["oklch(0.55 0.19 255)"] });
+    const now = "2026-12-14T00:00:00.000Z";
+    const legacyTasteA: TasteDetail = {
+      manifest: {
+        slug: "my-taste",
+        name: "Vault A Legacy Taste",
+        summary: "From Vault A",
+        sourceInspirationIds: [],
+        tags: [],
+        version: 1,
+        isDemo: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+      tokens: derivedA.tokens,
+      designMd: "# Vault A Legacy Taste\n",
+    };
+
+    const boundA: BoundTasteDetail = {
+      session: sessionA,
+      slug: "my-taste",
+      instanceUid: null,
+      detail: legacyTasteA,
+    };
+
+    // Identical slug="my-taste", version=1, and missing instanceUid -> switching sessionA -> sessionB drops Vault A detail immediately
+    expect(resolveActiveTasteForSession(boundA, sessionA, "my-taste", null)).toBe(boundA);
+    expect(resolveActiveTasteForSession(boundA, sessionB, "my-taste", null)).toBeNull();
+
+    // Render TasteWorkbench during mismatched session (stale activeTasteSession=A vs active session=B) or loading state:
+    // persistence controls & AI distillation MUST be disabled.
+    const mismatchedHtml = renderToStaticMarkup(
+      React.createElement(TasteWorkbench, {
+        tastes: [
+          {
+            ...legacyTasteA.manifest,
+            name: "Vault B Taste",
+            instanceUid: "11111111-1111-4111-8111-111111111111",
+          },
+        ],
+        activeTaste: legacyTasteA,
+        activeTasteSession: sessionA,
+        isLoadingTaste: false,
+        activeTasteSlug: "my-taste",
+        onSelectTasteSlug: () => undefined,
+        boards: [],
+        allInspirations: [],
+        activeBoardSlug: null,
+        corpusScope: "all-personal",
+        onCorpusScopeChange: () => undefined,
+        onSelectCorpusBoardSlug: () => undefined,
+        session: sessionB,
+        getThumbUrl: (sha) => `bower-media://thumb/${sha}`,
+        onSaveTaste: async () => undefined,
+        onToggleInspirationNoise: async () => undefined,
+        onTriggerDistillation: async () => undefined,
+        onOpenProposalDiff: () => undefined,
+        onShowStatusToast: () => undefined,
+      }),
+    );
+    expect(mismatchedHtml).toContain("AI 深度蒸馏");
+    expect(mismatchedHtml).toMatch(
+      /<button\b[^>]*\bdisabled=""[^>]*>(?:(?!<\/button>).)*AI 深度蒸馏/s,
+    );
+    expect(mismatchedHtml).toMatch(
+      /<button\b[^>]*\bdisabled=""[^>]*>(?:(?!<\/button>).)*紧凑 0\.85x/s,
+    );
+
+    const loadingHtml = renderToStaticMarkup(
+      React.createElement(TasteWorkbench, {
+        tastes: [legacyTasteA.manifest],
+        activeTaste: null,
+        activeTasteSession: null,
+        isLoadingTaste: true,
+        activeTasteSlug: "my-taste",
+        onSelectTasteSlug: () => undefined,
+        boards: [],
+        allInspirations: [],
+        activeBoardSlug: null,
+        corpusScope: "all-personal",
+        onCorpusScopeChange: () => undefined,
+        onSelectCorpusBoardSlug: () => undefined,
+        session: sessionB,
+        getThumbUrl: (sha) => `bower-media://thumb/${sha}`,
+        onSaveTaste: async () => undefined,
+        onToggleInspirationNoise: async () => undefined,
+        onTriggerDistillation: async () => undefined,
+        onOpenProposalDiff: () => undefined,
+        onShowStatusToast: () => undefined,
+      }),
+    );
+    expect(loadingHtml).toMatch(
+      /<button\b[^>]*\bdisabled=""[^>]*>(?:(?!<\/button>).)*紧凑 0\.85x/s,
+    );
+  });
+
+  it("7. [STD-NB4] treats board isDemo flag (not slug literal 'starter-demo') as the sole demo identity in capture routing and TasteWorkbench corpus selection", () => {
+    const now = "2026-12-14T00:00:00.000Z";
+    const personalSameSlugBoard: BoardEntity = {
+      slug: STARTER_DEMO_BOARD_SLUG,
+      name: "My Personal Starter Board",
+      description: "Personal board sharing slug",
+      isDemo: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const actualDemoBoard: BoardEntity = {
+      ...personalSameSlugBoard,
+      name: "Official Starter Demo",
+      isDemo: true,
+    };
+
+    expect(isDemoBoard(personalSameSlugBoard)).toBe(false);
+    expect(isDemoBoard(actualDemoBoard)).toBe(true);
+
+    const personalRoute = resolveImportTarget({ kind: "board", slug: STARTER_DEMO_BOARD_SLUG }, [
+      personalSameSlugBoard,
+    ]);
+    expect(personalRoute).toMatchObject({
+      boardSlugs: [STARTER_DEMO_BOARD_SLUG],
+      redirectedFromDemo: false,
+      landedIn: "board",
+      boardName: "My Personal Starter Board",
+    });
+
+    const demoRedirectRoute = resolveImportTarget(
+      { kind: "board", slug: STARTER_DEMO_BOARD_SLUG },
+      [actualDemoBoard],
+    );
+    expect(demoRedirectRoute.redirectedFromDemo).toBe(true);
+    expect(demoRedirectRoute.landedIn).toBe("inbox");
+
+    const personalInsp: InspirationMeta = {
+      id: "insp_personal_sd",
+      blobSha256: "b".repeat(64),
+      mimeType: "image/png",
+      ext: "png",
+      sizeBytes: 2048,
+      width: 120,
+      height: 120,
+      title: "Personal On Same-Slug Board",
+      notes: "",
+      tags: [],
+      boardSlugs: [STARTER_DEMO_BOARD_SLUG],
+      paletteOklch: ["oklch(0.55 0.19 255)"],
+      captureSource: "paste",
+      status: "active",
+      isDemo: false,
+      dimensions: ["color"],
+      excludedFromTaste: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const derived = deriveTasteTokens({ paletteOklch: personalInsp.paletteOklch });
+    const session: VaultSessionRef = { vaultInstanceKey: "c".repeat(64), vaultEpoch: 1 };
+    const tasteDetail: TasteDetail = {
+      manifest: {
+        slug: "my-taste",
+        name: "我的审美",
+        summary: "",
+        sourceInspirationIds: [personalInsp.id],
+        tags: [],
+        version: 1,
+        instanceUid: "22222222-2222-4222-8222-222222222222",
+        isDemo: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+      tokens: derived.tokens,
+      designMd: "# 我的审美\n",
+    };
+
+    const workbenchHtml = renderToStaticMarkup(
+      React.createElement(TasteWorkbench, {
+        tastes: [tasteDetail.manifest],
+        activeTaste: tasteDetail,
+        activeTasteSession: session,
+        isLoadingTaste: false,
+        activeTasteSlug: "my-taste",
+        onSelectTasteSlug: () => undefined,
+        boards: [personalSameSlugBoard],
+        allInspirations: [personalInsp],
+        activeBoardSlug: STARTER_DEMO_BOARD_SLUG,
+        corpusScope: "board",
+        onCorpusScopeChange: () => undefined,
+        onSelectCorpusBoardSlug: () => undefined,
+        session,
+        getThumbUrl: (sha) => `bower-media://thumb/${sha}`,
+        onSaveTaste: async () => undefined,
+        onToggleInspirationNoise: async () => undefined,
+        onTriggerDistillation: async () => undefined,
+        onOpenProposalDiff: () => undefined,
+        onShowStatusToast: () => undefined,
+      }),
+    );
+    expect(workbenchHtml).toContain("语料：My Personal Starter Board (1 张)");
+    expect(workbenchHtml).not.toContain("演练板为离线示例");
+  });
+
+  it("8. [SPEC-B3a] disables AiDiffDrawer apply on version bump or same-slug delete+recreate, and commits legacy backfill once UID refreshes", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-spec-b3a-"));
+    const vaultDir = path.join(root, "vault");
+    const cacheRoot = path.join(root, "cache");
+    const vault = new VaultManager({ cacheRootOverride: cacheRoot });
+    const vaultEvents: VaultEvent[] = [];
+    vault.onVaultEvent((ev) => vaultEvents.push(ev));
+
+    const sampleProposal: AiTasteDistillationProposal = {
+      suggestedName: "AI Refined Studio",
+      summary: "Refined editorial baseline",
+      tags: ["editorial"],
+      spacingScale: "airy",
+      radiusScale: "soft",
+      elevationScale: "elevated",
+      neutralWarmth: "warm",
+      primaryColorHexOrOklch: "oklch(0.55 0.19 255)",
+      backgroundColorHexOrOklch: "oklch(0.96 0.01 80)",
+      personalDo: ["Keep strong button contrast"],
+      personalDont: ["Never gray out primary accent"],
+    };
+
+    try {
+      await vault.open(vaultDir, { name: "B3a Drawer Vault", createIfMissing: true });
+      const baseTokens = deriveTasteTokens({ paletteOklch: ["oklch(0.55 0.19 255)"] }).tokens;
+      const tasteV1 = await vault.upsertTaste({
+        slug: "studio-taste",
+        name: "Studio Taste v1",
+        tokens: baseTokens,
+      });
+      const session = vault.getSessionRef();
+      const firstUid = tasteV1.manifest.instanceUid;
+      if (!firstUid) throw new Error("Expected v1 instanceUid");
+
+      const frozenProposalV1: PendingDistillationProposal = {
+        jobId: "job_b3a_v1",
+        targetSession: session,
+        targetSlug: "studio-taste",
+        targetInstanceUid: firstUid,
+        baseVersion: 1,
+        proposal: sampleProposal,
+        sourceInspirationIds: [],
+      };
+
+      // 1. Defer v1 proposal -> manual edit bumps taste to v2 -> AiDiffDrawer disables apply & alerts
+      const tasteV2 = await vault.upsertTaste({
+        slug: "studio-taste",
+        name: "Studio Taste v2 Manual",
+        tokens: baseTokens,
+      });
+      expect(tasteV2.manifest.version).toBe(2);
+      expect(evaluateProposalStaleness(frozenProposalV1, session, tasteV2)).toContain("v1");
+
+      const staleVersionHtml = renderToStaticMarkup(
+        React.createElement(AiDiffDrawer, {
+          open: true,
+          onClose: () => undefined,
+          taste: tasteV2,
+          pendingProposal: frozenProposalV1,
+          session,
+          onApplyProposal: async () => undefined,
+        }),
+      );
+      expect(staleVersionHtml).toContain("提案已过期，禁止采纳");
+      expect(staleVersionHtml).toMatch(
+        /<button\b[^>]*\bdisabled=""[^>]*>(?:(?!<\/button>).)*采纳已选提案/s,
+      );
+
+      // Even a forced apply using frozen proposal identity rejects VERSION_CONFLICT and never touches v2
+      const forcedV1Input = buildApplyProposalInput({
+        pending: frozenProposalV1,
+        taste: tasteV2,
+        adoptNameSummary: true,
+        adoptScales: true,
+        adoptSwatches: true,
+        selectedDoIndices: new Set([0]),
+        selectedDontIndices: new Set([0]),
+        tokens: baseTokens,
+        existingRules: extractPersonalRulesForEditor(tasteV2.designMd),
+      });
+      await expect(vault.applyTasteAiProposal(forcedV1Input)).rejects.toMatchObject({
+        code: "VERSION_CONFLICT",
+      });
+      expect((await vault.getTaste("studio-taste"))?.manifest.version).toBe(2);
+
+      // 2. Delete + recreate same slug -> fresh instanceUid -> drawer stays disabled & forced commit fails ENTITY_INSTANCE_MISMATCH
+      await vault.deleteTaste("studio-taste");
+      const recreated = await vault.upsertTaste({
+        slug: "studio-taste",
+        name: "Studio Taste Recreated",
+        tokens: baseTokens,
+      });
+      const staleUidHtml = renderToStaticMarkup(
+        React.createElement(AiDiffDrawer, {
+          open: true,
+          onClose: () => undefined,
+          taste: recreated,
+          pendingProposal: frozenProposalV1,
+          session,
+          onApplyProposal: async () => undefined,
+        }),
+      );
+      expect(staleUidHtml).toContain("提案已过期，禁止采纳");
+      expect(staleUidHtml).toMatch(
+        /<button\b[^>]*\bdisabled=""[^>]*>(?:(?!<\/button>).)*采纳已选提案/s,
+      );
+      await expect(vault.applyTasteAiProposal(forcedV1Input)).rejects.toMatchObject({
+        code: "ENTITY_INSTANCE_MISMATCH",
+      });
+      expect((await vault.getTaste("studio-taste"))?.manifest.name).toBe("Studio Taste Recreated");
+
+      // 3. Phase 0 legacy taste missing instanceUid -> ensureEntityInstanceUid backfills & emits taste:upserted -> drawer enables and commits cleanly
+      const legacyBase = await vault.upsertTaste({
+        slug: "legacy-phase0-taste",
+        name: "Legacy Phase 0 Taste",
+        tokens: baseTokens,
+      });
+      const legacyManifestPath = path.join(
+        vaultDir,
+        "tastes",
+        "legacy-phase0-taste",
+        "manifest.json",
+      );
+      const strippedManifest = { ...legacyBase.manifest };
+      delete strippedManifest.instanceUid;
+      await fsp.writeFile(
+        legacyManifestPath,
+        `${JSON.stringify(strippedManifest, null, 2)}\n`,
+        "utf8",
+      );
+      await vault.open(vaultDir, { createIfMissing: false });
+      const freshSession = vault.getSessionRef();
+      vaultEvents.length = 0;
+
+      const { entity: backfilledTaste, backfilled } = await vault.ensureEntityInstanceUid(
+        "taste",
+        "legacy-phase0-taste",
+        { rejectDemoForAi: true, session: freshSession },
+      );
+      expect(backfilled).toBe(true);
+      expect(backfilledTaste.manifest.instanceUid).toBeTruthy();
+      expect(
+        vaultEvents.some(
+          (ev) => ev.type === "taste:upserted" && ev.taste.slug === "legacy-phase0-taste",
+        ),
+      ).toBe(true);
+
+      const validLegacyProposal: PendingDistillationProposal = {
+        jobId: "job_b3a_legacy",
+        targetSession: freshSession,
+        targetSlug: "legacy-phase0-taste",
+        targetInstanceUid: backfilledTaste.manifest.instanceUid ?? "",
+        baseVersion: backfilledTaste.manifest.version,
+        proposal: sampleProposal,
+        sourceInspirationIds: [],
+      };
+      expect(
+        evaluateProposalStaleness(validLegacyProposal, freshSession, backfilledTaste),
+      ).toBeNull();
+      const validHtml = renderToStaticMarkup(
+        React.createElement(AiDiffDrawer, {
+          open: true,
+          onClose: () => undefined,
+          taste: backfilledTaste,
+          pendingProposal: validLegacyProposal,
+          session: freshSession,
+          onApplyProposal: async () => undefined,
+        }),
+      );
+      expect(validHtml).not.toContain("提案已过期，禁止采纳");
+      expect(validHtml).not.toMatch(
+        /<button\b[^>]*\bdisabled=""[^>]*>(?:(?!<\/button>).)*采纳已选提案/s,
+      );
+
+      const committed = await vault.applyTasteAiProposal(
+        buildApplyProposalInput({
+          pending: validLegacyProposal,
+          taste: backfilledTaste,
+          adoptNameSummary: true,
+          adoptScales: true,
+          adoptSwatches: true,
+          selectedDoIndices: new Set([0]),
+          selectedDontIndices: new Set([0]),
+          tokens: deriveTasteTokens({
+            paletteOklch: ["oklch(0.55 0.19 255)"],
+            spacingScale: "airy",
+            radiusScale: "soft",
+          }).tokens,
+          existingRules: extractPersonalRulesForEditor(backfilledTaste.designMd),
+        }),
+      );
+      expect(committed.manifest.version).toBe(2);
+      expect(committed.manifest.instanceUid).toBe(backfilledTaste.manifest.instanceUid);
+    } finally {
+      vault.close();
+      await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

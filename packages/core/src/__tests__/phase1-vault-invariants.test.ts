@@ -446,6 +446,145 @@ describe("[B4] pre-write dirty state stop-write, in-process self-healing, and co
     expect((await fsp.readFile(conflictPath)).equals(conflictBytes)).toBe(true);
     vault.close();
   });
+
+  it("[SPEC-B4a] keeps needsReconcile stop-write across direct reopen and vault A->B->A switches while fault persists, blocking delete and GC until healed", async () => {
+    const workspaceA = await createTempWorkspace();
+    const workspaceB = await createTempWorkspace();
+    let failReceipt = true;
+    const events: VaultEvent[] = [];
+
+    const vault = new VaultManager({
+      cacheRootOverride: workspaceA.cacheRoot,
+      testHooks: {
+        beforeClipReceiptWrite: () => {
+          if (failReceipt) {
+            throw new BowerError("ATOMIC_WRITE_FAILED", "Persistent disk fault on receipt write");
+          }
+        },
+      },
+    });
+    vault.onVaultEvent((ev) => events.push(ev));
+
+    try {
+      await vault.open(workspaceA.vaultDir, { name: "Vault A Dirty", createIfMissing: true });
+      const png = new Uint8Array(
+        await createSamplePng({ width: 160, height: 120, rgb: [45, 130, 210] }),
+      );
+      const sha = computeSha256(png);
+
+      await expect(
+        vault.importExtensionClip({
+          clientClipId: "clip_b4a_persist",
+          bytes: png,
+          expectedSha256: sha,
+          title: "Dirty Before Reopen",
+        }),
+      ).rejects.toMatchObject({ code: "ATOMIC_WRITE_FAILED" });
+
+      const metaDir = path.join(workspaceA.vaultDir, "inspirations", "meta");
+      const metaFilesOnDisk = (await fsp.readdir(metaDir)).filter((f) => f.endsWith(".json"));
+      expect(metaFilesOnDisk).toHaveLength(1);
+      const firstMetaFile = metaFilesOnDisk[0];
+      if (!firstMetaFile) throw new Error("Expected meta written before receipt failure");
+      const orphanedInspId = firstMetaFile.replace(/\.json$/, "");
+      const blobPath = vault.resolveBlobFile(sha).absPath;
+      expect(fs.existsSync(blobPath)).toBe(true);
+
+      // 1. Direct same-process reopen of Vault A while receipt fault persists MUST stay dirty
+      await vault.open(workspaceA.vaultDir, { createIfMissing: false });
+      await expect(vault.deleteInspiration({ id: orphanedInspId })).rejects.toMatchObject({
+        code: "VAULT_RECOVERY_REQUIRED",
+      });
+      await expect(vault.collectGarbage()).rejects.toMatchObject({
+        code: "VAULT_RECOVERY_REQUIRED",
+      });
+      expect(fs.existsSync(blobPath)).toBe(true);
+
+      // 2. Switch Vault A -> Vault B -> Vault A while receipt fault still persists
+      await vault.open(workspaceB.vaultDir, { name: "Vault B Healthy", createIfMissing: true });
+      await vault.open(workspaceA.vaultDir, { createIfMissing: false });
+      await expect(vault.deleteInspiration({ id: orphanedInspId })).rejects.toMatchObject({
+        code: "VAULT_RECOVERY_REQUIRED",
+      });
+      await expect(vault.collectGarbage()).rejects.toMatchObject({
+        code: "VAULT_RECOVERY_REQUIRED",
+      });
+      expect(fs.existsSync(blobPath)).toBe(true);
+      expect((await fsp.readdir(metaDir)).filter((f) => f.endsWith(".json"))).toHaveLength(1);
+
+      // 3. Clear fault -> replay same clientClipId heals receipt and matches the original record
+      failReceipt = false;
+      events.length = 0;
+      const healed = await vault.importExtensionClip({
+        clientClipId: "clip_b4a_persist",
+        bytes: png,
+        expectedSha256: sha,
+        title: "Dirty Before Reopen",
+      });
+      expect(healed.idempotentHit).toBe(true);
+      expect(healed.inspirationId).toBe(orphanedInspId);
+      expect(vault.listInspirations({ includeDemo: true })).toHaveLength(1);
+      expect(events.filter((ev) => ev.type === "vault:reconciled")).toHaveLength(1);
+      expect(
+        fs.existsSync(
+          path.join(workspaceA.vaultDir, "inspirations", "clip-receipts", "clip_b4a_persist.json"),
+        ),
+      ).toBe(true);
+    } finally {
+      vault.close();
+    }
+  });
+});
+
+describe("[STD-B2] Cross-vault upsertTaste session boundary when Phase 0 taste lacks instanceUid", () => {
+  it("rejects upsertTaste carrying Vault A session against Vault B sharing identical slug and version", async () => {
+    const workspaceA = await createTempWorkspace();
+    const workspaceB = await createTempWorkspace();
+    const vault = new VaultManager({ cacheRootOverride: workspaceA.cacheRoot });
+
+    try {
+      await vault.open(workspaceA.vaultDir, { name: "Vault A", createIfMissing: true });
+      const tasteA = await vault.upsertTaste({
+        slug: "my-taste",
+        name: "Vault A Legacy Taste",
+        tokens: makeBaseTokens(),
+      });
+      // Strip instanceUid on disk to emulate legacy Phase 0 Vault A taste
+      const manifestAPath = path.join(workspaceA.vaultDir, "tastes", "my-taste", "manifest.json");
+      const rawA = { ...tasteA.manifest };
+      delete rawA.instanceUid;
+      await fsp.writeFile(manifestAPath, `${JSON.stringify(rawA, null, 2)}\n`, "utf8");
+      await vault.open(workspaceA.vaultDir, { createIfMissing: false });
+      const sessionA = vault.getSessionRef();
+
+      await vault.open(workspaceB.vaultDir, { name: "Vault B", createIfMissing: true });
+      await vault.upsertTaste({
+        slug: "my-taste",
+        name: "Vault B Taste",
+        tokens: makeBaseTokens({ spacingScale: "compact" }),
+      });
+      const manifestBPath = path.join(workspaceB.vaultDir, "tastes", "my-taste", "manifest.json");
+      const designBPath = path.join(workspaceB.vaultDir, "tastes", "my-taste", "DESIGN.md");
+      const baselineManifestB = await fsp.readFile(manifestBPath);
+      const baselineDesignB = await fsp.readFile(designBPath);
+
+      await expect(
+        vault.upsertTaste({
+          session: sessionA,
+          slug: "my-taste",
+          name: "Leaked From Vault A",
+          summary: "Should never overwrite B",
+          tokens: makeBaseTokens({ spacingScale: "airy" }),
+          expectedVersion: 1,
+        }),
+      ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+
+      expect((await fsp.readFile(manifestBPath)).equals(baselineManifestB)).toBe(true);
+      expect((await fsp.readFile(designBPath)).equals(baselineDesignB)).toBe(true);
+    } finally {
+      vault.close();
+    }
+  });
 });
 
 describe("[B5] starter demo seed occupancy guard, idempotent double-clear, interrupted retry, and shared CAS retention", () => {

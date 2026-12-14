@@ -9,6 +9,7 @@ import {
   SetAiApiKeyInputSchema,
 } from "@bower/shared";
 import { z } from "zod";
+import { GEMINI_ALLOWED_ORIGIN } from "./ai/url-guard.js";
 import { AsyncMutex } from "./async-mutex.js";
 import { readJsonFile, writeJsonAtomic } from "./atomic-fs.js";
 import { assertCredentialsOutsideVault } from "./cache-paths.js";
@@ -36,11 +37,103 @@ export interface SecretCipher {
   decrypt(ciphertext: string): string | Promise<string>;
 }
 
+export const AiCredentialRecordSchema = z.strictObject({
+  version: z.literal(2),
+  apiKey: z.string().trim().min(1).max(512),
+  boundOrigin: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type AiCredentialRecord = z.infer<typeof AiCredentialRecordSchema>;
+
+export interface SetAiApiKeyOptions {
+  boundOrigin?: string;
+}
+
+export interface SecretStoreTestHooks {
+  beforeWriteAtomic?: (info: { provider: AiProviderId; filePath: string }) => Promise<void> | void;
+}
+
 export interface SecretStore {
   getAiKeyStatus(provider: AiProviderId): Promise<AiKeyStatus>;
-  setAiApiKey(provider: AiProviderId, apiKey: string): Promise<AiKeyStatus>;
+  setAiApiKey(
+    provider: AiProviderId,
+    apiKey: string,
+    options?: SetAiApiKeyOptions,
+  ): Promise<AiKeyStatus>;
   deleteAiApiKey(provider: AiProviderId): Promise<AiKeyStatus>;
   getAiApiKeyForInternalUse(provider: AiProviderId): Promise<string | null>;
+  getAiCredentialForInternalUse(provider: AiProviderId): Promise<AiCredentialRecord | null>;
+}
+
+function normalizeBoundOriginInput(
+  provider: AiProviderId,
+  rawBoundOrigin?: string,
+): string | undefined {
+  if (provider === "gemini") {
+    if (rawBoundOrigin !== undefined) {
+      let parsedOrigin: string;
+      try {
+        parsedOrigin = new URL(rawBoundOrigin.trim()).origin;
+      } catch {
+        throw new BowerError("VALIDATION_ERROR", "Malformed boundOrigin for Gemini", {
+          boundOrigin: rawBoundOrigin,
+        });
+      }
+      if (parsedOrigin !== GEMINI_ALLOWED_ORIGIN) {
+        throw new BowerError(
+          "EXTERNAL_URL_BLOCKED",
+          `Gemini boundOrigin must be ${GEMINI_ALLOWED_ORIGIN}, got ${parsedOrigin}`,
+          { origin: parsedOrigin, expectedOrigin: GEMINI_ALLOWED_ORIGIN },
+        );
+      }
+    }
+    return GEMINI_ALLOWED_ORIGIN;
+  }
+
+  if (rawBoundOrigin === undefined) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(rawBoundOrigin.trim());
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new Error("Unsupported protocol");
+    }
+    return parsed.origin;
+  } catch {
+    throw new BowerError("VALIDATION_ERROR", `Invalid boundOrigin for ${provider}`, {
+      provider,
+      boundOrigin: rawBoundOrigin,
+    });
+  }
+}
+
+const StoredUnboundCredentialSchema = z.strictObject({
+  version: z.literal(2),
+  apiKey: z.string().trim().min(1).max(512),
+  updatedAt: z.string().min(1),
+});
+
+function parseStoredSecretValue(rawDecrypted: string): {
+  apiKey: string;
+  record: AiCredentialRecord | null;
+} {
+  try {
+    const parsedJson = JSON.parse(rawDecrypted) as unknown;
+    const bound = AiCredentialRecordSchema.safeParse(parsedJson);
+    if (bound.success) {
+      const normalized = new URL(bound.data.boundOrigin).origin;
+      if (normalized === bound.data.boundOrigin) {
+        return { apiKey: bound.data.apiKey, record: bound.data };
+      }
+    }
+    const unbound = StoredUnboundCredentialSchema.safeParse(parsedJson);
+    if (unbound.success) {
+      return { apiKey: unbound.data.apiKey, record: null };
+    }
+  } catch {
+    // Legacy plaintext secret string stored before v2 envelope; treated as unbound (fail-closed).
+  }
+  return { apiKey: rawDecrypted, record: null };
 }
 
 function buildKeyHint(apiKey: string): string {
@@ -61,7 +154,7 @@ function assertSupportedProvider(provider: AiProviderId): AiProviderId {
 export class InMemorySecretStore implements SecretStore {
   private readonly store = new Map<
     AiProviderId,
-    { apiKey: string; updatedAt: string; keyHint: string }
+    { apiKey: string; boundOrigin?: string; updatedAt: string; keyHint: string }
   >();
 
   async getAiKeyStatus(provider: AiProviderId): Promise<AiKeyStatus> {
@@ -75,12 +168,18 @@ export class InMemorySecretStore implements SecretStore {
     };
   }
 
-  async setAiApiKey(provider: AiProviderId, apiKey: string): Promise<AiKeyStatus> {
+  async setAiApiKey(
+    provider: AiProviderId,
+    apiKey: string,
+    options?: SetAiApiKeyOptions,
+  ): Promise<AiKeyStatus> {
     const parsed = SetAiApiKeyInputSchema.parse({ provider, apiKey });
+    const boundOrigin = normalizeBoundOriginInput(parsed.provider, options?.boundOrigin);
     const updatedAt = new Date().toISOString();
     const keyHint = buildKeyHint(parsed.apiKey);
     this.store.set(parsed.provider, {
       apiKey: parsed.apiKey,
+      boundOrigin,
       updatedAt,
       keyHint,
     });
@@ -107,6 +206,27 @@ export class InMemorySecretStore implements SecretStore {
     const safeProvider = assertSupportedProvider(provider);
     return this.store.get(safeProvider)?.apiKey ?? null;
   }
+
+  async getAiCredentialForInternalUse(provider: AiProviderId): Promise<AiCredentialRecord | null> {
+    const safeProvider = assertSupportedProvider(provider);
+    const entry = this.store.get(safeProvider);
+    if (!entry) {
+      return null;
+    }
+    if (!entry.boundOrigin) {
+      throw new BowerError(
+        "AI_ENDPOINT_ORIGIN_CHANGED",
+        `Stored API key for "${safeProvider}" is missing a bound endpoint origin; re-save API key`,
+        { provider: safeProvider, missingBoundOrigin: true },
+      );
+    }
+    return {
+      version: 2,
+      apiKey: entry.apiKey,
+      boundOrigin: entry.boundOrigin,
+      updatedAt: entry.updatedAt,
+    };
+  }
 }
 
 const EncryptedEntrySchema = z.strictObject({
@@ -129,12 +249,14 @@ export class EncryptedFileSecretStore implements SecretStore {
   readonly credentialsDir: string;
   readonly filePath: string;
   private readonly cipher: SecretCipher;
+  private readonly testHooks?: SecretStoreTestHooks;
   private guardVaultDir: string | null;
 
   constructor(options: {
     credentialsDir: string;
     cipher: SecretCipher;
     guardVaultDir?: string;
+    testHooks?: SecretStoreTestHooks;
   }) {
     this.credentialsDir = resolveCanonicalPath(options.credentialsDir);
     this.filePath = assertCanonicalPathInside(
@@ -142,6 +264,7 @@ export class EncryptedFileSecretStore implements SecretStore {
       path.join(this.credentialsDir, "ai-keys.enc.json"),
     );
     this.cipher = options.cipher;
+    this.testHooks = options.testHooks;
     this.guardVaultDir = options.guardVaultDir ? resolveCanonicalPath(options.guardVaultDir) : null;
 
     if (this.guardVaultDir) {
@@ -196,8 +319,13 @@ export class EncryptedFileSecretStore implements SecretStore {
     });
   }
 
-  async setAiApiKey(provider: AiProviderId, apiKey: string): Promise<AiKeyStatus> {
+  async setAiApiKey(
+    provider: AiProviderId,
+    apiKey: string,
+    options?: SetAiApiKeyOptions,
+  ): Promise<AiKeyStatus> {
     const parsed = SetAiApiKeyInputSchema.parse({ provider, apiKey });
+    const boundOrigin = normalizeBoundOriginInput(parsed.provider, options?.boundOrigin);
     return getSecretFileLock(this.filePath).runExclusive(async () => {
       this.assertOutsideGuard();
       if (!this.cipher.isAvailable()) {
@@ -208,7 +336,19 @@ export class EncryptedFileSecretStore implements SecretStore {
       }
       const updatedAt = new Date().toISOString();
       const keyHint = buildKeyHint(parsed.apiKey);
-      const encryptedBase64 = await this.cipher.encrypt(parsed.apiKey);
+      const plaintextPayload = boundOrigin
+        ? JSON.stringify({
+            version: 2,
+            apiKey: parsed.apiKey,
+            boundOrigin,
+            updatedAt,
+          } satisfies AiCredentialRecord)
+        : JSON.stringify({
+            version: 2,
+            apiKey: parsed.apiKey,
+            updatedAt,
+          });
+      const encryptedBase64 = await this.cipher.encrypt(plaintextPayload);
       const payload = await this.loadPayload();
 
       const nextEntries: EncryptedFilePayload["entries"] = {};
@@ -219,6 +359,11 @@ export class EncryptedFileSecretStore implements SecretStore {
           nextEntries[id] = payload.entries[id];
         }
       }
+
+      await this.testHooks?.beforeWriteAtomic?.({
+        provider: parsed.provider,
+        filePath: this.filePath,
+      });
 
       await writeJsonAtomic(
         this.filePath,
@@ -277,7 +422,46 @@ export class EncryptedFileSecretStore implements SecretStore {
           "OS secret decryption is unavailable in this environment",
         );
       }
-      return this.cipher.decrypt(entry.encryptedBase64);
+      const decrypted = await this.cipher.decrypt(entry.encryptedBase64);
+      return parseStoredSecretValue(decrypted).apiKey;
+    });
+  }
+
+  async getAiCredentialForInternalUse(provider: AiProviderId): Promise<AiCredentialRecord | null> {
+    const safeProvider = assertSupportedProvider(provider);
+    return getSecretFileLock(this.filePath).runExclusive(async () => {
+      const payload = await this.loadPayload();
+      const entry = payload.entries[safeProvider];
+      if (!entry) {
+        return null;
+      }
+      if (!this.cipher.isAvailable()) {
+        throw new BowerError(
+          "SECRET_STORE_UNAVAILABLE",
+          "OS secret decryption is unavailable in this environment",
+        );
+      }
+      const decrypted = await this.cipher.decrypt(entry.encryptedBase64);
+      const parsed = parseStoredSecretValue(decrypted);
+      if (!parsed.record) {
+        throw new BowerError(
+          "AI_ENDPOINT_ORIGIN_CHANGED",
+          `Stored API key for "${safeProvider}" is missing a bound endpoint origin; re-save API key`,
+          { provider: safeProvider, missingBoundOrigin: true },
+        );
+      }
+      if (safeProvider === "gemini" && parsed.record.boundOrigin !== GEMINI_ALLOWED_ORIGIN) {
+        throw new BowerError(
+          "AI_ENDPOINT_ORIGIN_CHANGED",
+          `Stored Gemini key origin mismatch: expected ${GEMINI_ALLOWED_ORIGIN}`,
+          {
+            provider: safeProvider,
+            expectedOrigin: GEMINI_ALLOWED_ORIGIN,
+            actualOrigin: parsed.record.boundOrigin,
+          },
+        );
+      }
+      return parsed.record;
     });
   }
 }

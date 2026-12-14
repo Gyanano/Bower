@@ -517,6 +517,7 @@ describe("[B1] Extension bridge mutual auth, AEAD, anti-replay, 25 MiB frames, S
     const validWire1 = buildEncryptedClipWireBody({
       clientCrypto: sessionA.clientCrypto,
       meta: {
+        targetVaultInstanceKey: vaultKey,
         clientClipId: "clip_b1_01",
         contentSha256: pngSha,
         title: "Secret Design Clip Title",
@@ -616,6 +617,7 @@ describe("[B1] Extension bridge mutual auth, AEAD, anti-replay, 25 MiB frames, S
     const wire25Mib = buildEncryptedClipWireBody({
       clientCrypto: sessionA.clientCrypto,
       meta: {
+        targetVaultInstanceKey: vaultKey,
         clientClipId: "clip_full_25mib",
         contentSha256: full25MibSha,
         title: "Full 25 MiB Image",
@@ -792,6 +794,7 @@ describe("[B1] Extension bridge mutual auth, AEAD, anti-replay, 25 MiB frames, S
     const wrongVaultWire = buildEncryptedClipWireBody({
       clientCrypto: session.clientCrypto,
       meta: {
+        targetVaultInstanceKey: wrongVaultKey,
         clientClipId: "clip_wrong_vault",
         contentSha256: pngSha,
         title: "Wrong Vault Clip",
@@ -833,6 +836,7 @@ describe("[B1] Extension bridge mutual auth, AEAD, anti-replay, 25 MiB frames, S
     const wireFault = buildEncryptedClipWireBody({
       clientCrypto: session.clientCrypto,
       meta: {
+        targetVaultInstanceKey: vaultKey,
         clientClipId: "clip_b4_fault",
         contentSha256: pngSha,
         title: "Secret Sensitive Title",
@@ -868,6 +872,7 @@ describe("[B1] Extension bridge mutual auth, AEAD, anti-replay, 25 MiB frames, S
     const wireBlocked = buildEncryptedClipWireBody({
       clientCrypto: session.clientCrypto,
       meta: {
+        targetVaultInstanceKey: vaultKey,
         clientClipId: "clip_b4_fault",
         contentSha256: pngSha,
         title: "Secret Sensitive Title",
@@ -903,6 +908,7 @@ describe("[B1] Extension bridge mutual auth, AEAD, anti-replay, 25 MiB frames, S
     const wireHeal = buildEncryptedClipWireBody({
       clientCrypto: session.clientCrypto,
       meta: {
+        targetVaultInstanceKey: vaultKey,
         clientClipId: "clip_b4_fault",
         contentSha256: pngSha,
         title: "Secret Sensitive Title",
@@ -958,6 +964,7 @@ describe("[B1] Extension bridge mutual auth, AEAD, anti-replay, 25 MiB frames, S
     const oldSessionClipWire = buildEncryptedClipWireBody({
       clientCrypto: session.clientCrypto,
       meta: {
+        targetVaultInstanceKey: vaultKey,
         clientClipId: "clip_after_rotate",
         contentSha256: pngSha,
       },
@@ -1060,6 +1067,7 @@ describe("[B1] Extension bridge mutual auth, AEAD, anti-replay, 25 MiB frames, S
     const closedWire = buildEncryptedClipWireBody({
       clientCrypto: session.clientCrypto,
       meta: {
+        targetVaultInstanceKey: vaultKey,
         clientClipId: "clip_closed_vault",
         contentSha256: computeSha256(pngBytes),
       },
@@ -1087,5 +1095,82 @@ describe("[B1] Extension bridge mutual auth, AEAD, anti-replay, 25 MiB frames, S
       await closedRes.json(),
     );
     expect(closedReply).toMatchObject({ ok: false, error: { code: "VAULT_NOT_OPEN" } });
+  });
+
+  it("[SPEC-B1b] returns 401 and writes zero clips when rotatePairingToken() revokes a session mid-stream while reading POST /v1/clips body", async () => {
+    const h = await createBridgeHarness();
+    const pairing = await h.bridge.getPairingCode();
+    const vaultKey = h.vaultManager.getSessionRef().vaultInstanceKey;
+    const session = await performAuthenticatedHandshake({
+      baseUrl: h.baseUrl,
+      pairingCode: pairing.pairingCode,
+    });
+    const port = Number(new URL(h.baseUrl).port);
+
+    const pngBytes = new Uint8Array(await createSamplePng([90, 140, 200]));
+    const pngSha = computeSha256(pngBytes);
+    const inFlightWire = buildEncryptedClipWireBody({
+      clientCrypto: session.clientCrypto,
+      meta: {
+        targetVaultInstanceKey: vaultKey,
+        clientClipId: "clip_inflight_rotate",
+        contentSha256: pngSha,
+        title: "Should Be Rejected After Rotation",
+      },
+      rawBytes: pngBytes,
+    });
+
+    const responsePromise = new Promise<{ statusCode: number; bodyText: string }>(
+      (resolve, reject) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port,
+            method: "POST",
+            path: "/v1/clips",
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "Content-Length": String(inFlightWire.body.byteLength),
+              "X-Bower-Client": "bower-extension",
+              Origin: VALID_EXTENSION_ORIGIN,
+              "X-Bower-Session-Id": session.sessionId,
+              "X-Bower-Seq": String(inFlightWire.seq),
+              "X-Idempotency-Key": "clip_inflight_rotate",
+              "X-Bower-Target-Vault": vaultKey,
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk) =>
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)),
+            );
+            res.on("end", () => {
+              resolve({
+                statusCode: res.statusCode ?? 0,
+                bodyText: Buffer.concat(chunks).toString("utf8"),
+              });
+            });
+          },
+        );
+        req.on("error", reject);
+
+        // Send partial encrypted frame so server enters readBodyWithAdmission and awaits remaining bytes.
+        req.write(inFlightWire.body.subarray(0, 16));
+        void (async () => {
+          await new Promise((r) => setTimeout(r, 35));
+          await h.bridge.rotatePairingToken();
+          req.write(inFlightWire.body.subarray(16));
+          req.end();
+        })();
+      },
+    );
+
+    const outcome = await responsePromise;
+    expect(outcome.statusCode).toBe(401);
+    expect(JSON.parse(outcome.bodyText)).toMatchObject({
+      ok: false,
+      error: { code: "BRIDGE_AUTH_FAILED" },
+    });
+    expect(h.vaultManager.listInspirations({ includeDemo: true })).toHaveLength(0);
   });
 });

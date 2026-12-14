@@ -8,13 +8,14 @@ import {
   distillTasteWithOpenAiCompatible,
   type EncryptedFileSecretStore,
   type FetchLike,
+  GEMINI_ALLOWED_ORIGIN,
+  GEMINI_DEFAULT_BASE_URL,
   type VaultManager,
 } from "@bower/core";
 import {
   type AiJobRecord,
   AiJobRecordSchema,
   type AiProviderId,
-  type AiSettings,
   BowerError,
   type ListAiJobsInput,
   ListAiJobsInputSchema,
@@ -45,7 +46,7 @@ export interface AiJobManagerOptions {
   vaultManager: VaultManager;
   settingsStore: AppSettingsStore;
   secretStore: EncryptedFileSecretStore;
-  aiKeyOriginStore: AiKeyOriginBindingStore;
+  aiKeyOriginStore?: AiKeyOriginBindingStore;
   onVaultEvent?: (event: VaultEvent) => void;
   fetchImpl?: FetchLike;
   maxConcurrency?: number;
@@ -127,7 +128,6 @@ export class AiJobManager {
   private readonly vaultManager: VaultManager;
   private readonly settingsStore: AppSettingsStore;
   private readonly secretStore: EncryptedFileSecretStore;
-  private readonly aiKeyOriginStore: AiKeyOriginBindingStore;
   private readonly onVaultEvent?: (event: VaultEvent) => void;
   private readonly baseFetchImpl: FetchLike;
   private readonly maxConcurrency: number;
@@ -146,7 +146,6 @@ export class AiJobManager {
     this.vaultManager = options.vaultManager;
     this.settingsStore = options.settingsStore;
     this.secretStore = options.secretStore;
-    this.aiKeyOriginStore = options.aiKeyOriginStore;
     this.onVaultEvent = options.onVaultEvent;
     this.baseFetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.maxConcurrency = options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
@@ -259,13 +258,14 @@ export class AiJobManager {
     provider: AiProviderId;
     model: string;
     apiKey: string;
-    settings: AiSettings;
-    boundOrigin?: string;
+    endpointUrl: string;
+    boundOrigin: string;
+    allowLocalLoopback: boolean;
   }> {
     const settings = await this.settingsStore.getAiSettings();
     const provider = providerOverride ?? settings.activeProvider;
-    const apiKey = await this.secretStore.getAiApiKeyForInternalUse(provider);
-    if (!apiKey?.trim()) {
+    const credential = await this.secretStore.getAiCredentialForInternalUse(provider);
+    if (!credential) {
       throw new BowerError(
         "AI_NOT_CONFIGURED",
         `API key for provider "${provider}" is not configured`,
@@ -274,26 +274,35 @@ export class AiJobManager {
     }
 
     if (provider === "gemini") {
+      if (credential.boundOrigin !== GEMINI_ALLOWED_ORIGIN) {
+        throw new BowerError(
+          "AI_ENDPOINT_ORIGIN_CHANGED",
+          `Gemini API key origin (${credential.boundOrigin}) does not match ${GEMINI_ALLOWED_ORIGIN}`,
+          { expectedOrigin: GEMINI_ALLOWED_ORIGIN, actualOrigin: credential.boundOrigin },
+        );
+      }
       return {
         provider,
         model: settings.gemini.model,
-        apiKey: apiKey.trim(),
-        settings,
+        apiKey: credential.apiKey,
+        endpointUrl: GEMINI_DEFAULT_BASE_URL,
+        boundOrigin: credential.boundOrigin,
+        allowLocalLoopback: false,
       };
     }
 
-    const boundOrigin = await this.aiKeyOriginStore.getBoundOrigin("openai-compatible");
     const validatedUrl = assertSafeOpenAiCompatibleEndpoint(settings.openaiCompatible.baseUrl, {
       allowLocalLoopback: settings.openaiCompatible.allowLocalLoopback,
-      boundOrigin: boundOrigin ?? undefined,
+      boundOrigin: credential.boundOrigin,
     });
 
     return {
       provider,
       model: settings.openaiCompatible.model,
-      apiKey: apiKey.trim(),
-      settings,
-      boundOrigin: boundOrigin ?? validatedUrl.origin,
+      apiKey: credential.apiKey,
+      endpointUrl: validatedUrl.toString(),
+      boundOrigin: credential.boundOrigin,
+      allowLocalLoopback: settings.openaiCompatible.allowLocalLoopback,
     };
   }
 
@@ -322,11 +331,12 @@ export class AiJobManager {
     const input = StartImageAnalysisInputSchema.parse(rawInput);
     this.assertActiveSessionMatches(input.session);
     const providerConfig = await this.resolveProviderConfig(input.provider);
+    this.assertActiveSessionMatches(input.session);
 
     const { entity } = await this.vaultManager.ensureEntityInstanceUid(
       "inspiration",
       input.inspirationId,
-      { rejectDemoForAi: true },
+      { rejectDemoForAi: true, session: input.session },
     );
     this.assertActiveSessionMatches(input.session);
 
@@ -370,11 +380,12 @@ export class AiJobManager {
     const input = StartTasteDistillationInputSchema.parse(rawInput);
     this.assertActiveSessionMatches(input.session);
     const providerConfig = await this.resolveProviderConfig(input.provider);
+    this.assertActiveSessionMatches(input.session);
 
     const { entity: taste } = await this.vaultManager.ensureEntityInstanceUid(
       "taste",
       input.tasteSlug,
-      { rejectDemoForAi: true },
+      { rejectDemoForAi: true, session: input.session },
     );
     if (!taste.manifest.instanceUid) {
       throw new BowerError("INTERNAL_ERROR", "Expected persisted taste instanceUid");
@@ -386,7 +397,7 @@ export class AiJobManager {
       const { entity: insp } = await this.vaultManager.ensureEntityInstanceUid(
         "inspiration",
         inspId,
-        { rejectDemoForAi: true },
+        { rejectDemoForAi: true, session: input.session },
       );
       evidenceShas.push(insp.blobSha256);
     }
@@ -477,7 +488,7 @@ export class AiJobManager {
     }
   }
 
-  private createBudgetedFetch(jobSignal: AbortSignal): FetchLike {
+  private createBudgetedFetch(jobSignal: AbortSignal, expectedBoundOrigin: string): FetchLike {
     const jobDeadlineMs = Date.now() + this.maxJobDurationMs;
     let totalNetworkAttempts = 0;
 
@@ -527,8 +538,28 @@ export class AiJobManager {
         const effectiveSignal = finalMerged ? finalMerged.signal : jobAndTimeout.signal;
 
         try {
+          const rawTargetUrl =
+            typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          let targetOrigin: string;
+          try {
+            targetOrigin = new URL(rawTargetUrl).origin;
+          } catch {
+            throw new BowerError(
+              "EXTERNAL_URL_BLOCKED",
+              `Invalid outbound AI URL: ${rawTargetUrl}`,
+            );
+          }
+          if (targetOrigin !== expectedBoundOrigin) {
+            throw new BowerError(
+              "AI_ENDPOINT_ORIGIN_CHANGED",
+              `Blocked cross-origin AI request: expected ${expectedBoundOrigin}, got ${targetOrigin}`,
+              { expectedOrigin: expectedBoundOrigin, actualOrigin: targetOrigin },
+            );
+          }
+
           const response = await this.baseFetchImpl(input, {
             ...init,
+            redirect: "error",
             signal: effectiveSignal,
           });
           clearTimeout(timeoutTimer);
@@ -596,7 +627,7 @@ export class AiJobManager {
     const buffers: Uint8Array[] = [];
     for (const sha of blobSha256s) {
       this.assertActiveSessionMatches(expectedSession);
-      const { absPath } = this.vaultManager.resolveBlobFile(sha);
+      const { absPath } = this.vaultManager.resolveBlobFile(sha, expectedSession);
       const bytes = await fsp.readFile(absPath);
       buffers.push(new Uint8Array(bytes));
     }
@@ -627,7 +658,10 @@ export class AiJobManager {
       this.assertActiveSessionMatches(sessionRef);
       const providerConfig = await this.resolveProviderConfig(state.record.provider);
       const imageBuffers = await this.readJobImageBytes(sessionRef, state.blobSha256s);
-      const budgetedFetch = this.createBudgetedFetch(state.abortController.signal);
+      const budgetedFetch = this.createBudgetedFetch(
+        state.abortController.signal,
+        providerConfig.boundOrigin,
+      );
 
       if (state.record.kind === "image-analysis") {
         const firstImage = imageBuffers[0];
@@ -645,10 +679,10 @@ export class AiJobManager {
               })
             : await analyzeImageWithOpenAiCompatible({
                 apiKey: providerConfig.apiKey,
-                baseUrl: providerConfig.settings.openaiCompatible.baseUrl,
+                baseUrl: providerConfig.endpointUrl,
                 imageBytes: firstImage,
                 model: providerConfig.model,
-                allowLocalLoopback: providerConfig.settings.openaiCompatible.allowLocalLoopback,
+                allowLocalLoopback: providerConfig.allowLocalLoopback,
                 boundOrigin: providerConfig.boundOrigin,
                 signal: state.abortController.signal,
                 fetchImpl: budgetedFetch,
@@ -691,10 +725,10 @@ export class AiJobManager {
             })
           : await distillTasteWithOpenAiCompatible({
               apiKey: providerConfig.apiKey,
-              baseUrl: providerConfig.settings.openaiCompatible.baseUrl,
+              baseUrl: providerConfig.endpointUrl,
               images: imageBuffers,
               model: providerConfig.model,
-              allowLocalLoopback: providerConfig.settings.openaiCompatible.allowLocalLoopback,
+              allowLocalLoopback: providerConfig.allowLocalLoopback,
               boundOrigin: providerConfig.boundOrigin,
               signal: state.abortController.signal,
               fetchImpl: budgetedFetch,

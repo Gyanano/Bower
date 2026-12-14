@@ -5,23 +5,25 @@ import {
   EncryptedFileSecretStore,
   type FetchLike,
   type SecretCipher,
+  type SecretStoreTestHooks,
   VaultManager,
 } from "@bower/core";
 import {
   type AiJobRecord,
+  BowerError,
   type DesignTokensDtcgInput,
   InspirationMetaSchema,
   IPC_CHANNELS,
   type IpcResult,
   TasteManifestSchema,
   type VaultEvent,
+  type VaultSessionRef,
 } from "@bower/shared";
 import sharp from "sharp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AiJobManager } from "../ai-job-manager.js";
 import { DesktopStartupState } from "../bootstrap.js";
 import { registerIpcHandlers } from "../ipc-handlers.js";
-import { AiKeyOriginBindingStore } from "../safe-storage.js";
 import { resolveAllowedRendererEntry } from "../security.js";
 import { AppSettingsStore } from "../settings-store.js";
 
@@ -128,6 +130,7 @@ async function createAiHarness(options?: {
   perRequestTimeoutMs?: number;
   maxJobDurationMs?: number;
   retryBaseDelayMs?: number;
+  secretStoreTestHooks?: SecretStoreTestHooks;
 }) {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-ai-mgr-"));
   const cacheRoot = path.join(root, "cache");
@@ -148,11 +151,7 @@ async function createAiHarness(options?: {
     credentialsDir,
     cipher,
     guardVaultDir: vaultDir,
-  });
-  const aiKeyOriginStore = new AiKeyOriginBindingStore({
-    credentialsDir,
-    cipher,
-    guardVaultDir: vaultDir,
+    testHooks: options?.secretStoreTestHooks,
   });
   const startupState = new DesktopStartupState();
   const events: VaultEvent[] = [];
@@ -161,7 +160,6 @@ async function createAiHarness(options?: {
     vaultManager,
     settingsStore,
     secretStore,
-    aiKeyOriginStore,
     onVaultEvent: (ev) => events.push(ev),
     fetchImpl: options?.fetchImpl,
     maxConcurrency: options?.maxConcurrency ?? 2,
@@ -183,7 +181,6 @@ async function createAiHarness(options?: {
     getMainWindow: () => mainWindow as never,
     allowedEntry,
     settingsStore,
-    aiKeyOriginStore,
     aiJobManager,
   });
 
@@ -206,13 +203,13 @@ async function createAiHarness(options?: {
 
   return {
     root,
+    cacheRoot,
     vaultDir,
     vaultBDir,
     credentialsDir,
     vaultManager,
     settingsStore,
     secretStore,
-    aiKeyOriginStore,
     aiJobManager,
     events,
     invoke,
@@ -264,10 +261,11 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
       apiKey: "sk-origin-a-secret",
     });
 
-    // Origin-binding file never resides in Vault
-    expect(await h.aiKeyOriginStore.getBoundOrigin("openai-compatible")).toBe(
-      "https://origin-a.example.com",
-    );
+    // Single atomic encrypted credential record stores apiKey + boundOrigin together outside Vault
+    expect(await h.secretStore.getAiCredentialForInternalUse("openai-compatible")).toMatchObject({
+      apiKey: "sk-origin-a-secret",
+      boundOrigin: "https://origin-a.example.com",
+    });
 
     // Same-origin path change still works
     await h.invoke(IPC_CHANNELS.ai.updateSettings, {
@@ -836,5 +834,272 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
       () => h.aiJobManager.listJobs().find((j) => j.jobId === job.jobId)?.status === "cancelled",
     );
     closeGate.resolve(new Response("{}", { status: 200 }));
+  });
+
+  it("[SPEC-B2] guarantees zero torn secret/origin writes, snapshot fail-closed on concurrent baseUrl race, and refuses legacy unbound credentials", async () => {
+    let failAtomicSecretWrite = false;
+    const seenRequests: Array<{ url: string; auth: string | null }> = [];
+    const job1Hold = createDeferred<void>();
+    let callNum = 0;
+
+    const h = await createAiHarness({
+      maxConcurrency: 1,
+      secretStoreTestHooks: {
+        beforeWriteAtomic: () => {
+          if (failAtomicSecretWrite) {
+            throw new BowerError("ATOMIC_WRITE_FAILED", "Injected secret store fault");
+          }
+        },
+      },
+      fetchImpl: async (url, init) => {
+        callNum += 1;
+        const headers = new Headers(init?.headers ?? {});
+        seenRequests.push({
+          url: String(url),
+          auth: headers.get("authorization"),
+        });
+        if (callNum === 1) {
+          await job1Hold.promise;
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: "Origin safe",
+                    suggestedTags: ["safe"],
+                    suggestedDimensions: ["color"],
+                    notes: "ok",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    const png = await createSamplePng([60, 120, 220]);
+    const insp1 = await h.vaultManager.importImage({
+      bytesBase64: png.toString("base64"),
+      title: "B2 Test One",
+    });
+    const insp2 = await h.vaultManager.importImage({
+      bytesBase64: (await createSamplePng([200, 90, 40])).toString("base64"),
+      title: "B2 Test Two",
+    });
+
+    // 1. Save origin A + key A cleanly, then fail atomic write while changing to origin B + key B
+    await h.invoke(IPC_CHANNELS.ai.updateSettings, {
+      activeProvider: "openai-compatible",
+      openaiCompatible: { baseUrl: "https://origin-a.example.com/v1", model: "gpt-4.1-mini" },
+    });
+    const saveA = await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "openai-compatible",
+      apiKey: "sk-key-alpha-1111",
+    });
+    expect(saveA.ok).toBe(true);
+
+    await h.invoke(IPC_CHANNELS.ai.updateSettings, {
+      openaiCompatible: { baseUrl: "https://origin-b.example.com/v1" },
+    });
+    failAtomicSecretWrite = true;
+    const failedSaveB = await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "openai-compatible",
+      apiKey: "sk-key-beta-2222",
+    });
+    expect(failedSaveB.ok).toBe(false);
+    failAtomicSecretWrite = false;
+
+    // Key A + boundOrigin A MUST remain intact byte-for-byte with zero partial overwrite
+    const preserved = await h.secretStore.getAiCredentialForInternalUse("openai-compatible");
+    expect(preserved).toMatchObject({
+      apiKey: "sk-key-alpha-1111",
+      boundOrigin: "https://origin-a.example.com",
+    });
+
+    // 2. Concurrent baseUrl change after job2 is queued blocks job2 inside executeJob (zero outbound leaks)
+    await h.invoke(IPC_CHANNELS.ai.updateSettings, {
+      openaiCompatible: { baseUrl: "https://origin-a.example.com/v1" },
+    });
+    const session = h.vaultManager.getSessionRef();
+    const job1 = await h.aiJobManager.startImageAnalysis({
+      session,
+      inspirationId: insp1.inspiration.id,
+    });
+    const job2 = await h.aiJobManager.startImageAnalysis({
+      session,
+      inspirationId: insp2.inspiration.id,
+    });
+
+    await h.invoke(IPC_CHANNELS.ai.updateSettings, {
+      openaiCompatible: { baseUrl: "https://evil-b.example.com/v1" },
+    });
+    job1Hold.resolve();
+
+    await waitForCondition(
+      () => h.aiJobManager.listJobs().find((j) => j.jobId === job1.jobId)?.status === "succeeded",
+    );
+    await waitForCondition(
+      () => h.aiJobManager.listJobs().find((j) => j.jobId === job2.jobId)?.status === "failed",
+    );
+    expect(h.aiJobManager.listJobs().find((j) => j.jobId === job2.jobId)?.errorCode).toBe(
+      "AI_ENDPOINT_ORIGIN_CHANGED",
+    );
+    expect(seenRequests.every((r) => r.url.startsWith("https://origin-a.example.com"))).toBe(true);
+    expect(seenRequests.some((r) => r.auth?.includes("beta"))).toBe(false);
+
+    // 3. Legacy unbound secret pre-seeded on disk fails closed with zero auto-bind and zero requests
+    const callsBeforeLegacy = seenRequests.length;
+    await h.invoke(IPC_CHANNELS.ai.updateSettings, {
+      openaiCompatible: { baseUrl: "https://origin-a.example.com/v1" },
+    });
+    await fsp.writeFile(
+      h.secretStore.filePath,
+      `${JSON.stringify(
+        {
+          schemaVersion: 1,
+          entries: {
+            "openai-compatible": {
+              encryptedBase64: Buffer.from("enc:sk-legacy-raw-secret", "utf8").toString("base64"),
+              updatedAt: new Date().toISOString(),
+              keyHint: "sk-••••cret",
+            },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+
+    await expect(
+      h.secretStore.getAiCredentialForInternalUse("openai-compatible"),
+    ).rejects.toMatchObject({ code: "AI_ENDPOINT_ORIGIN_CHANGED" });
+    const legacyBlocked = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startImageAnalysis, {
+      session,
+      inspirationId: insp1.inspiration.id,
+    });
+    expect(legacyBlocked.ok).toBe(false);
+    if (!legacyBlocked.ok) {
+      expect(legacyBlocked.error.code).toBe("AI_ENDPOINT_ORIGIN_CHANGED");
+    }
+    expect(seenRequests.length).toBe(callsBeforeLegacy);
+  });
+
+  it("[SPEC-B3b] prevents cross-vault instanceUid backfill on same-vaultId Vault B when vault switches during config resolve or evidence loop", async () => {
+    let fetchCalls = 0;
+    const h = await createAiHarness({
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return new Response("{}", { status: 200 });
+      },
+    });
+
+    await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-b3b-cross-vault-key",
+    });
+
+    const png1 = await createSamplePng([25, 95, 190]);
+    const png2 = await createSamplePng([215, 75, 45]);
+    const insp1 = await h.vaultManager.importImage({
+      bytesBase64: png1.toString("base64"),
+      title: "Legacy One",
+    });
+    const insp2 = await h.vaultManager.importImage({
+      bytesBase64: png2.toString("base64"),
+      title: "Legacy Two",
+    });
+    await h.vaultManager.upsertTaste({
+      slug: "my-taste",
+      name: "Shared Taste",
+      tokens: makeBaseTokens(),
+    });
+
+    // Strip instanceUid on disk so both Vault A and same-vaultId Vault B start in legacy Phase 0 shape
+    const stripInstanceUid = async (filePath: string) => {
+      const parsed = JSON.parse(await fsp.readFile(filePath, "utf8")) as Record<string, unknown>;
+      delete parsed.instanceUid;
+      await fsp.writeFile(filePath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+    };
+    const insp1Rel = path.join("inspirations", "meta", `${insp1.inspiration.id}.json`);
+    const insp2Rel = path.join("inspirations", "meta", `${insp2.inspiration.id}.json`);
+    const tasteRel = path.join("tastes", "my-taste", "manifest.json");
+    await stripInstanceUid(path.join(h.vaultDir, insp1Rel));
+    await stripInstanceUid(path.join(h.vaultDir, insp2Rel));
+    await stripInstanceUid(path.join(h.vaultDir, tasteRel));
+
+    await fsp.cp(h.vaultDir, h.vaultBDir, { recursive: true });
+    const baselineBInsp1 = await fsp.readFile(path.join(h.vaultBDir, insp1Rel));
+    const baselineBInsp2 = await fsp.readFile(path.join(h.vaultBDir, insp2Rel));
+    const baselineBTaste = await fsp.readFile(path.join(h.vaultBDir, tasteRel));
+
+    // Reopen Vault A with legacy un-UID'd files loaded
+    await h.vaultManager.open(h.vaultDir, { createIfMissing: false });
+    const sessionA1 = h.vaultManager.getSessionRef();
+
+    // Case 1: switch to same-vaultId Vault B right while resolveProviderConfig reads AI settings
+    const settingsSpy = vi.spyOn(h.settingsStore, "getAiSettings");
+    settingsSpy.mockImplementationOnce(async () => {
+      const res = await AppSettingsStore.prototype.getAiSettings.call(h.settingsStore);
+      await h.vaultManager.open(h.vaultBDir, { createIfMissing: false });
+      return res;
+    });
+
+    await expect(
+      h.aiJobManager.startImageAnalysis({
+        session: sessionA1,
+        inspirationId: insp1.inspiration.id,
+      }),
+    ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+    expect((await fsp.readFile(path.join(h.vaultBDir, insp1Rel))).equals(baselineBInsp1)).toBe(
+      true,
+    );
+    expect(fetchCalls).toBe(0);
+
+    // Case 2: reopen Vault A, then switch to same-vaultId Vault B mid-evidence loop during startTasteDistillation
+    await h.vaultManager.open(h.vaultDir, { createIfMissing: false });
+    const sessionA2 = h.vaultManager.getSessionRef();
+    const origEnsure = h.vaultManager.ensureEntityInstanceUid.bind(h.vaultManager);
+    let ensureCalls = 0;
+    const ensureSpy = vi
+      .spyOn(h.vaultManager, "ensureEntityInstanceUid")
+      .mockImplementation((async (
+        entityType: "inspiration" | "taste",
+        idOrSlug: string,
+        opts?: { rejectDemoForAi?: boolean; session?: VaultSessionRef },
+      ) => {
+        ensureCalls += 1;
+        if (ensureCalls === 3) {
+          await h.vaultManager.open(h.vaultBDir, { createIfMissing: false });
+        }
+        return origEnsure(entityType as never, idOrSlug, opts as never);
+      }) as never);
+
+    try {
+      await expect(
+        h.aiJobManager.startTasteDistillation({
+          session: sessionA2,
+          tasteSlug: "my-taste",
+          inspirationIds: [insp1.inspiration.id, insp2.inspiration.id],
+        }),
+      ).rejects.toMatchObject({ code: "VAULT_TARGET_MISMATCH" });
+    } finally {
+      ensureSpy.mockRestore();
+    }
+
+    expect((await fsp.readFile(path.join(h.vaultBDir, insp1Rel))).equals(baselineBInsp1)).toBe(
+      true,
+    );
+    expect((await fsp.readFile(path.join(h.vaultBDir, insp2Rel))).equals(baselineBInsp2)).toBe(
+      true,
+    );
+    expect((await fsp.readFile(path.join(h.vaultBDir, tasteRel))).equals(baselineBTaste)).toBe(
+      true,
+    );
+    expect(fetchCalls).toBe(0);
   });
 });

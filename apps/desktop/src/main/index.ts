@@ -8,8 +8,13 @@ import { createElectronBridgeCredentialsStore } from "./bridge-credentials.js";
 import { ExtensionBridgeServer } from "./extension-bridge.js";
 import { registerIpcHandlers } from "./ipc-handlers.js";
 import { registerMediaProtocolHandler, registerMediaSchemePrivileges } from "./media-protocol.js";
-import { DeepLinkRouter, extractDeepLinksFromArgv, registerDeepLinkProtocol } from "./protocol.js";
-import { createElectronAiKeyOriginStore, createElectronSecretStore } from "./safe-storage.js";
+import {
+  DeepLinkRouter,
+  extractDeepLinksFromArgv,
+  MainWindowLifecycleCoordinator,
+  registerDeepLinkProtocol,
+} from "./protocol.js";
+import { createElectronSecretStore } from "./safe-storage.js";
 import {
   type AllowedRendererEntry,
   isAllowedNavigationUrl,
@@ -38,7 +43,6 @@ const vaultManager = new VaultManager({
   cacheRootOverride: process.env.BOWER_CACHE_DIR?.trim() || undefined,
 });
 const deepLinkRouter = new DeepLinkRouter();
-let mainWindow: BrowserWindow | null = null;
 let aiJobManager: AiJobManager | null = null;
 let extensionBridge: ExtensionBridgeServer | null = null;
 
@@ -111,8 +115,6 @@ function createMainWindow(): BrowserWindow {
     },
   });
 
-  deepLinkRouter.attachWindow(win);
-
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (event, targetUrl) => {
     if (!isAllowedNavigationUrl(targetUrl, ALLOWED_ENTRY)) {
@@ -121,21 +123,15 @@ function createMainWindow(): BrowserWindow {
   });
 
   win.webContents.on("did-start-loading", () => {
-    deepLinkRouter.resetReadiness();
+    deepLinkRouter.resetReadiness(win.webContents);
   });
 
   win.webContents.on("did-finish-load", () => {
-    deepLinkRouter.markDidFinishLoad();
+    deepLinkRouter.markDidFinishLoad(win.webContents);
     if (SMOKE_EXIT_MS > 0) {
       setTimeout(() => {
         app.quit();
       }, SMOKE_EXIT_MS);
-    }
-  });
-
-  win.on("closed", () => {
-    if (mainWindow === win) {
-      mainWindow = null;
     }
   });
 
@@ -145,9 +141,13 @@ function createMainWindow(): BrowserWindow {
     void win.loadFile(ALLOWED_ENTRY.filePath);
   }
 
-  mainWindow = win;
   return win;
 }
+
+const windowLifecycle = new MainWindowLifecycleCoordinator<BrowserWindow>({
+  deepLinkRouter,
+  createWindow: createMainWindow,
+});
 
 const singleInstanceLock = app.requestSingleInstanceLock();
 
@@ -156,28 +156,14 @@ app.on("open-url", (event, url) => {
   if (!singleInstanceLock) {
     return;
   }
-  deepLinkRouter.enqueue(url);
-  if (app.isReady()) {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      deepLinkRouter.focusMainWindow();
-    } else if (BrowserWindow.getAllWindows().length === 0) {
-      createMainWindow();
-    }
-  }
+  windowLifecycle.handleOpenUrl(url);
 });
 
 if (!singleInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", (_event, argv) => {
-    for (const deepLink of extractDeepLinksFromArgv(argv)) {
-      deepLinkRouter.enqueue(deepLink);
-    }
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      deepLinkRouter.focusMainWindow();
-    } else if (app.isReady() && BrowserWindow.getAllWindows().length === 0) {
-      createMainWindow();
-    }
+    windowLifecycle.handleSecondInstance(argv);
   });
 
   app.on("window-all-closed", () => {
@@ -241,17 +227,21 @@ if (!singleInstanceLock) {
     const defaultVaultDir = resolveDefaultVaultDir();
     const settingsStore = new AppSettingsStore(userDataDir, defaultVaultDir);
     const secretStore = createElectronSecretStore(userDataDir, defaultVaultDir);
-    const aiKeyOriginStore = createElectronAiKeyOriginStore(userDataDir, defaultVaultDir);
     const bridgeCredentialsStore = createElectronBridgeCredentialsStore(
       userDataDir,
       defaultVaultDir,
     );
     const startupState = new DesktopStartupState();
+    const forbiddenDirs = [
+      userDataDir,
+      secretStore.credentialsDir,
+      bridgeCredentialsStore.credentialsDir,
+    ];
+    vaultManager.setForbiddenDirs(forbiddenDirs);
 
     const updateAllGuards = (committedVaultDir: string): void => {
       secretStore.setVaultDirGuard(committedVaultDir);
       settingsStore.setVaultDirGuard(committedVaultDir);
-      aiKeyOriginStore.setVaultDirGuard(committedVaultDir);
       bridgeCredentialsStore.setVaultDirGuard(committedVaultDir);
     };
 
@@ -269,6 +259,7 @@ if (!singleInstanceLock) {
       startupState,
       defaultVaultDir,
       name: "Bower Vault",
+      forbiddenDirs,
       seedStarterDemo: true,
       demoImages: initialDemoImages,
       onVaultCommitted: updateAllGuards,
@@ -277,8 +268,9 @@ if (!singleInstanceLock) {
     registerMediaProtocolHandler(vaultManager);
 
     const broadcastVaultEvent = (vaultEvent: VaultEvent): void => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send(IPC_CHANNELS.events.vaultEvent, vaultEvent);
+      const activeWin = windowLifecycle.getMainWindow();
+      if (activeWin && !activeWin.isDestroyed()) {
+        activeWin.webContents.send(IPC_CHANNELS.events.vaultEvent, vaultEvent);
       }
     };
     vaultManager.onVaultEvent(broadcastVaultEvent);
@@ -287,7 +279,6 @@ if (!singleInstanceLock) {
       vaultManager,
       settingsStore,
       secretStore,
-      aiKeyOriginStore,
       onVaultEvent: broadcastVaultEvent,
     });
 
@@ -304,23 +295,20 @@ if (!singleInstanceLock) {
       vaultManager,
       secretStore,
       startupState,
-      getMainWindow: () => mainWindow,
+      getMainWindow: () => windowLifecycle.getMainWindow(),
       allowedEntry: ALLOWED_ENTRY,
       deepLinkRouter,
       settingsStore,
-      aiKeyOriginStore,
       bridgeCredentialsStore,
       aiJobManager,
       extensionBridge,
       loadDemoImages,
     });
 
-    createMainWindow();
+    windowLifecycle.markBootstrapComplete();
 
     app.on("activate", () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createMainWindow();
-      }
+      windowLifecycle.handleActivate();
     });
   });
 }

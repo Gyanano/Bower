@@ -8,7 +8,53 @@ import {
   type TasteDetail,
   tryParseColorToOklch,
   updatePersonalRulesInDesignMd,
+  type VaultSessionRef,
 } from "@bower/shared";
+
+export interface BoundTasteDetail {
+  session: VaultSessionRef;
+  slug: string;
+  instanceUid: string | null;
+  detail: TasteDetail;
+}
+
+export function isSameVaultSession(
+  left: VaultSessionRef | null | undefined,
+  right: VaultSessionRef | null | undefined,
+): boolean {
+  return (
+    left !== null &&
+    left !== undefined &&
+    right !== null &&
+    right !== undefined &&
+    left.vaultInstanceKey === right.vaultInstanceKey &&
+    left.vaultEpoch === right.vaultEpoch
+  );
+}
+
+export function resolveActiveTasteForSession(
+  record: BoundTasteDetail | null,
+  currentSession: VaultSessionRef | null,
+  activeSlug: string,
+  activeManifestInstanceUid: string | null,
+): BoundTasteDetail | null {
+  if (!record || !currentSession || !activeSlug) {
+    return null;
+  }
+  if (!isSameVaultSession(record.session, currentSession)) {
+    return null;
+  }
+  if (record.slug !== activeSlug || record.detail.manifest.slug !== activeSlug) {
+    return null;
+  }
+  if (
+    activeManifestInstanceUid !== null &&
+    (record.instanceUid ?? null) !== activeManifestInstanceUid
+  ) {
+    return null;
+  }
+  return record;
+}
 
 export interface PresetHueCapsule {
   id: string;

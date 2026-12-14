@@ -108,6 +108,7 @@ export type BridgeSseEvent = z.infer<typeof BridgeSseEventSchema>;
 export const BridgeClipMetaSchema = z.strictObject({
   clientClipId: SafeIdSchema,
   contentSha256: Sha256HexSchema,
+  targetVaultInstanceKey: Sha256HexSchema,
   fileName: z.string().max(255).optional(),
   title: z.string().trim().min(1).max(200).optional(),
   notes: z.string().max(10000).optional(),

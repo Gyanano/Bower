@@ -201,6 +201,7 @@ describe("[B1] extension bridge mutual auth, HKDF key separation, AEAD, anti-rep
     const meta = {
       clientClipId: "clip_full_25mb",
       contentSha256: "a".repeat(64),
+      targetVaultInstanceKey: "e".repeat(64),
       title: "Full 25 MiB Frame",
       captureSource: "extension",
       boardSlugs: ["inspiration"],
@@ -246,6 +247,7 @@ describe("[B1] extension bridge mutual auth, HKDF key separation, AEAD, anti-rep
 
     const decodedClip = decodeBridgeClipFrame(decryptedFrame);
     expect(decodedClip.meta.clientClipId).toBe("clip_full_25mb");
+    expect(decodedClip.meta.targetVaultInstanceKey).toBe("e".repeat(64));
     expect(decodedClip.rawBytes.byteLength).toBe(BRIDGE_MAX_CLIP_BYTES);
     expect(decodedClip.rawBytes[0]).toBe(0x89);
     expect(decodedClip.rawBytes[decodedClip.rawBytes.length - 1]).toBe(0x42);
