@@ -202,6 +202,25 @@ export function buildMediaBlobUrl(sha256: string, sessionKey?: string): string {
   return buildBlobUrl(sha256, sessionKey);
 }
 
+const MEDIA_PROBE_TOKEN_REGEX = /^[0-9a-f]{32,128}$/;
+
+export function buildMediaProbeUrl(
+  sha256: string,
+  sessionKey?: string,
+  probeToken?: string,
+): string {
+  const base = buildMediaBlobUrl(sha256, sessionKey);
+  if (probeToken === undefined) {
+    return base;
+  }
+  const trimmed = probeToken.trim();
+  if (!MEDIA_PROBE_TOKEN_REGEX.test(trimmed)) {
+    throw new BowerError("VALIDATION_ERROR", "Invalid media probe token");
+  }
+  const separator = base.includes("?") ? "&" : "?";
+  return `${base}${separator}probeToken=${trimmed}`;
+}
+
 export function buildThumbUrl(sha256: string, size?: ThumbSize, sessionKey?: string): string {
   const safeHex = assertSha256Hex(sha256, "thumbSha256");
   if (size !== undefined && !isThumbSize(size)) {

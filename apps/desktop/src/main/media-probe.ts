@@ -1,4 +1,4 @@
-import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -11,6 +11,7 @@ import {
   BOWER_MEDIA_SCHEME,
   BowerError,
   buildMediaBlobUrl,
+  buildMediaProbeUrl,
   MAX_VIDEO_DURATION_MS,
   MAX_VIDEO_EDGE,
   SHA256_HEX_REGEX,
@@ -84,9 +85,9 @@ interface PageProbeFailure {
 
 type PageProbeOutcome = PageProbeSuccess | PageProbeFailure;
 
-function resolveProbeHtmlPath(override?: string): string {
+function resolveProbeHtmlCandidates(override?: string): string[] {
   if (override) {
-    return path.resolve(override);
+    return [path.resolve(override)];
   }
   const candidates: string[] = [];
   if (typeof __dirname === "string" && __dirname.length > 0) {
@@ -98,12 +99,20 @@ function resolveProbeHtmlPath(override?: string): string {
     candidates.push(path.join(resourcesPath, "video-probe.html"));
   }
   candidates.push(path.resolve(process.cwd(), "apps/desktop/resources/video-probe.html"));
+  return candidates;
+}
+
+async function resolveProbeHtml(override?: string): Promise<{ path: string; exists: boolean }> {
+  const candidates = resolveProbeHtmlCandidates(override);
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
+    try {
+      await fsp.access(candidate);
+      return { path: candidate, exists: true };
+    } catch {
+      // Try the next candidate.
     }
   }
-  return candidates[0] ?? "video-probe.html";
+  return { path: candidates[0] ?? "video-probe.html", exists: false };
 }
 
 function buildProbeScript(mediaUrl: string, frameCount: number, timeoutMs: number): string {
@@ -262,7 +271,7 @@ export class VideoPosterProbe {
   private readonly timeoutMs: number;
   private readonly createWindow: (options: BrowserWindowConstructorOptions) => BrowserWindow;
   private readonly validateFrame: (jpeg: Uint8Array) => Promise<void>;
-  private readonly probeHtmlPath: string;
+  private readonly probeHtmlOverride: string | undefined;
   private queue: Promise<void> = Promise.resolve();
   private lastSessionKey: string | undefined;
 
@@ -271,7 +280,7 @@ export class VideoPosterProbe {
     this.createWindow =
       options?.createWindow ?? ((windowOptions) => new BrowserWindow(windowOptions));
     this.validateFrame = options?.validateFrame ?? defaultValidateFrame;
-    this.probeHtmlPath = resolveProbeHtmlPath(options?.probeHtmlPath);
+    this.probeHtmlOverride = options?.probeHtmlPath;
   }
 
   getLastSessionKey(): string | undefined {
@@ -288,9 +297,11 @@ export class VideoPosterProbe {
   }
 
   private async runPageProbe(mediaUrl: string, frameCount: number): Promise<RawVideoProbeOutput> {
-    const pageExists = fs.existsSync(this.probeHtmlPath);
+    const { path: probeHtmlPath, exists: pageExists } = await resolveProbeHtml(
+      this.probeHtmlOverride,
+    );
     const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(VIDEO_PROBE_HTML)}`;
-    const pageUrl = pageExists ? pathToFileURL(this.probeHtmlPath).href : dataUrl;
+    const pageUrl = pageExists ? pathToFileURL(probeHtmlPath).href : dataUrl;
     let win: BrowserWindow | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
@@ -331,7 +342,7 @@ export class VideoPosterProbe {
 
       const capturePromise = (async (): Promise<RawVideoProbeOutput> => {
         if (pageExists) {
-          await activeWindow.loadFile(this.probeHtmlPath);
+          await activeWindow.loadFile(probeHtmlPath);
         } else {
           await activeWindow.loadURL(dataUrl);
         }
@@ -420,7 +431,7 @@ export class VideoPosterProbe {
     if (input.sessionKey !== undefined) {
       this.lastSessionKey = input.sessionKey;
     }
-    const mediaUrl = buildMediaBlobUrl(sha256, input.sessionKey);
+    const mediaUrl = buildMediaProbeUrl(sha256, input.sessionKey, input.probeToken);
     const raw = await this.runExclusive(() => this.runPageProbe(mediaUrl, 1));
     const posterJpeg = raw.frames[0];
     if (!posterJpeg) {

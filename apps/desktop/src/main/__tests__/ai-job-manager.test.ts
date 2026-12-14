@@ -651,14 +651,17 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     // Switch Vault -> active signals abort immediately and all 3 jobs become cancelled
     await hA.vaultManager.open(hA.vaultBDir, { name: "Vault B", createIfMissing: true });
     expect(seenSignals.every((sig) => sig.aborted)).toBe(true);
+    const cancelledJobIds = () =>
+      new Set(
+        hA.events
+          .filter((e) => e.type === "ai:job:updated" && e.job.status === "cancelled")
+          .map((e) => (e.type === "ai:job:updated" ? e.job.jobId : "")),
+      );
     await waitForCondition(() =>
-      [j1.jobId, j2.jobId, j3.jobId].every(
-        (id) => hA.aiJobManager.listJobs().find((j) => j.jobId === id)?.status === "cancelled",
-      ),
+      [j1.jobId, j2.jobId, j3.jobId].every((id) => cancelledJobIds().has(id)),
     );
-    expect(
-      hA.events.filter((e) => e.type === "ai:job:updated" && e.job.status === "cancelled").length,
-    ).toBeGreaterThanOrEqual(3);
+    expect(cancelledJobIds().size).toBeGreaterThanOrEqual(3);
+    expect(hA.aiJobManager.listJobs()).toEqual([]);
     stallGate.resolve();
 
     // Part B: Retry only on 429/5xx/timeout up to 4 attempts; never retry on 401
@@ -850,9 +853,15 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
     // [A-N5] Direct close() (without switching to another vault) emits vault:closed and aborts AI job
     await h.vaultManager.close();
     expect(closeSignals[0]?.aborted).toBe(true);
-    await waitForCondition(
-      () => h.aiJobManager.listJobs().find((j) => j.jobId === job.jobId)?.status === "cancelled",
+    await waitForCondition(() =>
+      h.events.some(
+        (event) =>
+          event.type === "ai:job:updated" &&
+          event.job.jobId === job.jobId &&
+          event.job.status === "cancelled",
+      ),
     );
+    expect(h.aiJobManager.listJobs()).toEqual([]);
     closeGate.resolve(new Response("{}", { status: 200 }));
   });
 
@@ -1888,19 +1897,15 @@ describe("Track C component AI jobs: replication, refine, apply and taste memory
       createIfMissing: true,
     });
     expect(seenSignals.every((signal) => signal.aborted)).toBe(true);
-    await waitForCondition(
-      () =>
-        cancelHarness.aiJobManager.listJobs().find((job) => job.jobId === cancelJob.jobId)
-          ?.status === "cancelled",
-    );
-    expect(
+    await waitForCondition(() =>
       cancelHarness.events.some(
         (event) =>
           event.type === "ai:job:updated" &&
           event.job.jobId === cancelJob.jobId &&
           event.job.status === "cancelled",
       ),
-    ).toBe(true);
+    );
+    expect(cancelHarness.aiJobManager.listJobs()).toEqual([]);
     release.resolve();
   });
 
@@ -2147,5 +2152,316 @@ describe("Track C component AI jobs: replication, refine, apply and taste memory
     expect(h.aiJobManager.getComponentProposalForApply(startRes.data.jobId).proposal.code).toBe(
       largeCode,
     );
+  });
+
+  it("[R1-B3] scopes listJobs/cancelJob to active Vault session, trims terminal records, and rejects closed/cross-vault cancel", async () => {
+    const h = await createAiHarness({
+      fetchImpl: async () => buildGeminiJobResponse(JSON.stringify(buildComponentJobPayload())),
+      previewCompiler: { compileSmoke: async () => ({ warnings: [] }) },
+    });
+    await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-b3-active-session",
+      expectedOrigin: GEMINI_API_ORIGIN,
+    });
+    const imported = await h.vaultManager.importImage({
+      bytesBase64: (await createSamplePng()).toString("base64"),
+      title: "B3 Source",
+    });
+    const sessionA = h.vaultManager.getSessionRef();
+    const job = await h.aiJobManager.startComponentReplication({
+      session: sessionA,
+      sourceInspirationIds: [imported.inspiration.id],
+      brief: "B3 新建组件",
+    });
+    await waitForCondition(
+      () => h.aiJobManager.listJobs().find((j) => j.jobId === job.jobId)?.status === "succeeded",
+    );
+
+    const terminal = h.aiJobManager.cancelJob(job.jobId);
+    expect(terminal.status).toBe("succeeded");
+    expect(terminal.componentReplicationResult?.code).toBe(AI_JOB_LIST_PLACEHOLDER_CODE);
+    expect(JSON.stringify(terminal)).not.toContain("useState(false)");
+
+    await h.vaultManager.open(h.vaultBDir, { name: "Vault B", createIfMissing: true });
+    expect(h.aiJobManager.listJobs()).toEqual([]);
+    expect(h.aiJobManager.listJobs({ session: sessionA })).toEqual([]);
+    expect(() => h.aiJobManager.cancelJob(job.jobId)).toThrowError(
+      expect.objectContaining({ code: "VAULT_TARGET_MISMATCH" }),
+    );
+    const crossVaultIpc = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.cancelJob, {
+      jobId: job.jobId,
+    });
+    expect(crossVaultIpc.ok).toBe(false);
+    if (!crossVaultIpc.ok) {
+      expect(crossVaultIpc.error.code).toBe("VAULT_TARGET_MISMATCH");
+    }
+    const staleSessionCancel = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.cancelJob, {
+      jobId: job.jobId,
+      session: sessionA,
+    });
+    expect(staleSessionCancel.ok).toBe(false);
+    if (!staleSessionCancel.ok) {
+      expect(staleSessionCancel.error.code).toBe("VAULT_TARGET_MISMATCH");
+    }
+
+    await h.vaultManager.close();
+    expect(h.aiJobManager.listJobs()).toEqual([]);
+    expect(() => h.aiJobManager.cancelJob(job.jobId)).toThrowError(
+      expect.objectContaining({ code: "VAULT_NOT_OPEN" }),
+    );
+  });
+
+  it("[R1-B4] rejects replayed create proposals after manual edits and tampered target/lock apply inputs", async () => {
+    const h = await createAiHarness({
+      fetchImpl: async () => buildGeminiJobResponse(JSON.stringify(buildComponentJobPayload())),
+      previewCompiler: { compileSmoke: async () => ({ warnings: [] }) },
+    });
+    await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-b4-apply-bind",
+      expectedOrigin: GEMINI_API_ORIGIN,
+    });
+    const imported = await h.vaultManager.importImage({
+      bytesBase64: (await createSamplePng()).toString("base64"),
+      title: "B4 Source",
+    });
+    const session = h.vaultManager.getSessionRef();
+
+    const createJob = await h.aiJobManager.startComponentReplication({
+      session,
+      sourceInspirationIds: [imported.inspiration.id],
+      brief: "B4 新建组件",
+    });
+    await waitForCondition(
+      () =>
+        h.aiJobManager.listJobs().find((j) => j.jobId === createJob.jobId)?.status === "succeeded",
+    );
+    const firstApply = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.applyAiProposal, {
+      session,
+      proposalId: createJob.jobId,
+    });
+    expect(firstApply.ok).toBe(true);
+    if (!firstApply.ok) throw new Error("Expected first create apply");
+    const created = firstApply.data;
+    expect(created.meta.version).toBe(1);
+    expect(created.meta.instanceUid).toBe(createJob.targetInstanceUid);
+    expect(h.aiJobManager.isComponentProposalApplied(createJob.jobId)).toBe(true);
+
+    const manualCode = VALID_COMPONENT_CODE.replace(
+      '<button type="button"',
+      '<button type="button" data-manual="true"',
+    );
+    const manual = await h.vaultManager.upsertComponent({
+      slug: created.meta.slug,
+      name: created.meta.name,
+      category: created.meta.category,
+      runtimeDeps: ["react"],
+      code: manualCode,
+      session,
+      expectedVersion: 1,
+      expectedInstanceUid: created.meta.instanceUid,
+    });
+    expect(manual.meta.version).toBe(2);
+
+    const replayCreate = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.applyAiProposal, {
+      session,
+      proposalId: createJob.jobId,
+    });
+    expect(replayCreate.ok).toBe(false);
+    if (!replayCreate.ok) {
+      expect(replayCreate.error.code).toBe("VERSION_CONFLICT");
+    }
+    const afterReplay = await h.vaultManager.getComponent(created.meta.slug);
+    expect(afterReplay?.meta.version).toBe(2);
+    expect(afterReplay?.code).toBe(manualCode);
+
+    const target = await h.vaultManager.upsertComponent({
+      slug: "tamper-target",
+      name: "Tamper Target",
+      category: "micro-interaction",
+      runtimeDeps: ["react"],
+      code: VALID_COMPONENT_CODE,
+    });
+    const updateJob = await h.aiJobManager.startComponentReplication({
+      session,
+      sourceInspirationIds: [imported.inspiration.id],
+      brief: "B4 更新组件",
+      targetSlug: target.meta.slug,
+      expectedVersion: target.meta.version,
+      expectedInstanceUid: target.meta.instanceUid,
+    });
+    await waitForCondition(
+      () =>
+        h.aiJobManager.listJobs().find((j) => j.jobId === updateJob.jobId)?.status === "succeeded",
+    );
+
+    const tamperSlug = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.applyAiProposal, {
+      session,
+      proposalId: updateJob.jobId,
+      slug: "hijacked-target",
+    });
+    expect(tamperSlug.ok).toBe(false);
+    if (!tamperSlug.ok) {
+      expect(tamperSlug.error.code).toBe("VALIDATION_ERROR");
+    }
+    expect(await h.vaultManager.getComponent("hijacked-target")).toBeNull();
+
+    const tamperInstance = await h.invoke<ComponentDetail>(
+      IPC_CHANNELS.components.applyAiProposal,
+      {
+        session,
+        proposalId: updateJob.jobId,
+        expectedInstanceUid: "0b9d5f1e-7a0a-4e2e-9e95-6a2f0f2a2c11",
+      },
+    );
+    expect(tamperInstance.ok).toBe(false);
+    if (!tamperInstance.ok) {
+      expect(tamperInstance.error.code).toBe("ENTITY_INSTANCE_MISMATCH");
+    }
+
+    const tamperVersion = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.applyAiProposal, {
+      session,
+      proposalId: updateJob.jobId,
+      expectedVersion: 99,
+    });
+    expect(tamperVersion.ok).toBe(false);
+    if (!tamperVersion.ok) {
+      expect(tamperVersion.error.code).toBe("VERSION_CONFLICT");
+    }
+
+    const validApply = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.applyAiProposal, {
+      session,
+      proposalId: updateJob.jobId,
+    });
+    expect(validApply.ok).toBe(true);
+    if (!validApply.ok) throw new Error("Expected update apply");
+    expect(validApply.data.meta.version).toBe(2);
+
+    const duplicateApply = await h.invoke<ComponentDetail>(
+      IPC_CHANNELS.components.applyAiProposal,
+      {
+        session,
+        proposalId: updateJob.jobId,
+      },
+    );
+    expect(duplicateApply.ok).toBe(false);
+    if (!duplicateApply.ok) {
+      expect(duplicateApply.error.code).toBe("VERSION_CONFLICT");
+    }
+    const afterDuplicate = await h.vaultManager.getComponent(target.meta.slug);
+    expect(afterDuplicate?.meta.version).toBe(2);
+  });
+
+  it("[R1-B4] enforces session, expected locks and createOnly on components.upsert IPC so stale drafts cannot overwrite", async () => {
+    const h = await createAiHarness({
+      previewCompiler: { compileSmoke: async () => ({ warnings: [] }) },
+    });
+    const detail = await h.vaultManager.upsertComponent({
+      slug: "studio-lock",
+      name: "Studio Lock",
+      category: "micro-interaction",
+      runtimeDeps: ["react"],
+      code: VALID_COMPONENT_CODE,
+    });
+    const session = h.vaultManager.getSessionRef();
+    const updatedCode = VALID_COMPONENT_CODE.replace(
+      '<button type="button"',
+      '<button type="button" data-v2="true"',
+    );
+    const basePayload = {
+      slug: detail.meta.slug,
+      name: detail.meta.name,
+      category: detail.meta.category,
+      sourceInspirationIds: detail.meta.sourceInspirationIds,
+      runtimeDeps: ["react"],
+      status: detail.meta.status,
+    };
+
+    const missingSession = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.upsert, {
+      ...basePayload,
+      code: updatedCode,
+      expectedVersion: detail.meta.version,
+      expectedInstanceUid: detail.meta.instanceUid,
+    });
+    expect(missingSession.ok).toBe(false);
+    if (!missingSession.ok) {
+      expect(missingSession.error.code).toBe("VALIDATION_ERROR");
+    }
+
+    const missingLocks = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.upsert, {
+      ...basePayload,
+      session,
+      code: updatedCode,
+    });
+    expect(missingLocks.ok).toBe(false);
+    if (!missingLocks.ok) {
+      expect(missingLocks.error.code).toBe("VALIDATION_ERROR");
+    }
+
+    const staleSession = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.upsert, {
+      ...basePayload,
+      session: { vaultInstanceKey: "e".repeat(64), vaultEpoch: 99 },
+      code: updatedCode,
+      expectedVersion: detail.meta.version,
+      expectedInstanceUid: detail.meta.instanceUid,
+    });
+    expect(staleSession.ok).toBe(false);
+    if (!staleSession.ok) {
+      expect(staleSession.error.code).toBe("VAULT_TARGET_MISMATCH");
+    }
+
+    const saved = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.upsert, {
+      ...basePayload,
+      session,
+      code: updatedCode,
+      expectedVersion: detail.meta.version,
+      expectedInstanceUid: detail.meta.instanceUid,
+    });
+    expect(saved.ok).toBe(true);
+    if (!saved.ok) throw new Error("Expected component save");
+    expect(saved.data.meta.version).toBe(2);
+
+    const staleDraft = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.upsert, {
+      ...basePayload,
+      session,
+      code: VALID_COMPONENT_CODE,
+      expectedVersion: detail.meta.version,
+      expectedInstanceUid: detail.meta.instanceUid,
+    });
+    expect(staleDraft.ok).toBe(false);
+    if (!staleDraft.ok) {
+      expect(staleDraft.error.code).toBe("VERSION_CONFLICT");
+    }
+    const persistedAfterStale = await h.vaultManager.getComponent(detail.meta.slug);
+    expect(persistedAfterStale?.meta.version).toBe(2);
+    expect(persistedAfterStale?.code).toBe(updatedCode);
+
+    const createOnlyExisting = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.upsert, {
+      ...basePayload,
+      session,
+      code: VALID_COMPONENT_CODE,
+      createOnly: true,
+    });
+    expect(createOnlyExisting.ok).toBe(false);
+    if (!createOnlyExisting.ok) {
+      expect(createOnlyExisting.error.code).toBe("VERSION_CONFLICT");
+    }
+
+    const createOnlyNew = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.upsert, {
+      slug: "studio-brand-new",
+      name: "Brand New",
+      category: "micro-interaction",
+      sourceInspirationIds: [],
+      runtimeDeps: ["react"],
+      status: "draft",
+      session,
+      code: VALID_COMPONENT_CODE,
+      createOnly: true,
+    });
+    expect(createOnlyNew.ok).toBe(true);
+    if (createOnlyNew.ok) {
+      expect(createOnlyNew.data.meta.version).toBe(1);
+    }
   });
 });

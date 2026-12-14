@@ -250,6 +250,27 @@ describe("VideoPosterProbe", () => {
     expect(getHarness().destroy).toHaveBeenCalledTimes(1);
   });
 
+  it("runs the probe path without synchronous fs calls", async () => {
+    const { probe } = await createProbe(async () => makeOutcome());
+    const existsSpy = vi.spyOn(fs, "existsSync");
+    const statSpy = vi.spyOn(fs, "statSync");
+    const lstatSpy = vi.spyOn(fs, "lstatSync");
+    const readSpy = vi.spyOn(fs, "readFileSync");
+    const realpathSpy = vi.spyOn(fs.realpathSync, "native");
+    const result = await probe.probePoster({
+      absPath: "/tmp/async.mp4",
+      sha256: VALID_SHA,
+      mimeType: "video/mp4",
+      sessionKey: SESSION_KEY,
+    });
+    expect(result.posterJpeg.byteLength).toBeGreaterThan(0);
+    expect(existsSpy).not.toHaveBeenCalled();
+    expect(statSpy).not.toHaveBeenCalled();
+    expect(lstatSpy).not.toHaveBeenCalled();
+    expect(readSpy).not.toHaveBeenCalled();
+    expect(realpathSpy).not.toHaveBeenCalled();
+  });
+
   it("serializes concurrent probes so at most one probe window runs at a time", async () => {
     let active = 0;
     let maxActive = 0;

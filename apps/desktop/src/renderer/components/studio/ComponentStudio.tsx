@@ -66,14 +66,31 @@ export function buildComponentUpsertInput(params: {
   previewParams?: ComponentPreviewParams;
   publication?: ComponentPublication;
   tasteSlug?: string;
+  session?: VaultSessionRef | null;
+  expectedVersion?: number;
+  expectedInstanceUid?: string;
+  createOnly?: boolean;
+  isNew?: boolean;
 }): UpsertComponentInput {
   const { meta } = params;
   const trimmedName = params.name?.trim();
   const trimmedSummary = params.summary?.trim();
   const tags = params.tagsText !== undefined ? parseComponentTags(params.tagsText) : meta.tags;
+  const createOnly = Boolean(params.createOnly ?? params.isNew);
+  const expectedInstanceUid = params.expectedInstanceUid ?? meta.instanceUid;
   return {
     slug: meta.slug,
     ...(meta.instanceUid ? { instanceUid: meta.instanceUid } : {}),
+    ...(params.session ? { session: params.session } : {}),
+    createOnly,
+    ...(!createOnly
+      ? {
+          ...(params.expectedVersion !== undefined
+            ? { expectedVersion: params.expectedVersion }
+            : { expectedVersion: meta.version }),
+          ...(expectedInstanceUid ? { expectedInstanceUid } : {}),
+        }
+      : {}),
     name: trimmedName && trimmedName.length > 0 ? trimmedName.slice(0, 120) : meta.name,
     category: meta.category,
     ...((params.tasteSlug ?? meta.tasteSlug)
@@ -199,6 +216,7 @@ export function ComponentStudio({
   const [exporting, setExporting] = React.useState(false);
   const [exportError, setExportError] = React.useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = React.useState(0);
+  const saveInFlightRef = React.useRef(false);
 
   const latestDetail = savedDetail ?? component;
   const latestDetailRef = React.useRef<ComponentDetail | null>(latestDetail);
@@ -266,6 +284,7 @@ export function ComponentStudio({
     const timer = setTimeout(() => {
       setCompiling(true);
       compilePreview({
+        ...(session ? { session } : {}),
         slug: component.meta.slug,
         code,
         runtimeDeps: component.meta.runtimeDeps,
@@ -298,7 +317,7 @@ export function ComponentStudio({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [component, compilePreview, draftCode, previewParams, activeTasteSlug, refreshNonce]);
+  }, [component, compilePreview, draftCode, previewParams, activeTasteSlug, refreshNonce, session]);
 
   const displayedDetail = savedDetail ?? component;
 
@@ -333,15 +352,36 @@ export function ComponentStudio({
     Boolean(bridge) &&
     typeof bridge?.components?.upsert === "function" &&
     !saving &&
+    !aiState.applyingProposal &&
     draftCode.trim().length > 0;
 
   const handleSave = async () => {
     if (!displayedDetail || !bridge || typeof bridge.components?.upsert !== "function") {
       return;
     }
+    if (saving || saveInFlightRef.current || aiState.applyingProposal) {
+      return;
+    }
+    saveInFlightRef.current = true;
     setSaving(true);
     setSaveError(null);
     try {
+      let resolvedSession = session;
+      if (!resolvedSession && bridge.vault && typeof bridge.vault.getStatus === "function") {
+        const status = await bridge.vault.getStatus();
+        if (status.isOpen && status.vaultInstanceKey) {
+          resolvedSession = {
+            vaultInstanceKey: status.vaultInstanceKey,
+            vaultEpoch: status.vaultEpoch,
+          };
+        }
+      }
+      if (!resolvedSession) {
+        throw new Error("本地库尚未就绪，请稍后再试");
+      }
+      if (!displayedDetail.meta.instanceUid) {
+        throw new Error("组件实例信息已变化，请重新载入后再保存");
+      }
       const input = buildComponentUpsertInput({
         meta: displayedDetail.meta,
         code: draftCode,
@@ -351,6 +391,10 @@ export function ComponentStudio({
         previewParams,
         publication,
         tasteSlug: activeTasteSlug || displayedDetail.meta.tasteSlug,
+        session: resolvedSession,
+        expectedVersion: displayedDetail.meta.version,
+        expectedInstanceUid: displayedDetail.meta.instanceUid,
+        createOnly: false,
       });
       const detail = await bridge.components.upsert(input);
       setSavedDetail(detail);
@@ -361,6 +405,7 @@ export function ComponentStudio({
       setSaveError(message);
       onShowStatusToast("error", "保存组件失败", message);
     } finally {
+      saveInFlightRef.current = false;
       setSaving(false);
     }
   };

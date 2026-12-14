@@ -6,6 +6,7 @@ coverage/
 .turbo/
 *.tmp
 *.tmp.*
+apps/desktop/resources/sandbox-runtime/
 *.tsbuildinfo
 .env
 .env.local

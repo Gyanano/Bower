@@ -316,6 +316,51 @@ describe("Component Studio copy engine and panels", () => {
     expect(input.code).toBe(detail.code);
   });
 
+  it("[R1-B4] carries Vault session, expected locks and explicit createOnly semantics on every ComponentStudio save", () => {
+    const detail = makeDetail();
+    const session = { vaultInstanceKey: "a".repeat(64), vaultEpoch: 3 };
+    const updateInput = buildComponentUpsertInput({
+      meta: detail.meta,
+      code: detail.code,
+      session,
+      expectedVersion: detail.meta.version,
+      expectedInstanceUid: detail.meta.instanceUid,
+      createOnly: false,
+    });
+    expect(updateInput).toMatchObject({
+      slug: "studio-card",
+      session,
+      createOnly: false,
+      expectedVersion: 2,
+      expectedInstanceUid: detail.meta.instanceUid,
+    });
+    const staleDraft = buildComponentUpsertInput({
+      meta: { ...detail.meta, version: 1 },
+      code: "export default function Component() { return <div>旧草稿</div>; }\n",
+      session,
+      expectedVersion: 1,
+      expectedInstanceUid: detail.meta.instanceUid,
+    });
+    expect(staleDraft.expectedVersion).toBe(1);
+    expect(staleDraft.expectedInstanceUid).toBe(detail.meta.instanceUid);
+
+    const createInput = buildComponentUpsertInput({
+      meta: { ...detail.meta, version: 1, instanceUid: undefined },
+      code: detail.code,
+      session,
+      isNew: true,
+    });
+    expect(createInput).toMatchObject({ session, createOnly: true });
+    expect(createInput).not.toHaveProperty("expectedVersion");
+    expect(createInput).not.toHaveProperty("expectedInstanceUid");
+    const studioSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/studio/ComponentStudio.tsx"),
+      "utf8",
+    );
+    expect(studioSrc).toContain("aiState.applyingProposal");
+    expect(studioSrc).toContain("saveInFlightRef");
+  });
+
   it("formats structured studio errors without leaking cryptic codes", () => {
     expect(formatStudioError({ code: "VERSION_CONFLICT", message: "conflict" })).toContain("版本");
     expect(

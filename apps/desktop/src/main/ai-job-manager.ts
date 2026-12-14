@@ -107,6 +107,7 @@ interface InternalJobState {
   blobSha256s: string[];
   abortController: AbortController;
   componentContext?: ComponentJobContext;
+  proposalApplied?: boolean;
 }
 
 interface ResolvedProviderConfig {
@@ -862,22 +863,95 @@ export class AiJobManager {
     return { record: state.record, proposal, context: state.componentContext };
   }
 
-  cancelJob(jobId: string): AiJobRecord {
+  isComponentProposalApplied(jobId: string): boolean {
+    return this.jobs.get(jobId)?.proposalApplied === true;
+  }
+
+  markComponentProposalApplied(jobId: string): void {
+    const state = this.jobs.get(jobId);
+    if (!state) {
+      throw new BowerError("NOT_FOUND", `AI proposal not found: ${jobId}`, { jobId });
+    }
+    state.proposalApplied = true;
+  }
+
+  private getActiveSessionOrNull(): VaultSessionRef | null {
+    try {
+      const status = this.vaultManager.getStatus();
+      if (!status.isOpen || !status.vaultInstanceKey || typeof status.vaultEpoch !== "number") {
+        return null;
+      }
+      return {
+        vaultInstanceKey: status.vaultInstanceKey,
+        vaultEpoch: status.vaultEpoch,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  cancelJob(jobId: string, expectedSession?: VaultSessionRef): AiJobRecord {
+    const activeSession = this.getActiveSessionOrNull();
+    if (!activeSession) {
+      throw new BowerError("VAULT_NOT_OPEN", "A Vault must be open to cancel AI jobs");
+    }
+    if (
+      expectedSession &&
+      (expectedSession.vaultInstanceKey !== activeSession.vaultInstanceKey ||
+        expectedSession.vaultEpoch !== activeSession.vaultEpoch)
+    ) {
+      throw new BowerError(
+        "VAULT_TARGET_MISMATCH",
+        "Cancel request session does not match the active Vault",
+        {
+          expectedVaultInstanceKey: expectedSession.vaultInstanceKey,
+          expectedVaultEpoch: expectedSession.vaultEpoch,
+          actualVaultInstanceKey: activeSession.vaultInstanceKey,
+          actualVaultEpoch: activeSession.vaultEpoch,
+        },
+      );
+    }
     const state = this.jobs.get(jobId);
     if (!state) {
       throw new BowerError("NOT_FOUND", `AI job not found: ${jobId}`, { jobId });
     }
-    if (state.record.status === "queued" || state.record.status === "running") {
-      return this.markCancelled(state, "AI job cancelled by user");
+    if (
+      state.record.vaultInstanceKey !== activeSession.vaultInstanceKey ||
+      state.record.vaultEpoch !== activeSession.vaultEpoch
+    ) {
+      throw new BowerError(
+        "VAULT_TARGET_MISMATCH",
+        "AI job does not belong to the active Vault session",
+        {
+          jobId,
+          expectedVaultInstanceKey: activeSession.vaultInstanceKey,
+          expectedVaultEpoch: activeSession.vaultEpoch,
+          actualVaultInstanceKey: state.record.vaultInstanceKey,
+          actualVaultEpoch: state.record.vaultEpoch,
+        },
+      );
     }
-    return state.record;
+    if (state.record.status === "queued" || state.record.status === "running") {
+      return sanitizeJobForList(this.markCancelled(state, "AI job cancelled by user"));
+    }
+    return sanitizeJobForList(state.record);
   }
 
   listJobs(rawInput?: ListAiJobsInput): AiJobRecord[] {
+    const activeSession = this.getActiveSessionOrNull();
+    if (!activeSession) {
+      return [];
+    }
     const input = rawInput === undefined ? { limit: 50 } : ListAiJobsInputSchema.parse(rawInput);
     const matches: AiJobRecord[] = [];
     for (const state of this.jobs.values()) {
       const rec = state.record;
+      if (
+        rec.vaultInstanceKey !== activeSession.vaultInstanceKey ||
+        rec.vaultEpoch !== activeSession.vaultEpoch
+      ) {
+        continue;
+      }
       if (
         input.session &&
         (rec.vaultInstanceKey !== input.session.vaultInstanceKey ||

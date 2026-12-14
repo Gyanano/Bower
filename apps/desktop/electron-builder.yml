@@ -24,6 +24,8 @@ files:
 extraResources:
   - from: resources/starter-demo
     to: starter-demo
+  - from: resources/sandbox-runtime
+    to: sandbox-runtime
 
 protocols:
   - name: Bower Deep Link

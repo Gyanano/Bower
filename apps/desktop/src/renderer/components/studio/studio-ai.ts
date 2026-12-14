@@ -812,8 +812,17 @@ export class StudioAiController {
     }
     const seq = ++this.compileSeq;
     const tasteSlug = this.options.getTasteSlug?.().trim();
+    const session = await this.ensureSession();
+    if (!session) {
+      this.patch({
+        proposalPreview: null,
+        proposalCompileError: "本地库尚未就绪，请稍后再试",
+      });
+      return null;
+    }
     try {
       const result = await bridge.components.compilePreview({
+        session,
         code: proposal.code,
         runtimeDeps: proposal.runtimeDeps,
         ...(proposal.previewParams ? { previewParams: proposal.previewParams } : {}),

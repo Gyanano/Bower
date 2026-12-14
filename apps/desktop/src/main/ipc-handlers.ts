@@ -61,6 +61,7 @@ import {
   UpsertBoardInputSchema,
   UpsertComponentInputSchema,
   UpsertTasteInputSchema,
+  type VaultSessionRef,
 } from "@bower/shared";
 import {
   app,
@@ -203,6 +204,25 @@ export function registerIpcHandlers(deps: {
   const ensureExtensionBridgeReady = async (): Promise<void> => {
     if (waitForExtensionBridge) {
       await waitForExtensionBridge();
+    }
+  };
+
+  const assertActiveVaultSession = (session: VaultSessionRef, channel: string): void => {
+    const status = vaultManager.getStatus();
+    if (!status.isOpen || !status.vaultInstanceKey) {
+      throw new BowerError("VAULT_NOT_OPEN", `A Vault must be open for ${channel}`);
+    }
+    if (
+      status.vaultInstanceKey !== session.vaultInstanceKey ||
+      status.vaultEpoch !== session.vaultEpoch
+    ) {
+      throw new BowerError("VAULT_TARGET_MISMATCH", "IPC session does not match the active Vault", {
+        channel,
+        expectedVaultInstanceKey: session.vaultInstanceKey,
+        expectedVaultEpoch: session.vaultEpoch,
+        actualVaultInstanceKey: status.vaultInstanceKey,
+        actualVaultEpoch: status.vaultEpoch,
+      });
     }
   };
 
@@ -535,18 +555,26 @@ export function registerIpcHandlers(deps: {
 
   registerTrackedIpc(IPC_CHANNELS.components.upsert, async (_event, rawInput) => {
     await ensureBootstrapped();
-    const rawRecord =
-      rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
-        ? (rawInput as Record<string, unknown>)
-        : {};
-    const { expectedVersion, expectedInstanceUid, ...baseInput } = rawRecord;
-    const input = UpsertComponentInputSchema.parse(baseInput);
+    const input = UpsertComponentInputSchema.parse(rawInput);
+    if (!input.session) {
+      throw new BowerError("VALIDATION_ERROR", "Vault session is required for components.upsert");
+    }
+    assertActiveVaultSession(input.session, IPC_CHANNELS.components.upsert);
+    if (!input.createOnly) {
+      if (input.expectedVersion === undefined || input.expectedInstanceUid === undefined) {
+        throw new BowerError(
+          "VALIDATION_ERROR",
+          "Component saves require expectedVersion and expectedInstanceUid (or createOnly)",
+        );
+      }
+    }
+    const { session, createOnly, expectedVersion, expectedInstanceUid, ...baseInput } = input;
     return vaultManager.upsertComponent({
-      ...input,
-      ...(expectedVersion !== undefined ? { expectedVersion: expectedVersion as number } : {}),
-      ...(expectedInstanceUid !== undefined
-        ? { expectedInstanceUid: expectedInstanceUid as string }
-        : {}),
+      ...baseInput,
+      session,
+      ...(createOnly !== undefined ? { createOnly } : {}),
+      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      ...(expectedInstanceUid !== undefined ? { expectedInstanceUid } : {}),
     });
   });
 
@@ -559,6 +587,13 @@ export function registerIpcHandlers(deps: {
   registerTrackedIpc(IPC_CHANNELS.components.compilePreview, async (_event, rawInput) => {
     await ensureBootstrapped();
     const input = CompileComponentPreviewInputSchema.parse(rawInput);
+    if (!input.session) {
+      throw new BowerError(
+        "VALIDATION_ERROR",
+        "Vault session is required for components.compilePreview",
+      );
+    }
+    assertActiveVaultSession(input.session, IPC_CHANNELS.components.compilePreview);
     let source = input.code;
     let runtimeDeps = input.runtimeDeps;
     let previewParams = input.previewParams;
@@ -600,6 +635,7 @@ export function registerIpcHandlers(deps: {
     if (!aiJobManager) {
       throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is unavailable");
     }
+    assertActiveVaultSession(input.session, IPC_CHANNELS.components.applyAiProposal);
     const resolved = aiJobManager.getComponentProposalForApply(input.proposalId);
     if (
       resolved.record.vaultInstanceKey !== input.session.vaultInstanceKey ||
@@ -616,30 +652,90 @@ export function registerIpcHandlers(deps: {
         },
       );
     }
-    const slug = input.slug ?? resolved.record.targetIdOrSlug;
-    const expectedInstanceUid =
-      input.expectedInstanceUid ??
-      (resolved.context.targetExisted ? resolved.record.targetInstanceUid : undefined);
-    const expectedVersion = input.expectedVersion ?? resolved.record.targetBaseVersion;
+    const frozenSlug = resolved.record.targetIdOrSlug;
+    const frozenInstanceUid = resolved.record.targetInstanceUid;
+    const frozenVersion = resolved.record.targetBaseVersion;
+    const targetExisted = resolved.context.targetExisted;
+    if (input.slug !== undefined && input.slug !== frozenSlug) {
+      throw new BowerError(
+        "VALIDATION_ERROR",
+        "AI proposal target slug is bound to the original job target",
+        {
+          proposalId: input.proposalId,
+          expectedSlug: frozenSlug,
+          receivedSlug: input.slug,
+        },
+      );
+    }
+    if (
+      input.expectedInstanceUid !== undefined &&
+      input.expectedInstanceUid !== frozenInstanceUid
+    ) {
+      throw new BowerError(
+        "ENTITY_INSTANCE_MISMATCH",
+        `Component "${frozenSlug}" instanceUid mismatch`,
+        {
+          slug: frozenSlug,
+          expectedInstanceUid: input.expectedInstanceUid,
+          actualInstanceUid: frozenInstanceUid,
+        },
+      );
+    }
+    if (input.expectedVersion !== undefined) {
+      if (
+        !targetExisted ||
+        frozenVersion === undefined ||
+        input.expectedVersion !== frozenVersion
+      ) {
+        throw new BowerError("VERSION_CONFLICT", `Component "${frozenSlug}" version conflict`, {
+          slug: frozenSlug,
+          expectedVersion: input.expectedVersion,
+          actualVersion: frozenVersion ?? null,
+        });
+      }
+    }
+    if (aiJobManager.isComponentProposalApplied(input.proposalId)) {
+      throw new BowerError(
+        "VERSION_CONFLICT",
+        `AI proposal has already been applied: ${input.proposalId}`,
+        { proposalId: input.proposalId, slug: frozenSlug },
+      );
+    }
     const aiReplication = buildComponentAiReplication({
       record: resolved.record,
       context: resolved.context,
     });
-    return vaultManager.applyComponentAiProposal({
+    const detail = await vaultManager.applyComponentAiProposal({
       session: input.session,
-      slug,
-      ...(expectedInstanceUid !== undefined ? { expectedInstanceUid } : {}),
-      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      slug: frozenSlug,
+      mode: targetExisted ? "update" : "create",
+      expectedInstanceUid: frozenInstanceUid,
+      ...(targetExisted && frozenVersion !== undefined ? { expectedVersion: frozenVersion } : {}),
       proposal: resolved.proposal,
       ...(resolved.context.tasteSlug ? { tasteSlug: resolved.context.tasteSlug } : {}),
       aiReplication,
       sourceInspirationIds: resolved.record.sourceInspirationIds,
+      jobId: resolved.record.jobId,
     });
+    aiJobManager.markComponentProposalApplied(input.proposalId);
+    return detail;
   });
 
   registerTrackedIpc(IPC_CHANNELS.components.exportBundle, async (_event, rawInput) => {
     await ensureBootstrapped();
     const input = ExportComponentBundleInputSchema.parse(rawInput);
+    assertActiveVaultSession(input.session, IPC_CHANNELS.components.exportBundle);
+    const protectedDirs = [...collectProtectedDirs()];
+    if (typeof app.getPath === "function") {
+      try {
+        const userDataDir = app.getPath("userData");
+        if (typeof userDataDir === "string" && userDataDir.length > 0) {
+          protectedDirs.push(userDataDir);
+        }
+      } catch {
+        // Ignore unavailable userData path in restricted test environments.
+      }
+    }
     return exportComponentBundle({
       vaultManager,
       previewCompiler: activePreviewCompiler,
@@ -648,6 +744,7 @@ export function registerIpcHandlers(deps: {
         slug: input.slug,
         ...(input.targetDir !== undefined ? { targetDir: input.targetDir } : {}),
       },
+      protectedDirs,
       selectDirectory: async () => {
         const win = getMainWindow();
         const options = {
@@ -788,11 +885,14 @@ export function registerIpcHandlers(deps: {
 
   registerTrackedIpc(IPC_CHANNELS.ai.cancelJob, async (_event, rawInput) => {
     await ensureBootstrapped();
-    const { jobId } = CancelAiJobInputSchema.parse(rawInput);
+    const { jobId, session } = CancelAiJobInputSchema.parse(rawInput);
     if (!aiJobManager) {
       throw new BowerError("NOT_FOUND", `AI job not found: ${jobId}`);
     }
-    return aiJobManager.cancelJob(jobId);
+    if (session) {
+      assertActiveVaultSession(session, IPC_CHANNELS.ai.cancelJob);
+    }
+    return aiJobManager.cancelJob(jobId, session);
   });
 
   registerTrackedIpc(IPC_CHANNELS.ai.listJobs, async (_event, rawInput) => {

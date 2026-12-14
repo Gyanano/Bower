@@ -6,9 +6,11 @@ import path from "node:path";
 import {
   assertCacheOutsideVault,
   assertCanonicalPathInside,
+  assertNoSymlinkAlongSegmentsAsync,
   componentImportRequiresRuntimeDep,
   type VaultManager,
   validateComponentSource,
+  writeFileAtomic,
 } from "@bower/core";
 import {
   BowerError,
@@ -21,6 +23,7 @@ import {
   deriveTasteTokens,
   MAX_COMPONENT_BUNDLE_BYTES,
   renderTasteCssVariables,
+  type VaultSessionRef,
 } from "@bower/shared";
 import type { Message, Plugin } from "esbuild";
 
@@ -30,6 +33,61 @@ export const PREVIEW_COMPILE_TIMEOUT_MS = 5_000;
 const PREVIEW_CACHE_DIR_NAME = "component-previews";
 const SHA256_KEY_PATTERN = /^[0-9a-f]{64}$/;
 const CONFIG_PLACEHOLDER = "__BOWER_PREVIEW_CONFIG__";
+const APP_ASAR_SEGMENT_PATTERN = /(^|[\\/])app\.asar([\\/])/i;
+
+const SANDBOX_RUNTIME_FILES: Record<string, string> = {
+  react: "react.js",
+  "react/jsx-runtime": "react-jsx-runtime.js",
+  "react/jsx-dev-runtime": "react-jsx-dev-runtime.js",
+  "react-dom": "react-dom.js",
+  "react-dom/client": "react-dom-client.js",
+  "lucide-react": "lucide-react.js",
+  motion: "motion.js",
+  "motion/react": "motion-react.js",
+};
+
+function normalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((entry) => normalizeJsonValue(entry));
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const normalized: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      const entry = record[key];
+      if (entry !== undefined) {
+        normalized[key] = normalizeJsonValue(entry);
+      }
+    }
+    return normalized;
+  }
+  return value;
+}
+
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(normalizeJsonValue(value ?? {}));
+}
+
+function assertPhysicalEsbuildPath(filePath: string): string {
+  if (APP_ASAR_SEGMENT_PATTERN.test(filePath)) {
+    throw new BowerError(
+      "COMPONENT_COMPILE_FAILED",
+      `Refusing to pass an app.asar path to native esbuild: ${filePath}`,
+      { path: filePath },
+    );
+  }
+  return filePath;
+}
+
+function realPhysicalEsbuildPath(filePath: string): string {
+  let resolved = filePath;
+  try {
+    resolved = fs.realpathSync.native(filePath);
+  } catch {
+    resolved = filePath;
+  }
+  return assertPhysicalEsbuildPath(resolved);
+}
 
 export function resolveSandboxAssetsDir(): string {
   const candidates: string[] = [];
@@ -50,6 +108,7 @@ export interface PreviewCompilerOptions {
   vaultManager: Pick<VaultManager, "getStatus">;
   assetsDir: string;
   desktopRoot?: string;
+  sandboxRuntimeDir?: string;
   maxCacheEntries?: number;
   compileTimeoutMs?: number;
 }
@@ -67,14 +126,23 @@ export interface PreviewCacheKeyInput {
   runtimeDeps: readonly string[];
   tasteTokensCss: string;
   previewBaseVersion: string;
+  previewParams?: unknown;
+  defaultProps?: unknown;
+  vaultInstanceKey?: string;
+  vaultEpoch?: number;
 }
 
 export function computePreviewCacheKey(input: PreviewCacheKeyInput): string {
   const deps = [...input.runtimeDeps].sort().join(",");
+  const sessionPart =
+    typeof input.vaultInstanceKey === "string" && typeof input.vaultEpoch === "number"
+      ? `${input.vaultInstanceKey}:${input.vaultEpoch}`
+      : "";
+  const previewConfig = canonicalJson(input.previewParams ?? input.defaultProps ?? {});
   return crypto
     .createHash("sha256")
     .update(
-      `${input.source}\0${deps}\0${input.tasteTokensCss}\0${input.previewBaseVersion}`,
+      `${input.source}\0${deps}\0${input.tasteTokensCss}\0${input.previewBaseVersion}\0${sessionPart}\0${previewConfig}`,
       "utf8",
     )
     .digest("hex");
@@ -285,15 +353,18 @@ export class PreviewCompiler {
   private readonly vaultManager: Pick<VaultManager, "getStatus">;
   private readonly assetsDir: string;
   private readonly desktopRoot: string;
+  private readonly sandboxRuntimeDirOverride?: string;
   private readonly maxCacheEntries: number;
   private readonly compileTimeoutMs: number;
   private readonly lruOrder = new Map<string, number>();
   private lruRoot: string | null = null;
+  private cachedRuntimeDir: string | null | undefined;
 
   constructor(options: PreviewCompilerOptions) {
     this.vaultManager = options.vaultManager;
     this.assetsDir = options.assetsDir;
     this.desktopRoot = options.desktopRoot ?? path.resolve(options.assetsDir, "../../..");
+    this.sandboxRuntimeDirOverride = options.sandboxRuntimeDir;
     this.maxCacheEntries = Math.max(
       1,
       options.maxCacheEntries ?? DEFAULT_MAX_PREVIEW_CACHE_ENTRIES,
@@ -301,32 +372,142 @@ export class PreviewCompiler {
     this.compileTimeoutMs = Math.max(100, options.compileTimeoutMs ?? PREVIEW_COMPILE_TIMEOUT_MS);
   }
 
-  getPreviewRoot(): string | null {
-    const status = this.vaultManager.getStatus();
-    if (!status.isOpen || !status.cacheDir) {
+  private resolvePreviewRootForStatus(
+    status: ReturnType<PreviewCompiler["vaultManager"]["getStatus"]>,
+  ): string | null {
+    if (
+      !status.isOpen ||
+      !status.cacheDir ||
+      !status.vaultInstanceKey ||
+      typeof status.vaultEpoch !== "number"
+    ) {
       return null;
     }
     const cacheDir = status.cacheDir;
-    const root = path.join(cacheDir, PREVIEW_CACHE_DIR_NAME);
+    const root = path.join(
+      cacheDir,
+      PREVIEW_CACHE_DIR_NAME,
+      status.vaultInstanceKey,
+      String(status.vaultEpoch),
+    );
     if (status.vaultDir) {
       assertCacheOutsideVault(status.vaultDir, root);
     }
-    return assertCanonicalPathInside(cacheDir, root, { allowSelf: true });
+    return assertCanonicalPathInside(cacheDir, root);
+  }
+
+  getPreviewRoot(): string | null {
+    const status = this.vaultManager.getStatus();
+    return this.resolvePreviewRootForStatus(status);
   }
 
   private async resolveActivePreviewRoot(): Promise<string> {
     const status = this.vaultManager.getStatus();
-    if (!status.isOpen || !status.cacheDir) {
+    const root = this.resolvePreviewRootForStatus(status);
+    if (!root || !status.cacheDir || !status.vaultInstanceKey) {
       throw new BowerError("VAULT_NOT_OPEN", "A Vault must be open to compile component previews");
     }
-    const cacheDir = status.cacheDir;
-    const root = path.join(cacheDir, PREVIEW_CACHE_DIR_NAME);
-    if (status.vaultDir) {
-      assertCacheOutsideVault(status.vaultDir, root);
+    const segments = [PREVIEW_CACHE_DIR_NAME, status.vaultInstanceKey, String(status.vaultEpoch)];
+    const literalRoot = await assertNoSymlinkAlongSegmentsAsync(status.cacheDir, segments);
+    await fsp.mkdir(literalRoot, { recursive: true });
+    const verifiedRoot = await assertNoSymlinkAlongSegmentsAsync(status.cacheDir, segments);
+    const rootStat = await fsp.lstat(verifiedRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new BowerError("PATH_TRAVERSAL", `Symlink or junction disallowed at: ${verifiedRoot}`, {
+        rootDir: status.cacheDir,
+      });
     }
-    const safeRoot = assertCanonicalPathInside(cacheDir, root, { allowSelf: true });
-    await fsp.mkdir(safeRoot, { recursive: true });
+    const safeRoot = assertCanonicalPathInside(status.cacheDir, verifiedRoot);
+    if (safeRoot !== root) {
+      throw new BowerError("PATH_TRAVERSAL", "Preview cache root escaped canonical location", {
+        rootDir: status.cacheDir,
+      });
+    }
     return safeRoot;
+  }
+
+  private resolveSandboxRuntimeDir(): string | null {
+    if (this.cachedRuntimeDir !== undefined) {
+      return this.cachedRuntimeDir;
+    }
+    const candidates: string[] = [];
+    if (this.sandboxRuntimeDirOverride) {
+      candidates.push(path.resolve(this.sandboxRuntimeDirOverride));
+    }
+    const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+    if (typeof resourcesPath === "string" && resourcesPath.length > 0) {
+      candidates.push(path.join(resourcesPath, "sandbox-runtime"));
+    }
+    candidates.push(path.join(this.desktopRoot, "resources", "sandbox-runtime"));
+    candidates.push(path.resolve(this.assetsDir, "../../../resources", "sandbox-runtime"));
+    for (const candidate of candidates) {
+      if (
+        fs.existsSync(path.join(candidate, SANDBOX_RUNTIME_FILES.react ?? "react.js")) &&
+        fs.existsSync(
+          path.join(candidate, SANDBOX_RUNTIME_FILES["react-dom/client"] ?? "react-dom-client.js"),
+        )
+      ) {
+        try {
+          const realCandidate = fs.realpathSync.native(candidate);
+          const realDir = assertPhysicalEsbuildPath(realCandidate);
+          const stat = fs.statSync(realDir);
+          if (stat.isDirectory()) {
+            this.cachedRuntimeDir = realDir;
+            return realDir;
+          }
+        } catch {
+          // Ignore non-physical or missing runtime candidates and keep searching.
+        }
+      }
+    }
+    this.cachedRuntimeDir = null;
+    return null;
+  }
+
+  private resolveRuntimeEntryPath(specifier: string): string | null {
+    const fileName = SANDBOX_RUNTIME_FILES[specifier];
+    if (!fileName) {
+      return null;
+    }
+    const runtimeDir = this.resolveSandboxRuntimeDir();
+    if (!runtimeDir) {
+      return null;
+    }
+    const candidate = path.join(runtimeDir, fileName);
+    if (!fs.existsSync(candidate)) {
+      throw new BowerError(
+        "COMPONENT_COMPILE_FAILED",
+        `Sandbox runtime module is missing: ${fileName}`,
+        { fileName },
+      );
+    }
+    return realPhysicalEsbuildPath(candidate);
+  }
+
+  private resolveEsbuildRoot(): string {
+    const rawRoot = path.resolve(this.desktopRoot);
+    if (APP_ASAR_SEGMENT_PATTERN.test(rawRoot)) {
+      const unpacked = rawRoot.replace(APP_ASAR_SEGMENT_PATTERN, "$1app.asar.unpacked$2");
+      if (fs.existsSync(path.join(unpacked, "node_modules", "esbuild", "package.json"))) {
+        return unpacked;
+      }
+    }
+    return rawRoot;
+  }
+
+  private resolvePhysicalWorkDir(): string {
+    const runtimeDir = this.resolveSandboxRuntimeDir();
+    if (runtimeDir) {
+      return runtimeDir;
+    }
+    const desktopRoot = path.resolve(this.desktopRoot);
+    if (!APP_ASAR_SEGMENT_PATTERN.test(desktopRoot)) {
+      return desktopRoot;
+    }
+    throw new BowerError(
+      "COMPONENT_COMPILE_FAILED",
+      "Prebundled sandbox runtime is missing from packaged resources",
+    );
   }
 
   private async ensureLruInitialized(root: string): Promise<void> {
@@ -381,7 +562,7 @@ export class PreviewCompiler {
   }
 
   private resolveEsbuild(): typeof import("esbuild") {
-    const req = createRequire(path.join(this.desktopRoot, "package.json"));
+    const req = createRequire(path.join(this.resolveEsbuildRoot(), "package.json"));
     prepareEsbuildBinaryPath(req);
     return req("esbuild") as typeof import("esbuild");
   }
@@ -450,7 +631,12 @@ export class PreviewCompiler {
             return { errors: [{ text: `Entry import "${args.path}" is not allowed` }] };
           }
           try {
-            return { path: resolveBrowserModule(args.path, req) };
+            const runtimeEntry = this.resolveRuntimeEntryPath(args.path);
+            if (runtimeEntry) {
+              return { path: runtimeEntry };
+            }
+            const resolved = resolveBrowserModule(args.path, req);
+            return { path: realPhysicalEsbuildPath(resolved) };
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             return { errors: [{ text: message }] };
@@ -459,17 +645,17 @@ export class PreviewCompiler {
         build.onLoad({ filter: /.*/, namespace: "bower-entry" }, () => ({
           contents: buildEntrySource(),
           loader: "tsx",
-          resolveDir: this.desktopRoot,
+          resolveDir: this.resolvePhysicalWorkDir(),
         }));
         build.onLoad({ filter: /.*/, namespace: "bower-source" }, () => ({
           contents: source,
           loader: "tsx",
-          resolveDir: this.desktopRoot,
+          resolveDir: this.resolvePhysicalWorkDir(),
         }));
         build.onLoad({ filter: /.*/, namespace: "bower-runtime" }, async () => ({
           contents: await this.readSandboxAsset("runtime-bootstrap.js"),
           loader: "js",
-          resolveDir: this.desktopRoot,
+          resolveDir: this.resolvePhysicalWorkDir(),
         }));
       },
     };
@@ -480,17 +666,18 @@ export class PreviewCompiler {
     runtimeDeps?: readonly ComponentRuntimeDep[];
   }): Promise<{ bundle: Buffer; warnings: string[] }> {
     const esbuild = this.resolveEsbuild();
-    const req = createRequire(path.join(this.desktopRoot, "package.json"));
+    const req = createRequire(path.join(this.resolveEsbuildRoot(), "package.json"));
     const declaredDeps = params.runtimeDeps ? new Set(params.runtimeDeps) : null;
     const plugin = this.createAllowlistPlugin({
       source: params.source,
       declaredDeps,
       req,
     });
+    const workDir = this.resolvePhysicalWorkDir();
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       const buildPromise = esbuild.build({
-        absWorkingDir: this.desktopRoot,
+        absWorkingDir: workDir,
         entryPoints: ["bower-entry"],
         bundle: true,
         write: false,
@@ -581,6 +768,18 @@ export class PreviewCompiler {
         error instanceof Error ? error.message : "Invalid component preview params",
       );
     }
+    const startedStatus = this.vaultManager.getStatus();
+    if (
+      !startedStatus.isOpen ||
+      !startedStatus.vaultInstanceKey ||
+      typeof startedStatus.vaultEpoch !== "number"
+    ) {
+      throw new BowerError("VAULT_NOT_OPEN", "A Vault must be open to compile component previews");
+    }
+    const startedSession: VaultSessionRef = {
+      vaultInstanceKey: startedStatus.vaultInstanceKey,
+      vaultEpoch: startedStatus.vaultEpoch,
+    };
     const tasteTokensCss =
       request.tasteTokensCss ?? renderTasteCssVariables(deriveTasteTokens({}).tokens);
     const normalizedTasteCss = tasteTokensCss.endsWith("\n")
@@ -594,18 +793,22 @@ export class PreviewCompiler {
       runtimeDeps: runtimeDepsKey,
       tasteTokensCss: normalizedTasteCss,
       previewBaseVersion: PREVIEW_BASE_VERSION,
+      previewParams,
+      vaultInstanceKey: startedSession.vaultInstanceKey,
+      vaultEpoch: startedSession.vaultEpoch,
     });
 
     const root = await this.resolveActivePreviewRoot();
+    this.assertSessionStillActive(startedSession);
     await this.ensureLruInitialized(root);
     const cacheDir = path.resolve(root, cacheKey);
     assertCanonicalPathInside(root, cacheDir);
 
+    const cacheKeyDir = cacheDir;
     const paths = {
-      index: path.join(cacheDir, "index.html"),
-      bundle: path.join(cacheDir, "bundle.js"),
-      tokens: path.join(cacheDir, "tokens.css"),
-      base: path.join(cacheDir, "preview-base.css"),
+      bundle: path.join(cacheKeyDir, "bundle.js"),
+      tokens: path.join(cacheKeyDir, "tokens.css"),
+      base: path.join(cacheKeyDir, "preview-base.css"),
     };
 
     const previewShell = await this.readSandboxAsset("preview-shell.html");
@@ -625,10 +828,18 @@ export class PreviewCompiler {
     const indexHtml = previewShell.replaceAll(CONFIG_PLACEHOLDER, config);
 
     if (!request.forceRecompile) {
-      const cached = await this.readCacheHit(paths.bundle, paths.tokens, paths.base);
+      const cached = await this.readCacheHit(
+        root,
+        cacheDir,
+        paths.bundle,
+        paths.tokens,
+        paths.base,
+      );
       if (cached !== null) {
-        await fsp.mkdir(cacheDir, { recursive: true });
-        await this.writeCacheFile(paths.index, indexHtml);
+        this.assertSessionStillActive(startedSession);
+        await this.prepareCacheDir(root, cacheKey);
+        await this.writeCacheFile(root, cacheDir, "index.html", indexHtml);
+        this.assertSessionStillActive(startedSession);
         await this.touchLru(root, cacheKey);
         return {
           cacheKey,
@@ -647,11 +858,13 @@ export class PreviewCompiler {
     });
     const previewBaseCss = await this.readSandboxAsset("preview-base.css");
 
-    await fsp.mkdir(cacheDir, { recursive: true });
-    await this.writeCacheFile(paths.bundle, bundle);
-    await this.writeCacheFile(paths.tokens, normalizedTasteCss);
-    await this.writeCacheFile(paths.base, previewBaseCss);
-    await this.writeCacheFile(paths.index, indexHtml);
+    this.assertSessionStillActive(startedSession);
+    await this.prepareCacheDir(root, cacheKey);
+    await this.writeCacheFile(root, cacheDir, "bundle.js", bundle);
+    await this.writeCacheFile(root, cacheDir, "tokens.css", normalizedTasteCss);
+    await this.writeCacheFile(root, cacheDir, "preview-base.css", previewBaseCss);
+    await this.writeCacheFile(root, cacheDir, "index.html", indexHtml);
+    this.assertSessionStillActive(startedSession);
     await this.touchLru(root, cacheKey);
 
     return {
@@ -664,16 +877,99 @@ export class PreviewCompiler {
     };
   }
 
-  private async writeCacheFile(filePath: string, data: string | Uint8Array): Promise<void> {
-    await fsp.writeFile(filePath, data);
+  private assertSessionStillActive(expected: VaultSessionRef): void {
+    const current = this.vaultManager.getStatus();
+    if (
+      !current.isOpen ||
+      current.vaultInstanceKey !== expected.vaultInstanceKey ||
+      current.vaultEpoch !== expected.vaultEpoch
+    ) {
+      throw new BowerError(
+        "VAULT_TARGET_MISMATCH",
+        "Active Vault session changed during preview compilation",
+        {
+          expectedVaultInstanceKey: expected.vaultInstanceKey,
+          expectedVaultEpoch: expected.vaultEpoch,
+          actualVaultInstanceKey: current.vaultInstanceKey ?? null,
+          actualVaultEpoch: current.vaultEpoch ?? null,
+        },
+      );
+    }
+  }
+
+  private async prepareCacheDir(root: string, cacheKey: string): Promise<void> {
+    const literalDir = await assertNoSymlinkAlongSegmentsAsync(root, [cacheKey]);
+    await fsp.mkdir(literalDir, { recursive: true });
+    const verifiedDir = await assertNoSymlinkAlongSegmentsAsync(root, [cacheKey]);
+    const stat = await fsp.lstat(verifiedDir);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new BowerError("PATH_TRAVERSAL", `Symlink or junction disallowed at: ${verifiedDir}`, {
+        rootDir: root,
+      });
+    }
+    assertCanonicalPathInside(root, verifiedDir);
+  }
+
+  private async writeCacheFile(
+    root: string,
+    cacheDir: string,
+    assetName: string,
+    data: string | Uint8Array,
+  ): Promise<void> {
+    const safeDir = assertCanonicalPathInside(root, cacheDir);
+    const destination = assertCanonicalPathInside(safeDir, path.join(safeDir, assetName));
+    await assertNoSymlinkAlongSegmentsAsync(root, [path.basename(safeDir), assetName]);
+    try {
+      const existing = await fsp.lstat(destination);
+      if (existing.isSymbolicLink()) {
+        throw new BowerError(
+          "PATH_TRAVERSAL",
+          `Symlink or junction disallowed at: ${destination}`,
+          { rootDir: root },
+        );
+      }
+      if (!existing.isFile()) {
+        throw new BowerError(
+          "PATH_TRAVERSAL",
+          `Expected regular preview cache file at: ${destination}`,
+          { rootDir: root },
+        );
+      }
+    } catch (err) {
+      if (BowerError.isBowerError(err)) {
+        throw err;
+      }
+      if (
+        !(
+          typeof err === "object" &&
+          err !== null &&
+          "code" in err &&
+          (err as { code?: string }).code === "ENOENT"
+        )
+      ) {
+        throw new BowerError(
+          "PATH_TRAVERSAL",
+          `Failed to inspect preview cache file: ${destination}`,
+          { rootDir: root },
+        );
+      }
+    }
+    await assertNoSymlinkAlongSegmentsAsync(root, [path.basename(safeDir), assetName]);
+    await writeFileAtomic(destination, data, { rootDir: root, sync: false });
   }
 
   private async readCacheHit(
+    root: string,
+    cacheDir: string,
     bundlePath: string,
     tokensPath: string,
     basePath: string,
   ): Promise<number | null> {
+    const cacheKey = path.basename(cacheDir);
     try {
+      await assertNoSymlinkAlongSegmentsAsync(root, [cacheKey, "bundle.js"]);
+      await assertNoSymlinkAlongSegmentsAsync(root, [cacheKey, "tokens.css"]);
+      await assertNoSymlinkAlongSegmentsAsync(root, [cacheKey, "preview-base.css"]);
       const [bundleStat, tokensStat, baseStat] = await Promise.all([
         fsp.stat(bundlePath),
         fsp.stat(tokensPath),
@@ -686,7 +982,10 @@ export class PreviewCompiler {
         return null;
       }
       return bundleStat.size;
-    } catch {
+    } catch (err) {
+      if (BowerError.isBowerError(err)) {
+        throw err;
+      }
       return null;
     }
   }

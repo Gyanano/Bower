@@ -585,8 +585,15 @@ export function App() {
         setExtensionStatus(extStatus);
 
         const jobMap: Record<string, AiJobRecord> = {};
-        for (const job of jobs) {
-          jobMap[job.jobId] = job;
+        if (batchSession) {
+          for (const job of jobs) {
+            if (
+              job.vaultInstanceKey === batchSession.vaultInstanceKey &&
+              job.vaultEpoch === batchSession.vaultEpoch
+            ) {
+              jobMap[job.jobId] = job;
+            }
+          }
         }
         setAiJobsById(jobMap);
 

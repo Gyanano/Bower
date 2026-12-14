@@ -238,6 +238,14 @@ describe("preview compiler and sandbox protocol", () => {
     const recovered = await compiler.compile({
       source: VALID_COMPONENT_SOURCE,
       runtimeDeps: ["react"],
+      previewParams: {
+        viewport: { width: 720, height: 420 },
+        background: "taste",
+        scale: 1,
+        defaultProps: { label: "立即体验" },
+        autoplay: true,
+        respectReducedMotion: true,
+      },
       tasteTokensCss: DEFAULT_TASTE_CSS,
     });
     expect(recovered.cacheKey).toBe(cacheKey);
@@ -248,6 +256,14 @@ describe("preview compiler and sandbox protocol", () => {
     const hit = await compiler.compile({
       source: VALID_COMPONENT_SOURCE,
       runtimeDeps: ["react"],
+      previewParams: {
+        viewport: { width: 720, height: 420 },
+        background: "taste",
+        scale: 1,
+        defaultProps: { label: "立即体验" },
+        autoplay: true,
+        respectReducedMotion: true,
+      },
       tasteTokensCss: DEFAULT_TASTE_CSS,
     });
     expect(hit.cacheKey).toBe(cacheKey);
@@ -525,5 +541,177 @@ describe("preview compiler and sandbox protocol", () => {
       (response: { cancel?: boolean }) => responses.push(response),
     );
     expect(responses).toEqual([{ cancel: true }, {}]);
+  });
+
+  it("[R1-NB3] includes normalized defaultProps/previewParams in cache keys and keeps concurrent previews isolated", async () => {
+    const base = {
+      source: VALID_COMPONENT_SOURCE,
+      runtimeDeps: ["react"],
+      tasteTokensCss: DEFAULT_TASTE_CSS,
+      previewBaseVersion: PREVIEW_BASE_VERSION,
+    };
+    const keyA = computePreviewCacheKey({
+      ...base,
+      defaultProps: { label: "A", count: 1 },
+    });
+    const keyB = computePreviewCacheKey({
+      ...base,
+      defaultProps: { count: 1, label: "A" },
+    });
+    const keyC = computePreviewCacheKey({
+      ...base,
+      defaultProps: { label: "B", count: 1 },
+    });
+    expect(keyA).toBe(keyB);
+    expect(keyA).not.toBe(keyC);
+    expect(
+      computePreviewCacheKey({
+        ...base,
+        vaultInstanceKey: "a".repeat(64),
+        vaultEpoch: 1,
+      }),
+    ).not.toBe(
+      computePreviewCacheKey({
+        ...base,
+        vaultInstanceKey: "a".repeat(64),
+        vaultEpoch: 2,
+      }),
+    );
+
+    const paramsA = {
+      viewport: { width: 720, height: 420 },
+      background: "taste" as const,
+      scale: 1,
+      defaultProps: { label: "并发 A" },
+      autoplay: true,
+      respectReducedMotion: true,
+    };
+    const paramsB = { ...paramsA, defaultProps: { label: "并发 B" } };
+    const [compiledA, compiledB] = await Promise.all([
+      compiler.compile({
+        source: VALID_COMPONENT_SOURCE,
+        runtimeDeps: ["react"],
+        previewParams: paramsA,
+        tasteTokensCss: DEFAULT_TASTE_CSS,
+      }),
+      compiler.compile({
+        source: VALID_COMPONENT_SOURCE,
+        runtimeDeps: ["react"],
+        previewParams: paramsB,
+        tasteTokensCss: DEFAULT_TASTE_CSS,
+      }),
+    ]);
+    expect(compiledA.cacheKey).not.toBe(compiledB.cacheKey);
+    const rootDir = compiler.getPreviewRoot();
+    if (!rootDir) throw new Error("preview root missing");
+    const htmlA = await fsp.readFile(path.join(rootDir, compiledA.cacheKey, "index.html"), "utf8");
+    const htmlB = await fsp.readFile(path.join(rootDir, compiledB.cacheKey, "index.html"), "utf8");
+    expect(htmlA).toContain("并发 A");
+    expect(htmlA).not.toContain("并发 B");
+    expect(htmlB).toContain("并发 B");
+    expect(htmlB).not.toContain("并发 A");
+  });
+
+  it("[R1-B5] partitions preview cache by Vault session so same-vaultId Vault A old URL returns 404 after switch", async () => {
+    const isolatedRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-preview-session-"));
+    tempRoots.push(isolatedRoot);
+    const cacheRoot = path.join(isolatedRoot, "cache");
+    const vaultADir = path.join(isolatedRoot, "vault-a");
+    const vaultBDir = path.join(isolatedRoot, "vault-b");
+    const sessionVault = new VaultManager({ cacheRootOverride: cacheRoot });
+    const sessionCompiler = new PreviewCompiler({
+      vaultManager: sessionVault,
+      assetsDir: SANDBOX_ASSETS_DIR,
+    });
+    try {
+      await sessionVault.open(vaultADir, { name: "Vault A", createIfMissing: true });
+      const compiledA = await sessionCompiler.compile({
+        source: VALID_COMPONENT_SOURCE,
+        runtimeDeps: ["react"],
+        tasteTokensCss: DEFAULT_TASTE_CSS,
+      });
+      await fsp.cp(vaultADir, vaultBDir, { recursive: true });
+      const switched = await sessionVault.open(vaultBDir, {
+        name: "Vault B",
+        createIfMissing: false,
+      });
+      expect(switched.vaultDir).not.toBe(vaultADir);
+      registerSandboxProtocolHandler({
+        resolvePreviewRoot: () => sessionCompiler.getPreviewRoot(),
+        allowedEntry: {
+          kind: "file",
+          filePath: path.normalize("C:\\Bower\\dist\\renderer\\index.html"),
+          fileUrl: "file:///C:/Bower/dist/renderer/index.html",
+        },
+      });
+      const oldUrl = buildSandboxPreviewUrl(compiledA.cacheKey);
+      const oldResp = await callSandboxHandler(oldUrl);
+      expect(oldResp.status).toBe(404);
+
+      const compiledB = await sessionCompiler.compile({
+        source: VALID_COMPONENT_SOURCE,
+        runtimeDeps: ["react"],
+        tasteTokensCss: DEFAULT_TASTE_CSS,
+      });
+      expect(compiledB.cacheKey).not.toBe(compiledA.cacheKey);
+      expect((await callSandboxHandler(oldUrl)).status).toBe(404);
+      const newResp = await callSandboxHandler(buildSandboxPreviewUrl(compiledB.cacheKey));
+      expect(newResp.status).toBe(200);
+      await sessionVault.close();
+      expect((await callSandboxHandler(buildSandboxPreviewUrl(compiledB.cacheKey))).status).toBe(
+        404,
+      );
+    } finally {
+      await sessionVault.close().catch(() => undefined);
+    }
+  });
+
+  it("[R1-B7] rejects symlinked preview cache directories without touching sentinel files", async () => {
+    const isolatedRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-preview-symlink-"));
+    tempRoots.push(isolatedRoot);
+    const sessionVault = new VaultManager({ cacheRootOverride: path.join(isolatedRoot, "cache") });
+    const sessionCompiler = new PreviewCompiler({
+      vaultManager: sessionVault,
+      assetsDir: SANDBOX_ASSETS_DIR,
+    });
+    let junctionPath: string | null = null;
+    try {
+      await sessionVault.open(path.join(isolatedRoot, "vault"), {
+        name: "Symlink Vault",
+        createIfMissing: true,
+      });
+      const compiled = await sessionCompiler.compile({
+        source: VALID_COMPONENT_SOURCE,
+        runtimeDeps: ["react"],
+        tasteTokensCss: DEFAULT_TASTE_CSS,
+      });
+      const rootDir = sessionCompiler.getPreviewRoot();
+      if (!rootDir) throw new Error("preview root missing");
+      const cacheDir = path.join(rootDir, compiled.cacheKey);
+      const externalDir = path.join(isolatedRoot, "external-cache");
+      await fsp.mkdir(externalDir, { recursive: true });
+      const sentinelPath = path.join(externalDir, "bundle.js");
+      await fsp.writeFile(sentinelPath, "SENTINEL-BUNDLE", "utf8");
+      await fsp.rm(cacheDir, { recursive: true, force: true });
+      fs.symlinkSync(externalDir, cacheDir, process.platform === "win32" ? "junction" : "dir");
+      junctionPath = cacheDir;
+      await expectAsyncBowerErrorCode(
+        () =>
+          sessionCompiler.compile({
+            source: VALID_COMPONENT_SOURCE,
+            runtimeDeps: ["react"],
+            tasteTokensCss: DEFAULT_TASTE_CSS,
+            forceRecompile: true,
+          }),
+        "PATH_TRAVERSAL",
+      );
+      expect(await fsp.readFile(sentinelPath, "utf8")).toBe("SENTINEL-BUNDLE");
+      expect(await fsp.readdir(externalDir)).toEqual(["bundle.js"]);
+    } finally {
+      if (junctionPath) {
+        await fsp.unlink(junctionPath).catch(() => undefined);
+      }
+      await sessionVault.close().catch(() => undefined);
+    }
   });
 });

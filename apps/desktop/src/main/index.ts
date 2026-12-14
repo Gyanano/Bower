@@ -17,6 +17,7 @@ import { bootstrapDesktopVault, DesktopStartupState } from "./bootstrap.js";
 import { createElectronBridgeCredentialsStore } from "./bridge-credentials.js";
 import { ExtensionBridgeServer } from "./extension-bridge.js";
 import { registerIpcHandlers } from "./ipc-handlers.js";
+import { defaultVideoPosterExtractor } from "./media-probe.js";
 import { registerMediaProtocolHandler, registerMediaSchemePrivileges } from "./media-protocol.js";
 import { MainPerfTracker } from "./perf-diagnostics.js";
 import { PreviewCompiler } from "./preview-compiler.js";
@@ -61,6 +62,7 @@ const SMOKE_EXIT_MS =
 const vaultManager = new VaultManager({
   cacheRootOverride: process.env.BOWER_CACHE_DIR?.trim() || undefined,
 });
+vaultManager.setVideoPosterExtractor(defaultVideoPosterExtractor);
 const deepLinkRouter = new DeepLinkRouter();
 let aiJobManager: AiJobManager | null = null;
 let extensionBridge: ExtensionBridgeServer | null = null;

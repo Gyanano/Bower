@@ -269,7 +269,14 @@ export function registerMediaProtocolHandler(
           return new Response("Invalid media resource path", { status: 400 });
         }
 
-        const resolved = await vaultManager.resolveBlobFileAsync(sha256, expectedSession);
+        const rawProbeToken = url.searchParams.get("probeToken");
+        const probeToken =
+          rawProbeToken && /^[0-9a-f]{32,128}$/.test(rawProbeToken) ? rawProbeToken : undefined;
+        const resolved = await vaultManager.resolveBlobFileAsync(
+          sha256,
+          expectedSession,
+          probeToken ? { probeToken } : undefined,
+        );
         if (!isSessionStillValid()) {
           return new Response(statusToSanitizedMessage(404), {
             status: 404,

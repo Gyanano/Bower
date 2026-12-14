@@ -335,19 +335,39 @@ const COMPONENT_FORBIDDEN_PATTERNS: ReadonlyArray<{ label: string; pattern: RegE
 type ComponentScanMode =
   "code" | "templateExpr" | "template" | "single" | "double" | "line" | "block";
 
-function sanitizeComponentSource(source: string): { withoutComments: string; codeOnly: string } {
+function sanitizeComponentSource(source: string): {
+  withoutComments: string;
+  codeOnly: string;
+  codeWithStrings: string;
+} {
   const withoutComments: string[] = [];
   const codeOnly: string[] = [];
+  const codeWithStrings: string[] = [];
   let mode: ComponentScanMode = "code";
   const modeStack: ComponentScanMode[] = [];
   const templateBraceDepths: number[] = [];
+  const blankValue = (value: string) =>
+    value === "\n" ? "\n" : /^\s+$/.test(value) ? value : " ".repeat(value.length);
   const pushBoth = (value: string) => {
     withoutComments.push(value);
     codeOnly.push(value);
+    codeWithStrings.push(value);
   };
   const pushBlank = (value: string) => {
     withoutComments.push(value);
-    codeOnly.push(value === "\n" ? "\n" : /^\s+$/.test(value) ? value : " ".repeat(value.length));
+    const blanked = blankValue(value);
+    codeOnly.push(blanked);
+    codeWithStrings.push(blanked);
+  };
+  const pushString = (value: string) => {
+    withoutComments.push(value);
+    codeOnly.push(blankValue(value));
+    codeWithStrings.push(value);
+  };
+  const pushStringToken = (value: string) => {
+    withoutComments.push(value);
+    codeOnly.push(" ".repeat(value.length));
+    codeWithStrings.push(value);
   };
   let i = 0;
   const n = source.length;
@@ -381,15 +401,14 @@ function sanitizeComponentSource(source: string): { withoutComments: string; cod
     if (mode === "single" || mode === "double") {
       const quote = mode === "single" ? "'" : '"';
       if (ch === "\\" && i + 1 < n) {
-        pushBlank(ch);
-        pushBlank(next);
+        pushString(ch);
+        pushString(next);
         i += 2;
         continue;
       }
       if (ch === quote) {
         mode = modeStack.pop() ?? "code";
-        withoutComments.push(ch);
-        codeOnly.push(" ");
+        pushStringToken(ch);
         i += 1;
         continue;
       }
@@ -399,22 +418,21 @@ function sanitizeComponentSource(source: string): { withoutComments: string; cod
         i += 1;
         continue;
       }
-      pushBlank(ch);
+      pushString(ch);
       i += 1;
       continue;
     }
 
     if (mode === "template") {
       if (ch === "\\" && i + 1 < n) {
-        pushBlank(ch);
-        pushBlank(next);
+        pushString(ch);
+        pushString(next);
         i += 2;
         continue;
       }
       if (ch === "`") {
         mode = modeStack.pop() ?? "code";
-        withoutComments.push(ch);
-        codeOnly.push(" ");
+        pushStringToken(ch);
         i += 1;
         continue;
       }
@@ -422,12 +440,11 @@ function sanitizeComponentSource(source: string): { withoutComments: string; cod
         modeStack.push("template");
         mode = "templateExpr";
         templateBraceDepths.push(0);
-        withoutComments.push("${");
-        codeOnly.push("  ");
+        pushStringToken("${");
         i += 2;
         continue;
       }
-      pushBlank(ch);
+      pushString(ch);
       i += 1;
       continue;
     }
@@ -449,24 +466,21 @@ function sanitizeComponentSource(source: string): { withoutComments: string; cod
     if (ch === '"') {
       modeStack.push(mode);
       mode = "double";
-      withoutComments.push(ch);
-      codeOnly.push(" ");
+      pushStringToken(ch);
       i += 1;
       continue;
     }
     if (ch === "'") {
       modeStack.push(mode);
       mode = "single";
-      withoutComments.push(ch);
-      codeOnly.push(" ");
+      pushStringToken(ch);
       i += 1;
       continue;
     }
     if (ch === "`") {
       modeStack.push(mode);
       mode = "template";
-      withoutComments.push(ch);
-      codeOnly.push(" ");
+      pushStringToken(ch);
       i += 1;
       continue;
     }
@@ -500,6 +514,7 @@ function sanitizeComponentSource(source: string): { withoutComments: string; cod
   return {
     withoutComments: withoutComments.join(""),
     codeOnly: codeOnly.join(""),
+    codeWithStrings: codeWithStrings.join(""),
   };
 }
 
@@ -544,7 +559,7 @@ export function validateComponentSource(
       { chars: source.length, bytes: byteLength, maxBytes: MAX_COMPONENT_SOURCE_CHARS },
     );
   }
-  const { withoutComments, codeOnly } = sanitizeComponentSource(source);
+  const { withoutComments, codeOnly, codeWithStrings } = sanitizeComponentSource(source);
   for (const { label, pattern } of COMPONENT_FORBIDDEN_PATTERNS) {
     if (pattern.test(codeOnly)) {
       throw new BowerError(
@@ -553,6 +568,13 @@ export function validateComponentSource(
         { rule: label },
       );
     }
+  }
+  if (/\bhttps?:\/\//i.test(codeWithStrings)) {
+    throw new BowerError(
+      "COMPONENT_SOURCE_INVALID",
+      "Component source contains forbidden remote URL resource reference",
+      { rule: "remote URL reference" },
+    );
   }
   const imports = extractComponentImportSpecifiers(withoutComments);
   const required = new Set<ComponentRuntimeDep>();
@@ -638,6 +660,7 @@ export type UpsertComponentWithLockInput = UpsertComponentInput & UpsertComponen
 export interface ApplyComponentAiProposalCoreInput {
   session: VaultSessionRef;
   slug: string;
+  mode?: "create" | "update";
   expectedInstanceUid?: string;
   expectedVersion?: number;
   proposal: AiComponentProposal;
@@ -871,6 +894,10 @@ export class VaultManager {
   private readonly vaultEventListeners = new Set<(event: VaultEvent) => void>();
   private readonly thumbLru = new BoundedThumbLruCache();
   private readonly blobLru = new Map<string, CachedBlobMeta>();
+  private readonly blobProbeTokens = new Map<
+    string,
+    { sha256: string; vaultInstanceKey: string; vaultEpoch: number }
+  >();
   private activeContext: VaultContext | null = null;
   private vaultEpochCounter = 0;
   private closingCount = 0;
@@ -889,6 +916,44 @@ export class VaultManager {
 
   setVideoPosterExtractor(extractor: VideoPosterExtractor | undefined): void {
     this.videoPosterExtractor = extractor;
+  }
+
+  issueBlobProbeToken(sha256: string, expectedSession?: VaultSessionRef): string {
+    const ctx = this.requireActiveContext();
+    if (expectedSession) {
+      this.assertSessionMatches(ctx, expectedSession);
+    }
+    const safeSha = assertSha256Hex(sha256, "blobSha256");
+    const token = crypto.randomBytes(24).toString("hex");
+    this.blobProbeTokens.set(token, {
+      sha256: safeSha,
+      vaultInstanceKey: ctx.vaultInstanceKey,
+      vaultEpoch: ctx.vaultEpoch,
+    });
+    return token;
+  }
+
+  revokeBlobProbeToken(token: string): void {
+    this.blobProbeTokens.delete(token);
+  }
+
+  private hasValidBlobProbeToken(
+    token: string | undefined,
+    sha256: string,
+    ctx: Pick<VaultContext, "vaultInstanceKey" | "vaultEpoch">,
+  ): boolean {
+    if (!token) {
+      return false;
+    }
+    const grant = this.blobProbeTokens.get(token);
+    if (!grant) {
+      return false;
+    }
+    return (
+      grant.sha256 === sha256 &&
+      grant.vaultInstanceKey === ctx.vaultInstanceKey &&
+      grant.vaultEpoch === ctx.vaultEpoch
+    );
   }
 
   private validateCandidateVaultBoundaries(
@@ -964,6 +1029,7 @@ export class VaultManager {
   private clearMediaCaches(): void {
     this.thumbLru.clear();
     this.blobLru.clear();
+    this.blobProbeTokens.clear();
   }
 
   private invalidateMediaCachesForSha(
@@ -998,13 +1064,21 @@ export class VaultManager {
     capturedEpoch: number,
     capturedInstanceKey: string,
     safeSha: string,
+    probeToken?: string,
   ): void {
+    const owned = ctx.ownedBlobShas.has(safeSha);
+    const probeAuthorized =
+      !owned &&
+      this.hasValidBlobProbeToken(probeToken, safeSha, {
+        vaultInstanceKey: capturedInstanceKey,
+        vaultEpoch: capturedEpoch,
+      });
     if (
       this.activeContext !== ctx ||
       ctx.closed ||
       ctx.vaultEpoch !== capturedEpoch ||
       ctx.vaultInstanceKey !== capturedInstanceKey ||
-      !ctx.ownedBlobShas.has(safeSha)
+      (!owned && !probeAuthorized)
     ) {
       throw new BowerError(
         "BLOB_NOT_FOUND",
@@ -3418,8 +3492,15 @@ export class VaultManager {
       this.setContextDirtyState(ctx, true);
       try {
         stored = await ctx.casStore.putBlob(bytes);
-        const thumbResult = isVideo
-          ? await inspectAndGenerateThumb({
+        let probeToken: string | null = null;
+        let thumbResult: ThumbGenerationResult;
+        try {
+          if (isVideo) {
+            probeToken = this.issueBlobProbeToken(stored.sha256, {
+              vaultInstanceKey: ctx.vaultInstanceKey,
+              vaultEpoch: ctx.vaultEpoch,
+            });
+            thumbResult = await inspectAndGenerateThumb({
               sourceKind: "video",
               videoPosterExtractor: extractor,
               videoSource: {
@@ -3430,19 +3511,27 @@ export class VaultManager {
                   vaultEpoch: ctx.vaultEpoch,
                   vaultInstanceKey: ctx.vaultInstanceKey,
                 }),
+                probeToken,
               },
               sha256: stored.sha256,
               vaultDir: ctx.vaultDir,
               cacheDir: ctx.cacheDir,
               extraSizes: [96, 240, 960],
-            })
-          : await inspectAndGenerateThumb({
+            });
+          } else {
+            thumbResult = await inspectAndGenerateThumb({
               source: bytes,
               sha256: stored.sha256,
               vaultDir: ctx.vaultDir,
               cacheDir: ctx.cacheDir,
               extraSizes: [96, 240],
             });
+          }
+        } finally {
+          if (probeToken) {
+            this.revokeBlobProbeToken(probeToken);
+          }
+        }
 
         const id = `insp_${crypto.randomBytes(8).toString("hex")}`;
         const now = new Date().toISOString();
@@ -4605,13 +4694,26 @@ export class VaultManager {
   }
 
   async upsertComponent(rawInput: UpsertComponentWithLockInput): Promise<ComponentDetail> {
-    const { expectedVersion, expectedInstanceUid, ...baseInput } = rawInput;
+    const { session, createOnly, expectedVersion, expectedInstanceUid, ...baseInput } = rawInput;
     assertOptionalExpectedLock({ expectedVersion, expectedInstanceUid });
     const input = UpsertComponentInputSchema.parse(baseInput);
     const effectiveRuntimeDeps = input.runtimeDeps;
     validateComponentSource(input.code, { runtimeDeps: effectiveRuntimeDeps });
     return this.runWriteWithContextLock(async (ctx) => {
+      if (session) {
+        this.assertSessionMatches(ctx, session);
+      }
       const existing = await this.getComponentOnContext(ctx, input.slug);
+      if (createOnly && existing) {
+        throw new BowerError(
+          "VERSION_CONFLICT",
+          `Component "${input.slug}" already exists; createOnly refused overwrite`,
+          {
+            slug: input.slug,
+            actualVersion: existing.meta.version,
+          },
+        );
+      }
       if (expectedInstanceUid !== undefined) {
         if (!existing || existing.meta.instanceUid !== expectedInstanceUid) {
           throw new BowerError(
@@ -4715,20 +4817,39 @@ export class VaultManager {
           { slug: rawInput.slug },
         );
       }
-      if (rawInput.expectedInstanceUid !== undefined) {
-        if (!existing || existing.meta.instanceUid !== rawInput.expectedInstanceUid) {
+      const mode = rawInput.mode ?? (existing ? "update" : "create");
+      if (mode === "create") {
+        if (existing) {
           throw new BowerError(
-            "ENTITY_INSTANCE_MISMATCH",
-            `Component "${rawInput.slug}" instanceUid mismatch`,
+            "VERSION_CONFLICT",
+            `Component "${rawInput.slug}" already exists; AI create proposal cannot overwrite`,
             {
               slug: rawInput.slug,
-              expectedInstanceUid: rawInput.expectedInstanceUid,
-              actualInstanceUid: existing?.meta.instanceUid ?? null,
+              actualVersion: existing.meta.version,
             },
           );
         }
-      }
-      if (rawInput.expectedVersion !== undefined) {
+      } else {
+        if (rawInput.expectedVersion === undefined) {
+          throw new BowerError(
+            "VALIDATION_ERROR",
+            "AI update proposal requires locked expectedVersion",
+            { slug: rawInput.slug },
+          );
+        }
+        if (rawInput.expectedInstanceUid !== undefined) {
+          if (!existing || existing.meta.instanceUid !== rawInput.expectedInstanceUid) {
+            throw new BowerError(
+              "ENTITY_INSTANCE_MISMATCH",
+              `Component "${rawInput.slug}" instanceUid mismatch`,
+              {
+                slug: rawInput.slug,
+                expectedInstanceUid: rawInput.expectedInstanceUid,
+                actualInstanceUid: existing?.meta.instanceUid ?? null,
+              },
+            );
+          }
+        }
         if (!existing || existing.meta.version !== rawInput.expectedVersion) {
           throw new BowerError(
             "VERSION_CONFLICT",
@@ -4768,7 +4889,8 @@ export class VaultManager {
           : existing?.meta.aiReplication);
       const meta = ComponentMetaSchema.parse({
         slug: rawInput.slug,
-        instanceUid: existing?.meta.instanceUid ?? crypto.randomUUID(),
+        instanceUid:
+          existing?.meta.instanceUid ?? rawInput.expectedInstanceUid ?? crypto.randomUUID(),
         name: existing?.meta.name ?? rawInput.slug,
         category: existing?.meta.category ?? "micro-interaction",
         framework: "react-tailwind",
@@ -5162,6 +5284,7 @@ export class VaultManager {
   async resolveBlobFileAsync(
     sha256: string,
     expectedSession?: VaultSessionRef,
+    options?: { probeToken?: string },
   ): Promise<ResolvedBlobMediaEntry> {
     const ctx = this.requireActiveContext();
     const capturedEpoch = ctx.vaultEpoch;
@@ -5170,7 +5293,15 @@ export class VaultManager {
       this.assertSessionMatches(ctx, expectedSession);
     }
     const safeSha = assertSha256Hex(sha256, "blobSha256");
-    if (!ctx.ownedBlobShas.has(safeSha)) {
+    const probeToken = options?.probeToken;
+    const owned = ctx.ownedBlobShas.has(safeSha);
+    const probeAuthorized =
+      !owned &&
+      this.hasValidBlobProbeToken(probeToken, safeSha, {
+        vaultInstanceKey: capturedInstanceKey,
+        vaultEpoch: capturedEpoch,
+      });
+    if (!owned && !probeAuthorized) {
       throw new BowerError("BLOB_NOT_FOUND", `Blob not owned by active Vault: ${safeSha}`, {
         sha256: safeSha,
       });
@@ -5182,7 +5313,7 @@ export class VaultManager {
         ctx.canonicalBlobsRoot,
         cached.absPath,
       );
-      this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha);
+      this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha, probeToken);
       if (verified && verified.sizeBytes === cached.sizeBytes) {
         this.blobLru.delete(cacheKey);
         this.blobLru.set(cacheKey, cached);
@@ -5192,7 +5323,7 @@ export class VaultManager {
     }
 
     const found = await ctx.casStore.findBlobBySha256Async(safeSha, ctx.canonicalBlobsRoot);
-    this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha);
+    this.assertMediaContextActive(ctx, capturedEpoch, capturedInstanceKey, safeSha, probeToken);
     if (!found) {
       throw new BowerError("BLOB_NOT_FOUND", `Blob not found: ${safeSha}`, { sha256: safeSha });
     }

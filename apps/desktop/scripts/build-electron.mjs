@@ -1,10 +1,134 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, "..");
+const requireFromDesktop = createRequire(path.join(desktopDir, "package.json"));
+
+const JS_RESERVED_WORDS = new Set([
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "debugger",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "enum",
+  "export",
+  "extends",
+  "false",
+  "finally",
+  "for",
+  "function",
+  "if",
+  "import",
+  "in",
+  "instanceof",
+  "new",
+  "null",
+  "return",
+  "super",
+  "switch",
+  "this",
+  "throw",
+  "true",
+  "try",
+  "typeof",
+  "var",
+  "void",
+  "while",
+  "with",
+  "yield",
+  "let",
+  "static",
+  "implements",
+  "interface",
+  "package",
+  "private",
+  "protected",
+  "public",
+  "await",
+]);
+
+function createCjsNamedExportWrapper(specifier) {
+  const moduleExports = requireFromDesktop(specifier);
+  const keys = Object.keys(moduleExports).filter(
+    (key) =>
+      /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) && key !== "default" && !JS_RESERVED_WORDS.has(key),
+  );
+  return [
+    `import * as __ns from ${JSON.stringify(specifier)};`,
+    "const __mod = __ns.default ?? __ns;",
+    "export default __mod;",
+    ...keys.map((key) => `export const ${key} = __mod[${JSON.stringify(key)}];`),
+  ].join("\n");
+}
+
+async function buildSandboxRuntime() {
+  const runtimeDir = path.join(desktopDir, "resources", "sandbox-runtime");
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "bower-sandbox-runtime-"));
+  try {
+    const entries = {
+      react: createCjsNamedExportWrapper("react"),
+      "react-jsx-runtime": createCjsNamedExportWrapper("react/jsx-runtime"),
+      "react-jsx-dev-runtime": createCjsNamedExportWrapper("react/jsx-dev-runtime"),
+      "react-dom": createCjsNamedExportWrapper("react-dom"),
+      "react-dom-client": createCjsNamedExportWrapper("react-dom/client"),
+      "lucide-react": 'export * from "lucide-react";',
+      motion: 'export * from "motion";',
+      "motion-react": 'export * from "motion/react";',
+    };
+    for (const [name, contents] of Object.entries(entries)) {
+      fs.writeFileSync(path.join(workDir, `${name}.js`), contents, "utf8");
+    }
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+    fs.mkdirSync(runtimeDir, { recursive: true });
+    await build({
+      entryPoints: Object.fromEntries(
+        Object.keys(entries).map((name) => [name, path.join(workDir, `${name}.js`)]),
+      ),
+      outdir: runtimeDir,
+      entryNames: "[name]",
+      chunkNames: "chunk-[hash]",
+      bundle: true,
+      splitting: true,
+      format: "esm",
+      platform: "browser",
+      target: "chrome130",
+      minify: true,
+      treeShaking: true,
+      nodePaths: [path.join(desktopDir, "node_modules")],
+      define: { "process.env.NODE_ENV": '"production"' },
+      logLevel: "warning",
+      absWorkingDir: desktopDir,
+    });
+    for (const fileName of [
+      "react.js",
+      "react-jsx-runtime.js",
+      "react-jsx-dev-runtime.js",
+      "react-dom.js",
+      "react-dom-client.js",
+      "lucide-react.js",
+      "motion.js",
+      "motion-react.js",
+    ]) {
+      const stat = fs.statSync(path.join(runtimeDir, fileName));
+      if (!stat.isFile() || stat.size <= 0) {
+        throw new Error(`Sandbox runtime module is empty or missing: ${fileName}`);
+      }
+    }
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
 
 async function runBuild() {
   const mainOut = path.join(desktopDir, "dist/main/index.cjs");
@@ -25,6 +149,8 @@ async function runBuild() {
   const sandboxAssetsDest = path.join(desktopDir, "dist/main/sandbox-assets");
   fs.rmSync(sandboxAssetsDest, { recursive: true, force: true });
   fs.cpSync(sandboxAssetsSrc, sandboxAssetsDest, { recursive: true });
+
+  await buildSandboxRuntime();
 
   await build({
     entryPoints: [path.join(desktopDir, "src/preload/index.ts")],

@@ -568,6 +568,10 @@ export const UpsertComponentInputSchema = z.strictObject({
   isStarterTemplate: z.boolean().optional(),
   isDemo: z.boolean().optional(),
   status: ComponentStatusSchema.default("draft"),
+  session: VaultSessionRefSchema.optional(),
+  expectedVersion: z.number().int().min(1).optional(),
+  expectedInstanceUid: z.uuid().optional(),
+  createOnly: z.boolean().optional(),
   code: z.string().min(1).max(500000),
 });
 export type UpsertComponentInput = z.input<typeof UpsertComponentInputSchema>;
@@ -787,6 +791,7 @@ export type StartTasteDistillationInput = z.input<typeof StartTasteDistillationI
 
 export const CancelAiJobInputSchema = z.strictObject({
   jobId: SafeIdSchema,
+  session: VaultSessionRefSchema.optional(),
 });
 export type CancelAiJobInput = z.infer<typeof CancelAiJobInputSchema>;
 

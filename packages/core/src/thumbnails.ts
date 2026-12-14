@@ -22,6 +22,8 @@ import { computeSha256 } from "./cas-store.js";
 import { extractPaletteFromRgba, SHARP_SAFE_OPTIONS } from "./palette.js";
 import {
   assertCanonicalPathInside,
+  assertNoSymlinkAlongSegmentsAsync,
+  isCanonicalPathInsideOrEqual,
   resolveCanonicalPath,
   resolveSafeSubdir,
   verifyExistingFileInsideCanonicalRootAsync,
@@ -43,6 +45,7 @@ export interface VideoSourceInput {
   sha256: string;
   mimeType: "video/mp4" | "video/webm";
   sessionKey?: string;
+  probeToken?: string;
 }
 
 export interface VideoPosterProbeResult {
@@ -476,20 +479,30 @@ async function writeTempPosterInCache(
 ): Promise<string> {
   const tmpDirLiteral = path.join(canonicalThumbsRoot, ".tmp");
   await fsp.mkdir(tmpDirLiteral, { recursive: true });
-  const tmpDirStat = await fsp.lstat(tmpDirLiteral);
+  const literalTmpDir = await assertNoSymlinkAlongSegmentsAsync(canonicalThumbsRoot, [".tmp"]);
+  const tmpDirStat = await fsp.lstat(literalTmpDir);
   if (tmpDirStat.isSymbolicLink() || !tmpDirStat.isDirectory()) {
     throw new BowerError("PATH_TRAVERSAL", "Symlink or junction disallowed at thumbs temp dir", {
       canonicalThumbsRoot,
     });
   }
-  const canonicalTmpDir = assertCanonicalPathInside(canonicalThumbsRoot, tmpDirLiteral);
+  const canonicalTmpDir = await fsp.realpath(literalTmpDir);
+  if (!isCanonicalPathInsideOrEqual(canonicalThumbsRoot, canonicalTmpDir)) {
+    throw new BowerError("PATH_TRAVERSAL", "Thumbs temp dir escaped canonical cache root", {
+      canonicalThumbsRoot,
+    });
+  }
   const tempPath = path.join(
     canonicalTmpDir,
     `${sha256}-${crypto.randomBytes(6).toString("hex")}.jpg`,
   );
-  const safeTempPath = assertCanonicalPathInside(canonicalThumbsRoot, tempPath);
-  await writeFileAtomic(safeTempPath, posterJpeg, { rootDir: canonicalThumbsRoot, sync: false });
-  return safeTempPath;
+  if (!isCanonicalPathInsideOrEqual(canonicalThumbsRoot, tempPath)) {
+    throw new BowerError("PATH_TRAVERSAL", "Temp poster path escaped canonical cache root", {
+      canonicalThumbsRoot,
+    });
+  }
+  await writeFileAtomic(tempPath, posterJpeg, { sync: false });
+  return tempPath;
 }
 
 export async function ensureThumbInCanonicalCache(options: {
@@ -583,29 +596,29 @@ export async function ensureThumbInCanonicalCache(options: {
 
     let tempPosterPath: string | null = null;
     let transcodeSourcePath = verifiedBlob.realPath;
-    if (resolvedSource.kind === "video") {
-      if (!resolvedSource.extractVideoPoster) {
-        throw new BowerError(
-          "MEDIA_PROBE_FAILED",
-          "Video thumbnail generation requires a video poster extractor",
-        );
-      }
-      const posterJpeg = await resolvedSource.extractVideoPoster();
-      if (!(posterJpeg instanceof Uint8Array) || posterJpeg.byteLength === 0) {
-        throw new BowerError("MEDIA_PROBE_FAILED", "Video probe returned an empty poster frame");
-      }
-      tempPosterPath = await writeTempPosterInCache(
-        options.canonicalThumbsRoot,
-        safeSha,
-        posterJpeg,
-      );
-      transcodeSourcePath = tempPosterPath;
-    }
-
-    await options.beforeWorkerTranscode?.();
-
     let workerRes: Awaited<ReturnType<typeof transcodeThumbInWorker>>;
     try {
+      if (resolvedSource.kind === "video") {
+        if (!resolvedSource.extractVideoPoster) {
+          throw new BowerError(
+            "MEDIA_PROBE_FAILED",
+            "Video thumbnail generation requires a video poster extractor",
+          );
+        }
+        const posterJpeg = await resolvedSource.extractVideoPoster();
+        if (!(posterJpeg instanceof Uint8Array) || posterJpeg.byteLength === 0) {
+          throw new BowerError("MEDIA_PROBE_FAILED", "Video probe returned an empty poster frame");
+        }
+        tempPosterPath = await writeTempPosterInCache(
+          options.canonicalThumbsRoot,
+          safeSha,
+          posterJpeg,
+        );
+        transcodeSourcePath = tempPosterPath;
+      }
+
+      await options.beforeWorkerTranscode?.();
+
       workerRes = await transcodeThumbInWorker({
         sourcePath: transcodeSourcePath,
         destPath: thumbPath,

@@ -468,6 +468,14 @@ describe("component source static validation", () => {
         code: ["```const label = `$", '{eval("1")}`;```'].join(""),
         expected: "COMPONENT_SOURCE_INVALID",
       },
+      {
+        code: 'export default function C(){ return <img src="https://evil.example/tracker.png" />; }',
+        expected: "COMPONENT_SOURCE_INVALID",
+      },
+      {
+        code: 'export default function C(){ return <a href="http://evil.example/">x</a>; }',
+        expected: "COMPONENT_SOURCE_INVALID",
+      },
     ];
     for (const testCase of cases) {
       expectBowerErrorCode(
