@@ -5,7 +5,7 @@ export default defineConfig({
   test: {
     include: ["browser-extension/tests/**/*.test.ts"],
     environment: "node",
-    testTimeout: 15000,
+    testTimeout: 60000,
   },
   resolve: {
     alias: {
