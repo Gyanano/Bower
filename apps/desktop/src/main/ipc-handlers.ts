@@ -72,7 +72,7 @@ import {
   shell,
 } from "electron";
 import { ZodError } from "zod";
-import type { AiJobManager } from "./ai-job-manager.js";
+import { type AiJobManager, buildComponentAiReplication } from "./ai-job-manager.js";
 import type { DesktopStartupState } from "./bootstrap.js";
 import type { BridgeCredentialsStore } from "./bridge-credentials.js";
 import type { ExtensionBridgeServer } from "./extension-bridge.js";
@@ -594,8 +594,46 @@ export function registerIpcHandlers(deps: {
   });
 
   registerTrackedIpc(IPC_CHANNELS.components.applyAiProposal, async (_event, rawInput) => {
-    ApplyComponentAiProposalInputSchema.parse(rawInput);
-    throw new BowerError("NOT_IMPLEMENTED", "components.applyAiProposal is not implemented yet");
+    await ensureBootstrapped();
+    const input = ApplyComponentAiProposalInputSchema.parse(rawInput);
+    if (!aiJobManager) {
+      throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is unavailable");
+    }
+    const resolved = aiJobManager.getComponentProposalForApply(input.proposalId);
+    if (
+      resolved.record.vaultInstanceKey !== input.session.vaultInstanceKey ||
+      resolved.record.vaultEpoch !== input.session.vaultEpoch
+    ) {
+      throw new BowerError(
+        "VAULT_TARGET_MISMATCH",
+        "AI proposal belongs to a different Vault session",
+        {
+          expectedVaultInstanceKey: input.session.vaultInstanceKey,
+          expectedVaultEpoch: input.session.vaultEpoch,
+          actualVaultInstanceKey: resolved.record.vaultInstanceKey,
+          actualVaultEpoch: resolved.record.vaultEpoch,
+        },
+      );
+    }
+    const slug = input.slug ?? resolved.record.targetIdOrSlug;
+    const expectedInstanceUid =
+      input.expectedInstanceUid ??
+      (resolved.context.targetExisted ? resolved.record.targetInstanceUid : undefined);
+    const expectedVersion = input.expectedVersion ?? resolved.record.targetBaseVersion;
+    const aiReplication = buildComponentAiReplication({
+      record: resolved.record,
+      context: resolved.context,
+    });
+    return vaultManager.applyComponentAiProposal({
+      session: input.session,
+      slug,
+      ...(expectedInstanceUid !== undefined ? { expectedInstanceUid } : {}),
+      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+      proposal: resolved.proposal,
+      ...(resolved.context.tasteSlug ? { tasteSlug: resolved.context.tasteSlug } : {}),
+      aiReplication,
+      sourceInspirationIds: resolved.record.sourceInspirationIds,
+    });
   });
 
   registerTrackedIpc(IPC_CHANNELS.components.exportBundle, async (_event, rawInput) => {
@@ -705,13 +743,21 @@ export function registerIpcHandlers(deps: {
   });
 
   registerTrackedIpc(IPC_CHANNELS.ai.startComponentReplication, async (_event, rawInput) => {
-    StartComponentReplicationInputSchema.parse(rawInput);
-    throw new BowerError("NOT_IMPLEMENTED", "ai.startComponentReplication is not implemented yet");
+    await ensureBootstrapped();
+    const input = StartComponentReplicationInputSchema.parse(rawInput);
+    if (!aiJobManager) {
+      throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is unavailable");
+    }
+    return aiJobManager.startComponentReplication(input);
   });
 
   registerTrackedIpc(IPC_CHANNELS.ai.startComponentRefine, async (_event, rawInput) => {
-    StartComponentRefineInputSchema.parse(rawInput);
-    throw new BowerError("NOT_IMPLEMENTED", "ai.startComponentRefine is not implemented yet");
+    await ensureBootstrapped();
+    const input = StartComponentRefineInputSchema.parse(rawInput);
+    if (!aiJobManager) {
+      throw new BowerError("AI_NOT_CONFIGURED", "AI job runner is unavailable");
+    }
+    return aiJobManager.startComponentRefine(input);
   });
 
   registerTrackedIpc(IPC_CHANNELS.ai.cancelJob, async (_event, rawInput) => {

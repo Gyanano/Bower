@@ -411,11 +411,17 @@ if (!singleInstanceLock) {
     };
     vaultManager.onVaultEvent(broadcastVaultEvent);
 
+    const previewCompiler = new PreviewCompiler({
+      vaultManager,
+      assetsDir: path.join(__dirname, "sandbox-assets"),
+    });
+
     aiJobManager = new AiJobManager({
       vaultManager,
       settingsStore,
       secretStore,
       onVaultEvent: broadcastVaultEvent,
+      previewCompiler,
     });
 
     extensionBridge = new ExtensionBridgeServer({
@@ -495,10 +501,6 @@ if (!singleInstanceLock) {
       waitForBootstrap: () => bootstrapPromise,
     });
 
-    const previewCompiler = new PreviewCompiler({
-      vaultManager,
-      assetsDir: path.join(__dirname, "sandbox-assets"),
-    });
     registerSandboxProtocolHandler({
       resolvePreviewRoot: () => previewCompiler.getPreviewRoot(),
       allowedEntry: ALLOWED_ENTRY,

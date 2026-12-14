@@ -16,6 +16,12 @@ import { ComponentCodePanel } from "@/components/studio/ComponentCodePanel";
 import { PreviewControls } from "@/components/studio/PreviewControls";
 import { normalizePublication, PublicationPanel } from "@/components/studio/PublicationPanel";
 import { SandboxPreview, type SandboxPreviewStatus } from "@/components/studio/SandboxPreview";
+import { StudioAiPanel, useStudioAi } from "@/components/studio/StudioAiPanel";
+import {
+  getStudioProposal,
+  getStudioProposalPreview,
+  type StudioAiBridgeLike,
+} from "@/components/studio/studio-ai";
 
 export const DEFAULT_PREVIEW_PARAMS: ComponentPreviewParams = {
   viewport: { width: 720, height: 480 },
@@ -142,13 +148,15 @@ export function formatStudioError(error: unknown): string {
 
 export interface ComponentStudioProps {
   component: ComponentDetail | null;
-  bridge?: Pick<BowerHostBridge, "components"> | null;
+  bridge?: Partial<BowerHostBridge> | null;
   activeTaste: TasteDetail | null;
   tasteOptions: readonly TasteManifest[];
   activeTasteSlug: string;
   onSelectTasteSlug: (slug: string) => void;
   onShowStatusToast: (tone: "success" | "error" | "info", title: string, subtitle?: string) => void;
   onComponentUpdated?: (detail: ComponentDetail) => void;
+  onSelectComponentSlug?: (slug: string) => void;
+  onOpenAiKeyDrawer?: (reasonHint?: string) => void;
   hostTheme?: "light" | "dark";
 }
 
@@ -161,6 +169,8 @@ export function ComponentStudio({
   onSelectTasteSlug,
   onShowStatusToast,
   onComponentUpdated,
+  onSelectComponentSlug,
+  onOpenAiKeyDrawer,
 }: ComponentStudioProps) {
   const [savedDetail, setSavedDetail] = React.useState<ComponentDetail | null>(component);
   const [draftCode, setDraftCode] = React.useState(component?.code ?? "");
@@ -182,6 +192,43 @@ export function ComponentStudio({
   const [saving, setSaving] = React.useState(false);
   const [saveError, setSaveError] = React.useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = React.useState(0);
+
+  const latestDetail = savedDetail ?? component;
+  const latestDetailRef = React.useRef<ComponentDetail | null>(latestDetail);
+  latestDetailRef.current = latestDetail;
+  const activeTasteSlugRef = React.useRef(activeTasteSlug);
+  activeTasteSlugRef.current = activeTasteSlug;
+
+  const { controller: aiController, state: aiState } = useStudioAi({
+    bridge: bridge as StudioAiBridgeLike,
+    getComponent: () => latestDetailRef.current,
+    getTasteSlug: () => activeTasteSlugRef.current || latestDetailRef.current?.meta.tasteSlug || "",
+    onShowStatusToast,
+    onOpenAiKeyDrawer,
+    onProposalAccepted: (detail) => {
+      setSavedDetail(detail);
+      setDraftCode(detail.code);
+      setDraftName(detail.meta.name);
+      setDraftSummary(detail.meta.summary ?? "");
+      setDraftTagsText((detail.meta.tags ?? []).join("，"));
+      setPreviewParams(detail.meta.previewParams ?? DEFAULT_PREVIEW_PARAMS);
+      setPublication(normalizePublication(detail.meta.publication));
+      setCompileError(null);
+      setSaveError(null);
+      setRefreshNonce((value) => value + 1);
+      onComponentUpdated?.(detail);
+      if (detail.meta.slug !== component?.meta.slug) {
+        onSelectComponentSlug?.(detail.meta.slug);
+      }
+    },
+  });
+  const componentSlug = component?.meta.slug ?? "";
+  React.useEffect(() => {
+    aiController.dismissProposal();
+    if (componentSlug) {
+      aiController.setSelectedSourceIds(latestDetailRef.current?.meta.sourceInspirationIds ?? []);
+    }
+  }, [aiController, componentSlug]);
 
   React.useEffect(() => {
     setSavedDetail(component);
@@ -250,9 +297,17 @@ export function ComponentStudio({
 
   if (!displayedDetail) {
     return (
-      <section className="flex h-48 items-center justify-center rounded-[9px] bg-[var(--bower-host-well)] p-4 text-[12px] text-[var(--bower-host-ink-3)]">
-        请从左侧选择组件以打开预览与复制面板
-      </section>
+      <div className="space-y-3">
+        <section className="flex h-24 items-center justify-center rounded-[9px] bg-[var(--bower-host-well)] p-4 text-center text-[12px] text-[var(--bower-host-ink-3)]">
+          请从左侧选择组件以打开预览与复制面板，或直接使用 AI 复刻生成新组件
+        </section>
+        <StudioAiPanel
+          controller={aiController}
+          state={aiState}
+          component={null}
+          onShowStatusToast={onShowStatusToast}
+        />
+      </div>
     );
   }
 
@@ -307,6 +362,9 @@ export function ComponentStudio({
     120,
     Math.round(previewParams.viewport.height * previewParams.scale),
   );
+  const aiProposal = getStudioProposal(aiState);
+  const aiProposalPreview = getStudioProposalPreview(aiState);
+  const proposalVisible = Boolean(aiProposal && aiState.proposalJob);
 
   return (
     <div className="space-y-3">
@@ -418,7 +476,30 @@ export function ComponentStudio({
                 transformOrigin: "top left",
               }}
             >
-              {compileError ? (
+              {proposalVisible ? (
+                aiProposalPreview ? (
+                  <SandboxPreview
+                    cacheKey={aiProposalPreview.cacheKey}
+                    previewUrl={aiProposalPreview.previewUrl}
+                    title={`${aiProposalPreview.summary} 预览`}
+                    active
+                    onStatusChange={(status) => {
+                      setPreviewStatus(status);
+                    }}
+                  />
+                ) : aiState.proposalCompileError ? (
+                  <div
+                    role="alert"
+                    className="flex h-full w-full items-center justify-center rounded-[7px] bg-[var(--bower-host-danger-soft)] p-4 text-center text-[12px] text-[var(--bower-host-danger)]"
+                  >
+                    {aiState.proposalCompileError}
+                  </div>
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center text-[12px] text-[var(--bower-host-ink-3)]">
+                    正在准备 AI 提案预览…
+                  </div>
+                )
+              ) : compileError ? (
                 <div
                   role="alert"
                   className="flex h-full w-full items-center justify-center rounded-[7px] bg-[var(--bower-host-danger-soft)] p-4 text-center text-[12px] text-[var(--bower-host-danger)]"
@@ -450,23 +531,38 @@ export function ComponentStudio({
         </div>
         <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--bower-host-ink-3)]">
           <span>
-            {compiling
-              ? "正在编译预览…"
-              : previewStatus === "ready"
-                ? "预览已就绪"
-                : previewStatus === "error"
-                  ? "预览运行出错"
-                  : previewResult
-                    ? `缓存 ${previewResult.cacheKey.slice(0, 12)} · ${Math.round(previewResult.durationMs)} ms`
-                    : "尚无预览"}
+            {proposalVisible
+              ? aiProposalPreview
+                ? "AI 提案预览已就绪"
+                : aiState.proposalCompileError
+                  ? "AI 提案预览失败"
+                  : "正在编译 AI 提案预览…"
+              : compiling
+                ? "正在编译预览…"
+                : previewStatus === "ready"
+                  ? "预览已就绪"
+                  : previewStatus === "error"
+                    ? "预览运行出错"
+                    : previewResult
+                      ? `缓存 ${previewResult.cacheKey.slice(0, 12)} · ${Math.round(previewResult.durationMs)} ms`
+                      : "尚无预览"}
           </span>
-          {previewResult && (
+          {proposalVisible && aiProposalPreview ? (
+            <span className="font-mono tabular-nums">AI 提案预览</span>
+          ) : previewResult && !proposalVisible ? (
             <span className="font-mono tabular-nums">
               {Math.max(1, Math.round(previewResult.bundleBytes / 1024))} KiB
             </span>
-          )}
+          ) : null}
         </div>
       </div>
+
+      <StudioAiPanel
+        controller={aiController}
+        state={aiState}
+        component={displayedDetail}
+        onShowStatusToast={onShowStatusToast}
+      />
 
       <label className="flex flex-col gap-1 text-[11px] text-[var(--bower-host-ink-2)]">
         组件源码

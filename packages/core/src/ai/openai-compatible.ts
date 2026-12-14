@@ -67,20 +67,37 @@ function extractMessageText(payload: OpenAiChatResponse): string {
   return "";
 }
 
-async function callOpenAiCompatibleStructured<T>(params: {
+export type OpenAiCompatibleMessage = Record<string, unknown>;
+
+export interface OpenAiCompatibleJsonSessionParams {
   apiKey: string;
   baseUrl: string;
   model: string;
   allowLocalLoopback?: boolean;
   boundOrigin?: string;
   schemaName: string;
-  prompt: string;
-  images: ReadonlyArray<{ mimeType: "image/jpeg"; base64: string }>;
   jsonSchema: Record<string, unknown>;
-  outputSchema: z.ZodType<T>;
   signal?: AbortSignal;
   fetchImpl?: FetchLike;
-}): Promise<T> {
+}
+
+export interface OpenAiCompatibleJsonRequestOptions {
+  maxOutputTokens?: number;
+}
+
+export interface OpenAiCompatibleJsonSession {
+  requestJson(
+    messages: OpenAiCompatibleMessage[],
+    options?: OpenAiCompatibleJsonRequestOptions,
+  ): Promise<string>;
+  getAttemptCount(): number;
+  getMaxAttempts(): number;
+  getMode(): FormatMode;
+}
+
+export function createOpenAiCompatibleJsonSession(
+  params: OpenAiCompatibleJsonSessionParams,
+): OpenAiCompatibleJsonSession {
   const initialParsed = assertSafeOpenAiCompatibleEndpoint(params.baseUrl, {
     allowLocalLoopback: params.allowLocalLoopback,
     boundOrigin: params.boundOrigin,
@@ -100,13 +117,17 @@ async function callOpenAiCompatibleStructured<T>(params: {
 
   const buildRequestBody = (
     activeMode: FormatMode,
-    messages: Array<Record<string, unknown>>,
+    messages: OpenAiCompatibleMessage[],
+    maxOutputTokens?: number,
   ): Record<string, unknown> => {
     const body: Record<string, unknown> = {
       model: params.model,
       messages,
       temperature: 0.2,
     };
+    if (maxOutputTokens !== undefined) {
+      body.max_tokens = maxOutputTokens;
+    }
     if (activeMode === "json_schema") {
       body.response_format = {
         type: "json_schema",
@@ -122,24 +143,9 @@ async function callOpenAiCompatibleStructured<T>(params: {
     return body;
   };
 
-  const baseUserMessage = {
-    role: "user",
-    content: [
-      {
-        type: "text",
-        text: `${params.prompt}\nRespond strictly with JSON conforming to:\n${JSON.stringify(params.jsonSchema)}`,
-      },
-      ...params.images.map((img) => ({
-        type: "image_url",
-        image_url: {
-          url: `data:${img.mimeType};base64,${img.base64}`,
-        },
-      })),
-    ],
-  };
-
-  const executeWithDowngrade = async (
-    messages: Array<Record<string, unknown>>,
+  const requestJson = async (
+    messages: OpenAiCompatibleMessage[],
+    options?: OpenAiCompatibleJsonRequestOptions,
   ): Promise<string> => {
     while (httpAttempts < MAX_OPENAI_COMPATIBLE_HTTP_ATTEMPTS) {
       assertSafeOpenAiCompatibleEndpoint(endpointUrl, {
@@ -154,7 +160,7 @@ async function callOpenAiCompatibleStructured<T>(params: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${params.apiKey}`,
         },
-        body: JSON.stringify(buildRequestBody(mode, messages)),
+        body: JSON.stringify(buildRequestBody(mode, messages, options?.maxOutputTokens)),
         signal: params.signal,
       });
 
@@ -192,6 +198,7 @@ async function callOpenAiCompatibleStructured<T>(params: {
         throw new BowerError(
           "AI_RESPONSE_INVALID",
           "OpenAI-compatible response truncated at token limit",
+          { truncated: true },
         );
       }
 
@@ -208,7 +215,47 @@ async function callOpenAiCompatibleStructured<T>(params: {
     );
   };
 
-  const firstText = await executeWithDowngrade([baseUserMessage]);
+  return {
+    requestJson,
+    getAttemptCount: () => httpAttempts,
+    getMaxAttempts: () => MAX_OPENAI_COMPATIBLE_HTTP_ATTEMPTS,
+    getMode: () => mode,
+  };
+}
+
+async function callOpenAiCompatibleStructured<T>(params: {
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  allowLocalLoopback?: boolean;
+  boundOrigin?: string;
+  schemaName: string;
+  prompt: string;
+  images: ReadonlyArray<{ mimeType: "image/jpeg"; base64: string }>;
+  jsonSchema: Record<string, unknown>;
+  outputSchema: z.ZodType<T>;
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+}): Promise<T> {
+  const session = createOpenAiCompatibleJsonSession(params);
+
+  const baseUserMessage: OpenAiCompatibleMessage = {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: `${params.prompt}\nRespond strictly with JSON conforming to:\n${JSON.stringify(params.jsonSchema)}`,
+      },
+      ...params.images.map((img) => ({
+        type: "image_url",
+        image_url: {
+          url: `data:${img.mimeType};base64,${img.base64}`,
+        },
+      })),
+    ],
+  };
+
+  const firstText = await session.requestJson([baseUserMessage]);
   try {
     return parseAndValidateAiJson(firstText, params.outputSchema);
   } catch (firstErr) {
@@ -218,10 +265,10 @@ async function callOpenAiCompatibleStructured<T>(params: {
     ) {
       throw firstErr;
     }
-    if (httpAttempts >= MAX_OPENAI_COMPATIBLE_HTTP_ATTEMPTS) {
+    if (session.getAttemptCount() >= session.getMaxAttempts()) {
       throw firstErr;
     }
-    const repairText = await executeWithDowngrade([
+    const repairText = await session.requestJson([
       baseUserMessage,
       { role: "assistant", content: firstText.slice(0, 2000) },
       {

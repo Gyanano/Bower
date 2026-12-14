@@ -641,6 +641,7 @@ export interface ApplyComponentAiProposalCoreInput {
   expectedInstanceUid?: string;
   expectedVersion?: number;
   proposal: AiComponentProposal;
+  tasteSlug?: string;
   jobId?: string;
   provider?: AiProviderId;
   model?: string;
@@ -4771,7 +4772,7 @@ export class VaultManager {
         name: existing?.meta.name ?? rawInput.slug,
         category: existing?.meta.category ?? "micro-interaction",
         framework: "react-tailwind",
-        tasteSlug: existing?.meta.tasteSlug,
+        tasteSlug: existing?.meta.tasteSlug ?? rawInput.tasteSlug,
         sourceInspirationIds: sourceIds,
         summary: proposal.summary,
         tags: mergedTags,

@@ -44,6 +44,112 @@ function isGeminiJsonSchemaUnsupported(status: number, bodyText: string): boolea
   );
 }
 
+export interface GeminiJsonSessionParams {
+  apiKey: string;
+  model: string;
+  baseUrl?: string;
+  jsonSchema: Record<string, unknown>;
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+}
+
+export interface GeminiJsonRequestOptions {
+  maxOutputTokens?: number;
+}
+
+export interface GeminiJsonSession {
+  requestJson(
+    parts: Array<Record<string, unknown>>,
+    options?: GeminiJsonRequestOptions,
+  ): Promise<string>;
+  hasResponseJsonSchema(): boolean;
+}
+
+export function createGeminiJsonSession(params: GeminiJsonSessionParams): GeminiJsonSession {
+  const safeBase = assertSafeGeminiEndpoint(params.baseUrl ?? GEMINI_DEFAULT_BASE_URL);
+  const cleanBase = safeBase.href.replace(/\/+$/, "");
+  const url = `${cleanBase}/models/${encodeURIComponent(params.model)}:generateContent`;
+  const fetchImpl = params.fetchImpl ?? globalThis.fetch;
+
+  let includeResponseJsonSchema = true;
+
+  const requestJson = async (
+    parts: Array<Record<string, unknown>>,
+    options?: GeminiJsonRequestOptions,
+  ): Promise<string> => {
+    const executeCall = async (activeParts: Array<Record<string, unknown>>): Promise<string> => {
+      const generationConfig: Record<string, unknown> = {
+        responseMimeType: "application/json",
+      };
+      if (includeResponseJsonSchema) {
+        generationConfig.responseJsonSchema = params.jsonSchema;
+      }
+      if (options?.maxOutputTokens !== undefined) {
+        generationConfig.maxOutputTokens = options.maxOutputTokens;
+      }
+
+      const response = await fetchWithNoRedirect(fetchImpl, url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": params.apiKey,
+        },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: activeParts }],
+          generationConfig,
+        }),
+        signal: params.signal,
+      });
+
+      const bodyText = await response.text();
+      if (!response.ok) {
+        if (includeResponseJsonSchema && isGeminiJsonSchemaUnsupported(response.status, bodyText)) {
+          includeResponseJsonSchema = false;
+          return executeCall(activeParts);
+        }
+        throw new BowerError(
+          "AI_RESPONSE_INVALID",
+          `Gemini API returned HTTP ${response.status}: ${bodyText.slice(0, 300)}`,
+          { status: response.status },
+        );
+      }
+
+      let payload: GeminiApiResponse;
+      try {
+        payload = JSON.parse(bodyText) as GeminiApiResponse;
+      } catch {
+        throw new BowerError("AI_RESPONSE_INVALID", "Gemini API returned non-JSON envelope");
+      }
+
+      const candidate = payload.candidates?.[0];
+      if (!candidate) {
+        throw new BowerError("AI_RESPONSE_INVALID", "Gemini response contained empty candidates");
+      }
+      if (candidate.finishReason === "MAX_TOKENS") {
+        throw new BowerError("AI_RESPONSE_INVALID", "Gemini response truncated at MAX_TOKENS", {
+          truncated: true,
+        });
+      }
+
+      const text = (candidate.content?.parts ?? [])
+        .map((part) => part.text ?? "")
+        .join("")
+        .trim();
+      if (!text) {
+        throw new BowerError("AI_RESPONSE_INVALID", "Gemini candidate contained no text");
+      }
+      return text;
+    };
+
+    return executeCall(parts);
+  };
+
+  return {
+    requestJson,
+    hasResponseJsonSchema: () => includeResponseJsonSchema,
+  };
+}
+
 async function callGeminiStructured<T>(params: {
   apiKey: string;
   model: string;
@@ -55,10 +161,14 @@ async function callGeminiStructured<T>(params: {
   signal?: AbortSignal;
   fetchImpl?: FetchLike;
 }): Promise<T> {
-  const safeBase = assertSafeGeminiEndpoint(params.baseUrl ?? GEMINI_DEFAULT_BASE_URL);
-  const cleanBase = safeBase.href.replace(/\/+$/, "");
-  const url = `${cleanBase}/models/${encodeURIComponent(params.model)}:generateContent`;
-  const fetchImpl = params.fetchImpl ?? globalThis.fetch;
+  const session = createGeminiJsonSession({
+    apiKey: params.apiKey,
+    model: params.model,
+    baseUrl: params.baseUrl,
+    jsonSchema: params.jsonSchema,
+    signal: params.signal,
+    fetchImpl: params.fetchImpl,
+  });
 
   const baseParts: Array<Record<string, unknown>> = [
     { text: params.prompt },
@@ -70,68 +180,7 @@ async function callGeminiStructured<T>(params: {
     })),
   ];
 
-  let includeResponseJsonSchema = true;
-
-  const executeCall = async (parts: Array<Record<string, unknown>>): Promise<string> => {
-    const generationConfig: Record<string, unknown> = {
-      responseMimeType: "application/json",
-    };
-    if (includeResponseJsonSchema) {
-      generationConfig.responseJsonSchema = params.jsonSchema;
-    }
-
-    const response = await fetchWithNoRedirect(fetchImpl, url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": params.apiKey,
-      },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts }],
-        generationConfig,
-      }),
-      signal: params.signal,
-    });
-
-    const bodyText = await response.text();
-    if (!response.ok) {
-      if (includeResponseJsonSchema && isGeminiJsonSchemaUnsupported(response.status, bodyText)) {
-        includeResponseJsonSchema = false;
-        return executeCall(parts);
-      }
-      throw new BowerError(
-        "AI_RESPONSE_INVALID",
-        `Gemini API returned HTTP ${response.status}: ${bodyText.slice(0, 300)}`,
-        { status: response.status },
-      );
-    }
-
-    let payload: GeminiApiResponse;
-    try {
-      payload = JSON.parse(bodyText) as GeminiApiResponse;
-    } catch {
-      throw new BowerError("AI_RESPONSE_INVALID", "Gemini API returned non-JSON envelope");
-    }
-
-    const candidate = payload.candidates?.[0];
-    if (!candidate) {
-      throw new BowerError("AI_RESPONSE_INVALID", "Gemini response contained empty candidates");
-    }
-    if (candidate.finishReason === "MAX_TOKENS") {
-      throw new BowerError("AI_RESPONSE_INVALID", "Gemini response truncated at MAX_TOKENS");
-    }
-
-    const text = (candidate.content?.parts ?? [])
-      .map((part) => part.text ?? "")
-      .join("")
-      .trim();
-    if (!text) {
-      throw new BowerError("AI_RESPONSE_INVALID", "Gemini candidate contained no text");
-    }
-    return text;
-  };
-
-  const firstText = await executeCall(baseParts);
+  const firstText = await session.requestJson(baseParts);
   try {
     return parseAndValidateAiJson(firstText, params.outputSchema);
   } catch (firstErr) {
@@ -141,8 +190,7 @@ async function callGeminiStructured<T>(params: {
     ) {
       throw firstErr;
     }
-    // At most 1 automatic repair retry
-    const repairText = await executeCall([
+    const repairText = await session.requestJson([
       {
         text: `${params.prompt}\n\nYour previous response failed JSON/schema validation (${firstErr.message}). Return ONLY a single valid JSON object matching the exact schema:\n${JSON.stringify(params.jsonSchema)}`,
       },

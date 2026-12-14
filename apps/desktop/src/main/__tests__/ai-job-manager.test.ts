@@ -11,6 +11,7 @@ import {
 import {
   type AiJobRecord,
   BowerError,
+  type ComponentDetail,
   type DesignTokensDtcgInput,
   GEMINI_API_ORIGIN,
   InspirationMetaSchema,
@@ -22,9 +23,14 @@ import {
 } from "@bower/shared";
 import sharp from "sharp";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AiJobManager } from "../ai-job-manager.js";
+import {
+  AI_JOB_LIST_PLACEHOLDER_CODE,
+  AiJobManager,
+  type ComponentVideoKeyframeExtractor,
+} from "../ai-job-manager.js";
 import { DesktopStartupState } from "../bootstrap.js";
 import { registerIpcHandlers } from "../ipc-handlers.js";
+import type { PreviewCompiler } from "../preview-compiler.js";
 import { resolveAllowedRendererEntry } from "../security.js";
 import { AppSettingsStore } from "../settings-store.js";
 
@@ -132,6 +138,8 @@ async function createAiHarness(options?: {
   maxJobDurationMs?: number;
   retryBaseDelayMs?: number;
   secretStoreTestHooks?: SecretStoreTestHooks;
+  previewCompiler?: Pick<PreviewCompiler, "compileSmoke">;
+  videoKeyframeExtractor?: ComponentVideoKeyframeExtractor;
 }) {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-ai-mgr-"));
   const cacheRoot = path.join(root, "cache");
@@ -167,6 +175,10 @@ async function createAiHarness(options?: {
     perRequestTimeoutMs: options?.perRequestTimeoutMs ?? 45_000,
     maxJobDurationMs: options?.maxJobDurationMs ?? 90_000,
     retryBaseDelayMs: options?.retryBaseDelayMs ?? 10,
+    ...(options?.previewCompiler ? { previewCompiler: options.previewCompiler } : {}),
+    ...(options?.videoKeyframeExtractor
+      ? { videoKeyframeExtractor: options.videoKeyframeExtractor }
+      : {}),
   });
 
   const allowedEntry = resolveAllowedRendererEntry({ isPackaged: true, rendererIndexPath });
@@ -1325,5 +1337,815 @@ describe("[B2/B3] AiJobManager queue, origin-bound credentials, instanceUid/vers
       },
     ]);
     expect(sentRequests.some((r) => r.auth?.includes("sk-secret-for-b-leak-test"))).toBe(false);
+  });
+});
+
+const VALID_COMPONENT_CODE = [
+  'import { useState } from "react";',
+  "",
+  "export default function Component() {",
+  "  const [active, setActive] = useState(false);",
+  '  const label = active ? "开" : "关";',
+  "  return (",
+  '    <button type="button" onClick={() => setActive((value) => !value)}>',
+  "      {label}",
+  "    </button>",
+  "  );",
+  "}",
+  "",
+].join("\n");
+
+const REFINED_COMPONENT_CODE = [
+  'import { useState } from "react";',
+  "",
+  "export default function Component() {",
+  "  const [active, setActive] = useState(false);",
+  '  const label = active ? "开" : "关";',
+  "  return (",
+  '    <button type="button" data-compact="true" onClick={() => setActive((value) => !value)}>',
+  "      {label}",
+  "    </button>",
+  "  );",
+  "}",
+  "",
+].join("\n");
+
+function buildComponentJobPayload(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    summary: "AI 磁吸按钮",
+    code: VALID_COMPONENT_CODE,
+    runtimeDeps: ["react"],
+    previewParams: {
+      viewport: { width: 720, height: 420 },
+      background: "taste",
+      scale: 1,
+      defaultProps: { label: "立即体验" },
+      autoplay: true,
+      respectReducedMotion: true,
+    },
+    aestheticTags: ["弹性", "暗色高光"],
+    designNotes: "柔和回弹与分层高光",
+    ...overrides,
+  };
+}
+
+function buildRefineJobPayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    ...buildComponentJobPayload({
+      code: REFINED_COMPONENT_CODE,
+      summary: "AI 磁吸按钮 · 紧凑版",
+      aestheticTags: ["克制", "暗色高光"],
+      designNotes: "保持弹性并收敛圆角",
+    }),
+    changeSummary: "缩小圆角并降低回弹幅度",
+    ...overrides,
+  };
+}
+
+function buildGeminiJobResponse(text: string, finishReason = "STOP"): Response {
+  return new Response(
+    JSON.stringify({
+      candidates: [{ finishReason, content: { parts: [{ text }] } }],
+    }),
+    { status: 200 },
+  );
+}
+
+function readGeminiRequestBody(init?: RequestInit): {
+  prompt: string;
+  inlineDataCount: number;
+  generationConfig: Record<string, unknown>;
+} {
+  const body = JSON.parse(String(init?.body ?? "{}")) as {
+    contents?: Array<{ parts?: Array<Record<string, unknown>> }>;
+    generationConfig?: Record<string, unknown>;
+  };
+  const parts = body.contents?.[0]?.parts ?? [];
+  let prompt = "";
+  let inlineDataCount = 0;
+  for (const part of parts) {
+    if (typeof part.text === "string") {
+      prompt += `${part.text}\n`;
+    }
+    if (part.inlineData) {
+      inlineDataCount += 1;
+    }
+  }
+  return {
+    prompt,
+    inlineDataCount,
+    generationConfig: body.generationConfig ?? {},
+  };
+}
+
+function asciiBytes(value: string): number[] {
+  return Array.from(value, (char) => char.charCodeAt(0));
+}
+
+function makeMp4Fixture(majorBrand = "isom"): Uint8Array {
+  const bytes = new Uint8Array(24);
+  bytes.set([0, 0, 0, 20], 0);
+  bytes.set(asciiBytes("ftyp"), 4);
+  bytes.set(asciiBytes(majorBrand), 8);
+  bytes.set([0, 0, 0, 0], 12);
+  bytes.set(asciiBytes(majorBrand), 16);
+  return bytes;
+}
+
+async function createSampleJpeg(): Promise<Uint8Array> {
+  const buffer = await sharp({
+    create: {
+      width: 64,
+      height: 48,
+      channels: 3,
+      background: { r: 40, g: 80, b: 160 },
+    },
+  })
+    .jpeg({ quality: 80 })
+    .toBuffer();
+  return new Uint8Array(buffer);
+}
+
+describe("Track C component AI jobs: replication, refine, apply and taste memory", () => {
+  it("runs the full loop: replicate -> listJob trim -> apply version+1 -> refine -> tags enter next prompt", async () => {
+    const prompts: string[] = [];
+    let modelCall = 0;
+    const h = await createAiHarness({
+      fetchImpl: async (_input, init) => {
+        prompts.push(readGeminiRequestBody(init).prompt);
+        modelCall += 1;
+        if (modelCall === 2) {
+          return buildGeminiJobResponse(JSON.stringify(buildRefineJobPayload()));
+        }
+        return buildGeminiJobResponse(JSON.stringify(buildComponentJobPayload()));
+      },
+    });
+    await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-component-loop",
+      expectedOrigin: GEMINI_API_ORIGIN,
+    });
+    const png = await createSamplePng([20, 120, 230]);
+    const imported = await h.vaultManager.importImage({
+      bytesBase64: png.toString("base64"),
+      title: "发光按钮参考",
+    });
+    await h.vaultManager.upsertTaste({
+      slug: "my-taste",
+      name: "个人风格",
+      tokens: makeBaseTokens() as DesignTokensDtcgInput as never,
+      summary: "克制高光",
+      tags: ["暗色"],
+    });
+    const existing = await h.vaultManager.upsertComponent({
+      slug: "studio-button",
+      name: "磁吸按钮",
+      category: "micro-interaction",
+      runtimeDeps: ["react"],
+      sourceInspirationIds: [imported.inspiration.id],
+      code: VALID_COMPONENT_CODE,
+    });
+    const session = h.vaultManager.getSessionRef();
+    const vaultEvents: VaultEvent[] = [];
+    const unsubscribeVaultEvents = h.vaultManager.onVaultEvent((event) => {
+      vaultEvents.push(event);
+    });
+
+    const startRes = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startComponentReplication, {
+      session,
+      sourceInspirationIds: [imported.inspiration.id],
+      brief: "做一个吸光且带弹性的暗色按钮",
+      tasteSlug: "my-taste",
+      targetSlug: "studio-button",
+      expectedInstanceUid: existing.meta.instanceUid,
+      expectedVersion: existing.meta.version,
+    });
+    expect(startRes.ok).toBe(true);
+    if (!startRes.ok) throw new Error("Expected replication job");
+    const replicationJob = startRes.data;
+    await waitForCondition(
+      () => h.aiJobManager.listJobs({ kind: "component-replication" })[0]?.status === "succeeded",
+    );
+    expect(prompts[0]).toContain("做一个吸光且带弹性的暗色按钮");
+    expect(prompts[0]).toContain("发光按钮参考");
+    expect(prompts[0]).toContain("个人风格");
+
+    const listed = h.aiJobManager.listJobs({ kind: "component-replication" });
+    expect(listed[0]?.componentReplicationResult?.summary).toBe("AI 磁吸按钮");
+    expect(listed[0]?.componentReplicationResult?.code).toBe(AI_JOB_LIST_PLACEHOLDER_CODE);
+    expect(JSON.stringify(listed)).not.toContain("useState(false)");
+    expect(JSON.stringify(listed).length).toBeLessThan(4096);
+    const resolved = h.aiJobManager.getComponentProposalForApply(replicationJob.jobId);
+    expect(resolved.proposal.code).toBe(VALID_COMPONENT_CODE);
+
+    const applyRes = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.applyAiProposal, {
+      session,
+      proposalId: replicationJob.jobId,
+    });
+    expect(applyRes.ok).toBe(true);
+    if (!applyRes.ok) throw new Error("Expected apply result");
+    const applied = applyRes.data;
+    expect(applied.meta.version).toBe(2);
+    expect(applied.meta.instanceUid).toBe(existing.meta.instanceUid);
+    expect(applied.meta.origin).toBe("ai-replicate");
+    expect(applied.meta.tags).toEqual(["弹性", "暗色高光"]);
+    expect(applied.meta.tasteSlug).toBe("my-taste");
+    expect(applied.meta.aiReplication).toMatchObject({
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      promptVersion: "component-v1",
+      brief: "做一个吸光且带弹性的暗色按钮",
+      baseComponentSlug: "studio-button",
+      baseComponentVersion: 1,
+      jobId: replicationJob.jobId,
+      sourceInspirationIds: [imported.inspiration.id],
+    });
+    expect(applied.meta.aiReplication?.promptHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(applied.code).toBe(VALID_COMPONENT_CODE);
+    expect(
+      vaultEvents.some(
+        (event) => event.type === "component:upserted" && event.component.slug === "studio-button",
+      ),
+    ).toBe(true);
+    unsubscribeVaultEvents();
+
+    const staleApply = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.applyAiProposal, {
+      session,
+      proposalId: replicationJob.jobId,
+      expectedVersion: 1,
+    });
+    expect(staleApply.ok).toBe(false);
+    if (!staleApply.ok) {
+      expect(staleApply.error.code).toBe("VERSION_CONFLICT");
+    }
+    const wrongInstanceApply = await h.invoke<ComponentDetail>(
+      IPC_CHANNELS.components.applyAiProposal,
+      {
+        session,
+        proposalId: replicationJob.jobId,
+        expectedInstanceUid: "0b9d5f1e-7a0a-4e2e-9e95-6a2f0f2a2c11",
+      },
+    );
+    expect(wrongInstanceApply.ok).toBe(false);
+    if (!wrongInstanceApply.ok) {
+      expect(wrongInstanceApply.error.code).toBe("ENTITY_INSTANCE_MISMATCH");
+    }
+
+    const refineStart = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startComponentRefine, {
+      session,
+      componentSlug: "studio-button",
+      instruction: "把按钮做得更克制，减小圆角",
+      expectedInstanceUid: applied.meta.instanceUid,
+      expectedVersion: 2,
+    });
+    expect(refineStart.ok).toBe(true);
+    if (!refineStart.ok) throw new Error("Expected refine job");
+    await waitForCondition(
+      () => h.aiJobManager.listJobs({ kind: "component-refine" })[0]?.status === "succeeded",
+    );
+    expect(prompts[1]).toContain("把按钮做得更克制，减小圆角");
+    expect(prompts[1]).toContain("useState(false)");
+    expect(prompts[1]).toContain("previewParams");
+    expect(prompts[1]).toContain("弹性");
+
+    const refineApply = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.applyAiProposal, {
+      session,
+      proposalId: refineStart.data.jobId,
+    });
+    expect(refineApply.ok).toBe(true);
+    if (!refineApply.ok) throw new Error("Expected refine apply");
+    expect(refineApply.data.meta.version).toBe(3);
+    expect(refineApply.data.meta.tags).toEqual(["弹性", "暗色高光", "克制"]);
+    expect(refineApply.data.meta.aiReplication?.baseComponentVersion).toBe(2);
+    expect(refineApply.data.code).toBe(REFINED_COMPONENT_CODE);
+
+    const nextStart = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startComponentReplication, {
+      session,
+      sourceInspirationIds: [imported.inspiration.id],
+      brief: "基于已沉淀的审美标签继续做一版按钮",
+      tasteSlug: "my-taste",
+      targetSlug: "studio-button",
+      expectedVersion: 3,
+    });
+    expect(nextStart.ok).toBe(true);
+    await waitForCondition(
+      () =>
+        h.aiJobManager.listJobs({ kind: "component-replication" })[0]?.jobId !==
+          replicationJob.jobId &&
+        h.aiJobManager.listJobs({ kind: "component-replication" })[0]?.status === "succeeded",
+    );
+    expect(prompts[2]).toContain("基于已沉淀的审美标签继续做一版按钮");
+    expect(prompts[2]).toContain("已采纳组件审美标签频次");
+    expect(prompts[2]).toContain("克制");
+    expect(prompts[2]).toContain("暗色高光");
+  });
+
+  it("rejects demo assets, demo apply targets, stale locks and session mismatches", async () => {
+    const h = await createAiHarness({
+      fetchImpl: async () => buildGeminiJobResponse(JSON.stringify(buildComponentJobPayload())),
+      previewCompiler: { compileSmoke: async () => ({ warnings: [] }) },
+    });
+    await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-component-guards",
+      expectedOrigin: GEMINI_API_ORIGIN,
+    });
+    const png = await createSamplePng([60, 130, 210]);
+    const demoInsp = await h.vaultManager.importImage({
+      bytesBase64: png.toString("base64"),
+      title: "Demo Inspiration",
+      isDemo: true,
+    });
+    const personalInsp = await h.vaultManager.importImage({
+      bytesBase64: png.toString("base64"),
+      title: "Personal Inspiration",
+    });
+    const session = h.vaultManager.getSessionRef();
+
+    await expect(
+      h.aiJobManager.startComponentReplication({
+        session,
+        sourceInspirationIds: [demoInsp.inspiration.id],
+        brief: "demo source",
+      }),
+    ).rejects.toMatchObject({ code: "DEMO_ASSET_READONLY_FOR_AI" });
+
+    const demoComponent = await h.vaultManager.upsertComponent({
+      slug: "demo-button",
+      name: "Demo Button",
+      category: "micro-interaction",
+      isDemo: true,
+      code: VALID_COMPONENT_CODE,
+    });
+    await expect(
+      h.aiJobManager.startComponentRefine({
+        session,
+        componentSlug: demoComponent.meta.slug,
+        instruction: "demo refine",
+      }),
+    ).rejects.toMatchObject({ code: "DEMO_ASSET_READONLY_FOR_AI" });
+    await expect(
+      h.aiJobManager.startComponentReplication({
+        session,
+        sourceInspirationIds: [personalInsp.inspiration.id],
+        brief: "demo target",
+        targetSlug: demoComponent.meta.slug,
+      }),
+    ).rejects.toMatchObject({ code: "DEMO_ASSET_READONLY_FOR_AI" });
+
+    const startRes = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startComponentReplication, {
+      session,
+      sourceInspirationIds: [personalInsp.inspiration.id],
+      brief: "生成新组件",
+    });
+    expect(startRes.ok).toBe(true);
+    if (!startRes.ok) throw new Error("Expected new component job");
+    const job = startRes.data;
+    await waitForCondition(
+      () => h.aiJobManager.listJobs({ kind: "component-replication" })[0]?.status === "succeeded",
+    );
+    expect(job.targetIdOrSlug).toMatch(/^ai-component-/);
+    await h.vaultManager.upsertComponent({
+      slug: job.targetIdOrSlug,
+      name: "Demo Override",
+      category: "micro-interaction",
+      isDemo: true,
+      code: VALID_COMPONENT_CODE,
+    });
+    const demoApply = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.applyAiProposal, {
+      session,
+      proposalId: job.jobId,
+    });
+    expect(demoApply.ok).toBe(false);
+    if (!demoApply.ok) {
+      expect(demoApply.error.code).toBe("DEMO_ASSET_READONLY_FOR_AI");
+    }
+
+    const otherSession = {
+      vaultInstanceKey: "b".repeat(64),
+      vaultEpoch: 9,
+    };
+    const sessionMismatch = await h.invoke<ComponentDetail>(
+      IPC_CHANNELS.components.applyAiProposal,
+      {
+        session: otherSession,
+        proposalId: job.jobId,
+      },
+    );
+    expect(sessionMismatch.ok).toBe(false);
+    if (!sessionMismatch.ok) {
+      expect(sessionMismatch.error.code).toBe("VAULT_TARGET_MISMATCH");
+    }
+
+    const locked = await h.vaultManager.upsertComponent({
+      slug: "locked-button",
+      name: "Locked Button",
+      category: "micro-interaction",
+      runtimeDeps: ["react"],
+      code: VALID_COMPONENT_CODE,
+    });
+    const staleStart = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startComponentReplication, {
+      session,
+      sourceInspirationIds: [personalInsp.inspiration.id],
+      brief: "锁定测试",
+      targetSlug: locked.meta.slug,
+      expectedVersion: 99,
+    });
+    expect(staleStart.ok).toBe(false);
+    if (!staleStart.ok) {
+      expect(staleStart.error.code).toBe("VERSION_CONFLICT");
+    }
+    const staleInstance = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startComponentReplication, {
+      session,
+      sourceInspirationIds: [personalInsp.inspiration.id],
+      brief: "锁定测试",
+      targetSlug: locked.meta.slug,
+      expectedInstanceUid: "0b9d5f1e-7a0a-4e2e-9e95-6a2f0f2a2c11",
+    });
+    expect(staleInstance.ok).toBe(false);
+    if (!staleInstance.ok) {
+      expect(staleInstance.error.code).toBe("ENTITY_INSTANCE_MISMATCH");
+    }
+  });
+
+  it("blocks boundOrigin drift and redirects for component jobs, and cancels on Vault switch", async () => {
+    let fetchCalls = 0;
+    const h = await createAiHarness({
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return buildGeminiJobResponse(JSON.stringify(buildComponentJobPayload()));
+      },
+      previewCompiler: { compileSmoke: async () => ({ warnings: [] }) },
+    });
+    await h.invoke(IPC_CHANNELS.ai.updateSettings, {
+      activeProvider: "openai-compatible",
+      openaiCompatible: { baseUrl: "https://origin-a.example.com/v1", model: "gpt-4.1-mini" },
+    });
+    await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "openai-compatible",
+      apiKey: "sk-component-origin-a",
+      expectedOrigin: "https://origin-a.example.com",
+    });
+    await h.vaultManager.importImage({
+      bytesBase64: (await createSamplePng()).toString("base64"),
+      title: "A",
+    });
+    const session = h.vaultManager.getSessionRef();
+    const insp = h.vaultManager.listInspirations()[0];
+    if (!insp) throw new Error("Expected inspiration");
+    await h.invoke(IPC_CHANNELS.ai.updateSettings, {
+      openaiCompatible: { baseUrl: "https://origin-b.example.com/v1" },
+    });
+    const blocked = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startComponentReplication, {
+      session,
+      sourceInspirationIds: [insp.id],
+      brief: "origin block",
+    });
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) {
+      expect(blocked.error.code).toBe("AI_ENDPOINT_ORIGIN_CHANGED");
+    }
+    expect(fetchCalls).toBe(0);
+
+    const redirectHarness = await createAiHarness({
+      fetchImpl: async () => new Response("", { status: 302 }),
+      previewCompiler: { compileSmoke: async () => ({ warnings: [] }) },
+    });
+    await redirectHarness.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-redirect",
+      expectedOrigin: GEMINI_API_ORIGIN,
+    });
+    const redirectInsp = await redirectHarness.vaultManager.importImage({
+      bytesBase64: (await createSamplePng()).toString("base64"),
+      title: "Redirect",
+    });
+    const redirectStart = await redirectHarness.invoke<AiJobRecord>(
+      IPC_CHANNELS.ai.startComponentReplication,
+      {
+        session: redirectHarness.vaultManager.getSessionRef(),
+        sourceInspirationIds: [redirectInsp.inspiration.id],
+        brief: "redirect block",
+      },
+    );
+    expect(redirectStart.ok).toBe(true);
+    if (!redirectStart.ok) throw new Error("Expected redirect job");
+    await waitForCondition(
+      () =>
+        redirectHarness.aiJobManager
+          .listJobs()
+          .find((job) => job.jobId === redirectStart.data.jobId)?.status === "failed",
+    );
+    const failedJob = redirectHarness.aiJobManager
+      .listJobs()
+      .find((job) => job.jobId === redirectStart.data.jobId);
+    expect(failedJob?.errorCode).toBe("EXTERNAL_URL_BLOCKED");
+
+    const started = createDeferred<void>();
+    const release = createDeferred<void>();
+    const seenSignals: AbortSignal[] = [];
+    const cancelHarness = await createAiHarness({
+      fetchImpl: async (_url, init) => {
+        if (init?.signal) {
+          seenSignals.push(init.signal);
+        }
+        started.resolve();
+        await new Promise<void>((resolve, reject) => {
+          if (init?.signal?.aborted) {
+            reject(new DOMException("Aborted", "AbortError"));
+            return;
+          }
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+          void release.promise.then(resolve);
+        });
+        return buildGeminiJobResponse(JSON.stringify(buildComponentJobPayload()));
+      },
+      previewCompiler: { compileSmoke: async () => ({ warnings: [] }) },
+    });
+    await cancelHarness.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-cancel",
+      expectedOrigin: GEMINI_API_ORIGIN,
+    });
+    const cancelInsp = await cancelHarness.vaultManager.importImage({
+      bytesBase64: (await createSamplePng()).toString("base64"),
+      title: "Cancel",
+    });
+    const cancelJob = await cancelHarness.aiJobManager.startComponentReplication({
+      session: cancelHarness.vaultManager.getSessionRef(),
+      sourceInspirationIds: [cancelInsp.inspiration.id],
+      brief: "运行中切库",
+    });
+    await started.promise;
+    await cancelHarness.vaultManager.open(cancelHarness.vaultBDir, {
+      name: "Vault B",
+      createIfMissing: true,
+    });
+    expect(seenSignals.every((signal) => signal.aborted)).toBe(true);
+    await waitForCondition(
+      () =>
+        cancelHarness.aiJobManager.listJobs().find((job) => job.jobId === cancelJob.jobId)
+          ?.status === "cancelled",
+    );
+    expect(
+      cancelHarness.events.some(
+        (event) =>
+          event.type === "ai:job:updated" &&
+          event.job.jobId === cancelJob.jobId &&
+          event.job.status === "cancelled",
+      ),
+    ).toBe(true);
+    release.resolve();
+  });
+
+  it("reuses Track A video keyframes and rejects source plans above the 8-image budget", async () => {
+    const jpeg = await createSampleJpeg();
+    const videoCalls: Array<{
+      absPath: string;
+      keyframeCount: number;
+      sessionKey: string;
+      mimeType: string;
+    }> = [];
+    let modelCalls = 0;
+    let lastInlineData = 0;
+    const h = await createAiHarness({
+      fetchImpl: async (_input, init) => {
+        modelCalls += 1;
+        lastInlineData = readGeminiRequestBody(init).inlineDataCount;
+        return buildGeminiJobResponse(JSON.stringify(buildComponentJobPayload()));
+      },
+      previewCompiler: { compileSmoke: async () => ({ warnings: [] }) },
+      videoKeyframeExtractor: async (input) => {
+        videoCalls.push({
+          absPath: input.absPath,
+          keyframeCount: input.keyframeCount,
+          sessionKey: input.sessionKey,
+          mimeType: input.mimeType,
+        });
+        const count = 1 + input.keyframeCount;
+        return {
+          frames: Array.from({ length: count }, (_value, index) => ({
+            timeMs: index * 500,
+            jpeg,
+          })),
+        };
+      },
+    });
+    h.vaultManager.setVideoPosterExtractor(async () => ({
+      width: 320,
+      height: 180,
+      durationMs: 4000,
+      hasAudio: false,
+      posterJpeg: jpeg,
+    }));
+    await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-video",
+      expectedOrigin: GEMINI_API_ORIGIN,
+    });
+    const clipPath = path.join(h.root, "clip-a.mp4");
+    await fsp.writeFile(clipPath, makeMp4Fixture("isom"));
+    const importedVideo = await h.vaultManager.importMedia({
+      filePath: clipPath,
+      title: "视频灵感",
+    });
+    const session = h.vaultManager.getSessionRef();
+    const startRes = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startComponentReplication, {
+      session,
+      sourceInspirationIds: [importedVideo.inspiration.id],
+      brief: "用视频关键帧复刻微交互",
+    });
+    expect(startRes.ok).toBe(true);
+    if (!startRes.ok) throw new Error("Expected video replication job");
+    await waitForCondition(
+      () => h.aiJobManager.listJobs({ kind: "component-replication" })[0]?.status === "succeeded",
+    );
+    expect(videoCalls).toHaveLength(1);
+    expect(videoCalls[0]?.keyframeCount).toBe(3);
+    expect(videoCalls[0]?.mimeType).toBe("video/mp4");
+    expect(videoCalls[0]?.absPath.endsWith(".mp4")).toBe(true);
+    expect(videoCalls[0]?.sessionKey).toMatch(/^[1-9][0-9]*-[0-9a-f]{12}$/);
+    expect(lastInlineData).toBe(4);
+    expect(modelCalls).toBe(1);
+
+    const applied = await h.invoke<ComponentDetail>(IPC_CHANNELS.components.applyAiProposal, {
+      session,
+      proposalId: startRes.data.jobId,
+    });
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) throw new Error("Expected video proposal apply");
+    expect(applied.data.meta.aiReplication?.sourceFrames).toEqual([
+      { inspirationId: importedVideo.inspiration.id, timeMs: 0 },
+      { inspirationId: importedVideo.inspiration.id, timeMs: 500 },
+      { inspirationId: importedVideo.inspiration.id, timeMs: 1000 },
+      { inspirationId: importedVideo.inspiration.id, timeMs: 1500 },
+    ]);
+
+    const clipBPath = path.join(h.root, "clip-b.mp4");
+    await fsp.writeFile(clipBPath, makeMp4Fixture("mp42"));
+    const importedVideoB = await h.vaultManager.importMedia({
+      filePath: clipBPath,
+      title: "视频灵感 B",
+    });
+    const imageInsp = await h.vaultManager.importImage({
+      bytesBase64: (await createSamplePng()).toString("base64"),
+      title: "图片素材",
+    });
+    const callsBefore = modelCalls;
+    await expect(
+      h.aiJobManager.startComponentReplication({
+        session,
+        sourceInspirationIds: [
+          importedVideo.inspiration.id,
+          importedVideoB.inspiration.id,
+          imageInsp.inspiration.id,
+        ],
+        brief: "超过八张图预算",
+      }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(modelCalls).toBe(callsBefore);
+  });
+
+  it("runs real esbuild compile smoke validation, repairs invalid TSX once and rejects malicious code", async () => {
+    const prompts: string[] = [];
+    let calls = 0;
+    const h = await createAiHarness({
+      fetchImpl: async (_input, init) => {
+        prompts.push(readGeminiRequestBody(init).prompt);
+        calls += 1;
+        const payload =
+          calls === 1
+            ? buildComponentJobPayload({
+                code: "export default function Component() {\n  return <div>;\n}\n",
+              })
+            : buildComponentJobPayload();
+        return buildGeminiJobResponse(JSON.stringify(payload));
+      },
+    });
+    await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-compile-smoke",
+      expectedOrigin: GEMINI_API_ORIGIN,
+    });
+    const png = await createSamplePng([90, 150, 220]);
+    const imported = await h.vaultManager.importImage({
+      bytesBase64: png.toString("base64"),
+      title: "Compile Source",
+    });
+    const startRes = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startComponentReplication, {
+      session: h.vaultManager.getSessionRef(),
+      sourceInspirationIds: [imported.inspiration.id],
+      brief: "编译冒烟验证",
+    });
+    expect(startRes.ok).toBe(true);
+    if (!startRes.ok) throw new Error("Expected compile smoke job");
+    await waitForCondition(
+      () => h.aiJobManager.listJobs({ kind: "component-replication" })[0]?.status === "succeeded",
+    );
+    expect(calls).toBe(2);
+    expect(prompts[1]).toContain("COMPONENT_COMPILE_FAILED");
+    const success = h.aiJobManager.listJobs({ kind: "component-replication" })[0];
+    expect(success?.componentReplicationResult?.code).toBe(AI_JOB_LIST_PLACEHOLDER_CODE);
+    expect(h.aiJobManager.getComponentProposalForApply(startRes.data.jobId).proposal.code).toBe(
+      VALID_COMPONENT_CODE,
+    );
+
+    let maliciousCalls = 0;
+    const maliciousHarness = await createAiHarness({
+      fetchImpl: async () => {
+        maliciousCalls += 1;
+        return buildGeminiJobResponse(
+          JSON.stringify(
+            buildComponentJobPayload({
+              code: 'import fs from "node:fs";\nexport default function Component(){ return null; }\n',
+            }),
+          ),
+        );
+      },
+    });
+    await maliciousHarness.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-malicious",
+      expectedOrigin: GEMINI_API_ORIGIN,
+    });
+    const maliciousInsp = await maliciousHarness.vaultManager.importImage({
+      bytesBase64: png.toString("base64"),
+      title: "Malicious",
+    });
+    const maliciousStart = await maliciousHarness.invoke<AiJobRecord>(
+      IPC_CHANNELS.ai.startComponentReplication,
+      {
+        session: maliciousHarness.vaultManager.getSessionRef(),
+        sourceInspirationIds: [maliciousInsp.inspiration.id],
+        brief: "恶意输出",
+      },
+    );
+    expect(maliciousStart.ok).toBe(true);
+    await waitForCondition(
+      () =>
+        maliciousHarness.aiJobManager.listJobs({ kind: "component-replication" })[0]?.status ===
+        "failed",
+    );
+    expect(maliciousCalls).toBe(2);
+    expect(
+      maliciousHarness.aiJobManager.listJobs({ kind: "component-replication" })[0]?.errorCode,
+    ).toBe("COMPONENT_IMPORT_NOT_ALLOWED");
+    expect(maliciousHarness.vaultManager.listComponents()).toHaveLength(0);
+  });
+
+  it("trims large proposal source code from listJobs while retaining the full proposal internally", async () => {
+    const largeLiteral = "A".repeat(40_000);
+    const largeCode = [
+      'import { useState } from "react";',
+      "",
+      "export default function Component() {",
+      "  const [active, setActive] = useState(false);",
+      `  const copy = "${largeLiteral}";`,
+      '  return <button type="button" onClick={() => setActive((v) => !v)}>{active ? copy : "关"}</button>;',
+      "}",
+      "",
+    ].join("\n");
+    const h = await createAiHarness({
+      fetchImpl: async () =>
+        buildGeminiJobResponse(JSON.stringify(buildComponentJobPayload({ code: largeCode }))),
+      previewCompiler: { compileSmoke: async () => ({ warnings: [] }) },
+    });
+    await h.invoke(IPC_CHANNELS.secrets.setAiApiKey, {
+      provider: "gemini",
+      apiKey: "AIza-large",
+      expectedOrigin: GEMINI_API_ORIGIN,
+    });
+    const imported = await h.vaultManager.importImage({
+      bytesBase64: (await createSamplePng()).toString("base64"),
+      title: "Large",
+    });
+    const startRes = await h.invoke<AiJobRecord>(IPC_CHANNELS.ai.startComponentReplication, {
+      session: h.vaultManager.getSessionRef(),
+      sourceInspirationIds: [imported.inspiration.id],
+      brief: "大源码裁剪",
+    });
+    expect(startRes.ok).toBe(true);
+    if (!startRes.ok) throw new Error("Expected large code job");
+    await waitForCondition(
+      () => h.aiJobManager.listJobs({ kind: "component-replication" })[0]?.status === "succeeded",
+    );
+    const listedPayload = JSON.stringify(
+      h.aiJobManager.listJobs({ kind: "component-replication" }),
+    );
+    expect(listedPayload).not.toContain(largeLiteral.slice(0, 100));
+    expect(listedPayload.length).toBeLessThan(4096);
+    expect(
+      h.aiJobManager.listJobs({ kind: "component-replication" })[0]?.componentReplicationResult
+        ?.code,
+    ).toBe(AI_JOB_LIST_PLACEHOLDER_CODE);
+    expect(h.aiJobManager.getComponentProposalForApply(startRes.data.jobId).proposal.code).toBe(
+      largeCode,
+    );
   });
 });

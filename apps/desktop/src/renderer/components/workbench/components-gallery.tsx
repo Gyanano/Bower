@@ -18,6 +18,7 @@ export interface ComponentsGalleryProps {
   selectedComponent: ComponentDetail | null;
   onSelectComponentSlug: (slug: string) => void;
   onShowStatusToast: (tone: "success" | "error" | "info", title: string, subtitle?: string) => void;
+  onOpenAiKeyDrawer?: (reasonHint?: string) => void;
   hostTheme?: "light" | "dark";
 }
 
@@ -30,6 +31,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
   selectedComponent,
   onSelectComponentSlug,
   onShowStatusToast,
+  onOpenAiKeyDrawer,
   hostTheme = "light",
 }: ComponentsGalleryProps) {
   const [reviewBg, setReviewBg] = React.useState<"light" | "dark">(hostTheme);
@@ -125,9 +127,25 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
         </div>
 
         {components.length === 0 ? (
-          <div className="flex items-center gap-2 rounded-[8px] bg-[var(--bower-host-well)] p-4 text-[12px] text-[var(--bower-host-ink-2)]">
-            <Sparkles className="size-4 shrink-0 text-[var(--bower-host-accent)]" />
-            <span>当前暂无已保存组件模板；上方 3 个活体示例组件可随时结合你的风格预览与复制。</span>
+          <div className="space-y-3">
+            <div className="flex items-center gap-2 rounded-[8px] bg-[var(--bower-host-well)] p-4 text-[12px] text-[var(--bower-host-ink-2)]">
+              <Sparkles className="size-4 shrink-0 text-[var(--bower-host-accent)]" />
+              <span>
+                当前暂无已保存组件模板；上方 3 个活体示例组件可随时结合你的风格预览与复制。
+              </span>
+            </div>
+            <ComponentStudio
+              component={null}
+              bridge={hostBridge}
+              activeTaste={activeTaste}
+              tasteOptions={tastes}
+              activeTasteSlug={activeTasteSlug}
+              onSelectTasteSlug={onSelectTasteSlug}
+              onShowStatusToast={onShowStatusToast}
+              onSelectComponentSlug={onSelectComponentSlug}
+              onOpenAiKeyDrawer={onOpenAiKeyDrawer}
+              hostTheme={hostTheme}
+            />
           </div>
         ) : (
           <div className="grid gap-4 lg:grid-cols-[0.7fr_1.3fr]">
@@ -168,24 +186,19 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
             </div>
 
             <div className="min-w-0 space-y-2 rounded-[9px] bg-[var(--bower-host-well)] p-3">
-              {selectedComponent ? (
-                <ComponentStudio
-                  component={selectedComponent}
-                  bridge={hostBridge}
-                  activeTaste={activeTaste}
-                  tasteOptions={tastes}
-                  activeTasteSlug={activeTasteSlug}
-                  onSelectTasteSlug={onSelectTasteSlug}
-                  onShowStatusToast={onShowStatusToast}
-                  hostTheme={hostTheme}
-                />
-              ) : (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[12px] font-medium text-[var(--bower-host-ink)]">
-                    选择左侧组件查看预览、源码与复制
-                  </span>
-                </div>
-              )}
+              <ComponentStudio
+                component={selectedComponent}
+                bridge={hostBridge}
+                activeTaste={activeTaste}
+                tasteOptions={tastes}
+                activeTasteSlug={activeTasteSlug}
+                onSelectTasteSlug={onSelectTasteSlug}
+                onShowStatusToast={onShowStatusToast}
+                onComponentUpdated={() => onSelectComponentSlug(selectedComponent?.meta.slug ?? "")}
+                onSelectComponentSlug={onSelectComponentSlug}
+                onOpenAiKeyDrawer={onOpenAiKeyDrawer}
+                hostTheme={hostTheme}
+              />
             </div>
           </div>
         )}

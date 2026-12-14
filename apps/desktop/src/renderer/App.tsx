@@ -2696,6 +2696,12 @@ export function App() {
                 onShowStatusToast={(tone, title, subtitle) =>
                   pushStatusToast(tone, title, subtitle)
                 }
+                onOpenAiKeyDrawer={(reasonHint) => {
+                  if (reasonHint) {
+                    setKeyDrawerReason(reasonHint);
+                  }
+                  setKeyDrawerOpen(true);
+                }}
                 hostTheme={theme}
               />
             )}

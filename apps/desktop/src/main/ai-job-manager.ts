@@ -4,21 +4,43 @@ import {
   analyzeImageWithGemini,
   analyzeImageWithOpenAiCompatible,
   assertSafeOpenAiCompatibleEndpoint,
+  COMPONENT_PROMPT_VERSION,
+  type ComponentHistoryEntry,
+  type ComponentSourceSummary,
+  type ComponentTasteSummaryInput,
+  describeComponentValidationError,
   distillTasteWithGemini,
   distillTasteWithOpenAiCompatible,
   type EncryptedFileSecretStore,
   type FetchLike,
   GEMINI_ALLOWED_ORIGIN,
   GEMINI_DEFAULT_BASE_URL,
+  refineComponentWithGemini,
+  refineComponentWithOpenAiCompatible,
+  replicateComponentWithGemini,
+  replicateComponentWithOpenAiCompatible,
   type VaultManager,
 } from "@bower/core";
 import {
+  type AiComponentProposal,
   type AiJobRecord,
   AiJobRecordSchema,
   type AiProviderId,
   BowerError,
+  type ComponentAiReplication,
+  ComponentAiReplicationSchema,
+  type ComponentAiSourceFrame,
+  type ComponentRuntimeDep,
+  formatMediaSessionKey,
+  type ImageMimeType,
+  type InspirationMeta,
   type ListAiJobsInput,
   ListAiJobsInputSchema,
+  type MediaKind,
+  type StartComponentRefineInput,
+  StartComponentRefineInputSchema,
+  type StartComponentReplicationInput,
+  StartComponentReplicationInputSchema,
   type StartImageAnalysisInput,
   StartImageAnalysisInputSchema,
   type StartTasteDistillationInput,
@@ -26,6 +48,8 @@ import {
   type VaultEvent,
   type VaultSessionRef,
 } from "@bower/shared";
+import { extractVideoKeyframes } from "./media-probe.js";
+import { PreviewCompiler, resolveSandboxAssetsDir } from "./preview-compiler.js";
 import type { AiKeyOriginBindingStore } from "./safe-storage.js";
 import type { AppSettingsStore } from "./settings-store.js";
 
@@ -35,11 +59,63 @@ const DEFAULT_MAX_JOB_DURATION_MS = 90_000;
 const DEFAULT_MAX_TOTAL_ATTEMPTS = 4;
 const DEFAULT_RETRY_BASE_DELAY_MS = 400;
 const MAX_RETAINED_JOB_RECORDS = 200;
+const COMPONENT_AI_MAX_IMAGES = 8;
+const COMPONENT_AI_MAX_KEYFRAMES_PER_VIDEO = 3;
+const COMPONENT_RECENT_MEMORY_LIMIT = 8;
+
+export const AI_JOB_LIST_PLACEHOLDER_CODE = "/* 源码已省略 */";
+
+export interface ComponentVideoKeyframeExtractorInput {
+  absPath: string;
+  sha256: string;
+  mimeType: "video/mp4" | "video/webm";
+  sessionKey: string;
+  keyframeCount: number;
+}
+
+export interface ComponentVideoKeyframeExtractorResult {
+  frames: Array<{ timeMs: number; jpeg: Uint8Array }>;
+}
+
+export type ComponentVideoKeyframeExtractor = (
+  input: ComponentVideoKeyframeExtractorInput,
+) => Promise<ComponentVideoKeyframeExtractorResult>;
+
+interface ComponentSourceSpec {
+  inspirationId: string;
+  title: string;
+  blobSha256: string;
+  mediaKind: MediaKind;
+  mimeType: ImageMimeType;
+  keyframeCount: number;
+}
+
+export interface ComponentJobContext {
+  mode: "replication" | "refine";
+  tasteSlug?: string;
+  brief?: string;
+  instruction?: string;
+  sourceFrames: ComponentAiSourceFrame[];
+  sources: ComponentSourceSpec[];
+  targetExisted: boolean;
+  promptHash?: string;
+  generatedAt?: string;
+}
 
 interface InternalJobState {
   record: AiJobRecord;
   blobSha256s: string[];
   abortController: AbortController;
+  componentContext?: ComponentJobContext;
+}
+
+interface ResolvedProviderConfig {
+  provider: AiProviderId;
+  model: string;
+  apiKey: string;
+  endpointUrl: string;
+  boundOrigin: string;
+  allowLocalLoopback: boolean;
 }
 
 export interface AiJobManagerOptions {
@@ -54,6 +130,85 @@ export interface AiJobManagerOptions {
   maxJobDurationMs?: number;
   maxTotalAttempts?: number;
   retryBaseDelayMs?: number;
+  previewCompiler?: Pick<PreviewCompiler, "compileSmoke">;
+  videoKeyframeExtractor?: ComponentVideoKeyframeExtractor;
+}
+
+function resolveInspirationMediaKind(insp: InspirationMeta): MediaKind {
+  if (insp.mediaKind) {
+    return insp.mediaKind;
+  }
+  if (
+    insp.mimeType === "video/mp4" ||
+    insp.mimeType === "video/webm" ||
+    insp.ext === "mp4" ||
+    insp.ext === "webm"
+  ) {
+    return "video";
+  }
+  if (insp.mimeType === "image/gif" || insp.ext === "gif") {
+    return "gif";
+  }
+  return "image";
+}
+
+const defaultComponentVideoKeyframeExtractor: ComponentVideoKeyframeExtractor = async (input) => {
+  const result = await extractVideoKeyframes(input.absPath, 1 + input.keyframeCount, {
+    sessionKey: input.sessionKey,
+  });
+  return {
+    frames: result.frames.map((frame) => ({ timeMs: frame.timeMs, jpeg: frame.jpeg })),
+  };
+};
+
+function trimListProposal(proposal: AiComponentProposal): AiComponentProposal {
+  return { ...proposal, code: AI_JOB_LIST_PLACEHOLDER_CODE };
+}
+
+function sanitizeJobForList(record: AiJobRecord): AiJobRecord {
+  if (!record.componentReplicationResult && !record.componentRefineResult) {
+    return record;
+  }
+  return {
+    ...record,
+    ...(record.componentReplicationResult
+      ? { componentReplicationResult: trimListProposal(record.componentReplicationResult) }
+      : {}),
+    ...(record.componentRefineResult
+      ? { componentRefineResult: trimListProposal(record.componentRefineResult) }
+      : {}),
+  };
+}
+
+export function buildComponentAiReplication(params: {
+  record: AiJobRecord;
+  context: ComponentJobContext;
+}): ComponentAiReplication {
+  const { record, context } = params;
+  const sourceInspirationIds =
+    record.sourceInspirationIds.length > 0 ? record.sourceInspirationIds : [record.jobId];
+  const briefText = (context.brief ?? context.instruction)?.trim();
+  const promptHash =
+    context.promptHash ??
+    crypto
+      .createHash("sha256")
+      .update(`${COMPONENT_PROMPT_VERSION}\0${record.jobId}\0${record.updatedAt}`)
+      .digest("hex");
+  return ComponentAiReplicationSchema.parse({
+    sourceInspirationIds,
+    ...(context.sourceFrames.length > 0 ? { sourceFrames: context.sourceFrames } : {}),
+    provider: record.provider,
+    model: record.model,
+    promptHash,
+    promptVersion: COMPONENT_PROMPT_VERSION,
+    ...(briefText ? { brief: briefText.slice(0, 500) } : {}),
+    createdAt: context.generatedAt ?? record.completedAt ?? new Date().toISOString(),
+    ...(context.targetExisted ? { baseComponentSlug: record.targetIdOrSlug } : {}),
+    ...(record.targetBaseVersion !== undefined
+      ? { baseComponentVersion: record.targetBaseVersion }
+      : {}),
+    jobId: record.jobId,
+  });
 }
 
 function isRetryableHttpStatus(status: number): boolean {
@@ -135,6 +290,9 @@ export class AiJobManager {
   private readonly maxJobDurationMs: number;
   private readonly maxTotalAttempts: number;
   private readonly retryBaseDelayMs: number;
+  private readonly previewCompiler?: Pick<PreviewCompiler, "compileSmoke">;
+  private readonly videoKeyframeExtractor: ComponentVideoKeyframeExtractor;
+  private defaultPreviewCompiler: PreviewCompiler | null = null;
 
   private readonly jobs = new Map<string, InternalJobState>();
   private readonly pendingQueue: string[] = [];
@@ -153,6 +311,9 @@ export class AiJobManager {
     this.maxJobDurationMs = options.maxJobDurationMs ?? DEFAULT_MAX_JOB_DURATION_MS;
     this.maxTotalAttempts = options.maxTotalAttempts ?? DEFAULT_MAX_TOTAL_ATTEMPTS;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+    this.previewCompiler = options.previewCompiler;
+    this.videoKeyframeExtractor =
+      options.videoKeyframeExtractor ?? defaultComponentVideoKeyframeExtractor;
 
     this.unsubscribeVaultEvents = this.vaultManager.onVaultEvent((event) => {
       if (event.type === "vault:switched") {
@@ -254,14 +415,9 @@ export class AiJobManager {
     return current;
   }
 
-  private async resolveProviderConfig(providerOverride?: AiProviderId): Promise<{
-    provider: AiProviderId;
-    model: string;
-    apiKey: string;
-    endpointUrl: string;
-    boundOrigin: string;
-    allowLocalLoopback: boolean;
-  }> {
+  private async resolveProviderConfig(
+    providerOverride?: AiProviderId,
+  ): Promise<ResolvedProviderConfig> {
     const settings = await this.settingsStore.getAiSettings();
     const provider = providerOverride ?? settings.activeProvider;
     const credential = await this.secretStore.getAiCredentialForInternalUse(provider);
@@ -434,6 +590,278 @@ export class AiJobManager {
     return record;
   }
 
+  private getCompileCheck(): (input: {
+    source: string;
+    runtimeDeps: readonly ComponentRuntimeDep[];
+  }) => Promise<{ warnings?: readonly string[] } | undefined> {
+    let compiler = this.previewCompiler ?? this.defaultPreviewCompiler;
+    if (!compiler) {
+      const created = new PreviewCompiler({
+        vaultManager: this.vaultManager,
+        assetsDir: resolveSandboxAssetsDir(),
+      });
+      this.defaultPreviewCompiler = created;
+      compiler = created;
+    }
+    const resolvedCompiler = compiler;
+    return (input) => resolvedCompiler.compileSmoke(input);
+  }
+
+  private async allocateNewComponentSlug(): Promise<string> {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const candidate = `ai-component-${crypto.randomBytes(4).toString("hex")}`;
+      const existing = await this.vaultManager.getComponent(candidate);
+      if (!existing) {
+        return candidate;
+      }
+    }
+    return `ai-component-${crypto.randomBytes(8).toString("hex")}`;
+  }
+
+  async startComponentReplication(rawInput: StartComponentReplicationInput): Promise<AiJobRecord> {
+    if (this.disposed) {
+      throw new BowerError("AI_JOB_CANCELLED", "AI job manager is disposed");
+    }
+    const input = StartComponentReplicationInputSchema.parse(rawInput);
+    this.assertActiveSessionMatches(input.session);
+    const providerConfig = await this.resolveProviderConfig(input.provider);
+    this.assertActiveSessionMatches(input.session);
+
+    const uniqueSourceIds = [...new Set(input.sourceInspirationIds)];
+    const keyframeCount = input.keyframeTimes
+      ? Math.min(COMPONENT_AI_MAX_KEYFRAMES_PER_VIDEO, Math.max(1, input.keyframeTimes.length))
+      : COMPONENT_AI_MAX_KEYFRAMES_PER_VIDEO;
+    const sources: ComponentSourceSpec[] = [];
+    let plannedImageCount = 0;
+    for (const inspirationId of uniqueSourceIds) {
+      const { entity: inspiration } = await this.vaultManager.ensureEntityInstanceUid(
+        "inspiration",
+        inspirationId,
+        { rejectDemoForAi: true, session: input.session },
+      );
+      this.assertActiveSessionMatches(input.session);
+      const mediaKind = resolveInspirationMediaKind(inspiration);
+      const sourceKeyframeCount = mediaKind === "video" ? keyframeCount : 0;
+      plannedImageCount += mediaKind === "video" ? 1 + sourceKeyframeCount : 1;
+      sources.push({
+        inspirationId: inspiration.id,
+        title: inspiration.title,
+        blobSha256: inspiration.blobSha256,
+        mediaKind,
+        mimeType: inspiration.mimeType as ImageMimeType,
+        keyframeCount: sourceKeyframeCount,
+      });
+    }
+    if (plannedImageCount > COMPONENT_AI_MAX_IMAGES) {
+      throw new BowerError(
+        "VALIDATION_ERROR",
+        `AI component replication supports at most ${COMPONENT_AI_MAX_IMAGES} images (requested ${plannedImageCount})`,
+        { imageCount: plannedImageCount, maxImages: COMPONENT_AI_MAX_IMAGES },
+      );
+    }
+
+    let targetSlug: string;
+    let targetInstanceUid: string;
+    let targetBaseVersion: number | undefined;
+    let targetExisted = false;
+    if (input.targetSlug) {
+      const { entity: existingComponent } = await this.vaultManager.ensureEntityInstanceUid(
+        "component",
+        input.targetSlug,
+        { rejectDemoForAi: true, session: input.session },
+      );
+      this.assertActiveSessionMatches(input.session);
+      const actualInstanceUid = existingComponent.meta.instanceUid;
+      if (!actualInstanceUid) {
+        throw new BowerError("INTERNAL_ERROR", "Expected persisted component instanceUid");
+      }
+      if (
+        input.expectedInstanceUid !== undefined &&
+        actualInstanceUid !== input.expectedInstanceUid
+      ) {
+        throw new BowerError(
+          "ENTITY_INSTANCE_MISMATCH",
+          `Component "${existingComponent.meta.slug}" instanceUid mismatch`,
+          {
+            slug: existingComponent.meta.slug,
+            expectedInstanceUid: input.expectedInstanceUid,
+            actualInstanceUid,
+          },
+        );
+      }
+      if (
+        input.expectedVersion !== undefined &&
+        existingComponent.meta.version !== input.expectedVersion
+      ) {
+        throw new BowerError(
+          "VERSION_CONFLICT",
+          `Component "${existingComponent.meta.slug}" version conflict`,
+          {
+            slug: existingComponent.meta.slug,
+            expectedVersion: input.expectedVersion,
+            actualVersion: existingComponent.meta.version,
+          },
+        );
+      }
+      targetSlug = existingComponent.meta.slug;
+      targetInstanceUid = actualInstanceUid;
+      targetBaseVersion = existingComponent.meta.version;
+      targetExisted = true;
+    } else {
+      targetSlug = await this.allocateNewComponentSlug();
+      targetInstanceUid = crypto.randomUUID();
+      targetBaseVersion = undefined;
+    }
+    if (input.tasteSlug) {
+      const taste = await this.vaultManager.getTaste(input.tasteSlug);
+      if (!taste) {
+        throw new BowerError("TASTE_NOT_FOUND", `Taste not found: ${input.tasteSlug}`, {
+          slug: input.tasteSlug,
+        });
+      }
+    }
+    this.assertActiveSessionMatches(input.session);
+
+    const now = new Date().toISOString();
+    const record = AiJobRecordSchema.parse({
+      jobId: `job_${crypto.randomBytes(8).toString("hex")}`,
+      kind: "component-replication",
+      status: "queued",
+      provider: providerConfig.provider,
+      model: providerConfig.model,
+      vaultInstanceKey: input.session.vaultInstanceKey,
+      vaultEpoch: input.session.vaultEpoch,
+      targetIdOrSlug: targetSlug,
+      targetInstanceUid,
+      ...(targetBaseVersion !== undefined ? { targetBaseVersion } : {}),
+      sourceInspirationIds: uniqueSourceIds,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    this.jobs.set(record.jobId, {
+      record,
+      blobSha256s: sources.map((source) => source.blobSha256),
+      abortController: new AbortController(),
+      componentContext: {
+        mode: "replication",
+        ...(input.tasteSlug ? { tasteSlug: input.tasteSlug } : {}),
+        brief: input.brief,
+        sourceFrames: [],
+        sources,
+        targetExisted,
+      },
+    });
+    this.trimTerminalHistory();
+    this.pendingQueue.push(record.jobId);
+    this.emitJobEvent(record);
+    this.pumpQueue();
+    return record;
+  }
+
+  async startComponentRefine(rawInput: StartComponentRefineInput): Promise<AiJobRecord> {
+    if (this.disposed) {
+      throw new BowerError("AI_JOB_CANCELLED", "AI job manager is disposed");
+    }
+    const input = StartComponentRefineInputSchema.parse(rawInput);
+    this.assertActiveSessionMatches(input.session);
+    const providerConfig = await this.resolveProviderConfig(input.provider);
+    this.assertActiveSessionMatches(input.session);
+
+    const { entity: existingComponent } = await this.vaultManager.ensureEntityInstanceUid(
+      "component",
+      input.componentSlug,
+      { rejectDemoForAi: true, session: input.session },
+    );
+    this.assertActiveSessionMatches(input.session);
+    const actualInstanceUid = existingComponent.meta.instanceUid;
+    if (!actualInstanceUid) {
+      throw new BowerError("INTERNAL_ERROR", "Expected persisted component instanceUid");
+    }
+    if (
+      input.expectedInstanceUid !== undefined &&
+      actualInstanceUid !== input.expectedInstanceUid
+    ) {
+      throw new BowerError(
+        "ENTITY_INSTANCE_MISMATCH",
+        `Component "${existingComponent.meta.slug}" instanceUid mismatch`,
+        {
+          slug: existingComponent.meta.slug,
+          expectedInstanceUid: input.expectedInstanceUid,
+          actualInstanceUid,
+        },
+      );
+    }
+    if (
+      input.expectedVersion !== undefined &&
+      existingComponent.meta.version !== input.expectedVersion
+    ) {
+      throw new BowerError(
+        "VERSION_CONFLICT",
+        `Component "${existingComponent.meta.slug}" version conflict`,
+        {
+          slug: existingComponent.meta.slug,
+          expectedVersion: input.expectedVersion,
+          actualVersion: existingComponent.meta.version,
+        },
+      );
+    }
+
+    const now = new Date().toISOString();
+    const record = AiJobRecordSchema.parse({
+      jobId: `job_${crypto.randomBytes(8).toString("hex")}`,
+      kind: "component-refine",
+      status: "queued",
+      provider: providerConfig.provider,
+      model: providerConfig.model,
+      vaultInstanceKey: input.session.vaultInstanceKey,
+      vaultEpoch: input.session.vaultEpoch,
+      targetIdOrSlug: existingComponent.meta.slug,
+      targetInstanceUid: actualInstanceUid,
+      targetBaseVersion: existingComponent.meta.version,
+      sourceInspirationIds: existingComponent.meta.sourceInspirationIds.slice(0, 8),
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    this.jobs.set(record.jobId, {
+      record,
+      blobSha256s: [],
+      abortController: new AbortController(),
+      componentContext: {
+        mode: "refine",
+        ...(existingComponent.meta.tasteSlug
+          ? { tasteSlug: existingComponent.meta.tasteSlug }
+          : {}),
+        instruction: input.instruction,
+        sourceFrames: [],
+        sources: [],
+        targetExisted: true,
+      },
+    });
+    this.trimTerminalHistory();
+    this.pendingQueue.push(record.jobId);
+    this.emitJobEvent(record);
+    this.pumpQueue();
+    return record;
+  }
+
+  getComponentProposalForApply(jobId: string): {
+    record: AiJobRecord;
+    proposal: AiComponentProposal;
+    context: ComponentJobContext;
+  } {
+    const state = this.jobs.get(jobId);
+    if (!state) {
+      throw new BowerError("NOT_FOUND", `AI proposal not found: ${jobId}`, { jobId });
+    }
+    const proposal = state.record.componentReplicationResult ?? state.record.componentRefineResult;
+    if (!proposal || !state.componentContext) {
+      throw new BowerError("NOT_FOUND", `AI job has no component proposal: ${jobId}`, { jobId });
+    }
+    return { record: state.record, proposal, context: state.componentContext };
+  }
+
   cancelJob(jobId: string): AiJobRecord {
     const state = this.jobs.get(jobId);
     if (!state) {
@@ -462,7 +890,10 @@ export class AiJobManager {
       }
       matches.push(rec);
     }
-    return matches.reverse().slice(0, input.limit);
+    return matches
+      .reverse()
+      .slice(0, input.limit)
+      .map((rec) => sanitizeJobForList(rec));
   }
 
   private pumpQueue(): void {
@@ -634,6 +1065,253 @@ export class AiJobManager {
     return buffers;
   }
 
+  private assertNotAborted(signal: AbortSignal): void {
+    if (signal.aborted) {
+      throw new BowerError("AI_JOB_CANCELLED", "AI job was cancelled");
+    }
+  }
+
+  private async executeComponentJob(
+    state: InternalJobState,
+    sessionRef: VaultSessionRef,
+    providerConfig: ResolvedProviderConfig,
+    budgetedFetch: FetchLike,
+  ): Promise<void> {
+    const context = state.componentContext;
+    if (!context) {
+      throw new BowerError("INTERNAL_ERROR", "Missing component AI job context");
+    }
+    const signal = state.abortController.signal;
+    this.assertNotAborted(signal);
+    this.assertActiveSessionMatches(sessionRef);
+
+    const images: Uint8Array[] = [];
+    const sourceFrames: ComponentAiSourceFrame[] = [];
+    const sourceSummaries: ComponentSourceSummary[] = [];
+
+    if (context.mode === "replication") {
+      const sessionKey = formatMediaSessionKey(sessionRef);
+      for (const source of context.sources) {
+        this.assertNotAborted(signal);
+        this.assertActiveSessionMatches(sessionRef);
+        const { absPath } = this.vaultManager.resolveBlobFile(source.blobSha256, sessionRef);
+        if (source.mediaKind === "video") {
+          const extracted = await this.videoKeyframeExtractor({
+            absPath,
+            sha256: source.blobSha256,
+            mimeType: source.mimeType as "video/mp4" | "video/webm",
+            sessionKey,
+            keyframeCount: source.keyframeCount,
+          });
+          this.assertNotAborted(signal);
+          this.assertActiveSessionMatches(sessionRef);
+          const frames = extracted.frames.slice(0, 1 + source.keyframeCount);
+          if (frames.length === 0) {
+            throw new BowerError(
+              "MEDIA_PROBE_FAILED",
+              "Video keyframe extraction returned no frames",
+            );
+          }
+          const times: number[] = [];
+          for (const frame of frames) {
+            images.push(frame.jpeg);
+            const timeMs = Math.max(0, Math.round(frame.timeMs));
+            sourceFrames.push({ inspirationId: source.inspirationId, timeMs });
+            times.push(timeMs);
+          }
+          sourceSummaries.push({
+            inspirationId: source.inspirationId,
+            title: source.title,
+            mediaKind: "video",
+            frameCount: frames.length,
+            keyframeTimesMs: times,
+          });
+        } else {
+          const bytes = await fsp.readFile(absPath);
+          this.assertNotAborted(signal);
+          this.assertActiveSessionMatches(sessionRef);
+          images.push(new Uint8Array(bytes));
+          sourceFrames.push({ inspirationId: source.inspirationId });
+          sourceSummaries.push({
+            inspirationId: source.inspirationId,
+            title: source.title,
+            mediaKind: source.mediaKind,
+          });
+        }
+      }
+      if (images.length > COMPONENT_AI_MAX_IMAGES) {
+        throw new BowerError(
+          "VALIDATION_ERROR",
+          `Too many source images for component generation (${images.length} > ${COMPONENT_AI_MAX_IMAGES})`,
+          { count: images.length, maxImages: COMPONENT_AI_MAX_IMAGES },
+        );
+      }
+    }
+
+    const taste = context.tasteSlug ? await this.vaultManager.getTaste(context.tasteSlug) : null;
+    this.assertActiveSessionMatches(sessionRef);
+    const recentComponents: ComponentHistoryEntry[] = this.vaultManager
+      .listComponents()
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, COMPONENT_RECENT_MEMORY_LIMIT)
+      .map((meta) => ({
+        slug: meta.slug,
+        name: meta.name,
+        updatedAt: meta.updatedAt,
+        ...(meta.summary ? { summary: meta.summary } : {}),
+        ...(meta.tags ? { tags: meta.tags } : {}),
+        ...(meta.runtimeDeps ? { runtimeDeps: meta.runtimeDeps } : {}),
+      }));
+    const tasteContext: ComponentTasteSummaryInput = {
+      ...(taste
+        ? { manifest: taste.manifest, tokens: taste.tokens, designMd: taste.designMd }
+        : {}),
+      recentComponents,
+    };
+    const compileCheck = this.getCompileCheck();
+    const common = {
+      apiKey: providerConfig.apiKey,
+      model: providerConfig.model,
+      baseUrl: providerConfig.endpointUrl,
+      signal,
+      fetchImpl: budgetedFetch,
+      tasteContext,
+      compileCheck,
+    };
+
+    let proposal: AiComponentProposal;
+    if (context.mode === "replication") {
+      const brief = context.brief ?? "";
+      const targetContext = {
+        slug: state.record.targetIdOrSlug,
+        ...(context.targetExisted && state.record.targetBaseVersion !== undefined
+          ? { version: state.record.targetBaseVersion }
+          : {}),
+      };
+      proposal =
+        providerConfig.provider === "gemini"
+          ? await replicateComponentWithGemini({
+              ...common,
+              images,
+              brief,
+              sourceSummaries,
+              targetContext,
+            })
+          : await replicateComponentWithOpenAiCompatible({
+              ...common,
+              images,
+              brief,
+              sourceSummaries,
+              targetContext,
+              allowLocalLoopback: providerConfig.allowLocalLoopback,
+              boundOrigin: providerConfig.boundOrigin,
+            });
+    } else {
+      const current = await this.vaultManager.getComponent(state.record.targetIdOrSlug);
+      if (!current) {
+        throw new BowerError(
+          "COMPONENT_NOT_FOUND",
+          `Component not found: ${state.record.targetIdOrSlug}`,
+          { slug: state.record.targetIdOrSlug },
+        );
+      }
+      if (current.meta.isDemo === true) {
+        throw new BowerError(
+          "DEMO_ASSET_READONLY_FOR_AI",
+          `Demo component "${current.meta.slug}" cannot accept AI proposals`,
+          { slug: current.meta.slug },
+        );
+      }
+      if (current.meta.instanceUid !== state.record.targetInstanceUid) {
+        throw new BowerError(
+          "ENTITY_INSTANCE_MISMATCH",
+          `Component "${current.meta.slug}" instanceUid mismatch`,
+          {
+            slug: current.meta.slug,
+            expectedInstanceUid: state.record.targetInstanceUid,
+            actualInstanceUid: current.meta.instanceUid ?? null,
+          },
+        );
+      }
+      if (
+        state.record.targetBaseVersion !== undefined &&
+        current.meta.version !== state.record.targetBaseVersion
+      ) {
+        throw new BowerError(
+          "VERSION_CONFLICT",
+          `Component "${current.meta.slug}" version conflict`,
+          {
+            slug: current.meta.slug,
+            expectedVersion: state.record.targetBaseVersion,
+            actualVersion: current.meta.version,
+          },
+        );
+      }
+      let lastCompileErrors: string | null = null;
+      try {
+        await compileCheck({
+          source: current.code,
+          runtimeDeps: current.meta.runtimeDeps ?? ["react"],
+        });
+      } catch (error) {
+        lastCompileErrors = describeComponentValidationError(error);
+      }
+      const instruction = context.instruction ?? "";
+      const componentMeta = {
+        slug: current.meta.slug,
+        name: current.meta.name,
+        version: current.meta.version,
+        ...(current.meta.summary ? { summary: current.meta.summary } : {}),
+        ...(current.meta.tags ? { tags: current.meta.tags } : {}),
+      };
+      proposal =
+        providerConfig.provider === "gemini"
+          ? await refineComponentWithGemini({
+              ...common,
+              instruction,
+              currentCode: current.code,
+              ...(current.meta.previewParams ? { previewParams: current.meta.previewParams } : {}),
+              componentMeta,
+              lastCompileErrors,
+            })
+          : await refineComponentWithOpenAiCompatible({
+              ...common,
+              instruction,
+              currentCode: current.code,
+              ...(current.meta.previewParams ? { previewParams: current.meta.previewParams } : {}),
+              componentMeta,
+              lastCompileErrors,
+              allowLocalLoopback: providerConfig.allowLocalLoopback,
+              boundOrigin: providerConfig.boundOrigin,
+            });
+    }
+
+    this.assertNotAborted(signal);
+    this.assertActiveSessionMatches(sessionRef);
+    const promptHash = crypto
+      .createHash("sha256")
+      .update(
+        `${COMPONENT_PROMPT_VERSION}\0${state.record.jobId}\0${
+          context.brief ?? context.instruction ?? ""
+        }\0${proposal.code}`,
+      )
+      .digest("hex");
+    context.sourceFrames = [...sourceFrames];
+    context.promptHash = promptHash;
+    context.generatedAt = new Date().toISOString();
+    const doneIso = new Date().toISOString();
+    state.record = AiJobRecordSchema.parse({
+      ...state.record,
+      status: "succeeded",
+      updatedAt: doneIso,
+      completedAt: doneIso,
+      ...(state.record.kind === "component-replication"
+        ? { componentReplicationResult: proposal }
+        : { componentRefineResult: proposal }),
+    });
+    this.emitJobEvent(state.record);
+  }
+
   private async executeJob(state: InternalJobState): Promise<void> {
     const startIso = new Date().toISOString();
     state.record = AiJobRecordSchema.parse({
@@ -657,11 +1335,18 @@ export class AiJobManager {
 
       this.assertActiveSessionMatches(sessionRef);
       const providerConfig = await this.resolveProviderConfig(state.record.provider);
-      const imageBuffers = await this.readJobImageBytes(sessionRef, state.blobSha256s);
       const budgetedFetch = this.createBudgetedFetch(
         state.abortController.signal,
         providerConfig.boundOrigin,
       );
+      if (
+        state.record.kind === "component-replication" ||
+        state.record.kind === "component-refine"
+      ) {
+        await this.executeComponentJob(state, sessionRef, providerConfig, budgetedFetch);
+        return;
+      }
+      const imageBuffers = await this.readJobImageBytes(sessionRef, state.blobSha256s);
 
       if (state.record.kind === "image-analysis") {
         const firstImage = imageBuffers[0];

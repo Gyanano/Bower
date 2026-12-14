@@ -557,6 +557,18 @@ export class PreviewCompiler {
     }
   }
 
+  async compileSmoke(request: {
+    source: string;
+    runtimeDeps?: readonly ComponentRuntimeDep[];
+  }): Promise<{ warnings: string[] }> {
+    validateComponentSource(request.source, { runtimeDeps: request.runtimeDeps });
+    const { warnings } = await this.compileBundle({
+      source: request.source,
+      runtimeDeps: request.runtimeDeps,
+    });
+    return { warnings };
+  }
+
   async compile(request: CompilePreviewRequest): Promise<CompileComponentPreviewResult> {
     const startedAt = performance.now();
     validateComponentSource(request.source);

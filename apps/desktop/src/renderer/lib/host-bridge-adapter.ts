@@ -1,4 +1,6 @@
 import {
+  type AiComponentProposal,
+  type AiJobRecord,
   type AppThemePreference,
   type AppThemeState,
   type BoardEntity,
@@ -1194,4 +1196,51 @@ export function hydrateComponentsList(
     }
     return hydrateComponentMeta(component);
   });
+}
+
+export const STUDIO_AI_TRIMMED_CODE_PLACEHOLDER = "/* 源码已省略 */";
+
+export function isTrimmedAiProposalCode(code: string): boolean {
+  return code.trim() === STUDIO_AI_TRIMMED_CODE_PLACEHOLDER;
+}
+
+export function isComponentAiJob(job: AiJobRecord): boolean {
+  return job.kind === "component-replication" || job.kind === "component-refine";
+}
+
+export function extractAiComponentProposal(job: AiJobRecord): AiComponentProposal | null {
+  return job.componentReplicationResult ?? job.componentRefineResult ?? null;
+}
+
+export function hydrateComponentAiProposal(proposal: AiComponentProposal): AiComponentProposal {
+  return {
+    ...proposal,
+    runtimeDeps: [...proposal.runtimeDeps],
+    aestheticTags: [...proposal.aestheticTags],
+    warnings: [...proposal.warnings],
+    ...(proposal.previewParams
+      ? {
+          previewParams: {
+            ...proposal.previewParams,
+            viewport: { ...proposal.previewParams.viewport },
+            defaultProps: { ...proposal.previewParams.defaultProps },
+          },
+        }
+      : {}),
+  };
+}
+
+export function hydrateAiJobRecord(job: AiJobRecord): AiJobRecord {
+  const replication = job.componentReplicationResult
+    ? hydrateComponentAiProposal(job.componentReplicationResult)
+    : undefined;
+  const refine = job.componentRefineResult
+    ? hydrateComponentAiProposal(job.componentRefineResult)
+    : undefined;
+  return {
+    ...job,
+    sourceInspirationIds: [...job.sourceInspirationIds],
+    ...(replication ? { componentReplicationResult: replication } : {}),
+    ...(refine ? { componentRefineResult: refine } : {}),
+  };
 }
