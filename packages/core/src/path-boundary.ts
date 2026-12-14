@@ -180,8 +180,33 @@ export function assertCanonicalPathInside(
   return canonTarget;
 }
 
+function hasLexicalAncestorInsideCanonicalDir(
+  rawPath: string,
+  canonicalForbiddenDir: string,
+): boolean {
+  let cursor = path.resolve(rawPath);
+  while (true) {
+    if (isCanonicalPathInsideOrEqual(canonicalForbiddenDir, cursor)) {
+      return true;
+    }
+    try {
+      if (isCanonicalPathInsideOrEqual(canonicalForbiddenDir, resolveCanonicalPath(cursor))) {
+        return true;
+      }
+    } catch {
+      // Fall back to lexical check when an intermediate ancestor cannot be canonicalized.
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return false;
+    }
+    cursor = parent;
+  }
+}
+
 /**
- * Bidirectionally ensures `vaultDir` and `externalDir` do not overlap or nest inside each other.
+ * Bidirectionally ensures `vaultDir` and `externalDir` do not overlap or nest inside each other,
+ * including lexical symlink/junction aliases mounted inside protected directories.
  */
 export function assertDirectoriesDisjoint(
   vaultDir: string,
@@ -193,7 +218,9 @@ export function assertDirectoriesDisjoint(
 
   if (
     isCanonicalPathInsideOrEqual(canonVault, canonExternal) ||
-    isCanonicalPathInsideOrEqual(canonExternal, canonVault)
+    isCanonicalPathInsideOrEqual(canonExternal, canonVault) ||
+    hasLexicalAncestorInsideCanonicalDir(vaultDir, canonExternal) ||
+    hasLexicalAncestorInsideCanonicalDir(externalDir, canonVault)
   ) {
     throw new BowerError(
       "CACHE_INSIDE_VAULT",

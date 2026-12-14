@@ -1261,6 +1261,22 @@ export class ExtensionBridgeServer {
       return;
     }
 
+    if (!this.isSessionActive(session, origin)) {
+      this.sendPlainJson(
+        res,
+        401,
+        {
+          ok: false,
+          error: {
+            code: "BRIDGE_AUTH_FAILED",
+            message: "Bridge session revoked before verification commit",
+          },
+        },
+        corsHeaders,
+      );
+      return;
+    }
+
     session.authenticated = true;
     const nowIso = new Date().toISOString();
 
@@ -1268,6 +1284,7 @@ export class ExtensionBridgeServer {
     if (pathname === "/v1/pair/verify") {
       await this.settingsStore.setPairedExtensionOrigin(origin, nowIso);
       if (!this.isSessionActive(session, origin)) {
+        await this.settingsStore.setPairedExtensionOrigin(null).catch(() => undefined);
         this.sendPlainJson(
           res,
           401,
@@ -1294,6 +1311,21 @@ export class ExtensionBridgeServer {
       }
     } else {
       const pairingInfo = await this.settingsStore.getPairingInfo();
+      if (!this.isSessionActive(session, origin)) {
+        this.sendPlainJson(
+          res,
+          401,
+          {
+            ok: false,
+            error: {
+              code: "BRIDGE_AUTH_FAILED",
+              message: "Bridge session revoked during session open",
+            },
+          },
+          corsHeaders,
+        );
+        return;
+      }
       pairedAt = pairingInfo.pairedAt ?? nowIso;
     }
 
@@ -1613,6 +1645,14 @@ export class ExtensionBridgeServer {
         boardSlugs: decodedClip.meta.boardSlugs,
         tags: decodedClip.meta.tags,
         dimensions: decodedClip.meta.dimensions,
+        assertBeforeCommit: () => {
+          if (!this.isSessionActive(session, origin) || !session.authenticated) {
+            throw new BowerError(
+              "BRIDGE_AUTH_FAILED",
+              "Bridge session revoked before Vault commit",
+            );
+          }
+        },
       });
 
       const syncedAt = new Date().toISOString();
@@ -1648,6 +1688,18 @@ export class ExtensionBridgeServer {
       });
     } catch (err) {
       const bowerErr = BowerError.fromUnknown(err, "INTERNAL_ERROR");
+      if (bowerErr.code === "BRIDGE_AUTH_FAILED") {
+        this.sendPlainJson(
+          res,
+          401,
+          {
+            ok: false,
+            error: { code: "BRIDGE_AUTH_FAILED", message: bowerErr.message },
+          },
+          corsHeaders,
+        );
+        return;
+      }
       const statusAfterErr = this.vaultManager.getStatus();
       if (bowerErr.code === "VAULT_TARGET_MISMATCH") {
         sendEncryptedClipJson(409, {

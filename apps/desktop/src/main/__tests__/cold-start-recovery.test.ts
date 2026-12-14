@@ -554,4 +554,145 @@ describe("[Blocker 1] cold-start conflict vault recovery without weakening secre
       vaultManager.close();
     }
   });
+
+  it("[STD-B1] rejects directory junctions under userData pointing to external valid vaults and external junctions pointing into userData with zero writes", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-std-b1-junction-"));
+    tempRoots.push(root);
+
+    const cacheRoot = path.join(root, "cache");
+    const vaultADir = path.join(root, "vault-a");
+    const userDataDir = path.join(root, "user-data");
+    const credentialsDir = path.join(userDataDir, "credentials");
+    const bridgeCredsDir = path.join(userDataDir, "bridge-credentials");
+    const rendererIndexPath = path.join(root, "dist", "renderer", "index.html");
+    await fsp.mkdir(path.dirname(rendererIndexPath), { recursive: true });
+    await fsp.writeFile(rendererIndexPath, "<html><body></body></html>", "utf8");
+
+    const cipher = createMockCipher();
+    const forbiddenDirs = [userDataDir, credentialsDir, bridgeCredsDir];
+    const vaultManager = new VaultManager({
+      cacheRootOverride: cacheRoot,
+      credentialsDir,
+      forbiddenDirs,
+    });
+    const secretStore = new EncryptedFileSecretStore({
+      credentialsDir,
+      cipher,
+      guardVaultDir: vaultADir,
+    });
+    const settingsStore = new AppSettingsStore(userDataDir, vaultADir);
+    const bridgeCredentialsStore = new BridgeCredentialsStore({
+      credentialsDir: bridgeCredsDir,
+      cipher,
+      guardVaultDir: vaultADir,
+    });
+    const startupState = new DesktopStartupState();
+    const { allowedEntry, mainWindow, invoke } = createIpcInvoker(rendererIndexPath);
+
+    try {
+      const boot = await bootstrapDesktopVault({
+        vaultManager,
+        secretStore,
+        startupState,
+        defaultVaultDir: vaultADir,
+        name: "Vault A Primary",
+        forbiddenDirs,
+        seedStarterDemo: false,
+        onVaultCommitted: (committed) => {
+          secretStore.setVaultDirGuard(committed);
+          settingsStore.setVaultDirGuard(committed);
+          bridgeCredentialsStore.setVaultDirGuard(committed);
+        },
+      });
+      expect(boot.status).toBe("ready");
+
+      registerIpcHandlers({
+        vaultManager,
+        secretStore,
+        startupState,
+        getMainWindow: () => mainWindow as never,
+        allowedEntry,
+        settingsStore,
+        bridgeCredentialsStore,
+      });
+
+      const png = await sharp({
+        create: { width: 120, height: 90, channels: 3, background: { r: 30, g: 110, b: 220 } },
+      })
+        .png()
+        .toBuffer();
+      const imported = await vaultManager.importImage({
+        bytesBase64: png.toString("base64"),
+        title: "Vault A Junction Sentinel",
+      });
+      const statusBefore = vaultManager.getStatus();
+      const vaultAManifestBytes = await fsp.readFile(path.join(vaultADir, "vault.json"));
+
+      // 1. Directory junction placed under userDataDir pointing OUT to an external valid Vault
+      const externalValidVault = path.join(root, "external-valid-vault");
+      await fsp.mkdir(externalValidVault, { recursive: true });
+      await fsp.mkdir(userDataDir, { recursive: true });
+      await fsp.writeFile(path.join(externalValidVault, "vault.json"), vaultAManifestBytes);
+      const junctionUnderUserData = path.join(userDataDir, "vault-junction-out");
+      fs.symlinkSync(
+        externalValidVault,
+        junctionUnderUserData,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+
+      const junctionOutRes = await invoke(IPC_CHANNELS.vault.openVault, {
+        vaultDir: junctionUnderUserData,
+        createIfMissing: false,
+      });
+      expect(junctionOutRes.ok).toBe(false);
+      if (!junctionOutRes.ok) {
+        expect(junctionOutRes.error.code).toBe("CACHE_INSIDE_VAULT");
+      }
+      expect(await fsp.readdir(externalValidVault)).toEqual(["vault.json"]);
+      expect(
+        (await fsp.readFile(path.join(externalValidVault, "vault.json"))).equals(
+          vaultAManifestBytes,
+        ),
+      ).toBe(true);
+
+      // 2. External directory junction pointing IN to a Vault inside userDataDir
+      const insideUserDataTarget = path.join(userDataDir, "vault-inside-target");
+      await fsp.mkdir(insideUserDataTarget, { recursive: true });
+      await fsp.writeFile(path.join(insideUserDataTarget, "vault.json"), vaultAManifestBytes);
+      const externalJunctionToUserData = path.join(root, "external-junction-in");
+      fs.symlinkSync(
+        insideUserDataTarget,
+        externalJunctionToUserData,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+
+      const junctionInRes = await invoke(IPC_CHANNELS.vault.openVault, {
+        vaultDir: externalJunctionToUserData,
+        createIfMissing: false,
+      });
+      expect(junctionInRes.ok).toBe(false);
+      if (!junctionInRes.ok) {
+        expect(junctionInRes.error.code).toBe("CACHE_INSIDE_VAULT");
+      }
+      expect(await fsp.readdir(insideUserDataTarget)).toEqual(["vault.json"]);
+      expect(
+        (await fsp.readFile(path.join(insideUserDataTarget, "vault.json"))).equals(
+          vaultAManifestBytes,
+        ),
+      ).toBe(true);
+
+      // Active Vault A epoch, instanceKey, index, and store guards stay untouched
+      const statusAfter = vaultManager.getStatus();
+      expect(statusAfter.vaultEpoch).toBe(statusBefore.vaultEpoch);
+      expect(statusAfter.vaultInstanceKey).toBe(statusBefore.vaultInstanceKey);
+      expect(statusAfter.vaultDir).toBe(statusBefore.vaultDir);
+      expect(vaultManager.listInspirations({ includeDemo: true }).map((i) => i.id)).toEqual([
+        imported.inspiration.id,
+      ]);
+      expect(secretStore.getVaultDirGuard()).toBe(resolveCanonicalPath(vaultADir));
+      expect(settingsStore.getVaultDirGuard()).toBe(resolveCanonicalPath(vaultADir));
+    } finally {
+      vaultManager.close();
+    }
+  });
 });

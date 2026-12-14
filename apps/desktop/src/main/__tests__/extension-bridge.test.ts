@@ -14,6 +14,7 @@ import {
   encodeBridgeBinaryFrame,
   type SecretCipher,
   VaultManager,
+  type VaultManagerOptions,
   verifyBridgeProof,
 } from "@bower/core";
 import {
@@ -239,6 +240,7 @@ async function createBridgeHarness(options?: {
   maxConcurrentBodyReads?: number;
   maxInFlightBodyBytes?: number;
   beforeClipReceiptWrite?: () => void;
+  vaultTestHooks?: VaultManagerOptions["testHooks"];
 }) {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "bower-bridge-test-"));
   const cacheRoot = path.join(root, "cache");
@@ -247,12 +249,19 @@ async function createBridgeHarness(options?: {
   const credentialsDir = path.join(userDataDir, "credentials");
 
   const vaultEvents: VaultEvent[] = [];
+  const mergedHooks: VaultManagerOptions["testHooks"] | undefined =
+    options?.beforeClipReceiptWrite || options?.vaultTestHooks
+      ? {
+          ...(options.beforeClipReceiptWrite
+            ? { beforeClipReceiptWrite: options.beforeClipReceiptWrite }
+            : {}),
+          ...options.vaultTestHooks,
+        }
+      : undefined;
   const vaultManager = new VaultManager({
     cacheRootOverride: cacheRoot,
     credentialsDir,
-    testHooks: options?.beforeClipReceiptWrite
-      ? { beforeClipReceiptWrite: options.beforeClipReceiptWrite }
-      : undefined,
+    testHooks: mergedHooks,
   });
   vaultManager.onVaultEvent((ev) => vaultEvents.push(ev));
   await vaultManager.open(vaultDir, { name: "Test Studio Vault", createIfMissing: true });
@@ -1172,5 +1181,180 @@ describe("[B1] Extension bridge mutual auth, AEAD, anti-replay, 25 MiB frames, S
       error: { code: "BRIDGE_AUTH_FAILED" },
     });
     expect(h.vaultManager.listInspirations({ includeDemo: true })).toHaveLength(0);
+  });
+
+  it("[Stage 4.1b] rejects /v1/pair/verify with 401 and leaves pairedExtensionOrigin unset when rotatePairingToken() fires mid-body", async () => {
+    const h = await createBridgeHarness();
+    const pairing = await h.bridge.getPairingCode();
+    const parsedPairing = parseBridgePairingCode(pairing.pairingCode);
+    const clientNonceHex = crypto.randomBytes(32).toString("hex");
+    const port = Number(new URL(h.baseUrl).port);
+
+    const challengeRes = await fetch(`${h.baseUrl}/v1/auth/challenge`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Bower-Client": "bower-extension",
+        Origin: VALID_EXTENSION_ORIGIN,
+      },
+      body: JSON.stringify({ serverId: parsedPairing.serverId, clientNonceHex }),
+    });
+    expect(challengeRes.status).toBe(200);
+    const challengeJson = BridgeAuthChallengeResponseSchema.parse(await challengeRes.json());
+    const clientProofHex = computeBridgeClientProof({
+      bridgeSecret: parsedPairing.bridgeSecret,
+      sessionId: challengeJson.sessionId,
+      serverId: parsedPairing.serverId,
+      clientNonceHex,
+      serverNonceHex: challengeJson.serverNonceHex,
+    });
+    const verifyBody = Buffer.from(
+      JSON.stringify({ sessionId: challengeJson.sessionId, clientProofHex }),
+      "utf8",
+    );
+
+    const resData = await new Promise<{ statusCode: number; bodyText: string }>(
+      (resolve, reject) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port,
+            method: "POST",
+            path: "/v1/pair/verify",
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": String(verifyBody.byteLength),
+              "X-Bower-Client": "bower-extension",
+              Origin: VALID_EXTENSION_ORIGIN,
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            res.on("end", () =>
+              resolve({
+                statusCode: res.statusCode ?? 0,
+                bodyText: Buffer.concat(chunks).toString("utf8"),
+              }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.write(verifyBody.subarray(0, 12));
+        void (async () => {
+          await new Promise((r) => setTimeout(r, 35));
+          await h.bridge.rotatePairingToken();
+          req.write(verifyBody.subarray(12));
+          req.end();
+        })();
+      },
+    );
+
+    expect(resData.statusCode).toBe(401);
+    expect(JSON.parse(resData.bodyText)).toMatchObject({
+      ok: false,
+      error: { code: "BRIDGE_AUTH_FAILED" },
+    });
+    const pairingInfo = await h.settingsStore.getPairingInfo();
+    expect(pairingInfo.pairedExtensionOrigin ?? null).toBeNull();
+    expect(pairingInfo.pairedAt ?? null).toBeNull();
+  });
+
+  it("[Stage 4.1b] rejects queued POST /v1/clips with 401 and zero Vault writes/dirtiness when rotated while waiting on Vault mutex", async () => {
+    let holderEntered!: () => void;
+    const holderEnteredGate = new Promise<void>((resolve) => {
+      holderEntered = resolve;
+    });
+    let releaseHolder!: () => void;
+    const holderReleaseGate = new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+    let clipQueued!: () => void;
+    const clipQueuedGate = new Promise<void>((resolve) => {
+      clipQueued = resolve;
+    });
+    let blockHolderCommit = false;
+
+    const h = await createBridgeHarness({
+      vaultTestHooks: {
+        beforeImportMetaCommit: async () => {
+          if (blockHolderCommit) {
+            holderEntered();
+            await holderReleaseGate;
+          }
+        },
+        onContextLockWait: () => {
+          clipQueued();
+        },
+      },
+    });
+
+    const pairing = await h.bridge.getPairingCode();
+    const vaultKey = h.vaultManager.getSessionRef().vaultInstanceKey;
+    const session = await performAuthenticatedHandshake({
+      baseUrl: h.baseUrl,
+      pairingCode: pairing.pairingCode,
+    });
+
+    const holderPng = await createSamplePng([110, 120, 130]);
+    blockHolderCommit = true;
+    const holderPromise = h.vaultManager.importImage({
+      bytesBase64: holderPng.toString("base64"),
+      title: "Mutex Lock Holder",
+    });
+    await holderEnteredGate;
+
+    const clipPng = new Uint8Array(await createSamplePng([18, 175, 95]));
+    const queuedWire = buildEncryptedClipWireBody({
+      clientCrypto: session.clientCrypto,
+      meta: {
+        targetVaultInstanceKey: vaultKey,
+        clientClipId: "clip_lock_queue_revoke",
+        contentSha256: computeSha256(clipPng),
+        title: "Queued Must Be Aborted",
+      },
+      rawBytes: clipPng,
+    });
+
+    const clipResPromise = fetch(`${h.baseUrl}/v1/clips`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Bower-Client": "bower-extension",
+        Origin: VALID_EXTENSION_ORIGIN,
+        "X-Bower-Session-Id": session.sessionId,
+        "X-Bower-Seq": String(queuedWire.seq),
+        "X-Idempotency-Key": "clip_lock_queue_revoke",
+        "X-Bower-Target-Vault": vaultKey,
+      },
+      body: queuedWire.body,
+    });
+
+    await clipQueuedGate;
+    await h.bridge.rotatePairingToken();
+    blockHolderCommit = false;
+    releaseHolder();
+
+    const [holderResult, clipRes] = await Promise.all([holderPromise, clipResPromise]);
+    expect(holderResult.inspiration.title).toBe("Mutex Lock Holder");
+    expect(clipRes.status).toBe(401);
+    expect(await clipRes.json()).toMatchObject({
+      ok: false,
+      error: { code: "BRIDGE_AUTH_FAILED" },
+    });
+
+    expect(h.vaultManager.listInspirations({ includeDemo: true }).map((i) => i.title)).toEqual([
+      "Mutex Lock Holder",
+    ]);
+    expect(
+      fs.existsSync(
+        path.join(h.vaultDir, "inspirations", "clip-receipts", "clip_lock_queue_revoke.json"),
+      ),
+    ).toBe(false);
+    const cleanWrite = await h.vaultManager.upsertBoard({
+      slug: "post-revoke-healthy",
+      name: "Post Revoke Healthy",
+    });
+    expect(cleanWrite.slug).toBe("post-revoke-healthy");
   });
 });

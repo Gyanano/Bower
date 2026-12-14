@@ -176,6 +176,7 @@ export interface ImportExtensionClipInput {
   boardSlugs?: string[];
   tags?: string[];
   dimensions?: DimensionTag[];
+  assertBeforeCommit?: () => void;
 }
 
 export interface ImportExtensionClipResult {
@@ -438,6 +439,7 @@ export class VaultManager {
   }
 
   private validateCandidateVaultBoundaries(
+    rawVaultDir: string,
     resolvedVault: string,
     options?: {
       credentialsDir?: string;
@@ -448,18 +450,18 @@ export class VaultManager {
   ): void {
     const credentialsDir = options?.credentialsDir ?? this.options.credentialsDir;
     if (credentialsDir) {
-      assertCredentialsOutsideVault(resolvedVault, credentialsDir);
+      assertCredentialsOutsideVault(rawVaultDir, credentialsDir);
     }
     for (const dir of this.forbiddenDirs) {
-      assertDirectoriesDisjoint(resolvedVault, dir, "Protected application directory");
+      assertDirectoriesDisjoint(rawVaultDir, dir, "Protected application directory");
     }
     for (const dir of options?.forbiddenDirs ?? []) {
-      assertDirectoriesDisjoint(resolvedVault, dir, "Protected application directory");
+      assertDirectoriesDisjoint(rawVaultDir, dir, "Protected application directory");
     }
     this.options.validateVaultDir?.(resolvedVault);
     options?.validateVaultDir?.(resolvedVault);
     if (options?.cacheDir) {
-      assertCacheOutsideVault(resolvedVault, options.cacheDir);
+      assertCacheOutsideVault(rawVaultDir, options.cacheDir);
     }
   }
 
@@ -1193,7 +1195,7 @@ export class VaultManager {
 
       // [STD-B1] Enforce ALL directory boundary and symlink checks BEFORE any mkdir,
       // manifest write, cache write, or active-context mutation.
-      this.validateCandidateVaultBoundaries(resolvedVault, {
+      this.validateCandidateVaultBoundaries(vaultDir, resolvedVault, {
         credentialsDir,
         forbiddenDirs: openOptions?.forbiddenDirs,
         validateVaultDir: openOptions?.validateVaultDir,
@@ -1248,7 +1250,7 @@ export class VaultManager {
           cacheRootOverride: this.options.cacheRootOverride,
         }),
       );
-      this.validateCandidateVaultBoundaries(resolvedVault, {
+      this.validateCandidateVaultBoundaries(vaultDir, resolvedVault, {
         credentialsDir,
         forbiddenDirs: openOptions?.forbiddenDirs,
         validateVaultDir: openOptions?.validateVaultDir,
@@ -1277,7 +1279,7 @@ export class VaultManager {
                   : "Previous vault closed before switch completed",
               );
             }
-            this.validateCandidateVaultBoundaries(resolvedVault, {
+            this.validateCandidateVaultBoundaries(vaultDir, resolvedVault, {
               credentialsDir,
               forbiddenDirs: openOptions?.forbiddenDirs,
               validateVaultDir: openOptions?.validateVaultDir,
@@ -1296,7 +1298,7 @@ export class VaultManager {
               await writeJsonAtomic(manifestPath, manifest, { rootDir: resolvedVault });
             }
 
-            this.validateCandidateVaultBoundaries(resolvedVault, {
+            this.validateCandidateVaultBoundaries(vaultDir, resolvedVault, {
               credentialsDir,
               forbiddenDirs: openOptions?.forbiddenDirs,
               validateVaultDir: openOptions?.validateVaultDir,
@@ -1397,7 +1399,7 @@ export class VaultManager {
         await writeJsonAtomic(manifestPath, manifest, { rootDir: resolvedVault });
       }
 
-      this.validateCandidateVaultBoundaries(resolvedVault, {
+      this.validateCandidateVaultBoundaries(vaultDir, resolvedVault, {
         credentialsDir,
         forbiddenDirs: openOptions?.forbiddenDirs,
         validateVaultDir: openOptions?.validateVaultDir,
@@ -1951,6 +1953,7 @@ export class VaultManager {
       if (rawInput.expectedSession) {
         this.assertSessionMatches(ctx, rawInput.expectedSession);
       }
+      rawInput.assertBeforeCommit?.();
       if (ctx.needsReconcile) {
         await this.reconcileAuthoritativeState(ctx);
       }
