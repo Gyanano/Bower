@@ -4,8 +4,8 @@
 
 /* ============================================================================
    Bower Host Namespace (--bower-host-*)
-   - Default Light: Direction A "Gallery Light" (#F8F5EF + #002B6B Navy)
-   - Official Dark: Direction B "Optical Darkroom" (#111112 + #F4F4F5 Silver)
+   - Gallery Light: Direction A (#F8F5EF + #002B6B Navy)
+   - Studio Darkroom (default): matte obsidian (#09090B / #0C0C0F / #111115)
    Strictly isolated from specimen preview tokens (--taste-*).
    ============================================================================ */
 :root,
@@ -71,55 +71,92 @@
     "Cascadia Mono", "JetBrains Mono", "SF Mono", Consolas, ui-monospace, monospace;
   --bower-host-label-tracking: 0.07em;
   --bower-host-specimen-dots: radial-gradient(rgba(0, 43, 107, 0.08) 1px, transparent 1px);
+
+  --bower-host-studio-bg: #f8f5ef;
+  --bower-host-studio-panel: #efeae0;
+  --bower-host-studio-surface: #fdfcfa;
+  --bower-host-studio-elevated: #ffffff;
+  --bower-host-studio-hairline: rgba(0, 43, 107, 0.12);
+  --bower-host-studio-hairline-hover: rgba(0, 43, 107, 0.24);
+  --bower-host-studio-rim: rgba(255, 255, 255, 0.72);
+  --bower-host-studio-rim-warm: rgba(180, 154, 118, 0.18);
+  --bower-host-studio-spotlight: rgba(0, 43, 107, 0.06);
+  --bower-host-studio-softbox: radial-gradient(
+    ellipse at 50% 50%,
+    rgba(255, 241, 214, 0.52) 0%,
+    rgba(255, 241, 214, 0.18) 36%,
+    transparent 68%
+  );
+  --bower-host-studio-beam:
+    radial-gradient(110% 80% at 8% -16%, rgba(255, 236, 204, 0.55), transparent 58%),
+    radial-gradient(90% 70% at 104% 4%, rgba(255, 255, 255, 0.65), transparent 62%);
+  --bower-host-studio-vignette: radial-gradient(
+    120% 95% at 50% 38%,
+    transparent 70%,
+    rgba(88, 63, 32, 0.08) 100%
+  );
+  --bower-host-studio-ambient-opacity: 0.55;
+  --bower-host-studio-rainbow: conic-gradient(
+    from 0deg,
+    rgba(147, 197, 253, 0) 0deg,
+    rgba(147, 197, 253, 0) 30deg,
+    rgba(147, 197, 253, 0.82) 56deg,
+    rgba(196, 181, 253, 0.9) 76deg,
+    rgba(253, 230, 138, 0.9) 94deg,
+    rgba(249, 168, 212, 0.82) 112deg,
+    rgba(249, 168, 212, 0) 136deg,
+    rgba(249, 168, 212, 0) 360deg
+  );
 }
 
 .dark,
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --bower-host-window-bg: #111112;
-  --bower-host-canvas: #111112;
-  --bower-host-sidebar: #161618;
-  --bower-host-topbar: #141416;
-  --bower-host-surface: #1a1a1d;
-  --bower-host-surface-hover: #222226;
-  --bower-host-recess: #0d0d0f;
-  --bower-host-well: #161619;
+  --bower-host-window-bg: #09090b;
+  --bower-host-canvas: #09090b;
+  --bower-host-sidebar: #0c0c0f;
+  --bower-host-topbar: #0c0c0f;
+  --bower-host-surface: #111115;
+  --bower-host-surface-hover: #16161c;
+  --bower-host-recess: #070709;
+  --bower-host-well: #0c0c0f;
 
   --bower-host-ink: #f4f4f5;
   --bower-host-ink-2: #a6a6af;
   --bower-host-ink-3: #8a8a94;
 
-  --bower-host-border: rgba(255, 255, 255, 0.085);
-  --bower-host-border-strong: rgba(255, 255, 255, 0.18);
-  --bower-host-anti-bleed: rgba(255, 255, 255, 0.11);
+  --bower-host-border: rgba(255, 255, 255, 0.065);
+  --bower-host-border-strong: rgba(255, 255, 255, 0.12);
+  --bower-host-anti-bleed: rgba(255, 255, 255, 0.08);
 
   --bower-host-accent: #f4f4f5;
   --bower-host-accent-hover: #ffffff;
   --bower-host-accent-active: #d4d4d8;
-  --bower-host-accent-fg: #111112;
-  --bower-host-accent-soft: #27272b;
+  --bower-host-accent-fg: #09090b;
+  --bower-host-accent-soft: #1c1c22;
   --bower-host-accent-soft-ink: #f4f4f5;
 
-  --bower-host-selected-bg: #27272c;
+  --bower-host-selected-bg: #1c1c22;
   --bower-host-selected-ink: #ffffff;
   --bower-host-selected-ring: inset 0 0 0 1.5px rgba(244, 244, 245, 0.72);
   --bower-host-ring: rgba(244, 244, 245, 0.32);
 
   --bower-host-danger: #ff6b5f;
   --bower-host-danger-hover: #ff8076;
-  --bower-host-danger-fg: #111112;
+  --bower-host-danger-fg: #09090b;
   --bower-host-danger-soft: rgba(240, 68, 56, 0.1);
   --bower-host-success: #32d583;
   --bower-host-success-soft: rgba(50, 213, 131, 0.14);
   --bower-host-warning: #fdb022;
   --bower-host-warning-soft: rgba(253, 176, 34, 0.16);
 
-  --bower-host-card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --bower-host-card-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 14px 34px -26px rgba(0, 0, 0, 0.9);
   --bower-host-card-shadow-hover:
-    inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 8px 22px rgba(0, 0, 0, 0.45);
+    inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 22px 46px -28px rgba(0, 0, 0, 0.92);
   --bower-host-pill-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 1px 3px rgba(0, 0, 0, 0.45);
-  --bower-host-elevated-shadow: 0 22px 48px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.36);
+  --bower-host-elevated-shadow: 0 26px 60px rgba(0, 0, 0, 0.62), 0 2px 8px rgba(0, 0, 0, 0.4);
   --bower-host-inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.07);
 
   --bower-host-font-display:
@@ -129,6 +166,42 @@
   --bower-host-font-label: "JetBrains Mono", "SF Mono", "Cascadia Mono", Consolas, monospace;
   --bower-host-label-tracking: 0.04em;
   --bower-host-specimen-dots: radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+
+  --bower-host-studio-bg: #09090b;
+  --bower-host-studio-panel: #0c0c0f;
+  --bower-host-studio-surface: #111115;
+  --bower-host-studio-elevated: #141419;
+  --bower-host-studio-hairline: rgba(255, 255, 255, 0.065);
+  --bower-host-studio-hairline-hover: rgba(255, 255, 255, 0.12);
+  --bower-host-studio-rim: rgba(255, 255, 255, 0.12);
+  --bower-host-studio-rim-warm: rgba(255, 226, 190, 0.08);
+  --bower-host-studio-spotlight: rgba(255, 255, 255, 0.055);
+  --bower-host-studio-softbox: radial-gradient(
+    ellipse at 50% 50%,
+    rgba(214, 222, 238, 0.085) 0%,
+    rgba(214, 222, 238, 0.032) 34%,
+    transparent 68%
+  );
+  --bower-host-studio-beam:
+    radial-gradient(120% 85% at 12% -12%, rgba(214, 222, 238, 0.085), transparent 58%),
+    radial-gradient(90% 70% at 105% 8%, rgba(120, 185, 255, 0.06), transparent 62%);
+  --bower-host-studio-vignette: radial-gradient(
+    115% 92% at 50% 40%,
+    transparent 54%,
+    rgba(0, 0, 0, 0.42) 100%
+  );
+  --bower-host-studio-ambient-opacity: 1;
+  --bower-host-studio-rainbow: conic-gradient(
+    from 0deg,
+    rgba(147, 197, 253, 0) 0deg,
+    rgba(147, 197, 253, 0) 30deg,
+    rgba(147, 197, 253, 0.82) 56deg,
+    rgba(196, 181, 253, 0.9) 76deg,
+    rgba(253, 230, 138, 0.9) 94deg,
+    rgba(249, 168, 212, 0.82) 112deg,
+    rgba(249, 168, 212, 0) 136deg,
+    rgba(249, 168, 212, 0) 360deg
+  );
 }
 
 @theme inline {
@@ -173,6 +246,15 @@
   }
   to {
     transform: scaleX(0);
+  }
+}
+
+@keyframes bower-studio-beam {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
   }
 }
 
@@ -227,6 +309,157 @@
 #root {
   height: 100%;
   overflow: hidden;
+}
+
+.studio-ambient {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background-image: var(--bower-host-studio-beam);
+  opacity: var(--bower-host-studio-ambient-opacity);
+}
+
+.studio-ambient-softbox {
+  position: absolute;
+  left: -10%;
+  top: -56%;
+  width: 60%;
+  height: 124%;
+  transform: rotate(-15deg);
+  background: var(--bower-host-studio-softbox);
+  pointer-events: none;
+}
+
+.studio-ambient-vignette {
+  position: absolute;
+  inset: 0;
+  background: var(--bower-host-studio-vignette);
+  pointer-events: none;
+}
+
+.studio-ambient-grain {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.028;
+  background-image: var(--bower-host-specimen-dots);
+  background-size: 16px 16px;
+}
+
+.studio-shell {
+  position: relative;
+  isolation: isolate;
+  background: var(--bower-host-studio-bg);
+  color: var(--bower-host-ink);
+}
+
+.studio-sidebar-panel {
+  background: var(--bower-host-studio-panel);
+}
+
+.studio-topbar-panel {
+  background: var(--bower-host-studio-panel);
+}
+
+.studio-surface-panel {
+  background: var(--bower-host-studio-surface);
+}
+
+.studio-hairline {
+  position: relative;
+  isolation: isolate;
+}
+
+.studio-hairline::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    var(--bower-host-studio-rim) 0%,
+    var(--bower-host-studio-hairline) 16%,
+    transparent 46%,
+    var(--bower-host-studio-hairline) 100%
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  opacity: 0.9;
+  transition: opacity 240ms ease;
+}
+
+.studio-hairline:hover::before,
+.studio-hairline[data-selected="true"]::before {
+  opacity: 1;
+  background: linear-gradient(
+    180deg,
+    var(--bower-host-studio-rim-warm) 0%,
+    var(--bower-host-studio-hairline-hover) 22%,
+    var(--bower-host-studio-hairline) 100%
+  );
+}
+
+.studio-spotlight {
+  position: relative;
+  isolation: isolate;
+}
+
+.studio-spotlight::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(
+    240px circle at var(--bower-spot-x, 50%) var(--bower-spot-y, 0%),
+    var(--bower-host-studio-spotlight),
+    transparent 70%
+  );
+  opacity: 0;
+  transition: opacity 260ms ease;
+}
+
+.studio-spotlight:hover::after,
+.studio-spotlight[data-selected="true"]::after {
+  opacity: 1;
+}
+
+.ai-rainbow-active {
+  position: relative;
+  isolation: isolate;
+}
+
+.ai-rainbow-active::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  z-index: 8;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background: var(--bower-host-studio-rainbow);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  animation: bower-studio-beam 7s linear infinite;
+  will-change: transform;
 }
 
 @layer utilities {
@@ -316,5 +549,11 @@
     transition-duration: 0.01ms !important;
     /* biome-ignore lint/complexity/noImportantStyles: reduced-motion override must beat smooth scrolling */
     scroll-behavior: auto !important;
+  }
+
+  .ai-rainbow-active::before {
+    animation: none;
+    transform: none;
+    will-change: auto;
   }
 }

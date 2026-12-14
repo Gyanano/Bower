@@ -225,12 +225,12 @@ describe("Track 1 Desktop Performance, Theme Persistence, Media LRU & Security C
     await fsp.writeFile(rendererIndexPath, "<html><body></body></html>", "utf8");
 
     const settingsStore = new AppSettingsStore(userDataDir, vaultDir);
-    expect(await settingsStore.getTheme()).toBe("light");
-    expect(await settingsStore.setTheme("dark")).toBe("dark");
-    await settingsStore.setPairedExtensionOrigin("chrome-extension://abc");
-    await settingsStore.setPairedExtensionOrigin(null);
     expect(await settingsStore.getTheme()).toBe("dark");
     expect(await settingsStore.setTheme("light")).toBe("light");
+    await settingsStore.setPairedExtensionOrigin("chrome-extension://abc");
+    await settingsStore.setPairedExtensionOrigin(null);
+    expect(await settingsStore.getTheme()).toBe("light");
+    expect(await settingsStore.setTheme("dark")).toBe("dark");
 
     const vaultManager = new VaultManager({ cacheRootOverride: cacheRoot });
     const secretStore = new EncryptedFileSecretStore({
@@ -292,11 +292,26 @@ describe("Track 1 Desktop Performance, Theme Persistence, Media LRU & Security C
       expect(themeInitial).toEqual({
         ok: true,
         data: {
+          theme: "dark",
+          resolvedTheme: "dark",
+          backgroundColor: APP_THEME_BACKGROUND_COLORS.dark,
+        },
+      });
+      expect(setBackgroundColor).not.toHaveBeenCalledWith("#111112");
+
+      const themeLight = await invoke<AppThemeState>(IPC_CHANNELS.app.setTheme, {
+        theme: "light",
+      });
+      expect(themeLight).toEqual({
+        ok: true,
+        data: {
           theme: "light",
           resolvedTheme: "light",
           backgroundColor: APP_THEME_BACKGROUND_COLORS.light,
         },
       });
+      expect(mockElectronState.nativeTheme.themeSource).toBe("light");
+      expect(setBackgroundColor).toHaveBeenCalledWith("#F8F5EF");
 
       const themeDark = await invoke<AppThemeState>(IPC_CHANNELS.app.setTheme, { theme: "dark" });
       expect(themeDark).toEqual({
@@ -308,7 +323,7 @@ describe("Track 1 Desktop Performance, Theme Persistence, Media LRU & Security C
         },
       });
       expect(mockElectronState.nativeTheme.themeSource).toBe("dark");
-      expect(setBackgroundColor).toHaveBeenCalledWith("#111112");
+      expect(setBackgroundColor).toHaveBeenCalledWith("#09090B");
 
       mockElectronState.nativeTheme.shouldUseDarkColors = true;
       const themeSystem = await invoke<AppThemeState>(IPC_CHANNELS.app.setTheme, {
@@ -319,7 +334,7 @@ describe("Track 1 Desktop Performance, Theme Persistence, Media LRU & Security C
         data: {
           theme: "system",
           resolvedTheme: "dark",
-          backgroundColor: "#111112",
+          backgroundColor: "#09090B",
         },
       });
 

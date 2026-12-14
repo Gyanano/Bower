@@ -607,7 +607,7 @@ export type ComponentExportFileName = z.infer<typeof ComponentExportFileNameSche
 export const ExportComponentBundleInputSchema = z.strictObject({
   session: VaultSessionRefSchema,
   slug: SafeSlugSchema,
-  targetDir: z.string().min(1).max(4096),
+  targetDir: z.string().min(1).max(4096).optional(),
 });
 export type ExportComponentBundleInput = z.input<typeof ExportComponentBundleInputSchema>;
 

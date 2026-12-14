@@ -320,7 +320,7 @@ export function createMockBowerHostBridge(options?: {
 
   let aiSettings: AiSettings = AiSettingsSchema.parse({});
   const aiJobs = new Map<string, AiJobRecord>();
-  let themePreference: AppThemePreference = "light";
+  let themePreference: AppThemePreference = "dark";
   let bridgePort = 39482;
   const serverId = "srv_mock_bridge";
   let bridgeSecret = SEED_BRIDGE_SECRET;
@@ -1190,7 +1190,7 @@ export function createMockBowerHostBridge(options?: {
         if (!existing) {
           throw new BowerError("COMPONENT_NOT_FOUND", `Component not found: ${parsed.slug}`);
         }
-        const baseDir = parsed.targetDir.replace(/[\\/]+$/u, "");
+        const baseDir = (parsed.targetDir ?? "C:\\exports").replace(/[\\/]+$/u, "");
         return {
           slug: parsed.slug,
           exportDir: `${baseDir}/${parsed.slug}`,

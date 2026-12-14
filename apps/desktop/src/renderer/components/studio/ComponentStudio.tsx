@@ -9,8 +9,9 @@ import type {
   TasteDetail,
   TasteManifest,
   UpsertComponentInput,
+  VaultSessionRef,
 } from "@bower/shared";
-import { RefreshCw, Save } from "lucide-react";
+import { Download, RefreshCw, Save } from "lucide-react";
 import * as React from "react";
 import { ComponentCodePanel } from "@/components/studio/ComponentCodePanel";
 import { PreviewControls } from "@/components/studio/PreviewControls";
@@ -36,7 +37,7 @@ const STAGE_BACKGROUND: Record<ComponentPreviewBackground, string> = {
   taste: "var(--bower-host-well)",
   host: "var(--bower-host-surface)",
   light: "#f8f5ef",
-  dark: "#111112",
+  dark: "#09090b",
 };
 
 export function parseComponentTags(raw: string): string[] {
@@ -158,6 +159,8 @@ export interface ComponentStudioProps {
   onSelectComponentSlug?: (slug: string) => void;
   onOpenAiKeyDrawer?: (reasonHint?: string) => void;
   hostTheme?: "light" | "dark";
+  session?: VaultSessionRef | null;
+  prefillSourceId?: string | null;
 }
 
 export function ComponentStudio({
@@ -171,6 +174,8 @@ export function ComponentStudio({
   onComponentUpdated,
   onSelectComponentSlug,
   onOpenAiKeyDrawer,
+  session = null,
+  prefillSourceId = null,
 }: ComponentStudioProps) {
   const [savedDetail, setSavedDetail] = React.useState<ComponentDetail | null>(component);
   const [draftCode, setDraftCode] = React.useState(component?.code ?? "");
@@ -191,6 +196,8 @@ export function ComponentStudio({
   const [previewStatus, setPreviewStatus] = React.useState<SandboxPreviewStatus>("loading");
   const [saving, setSaving] = React.useState(false);
   const [saveError, setSaveError] = React.useState<string | null>(null);
+  const [exporting, setExporting] = React.useState(false);
+  const [exportError, setExportError] = React.useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = React.useState(0);
 
   const latestDetail = savedDetail ?? component;
@@ -306,6 +313,7 @@ export function ComponentStudio({
           state={aiState}
           component={null}
           onShowStatusToast={onShowStatusToast}
+          seedSourceId={prefillSourceId}
         />
       </div>
     );
@@ -354,6 +362,40 @@ export function ComponentStudio({
       onShowStatusToast("error", "保存组件失败", message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleExport = async () => {
+    if (!displayedDetail || typeof bridge?.components?.exportBundle !== "function" || exporting) {
+      return;
+    }
+    setExporting(true);
+    setExportError(null);
+    try {
+      let resolvedSession = session;
+      if (!resolvedSession && bridge.vault && typeof bridge.vault.getStatus === "function") {
+        const status = await bridge.vault.getStatus();
+        if (status.isOpen && status.vaultInstanceKey) {
+          resolvedSession = {
+            vaultInstanceKey: status.vaultInstanceKey,
+            vaultEpoch: status.vaultEpoch,
+          };
+        }
+      }
+      if (!resolvedSession) {
+        throw new Error("本地库尚未就绪，请稍后再试");
+      }
+      const result = await bridge.components.exportBundle({
+        session: resolvedSession,
+        slug: displayedDetail.meta.slug,
+      });
+      onShowStatusToast("success", "静态预览包已导出", result.exportDir);
+    } catch (error) {
+      const message = formatStudioError(error);
+      setExportError(message);
+      onShowStatusToast("error", "导出静态预览包失败", message);
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -408,6 +450,22 @@ export function ComponentStudio({
           </button>
           <button
             type="button"
+            disabled={typeof bridge?.components?.exportBundle !== "function" || exporting}
+            title={
+              typeof bridge?.components?.exportBundle !== "function"
+                ? "当前环境暂不支持静态导出"
+                : "选择目录导出离线可打开的静态预览包"
+            }
+            onClick={() => {
+              void handleExport();
+            }}
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] font-medium text-[var(--bower-host-ink)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-surface-hover)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
+          >
+            <Download className="size-3.5" />
+            {exporting ? "导出中…" : "导出静态预览包"}
+          </button>
+          <button
+            type="button"
             disabled={!canSave}
             onClick={() => {
               void handleSave();
@@ -420,12 +478,12 @@ export function ComponentStudio({
         </div>
       </div>
 
-      {saveError && (
+      {(saveError || exportError) && (
         <div
           role="alert"
           className="rounded-[7px] bg-[var(--bower-host-danger-soft)] px-3 py-2 text-[12px] text-[var(--bower-host-danger)]"
         >
-          {saveError}
+          {saveError ?? exportError}
         </div>
       )}
 
@@ -562,6 +620,7 @@ export function ComponentStudio({
         state={aiState}
         component={displayedDetail}
         onShowStatusToast={onShowStatusToast}
+        seedSourceId={prefillSourceId}
       />
 
       <label className="flex flex-col gap-1 text-[11px] text-[var(--bower-host-ink-2)]">

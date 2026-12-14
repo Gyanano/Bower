@@ -151,6 +151,7 @@ export interface InspirationInspectorDrawerProps {
   onSelectColorFilter: (targetOklch: string, label: string) => void;
   onTriggerImageAnalysis: (item: InspirationMeta) => Promise<void>;
   onExternalError: (message: string) => void;
+  onAiReplicate?: (item: InspirationMeta) => void;
 }
 
 export function InspirationInspectorDrawer({
@@ -168,6 +169,7 @@ export function InspirationInspectorDrawer({
   onSelectColorFilter,
   onTriggerImageAnalysis,
   onExternalError,
+  onAiReplicate,
 }: InspirationInspectorDrawerProps) {
   const [titleDraft, setTitleDraft] = React.useState("");
   const [notesDraft, setNotesDraft] = React.useState("");
@@ -882,6 +884,12 @@ export function InspirationInspectorDrawer({
               <AiStatusRing
                 status={aiRingStatus}
                 size="sm"
+                rainbowActive={
+                  aiRingStatus === "processing" &&
+                  Boolean(
+                    activeJob && (activeJob.status === "queued" || activeJob.status === "running"),
+                  )
+                }
                 label={
                   loadingDetail && !authoritativeItem
                     ? "正在读取完整详情…"
@@ -898,6 +906,39 @@ export function InspirationInspectorDrawer({
               />
             )}
           </div>
+
+          {onAiReplicate && (
+            <section className="rounded-[10px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] p-3.5">
+              <div className="flex items-start gap-2.5">
+                <span className="flex size-8 shrink-0 items-center justify-center rounded-[8px] bg-[var(--bower-host-accent-soft)] text-[var(--bower-host-accent-soft-ink)]">
+                  <Sparkles className="size-4" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <h4 className="text-[13px] font-medium text-[var(--bower-host-ink)]">
+                    用这张灵感复刻微交互组件
+                  </h4>
+                  <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--bower-host-ink-2)]">
+                    在「我的组件库」中填写一句话说明，生成可预览、可复制、可继续微调的组件。
+                  </p>
+                </div>
+              </div>
+              <Button
+                variant="primary"
+                size="sm"
+                className="mt-2.5 w-full"
+                disabled={authoritativeItem?.isDemo === true}
+                disabledReason={authoritativeItem?.isDemo ? "演练板为离线示例" : undefined}
+                onClick={() => {
+                  if (authoritativeItem) {
+                    onAiReplicate(authoritativeItem);
+                  }
+                }}
+              >
+                <Sparkles className="size-3.5" />
+                <span>AI 复刻此组件</span>
+              </Button>
+            </section>
+          )}
         </div>
       </Drawer>
 

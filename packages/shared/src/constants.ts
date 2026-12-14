@@ -71,7 +71,7 @@ export function isThumbSize(value: unknown): value is ThumbSize {
 
 export const APP_THEME_BACKGROUND_COLORS = {
   light: "#F8F5EF",
-  dark: "#111112",
+  dark: "#09090B",
 } as const;
 
 /** Typed IPC channel directory shared between Electron main and preload. */

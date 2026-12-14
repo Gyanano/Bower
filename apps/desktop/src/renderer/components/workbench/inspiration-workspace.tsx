@@ -33,6 +33,8 @@ export interface InspirationWorkspaceProps {
   hasAnyPersonalItems: boolean;
   busyAction?: string | null;
   scrollElementRef?: React.RefObject<HTMLElement | null>;
+  headingOverride?: string;
+  onAiReplicate?: (item: InspirationViewItem) => void;
 }
 
 const GRID_GAP_PX = 22;
@@ -126,6 +128,8 @@ export function InspirationWorkspace({
   hasAnyPersonalItems,
   busyAction,
   scrollElementRef,
+  headingOverride,
+  onAiReplicate,
 }: InspirationWorkspaceProps) {
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const gridHostRef = React.useRef<HTMLDivElement | null>(null);
@@ -269,13 +273,14 @@ export function InspirationWorkspace({
   const viewingDemo = scope.kind === "board" && isDemoBoard(activeBoard ?? undefined);
 
   const scopeTitle =
-    scope.kind === "all"
+    headingOverride ??
+    (scope.kind === "all"
       ? "全部灵感"
       : scope.kind === "inbox"
         ? "收件箱"
         : viewingDemo
           ? "演练板（新手示范）"
-          : (activeBoard?.name ?? scope.slug);
+          : (activeBoard?.name ?? scope.slug));
 
   const hasActiveFilters = Boolean(searchQuery.trim() || dimensionFilter || activeColorFilter);
   const activeDimensionLabel = dimensionFilter
@@ -474,6 +479,7 @@ export function InspirationWorkspace({
                     onOpenQuickLook={handleOpenQuickLook}
                     onQuickSetAccent={onQuickSetAccent}
                     onHoverVideoChange={handleHoverVideoChange}
+                    onAiReplicate={onAiReplicate}
                   />
                 )),
               )}
@@ -506,6 +512,7 @@ export function InspirationWorkspace({
                       onOpenQuickLook={handleOpenQuickLook}
                       onQuickSetAccent={onQuickSetAccent}
                       onHoverVideoChange={handleHoverVideoChange}
+                      onAiReplicate={onAiReplicate}
                     />
                   ))}
                 </div>

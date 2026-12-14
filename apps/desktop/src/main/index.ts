@@ -64,11 +64,11 @@ const vaultManager = new VaultManager({
 const deepLinkRouter = new DeepLinkRouter();
 let aiJobManager: AiJobManager | null = null;
 let extensionBridge: ExtensionBridgeServer | null = null;
-let currentThemePreference: AppThemePreference = "light";
+let currentThemePreference: AppThemePreference = "dark";
 let currentThemeState: AppThemeState = {
-  theme: "light",
-  resolvedTheme: "light",
-  backgroundColor: APP_THEME_BACKGROUND_COLORS.light,
+  theme: "dark",
+  resolvedTheme: "dark",
+  backgroundColor: APP_THEME_BACKGROUND_COLORS.dark,
 };
 let firstPaintReady = false;
 let onFirstPaintReady: (() => void) | null = null;
@@ -370,7 +370,7 @@ if (!singleInstanceLock) {
     ];
     vaultManager.setForbiddenDirs(forbiddenDirs);
 
-    currentThemePreference = await settingsStore.getTheme().catch(() => "light" as const);
+    currentThemePreference = await settingsStore.getTheme().catch(() => "dark" as const);
     if (nativeTheme) {
       nativeTheme.themeSource = currentThemePreference;
     }

@@ -75,6 +75,7 @@ import { ZodError } from "zod";
 import { type AiJobManager, buildComponentAiReplication } from "./ai-job-manager.js";
 import type { DesktopStartupState } from "./bootstrap.js";
 import type { BridgeCredentialsStore } from "./bridge-credentials.js";
+import { exportComponentBundle } from "./component-export.js";
 import type { ExtensionBridgeServer } from "./extension-bridge.js";
 import { defaultVideoPosterExtractor } from "./media-probe.js";
 import type { MainPerfTracker } from "./perf-diagnostics.js";
@@ -178,7 +179,7 @@ export function registerIpcHandlers(deps: {
   let fallbackAiSettings: AiSettings = AiSettingsSchema.parse({});
   const fallbackAiConfigMutex = new AsyncMutex();
   let fallbackBridgePort = DEFAULT_BRIDGE_PORT;
-  let fallbackTheme: AppThemePreference = "light";
+  let fallbackTheme: AppThemePreference = "dark";
   const activePreviewCompiler =
     previewCompiler ??
     new PreviewCompiler({
@@ -637,8 +638,33 @@ export function registerIpcHandlers(deps: {
   });
 
   registerTrackedIpc(IPC_CHANNELS.components.exportBundle, async (_event, rawInput) => {
-    ExportComponentBundleInputSchema.parse(rawInput);
-    throw new BowerError("NOT_IMPLEMENTED", "components.exportBundle is not implemented yet");
+    await ensureBootstrapped();
+    const input = ExportComponentBundleInputSchema.parse(rawInput);
+    return exportComponentBundle({
+      vaultManager,
+      previewCompiler: activePreviewCompiler,
+      request: {
+        session: input.session,
+        slug: input.slug,
+        ...(input.targetDir !== undefined ? { targetDir: input.targetDir } : {}),
+      },
+      selectDirectory: async () => {
+        const win = getMainWindow();
+        const options = {
+          title: "选择静态预览包导出目录",
+          properties: ["openDirectory", "createDirectory"] as Array<
+            "openDirectory" | "createDirectory"
+          >,
+        };
+        const result = win
+          ? await dialog.showOpenDialog(win, options)
+          : await dialog.showOpenDialog(options);
+        if (result.canceled) {
+          return null;
+        }
+        return result.filePaths[0] ?? null;
+      },
+    });
   });
 
   registerTrackedIpc(IPC_CHANNELS.secrets.getAiKeyStatus, async (_event, rawInput) => {

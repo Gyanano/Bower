@@ -25,27 +25,20 @@ import {
   type VaultStartupState,
   type VaultStatus,
 } from "@bower/shared";
-import {
-  AlertTriangle,
-  Boxes,
-  FolderOpen,
-  Moon,
-  Plus,
-  RefreshCw,
-  Settings as SettingsIcon,
-  Sun,
-} from "lucide-react";
+import { AlertTriangle, FolderOpen, RefreshCw } from "lucide-react";
 import * as React from "react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AiStatusRing } from "@/components/kokonutui/ai-status-ring";
 import type { CommandPaletteNavItem } from "@/components/smoothui/command-palette";
 import type { QuickLookItem } from "@/components/smoothui/quick-look-modal";
 import { Button, Drawer, PanelErrorBoundary } from "@/components/ui";
 import type { PendingDistillationProposal } from "@/components/workbench/ai-diff-drawer";
-import { BoardPickerPopover } from "@/components/workbench/board-picker-popover";
 import { GallerySearchInput } from "@/components/workbench/gallery-search-input";
 import { InspirationInspectorDrawer } from "@/components/workbench/inspiration-inspector-drawer";
 import { InspirationWorkspace } from "@/components/workbench/inspiration-workspace";
 import { LivingTasteRibbon, type RibbonColorDot } from "@/components/workbench/living-taste-ribbon";
+import { StudioAmbientLayer } from "@/components/workbench/studio-ambient-layer";
+import { StudioSidebar, type StudioView } from "@/components/workbench/studio-sidebar";
 import { type TasteCorpusScope, TasteWorkbench } from "@/components/workbench/taste-workbench";
 import {
   type DemoUndoToastState,
@@ -81,6 +74,7 @@ import {
   hydrateCrossPageMatches,
   hydrateInspiration,
   type InspirationViewItem,
+  inferInspirationMediaKind,
   listInspirationsPage,
   mergeInspirationsForDisplay,
   recalibrateLoadedInspirationsPage,
@@ -140,7 +134,7 @@ const INITIAL_PAGE_LIMIT = 60;
 
 function readInitialTheme(): HostTheme {
   if (typeof document === "undefined") {
-    return "light";
+    return "dark";
   }
   return document.documentElement.classList.contains("dark") ? "dark" : "light";
 }
@@ -153,10 +147,12 @@ export function App() {
   const bridgeAvailable = hasHostBridge();
   const [scope, setScope] = useState<CaptureScope>({ kind: "all" });
   const [theme, setTheme] = useState<HostTheme>(readInitialTheme);
+  const [studioView, setStudioView] = useState<StudioView>("all");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [replicateSeedSourceId, setReplicateSeedSourceId] = useState<string | null>(null);
 
   // Drawers & Modals
   const [tuneDrawerOpen, setTuneDrawerOpen] = useState(false);
-  const [componentsDrawerOpen, setComponentsDrawerOpen] = useState(false);
   const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [quickLookOpen, setQuickLookOpen] = useState(false);
@@ -451,6 +447,7 @@ export function App() {
     setLoadingActiveTaste(false);
     setSelectedComponentSlug("");
     setSelectedComponentDetail(null);
+    setReplicateSeedSourceId(null);
     setPendingDistillation(null);
     setDiffDrawerOpen(false);
     setInspectorId(null);
@@ -461,6 +458,7 @@ export function App() {
     setKeyDrafts({ "openai-compatible": null, gemini: null });
     if (options?.resetScopeAndToasts) {
       setScope({ kind: "all" });
+      setStudioView("all");
       setSearchQuery("");
       setDimensionFilter(null);
       setActiveColorFilter(null);
@@ -764,12 +762,12 @@ export function App() {
     };
   }, [activeTasteInstanceUid, activeTasteSlug, activeTasteVersion, currentSession]);
 
-  // Keep selectedComponentDetail loaded only when Components Drawer is open
+  // Keep selectedComponentDetail loaded only while the component workspace is on stage
   const selectedComponentVersion =
     components.find((c) => c.slug === selectedComponentSlug)?.version ?? 0;
   useEffect(() => {
     if (
-      !componentsDrawerOpen ||
+      studioView !== "components" ||
       !hasHostBridge() ||
       !selectedComponentSlug ||
       selectedComponentVersion < 0
@@ -792,7 +790,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [componentsDrawerOpen, selectedComponentSlug, selectedComponentVersion]);
+  }, [studioView, selectedComponentSlug, selectedComponentVersion]);
 
   // Search + color filter sync (depends ONLY on primitive scope values, not object ref)
   const scopeKind = scope.kind;
@@ -982,13 +980,13 @@ export function App() {
           setPairingModalOpen(true);
           break;
         case "view-taste":
-          setTuneDrawerOpen(true);
+          setStudioView("taste");
           if (action.slug) {
             setActiveTasteSlug(action.slug);
           }
           break;
         case "view-components":
-          setComponentsDrawerOpen(true);
+          setStudioView("components");
           if (action.slug) {
             setSelectedComponentSlug(action.slug);
           }
@@ -997,15 +995,18 @@ export function App() {
           setSettingsDrawerOpen(true);
           break;
         case "view-board":
+          setStudioView("all");
           setScope({ kind: "board", slug: action.slug });
           break;
         case "view-inspiration":
+          setStudioView("all");
           setScope({ kind: "all" });
           if (action.id) {
             setInspectorId(action.id);
           }
           break;
         case "view-inbox-or-all":
+          setStudioView("all");
           setScope(action.boardSlug ? { kind: "board", slug: action.boardSlug } : { kind: "all" });
           if (action.query !== undefined) {
             setSearchQuery(action.query);
@@ -1338,7 +1339,25 @@ export function App() {
     supplementalItemsById,
     useSupplementalForDisplay,
   ]);
-  displayedInspirationsRef.current = displayedInspirations;
+  const motionCount = useMemo(
+    () =>
+      allInspirations.filter((item) => {
+        const kind = inferInspirationMediaKind(item);
+        return kind === "gif" || kind === "video";
+      }).length,
+    [allInspirations],
+  );
+
+  const visibleInspirations = useMemo(() => {
+    if (studioView !== "motion") {
+      return displayedInspirations;
+    }
+    return displayedInspirations.filter((item) => {
+      const kind = inferInspirationMediaKind(item);
+      return kind === "gif" || kind === "video";
+    });
+  }, [displayedInspirations, studioView]);
+  displayedInspirationsRef.current = visibleInspirations;
 
   const activeScopeTotalCount =
     scope.kind === "all"
@@ -1346,6 +1365,41 @@ export function App() {
       : scope.kind === "inbox"
         ? inboxCount
         : (boardCounts.get(scope.slug) ?? displayedInspirations.length);
+
+  const galleryTotalCount =
+    studioView === "motion" ? visibleInspirations.length : activeScopeTotalCount;
+
+  const activeAiJob = useMemo(() => {
+    const running = Object.values(aiJobsById)
+      .filter((job) => job.status === "queued" || job.status === "running")
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return running[0] ?? null;
+  }, [aiJobsById]);
+
+  const activeBoardForTitle =
+    scope.kind === "board" ? (boards.find((board) => board.slug === scope.slug) ?? null) : null;
+  const studioViewTitle =
+    studioView === "components"
+      ? "我的组件库"
+      : studioView === "taste"
+        ? "审美基因"
+        : studioView === "motion"
+          ? "微交互与动效"
+          : scope.kind === "inbox"
+            ? "收件箱"
+            : scope.kind === "board"
+              ? activeBoardForTitle
+                ? isDemoBoard(activeBoardForTitle)
+                  ? "演练板"
+                  : activeBoardForTitle.name
+                : "画板"
+              : "全部素材";
+  const studioViewCount =
+    studioView === "components"
+      ? components.length
+      : studioView === "taste"
+        ? tastes.length
+        : visibleInspirations.length;
 
   // Living Ribbon palette dots (aggregated from personal corpus, precomputed HEX)
   const personalCorpus = useMemo(
@@ -2146,7 +2200,7 @@ export function App() {
     if (!quickLookOpen) {
       return [];
     }
-    return displayedInspirations.map((item) => ({
+    return visibleInspirations.map((item) => ({
       id: item.id,
       title: item.title,
       previewUrl: getThumbForSize(item.blobSha256, 960),
@@ -2160,7 +2214,7 @@ export function App() {
       colors: [...item.paletteHex],
       sourceUrl: item.sourcePageUrl ?? item.sourceImageUrl ?? null,
     }));
-  }, [boardNameBySlug, displayedInspirations, getBlobUrl, getThumbForSize, quickLookOpen]);
+  }, [boardNameBySlug, getBlobUrl, getThumbForSize, quickLookOpen, visibleInspirations]);
 
   const inspectorItem = useMemo(
     () =>
@@ -2276,8 +2330,73 @@ export function App() {
     setScope({ kind: "all" });
   }, []);
 
+  const handleSelectStudioView = useCallback((nextView: StudioView) => {
+    setStudioView(nextView);
+    if (nextView !== "components") {
+      setReplicateSeedSourceId(null);
+    }
+  }, []);
+
+  const handleSelectScopeFromSidebar = useCallback((nextScope: CaptureScope) => {
+    setScope(nextScope);
+    setStudioView((prev) => (prev === "components" || prev === "taste" ? "all" : prev));
+  }, []);
+
+  const handleAiReplicateFromInspiration = useCallback(
+    (item: { id: string; isDemo?: boolean }) => {
+      if (item.isDemo) {
+        pushStatusToast("info", "示范素材不参与 AI 复刻", "先收集一张个人灵感再试");
+        return;
+      }
+      setReplicateSeedSourceId(item.id);
+      setSelectedComponentSlug("");
+      setSelectedComponentDetail(null);
+      setInspectorId(null);
+      setStudioView("components");
+      pushStatusToast("info", "已带入参考素材", "在「我的组件库」填写一句话说明即可开始 AI 复刻");
+    },
+    [pushStatusToast],
+  );
+
+  const tasteWorkbenchNode = (
+    <TasteWorkbench
+      tastes={tastes}
+      activeTaste={activeTasteDetail}
+      activeTasteSession={resolvedTasteRecord?.session ?? null}
+      isLoadingTaste={loadingActiveTaste}
+      workspaceReady={workspaceReady && refreshTrackerRef.current.isReadyFor(currentSession)}
+      activeTasteSlug={activeTasteSlug}
+      onSelectTasteSlug={setActiveTasteSlug}
+      boards={boards}
+      allInspirations={allInspirations}
+      hasMoreInspirations={hasMoreInspirations}
+      activeBoardSlug={tasteCorpusBoardSlug}
+      corpusScope={tasteCorpusScope}
+      onCorpusScopeChange={setTasteCorpusScope}
+      onSelectCorpusBoardSlug={setTasteCorpusBoardSlug}
+      session={currentSession}
+      getThumbUrl={getThumbForSize}
+      onSaveTaste={handleSaveTaste}
+      onToggleInspirationNoise={async (id, excluded) => {
+        await handleUpdateInspiration({ id, excludedFromTaste: excluded });
+      }}
+      onTriggerDistillation={handleTriggerTasteDistillation}
+      distillingBusy={distillingBusy}
+      hasPendingProposal={
+        Boolean(pendingDistillation) &&
+        pendingDistillation?.targetSlug === activeTasteSlug &&
+        isSameVaultSession(pendingDistillation?.targetSession, currentSession)
+      }
+      onOpenProposalDiff={() => setDiffDrawerOpen(true)}
+      onShowStatusToast={(tone, title, subtitle) => pushStatusToast(tone, title, subtitle)}
+      hostTheme={theme}
+    />
+  );
+
   return (
-    <div className="relative flex h-screen flex-col overflow-hidden bg-[var(--bower-host-canvas)] text-[var(--bower-host-ink)]">
+    <div className="studio-shell relative flex h-screen overflow-hidden text-[var(--bower-host-ink)]">
+      <StudioAmbientLayer />
+
       {/* Global Drag & Drop Halo (P1-3: opaque soft wash without background blur) */}
       {globalDragOver && (
         <div className="pointer-events-none fixed inset-3 z-50 flex items-center justify-center rounded-[18px] border-2 border-dashed border-[var(--bower-host-accent)] bg-[var(--bower-host-accent-soft)]/85">
@@ -2296,11 +2415,11 @@ export function App() {
         </div>
       )}
 
-      {/* Hidden file picker for topbar + 收图 */}
+      {/* Hidden file picker for 收集素材 */}
       <input
         ref={collectInputRef}
         type="file"
-        accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+        accept="image/png,image/jpeg,image/webp,image/gif,image/avif,video/mp4,video/webm"
         multiple
         className="sr-only"
         onChange={(e) => {
@@ -2312,200 +2431,221 @@ export function App() {
         }}
       />
 
-      {/* Minimal 54px Topbar (Zero left sidebar, zero main-flow tabs) */}
-      <header className="grid h-[54px] shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-3 border-b border-[var(--bower-host-border)] bg-[var(--bower-host-topbar)] px-6">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span
-            aria-hidden="true"
-            className="display-voice grid size-6 shrink-0 place-items-center rounded-[7px] bg-[var(--bower-host-accent)] text-[14px] font-bold text-[var(--bower-host-accent-fg)]"
-          >
-            B
-          </span>
-          <BoardPickerPopover
-            scope={scope}
-            boards={boards}
-            allCount={allCount}
-            inboxCount={inboxCount}
-            boardCounts={boardCounts}
-            onSelectScope={setScope}
-            onCreateBoard={handleCreateBoard}
-            onRenameBoard={handleRenameBoard}
-            onDeleteBoard={handleDeleteBoard}
-          />
-        </div>
+      <StudioSidebar
+        view={studioView}
+        collapsed={sidebarCollapsed}
+        onToggleCollapsed={() => setSidebarCollapsed((value) => !value)}
+        scope={scope}
+        boards={boards}
+        allCount={allCount}
+        inboxCount={inboxCount}
+        boardCounts={boardCounts}
+        motionCount={motionCount}
+        componentsCount={components.length}
+        theme={theme}
+        onSelectView={handleSelectStudioView}
+        onSelectScope={handleSelectScopeFromSidebar}
+        onCollect={() => collectInputRef.current?.click()}
+        onCreateBoard={handleCreateBoard}
+        onRenameBoard={handleRenameBoard}
+        onDeleteBoard={handleDeleteBoard}
+        onOpenSettings={() => setSettingsDrawerOpen(true)}
+        onToggleTheme={handleToggleTheme}
+      />
 
-        <div className="flex items-center justify-center">
-          <button
-            type="button"
-            onClick={() => setPaletteOpen(true)}
-            className="hidden h-7 cursor-pointer items-center gap-2 rounded-[7px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] text-[var(--bower-host-ink-3)] transition-colors duration-150 hover:border-[var(--bower-host-border-strong)] hover:text-[var(--bower-host-ink)] focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)] md:inline-flex"
-          >
-            <span>快速跳转与查找</span>
-            <kbd className="rounded-[4px] bg-[var(--bower-host-recess)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--bower-host-ink-2)]">
-              Ctrl K
-            </kbd>
-          </button>
-        </div>
+      <div className="relative z-10 flex min-w-0 flex-1 flex-col">
+        <header className="studio-topbar-panel studio-hairline relative z-10 flex min-h-[68px] shrink-0 flex-wrap items-center gap-3 border-b border-[var(--bower-host-border)] px-5 py-3 md:px-7">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <h1 className="truncate text-[18px] font-semibold tracking-[-0.015em] text-[var(--bower-host-ink)]">
+              {studioViewTitle}
+            </h1>
+            <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--bower-host-ink-3)]">
+              {studioViewCount} 项
+            </span>
+          </div>
 
-        <div className="flex items-center justify-end gap-1.5">
-          <GallerySearchInput
-            committedQuery={searchQuery}
-            onCommitQuery={setSearchQuery}
-            dimensionFilter={dimensionFilter}
-            onDimensionFilterChange={setDimensionFilter}
-            activeColorFilter={activeColorFilter}
-            onSelectColorFilter={handleSelectColorFilter}
-            onClearAllFilters={handleClearAllFilters}
-          />
-
-          <Button
-            variant="icon"
-            size="sm"
-            onClick={() => setComponentsDrawerOpen(true)}
-            aria-label="组件风格示例库"
-            title="组件风格示例库"
-          >
-            <Boxes className="size-4" />
-          </Button>
-
-          <Button
-            variant="icon"
-            size="sm"
-            onClick={handleToggleTheme}
-            aria-label={theme === "dark" ? "切换至浅色画廊" : "切换至光学暗房"}
-            title={theme === "dark" ? "切换至浅色画廊" : "切换至光学暗房"}
-          >
-            {theme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
-          </Button>
-
-          <Button
-            variant="icon"
-            size="sm"
-            onClick={() => setSettingsDrawerOpen(true)}
-            aria-label="偏好与设置"
-            title="偏好与设置"
-          >
-            <SettingsIcon className="size-4" />
-          </Button>
-
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={() => collectInputRef.current?.click()}
-            className="ml-1"
-          >
-            <Plus className="size-3.5" />
-            <span>收图</span>
-          </Button>
-        </div>
-      </header>
-
-      {!bridgeAvailable && (
-        <div className="shrink-0 border-b border-[var(--bower-host-border)] bg-[var(--bower-host-warning-soft)] px-6 py-1.5 text-[12px] text-[var(--bower-host-ink)]">
-          预览模式：当前以界面预览状态展示，连接桌面端后即可保存本地图片与风格规范。
-        </div>
-      )}
-
-      {/* Independent Scroll Main Stage (Zero pb-24 dead zone) */}
-      <main
-        ref={mainScrollRef}
-        className="relative min-h-0 flex-1 overflow-y-auto px-6 py-6 md:px-9"
-      >
-        <div className="mx-auto flex max-w-[1060px] flex-col gap-6">
-          {bridgeAvailable && startupState?.status === "error" ? (
-            <section
-              aria-label="本地库恢复"
-              className="mx-auto max-w-xl rounded-[12px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] p-6 shadow-[var(--bower-host-card-shadow)]"
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              className="hidden h-8 cursor-pointer items-center gap-2 rounded-[8px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] text-[var(--bower-host-ink-3)] transition-colors duration-150 hover:border-[var(--bower-host-border-strong)] hover:text-[var(--bower-host-ink)] focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)] md:inline-flex"
             >
-              <div className="flex items-start gap-3">
-                <div className="flex size-10 shrink-0 items-center justify-center rounded-[10px] bg-[var(--bower-host-danger-soft)] text-[var(--bower-host-danger)]">
-                  <AlertTriangle className="size-5" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <h2 className="display-voice text-[16px] text-[var(--bower-host-ink)]">
-                    需要重新连接本地灵感库
-                  </h2>
-                  <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--bower-host-ink-2)]">
-                    {startupState.message}
-                  </p>
-                </div>
-              </div>
+              <span>快速跳转与查找</span>
+              <kbd className="rounded-[4px] bg-[var(--bower-host-recess)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--bower-host-ink-2)]">
+                Ctrl K
+              </kbd>
+            </button>
 
-              <div className="mt-5 flex flex-wrap items-center gap-2.5">
-                {startupState.vaultDir && (
+            {(studioView === "all" || studioView === "motion") && (
+              <GallerySearchInput
+                committedQuery={searchQuery}
+                onCommitQuery={setSearchQuery}
+                dimensionFilter={dimensionFilter}
+                onDimensionFilterChange={setDimensionFilter}
+                activeColorFilter={activeColorFilter}
+                onSelectColorFilter={handleSelectColorFilter}
+                onClearAllFilters={handleClearAllFilters}
+              />
+            )}
+
+            <div
+              className="flex shrink-0 items-center"
+              title={activeAiJob ? "AI 正在工作" : "AI 空闲"}
+            >
+              <AiStatusRing
+                status={activeAiJob ? "processing" : "idle"}
+                size="sm"
+                rainbowActive={Boolean(activeAiJob) && studioView !== "components"}
+              />
+            </div>
+          </div>
+        </header>
+
+        {!bridgeAvailable && (
+          <div className="shrink-0 border-b border-[var(--bower-host-border)] bg-[var(--bower-host-warning-soft)] px-6 py-1.5 text-[12px] text-[var(--bower-host-ink)]">
+            预览模式：当前以界面预览状态展示，连接桌面端后即可保存本地图片与风格规范。
+          </div>
+        )}
+
+        {/* Independent Scroll Main Stage */}
+        <main
+          ref={mainScrollRef}
+          className="relative min-h-0 flex-1 overflow-y-auto px-5 py-6 md:px-7"
+        >
+          <div className="mx-auto flex max-w-[1120px] flex-col gap-6">
+            {bridgeAvailable && startupState?.status === "error" ? (
+              <section
+                aria-label="本地库恢复"
+                className="mx-auto max-w-xl rounded-[12px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] p-6 shadow-[var(--bower-host-card-shadow)]"
+              >
+                <div className="flex items-start gap-3">
+                  <div className="flex size-10 shrink-0 items-center justify-center rounded-[10px] bg-[var(--bower-host-danger-soft)] text-[var(--bower-host-danger)]">
+                    <AlertTriangle className="size-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <h2 className="display-voice text-[16px] text-[var(--bower-host-ink)]">
+                      需要重新连接本地灵感库
+                    </h2>
+                    <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--bower-host-ink-2)]">
+                      {startupState.message}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-5 flex flex-wrap items-center gap-2.5">
+                  {startupState.vaultDir && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleRetryStartupVault()}
+                    >
+                      <RefreshCw className="size-3.5" />
+                      <span>重试打开当前库</span>
+                    </Button>
+                  )}
                   <Button
-                    variant="primary"
+                    variant="soft"
                     size="sm"
                     disabled={busyAction !== null}
-                    onClick={() => void handleRetryStartupVault()}
+                    onClick={() => void handleOpenVault()}
                   >
-                    <RefreshCw className="size-3.5" />
-                    <span>重试打开当前库</span>
+                    <FolderOpen className="size-3.5" />
+                    <span>选择其他本地目录…</span>
                   </Button>
-                )}
-                <Button
-                  variant="soft"
-                  size="sm"
-                  disabled={busyAction !== null}
-                  onClick={() => void handleOpenVault()}
-                >
-                  <FolderOpen className="size-3.5" />
-                  <span>选择其他本地目录…</span>
-                </Button>
-              </div>
-            </section>
-          ) : (
-            <>
-              <LivingTasteRibbon
-                activeTaste={activeTasteDetail}
-                paletteDots={ribbonPaletteDots}
-                activeAccentHex={activeAccentHex}
-                evidenceCount={ribbonEvidenceCount}
-                isViewingDemo={isViewingDemo}
-                hasPendingProposal={
-                  Boolean(pendingDistillation) &&
-                  pendingDistillation?.targetSlug === activeTasteSlug &&
-                  isSameVaultSession(pendingDistillation?.targetSession, currentSession)
-                }
-                pulsing={ribbonPulsing}
-                onSelectAccentColor={(colorVal) => void handleQuickSetAccentColor(colorVal)}
-                onOpenTuneDrawer={() => setTuneDrawerOpen(true)}
-                onGoToPersonal={handleGoToPersonal}
-                onCopiedAi={() => pushStatusToast("success", "已复制个人设计规范与样式变量给 AI")}
-                onCopyError={(msg) => pushStatusToast("error", "复制失败", msg)}
-              />
+                </div>
+              </section>
+            ) : studioView === "components" ? (
+              <PanelErrorBoundary
+                panelName="我的组件库"
+                variant="inline"
+                onClose={() => setStudioView("all")}
+              >
+                <Suspense fallback={null}>
+                  <ComponentsGallery
+                    tastes={tastes}
+                    activeTaste={activeTasteDetail}
+                    activeTasteSlug={activeTasteSlug}
+                    onSelectTasteSlug={setActiveTasteSlug}
+                    components={components}
+                    selectedComponent={selectedComponentDetail}
+                    onSelectComponentSlug={setSelectedComponentSlug}
+                    onShowStatusToast={(tone, title, subtitle) =>
+                      pushStatusToast(tone, title, subtitle)
+                    }
+                    onOpenAiKeyDrawer={(reasonHint) => {
+                      if (reasonHint) {
+                        setKeyDrawerReason(reasonHint);
+                      }
+                      setKeyDrawerOpen(true);
+                    }}
+                    hostTheme={theme}
+                    session={currentSession}
+                    prefillSourceId={replicateSeedSourceId}
+                  />
+                </Suspense>
+              </PanelErrorBoundary>
+            ) : studioView === "taste" ? (
+              tasteWorkbenchNode
+            ) : (
+              <>
+                <LivingTasteRibbon
+                  activeTaste={activeTasteDetail}
+                  paletteDots={ribbonPaletteDots}
+                  activeAccentHex={activeAccentHex}
+                  evidenceCount={ribbonEvidenceCount}
+                  isViewingDemo={isViewingDemo}
+                  hasPendingProposal={
+                    Boolean(pendingDistillation) &&
+                    pendingDistillation?.targetSlug === activeTasteSlug &&
+                    isSameVaultSession(pendingDistillation?.targetSession, currentSession)
+                  }
+                  pulsing={ribbonPulsing}
+                  onSelectAccentColor={(colorVal) => void handleQuickSetAccentColor(colorVal)}
+                  onOpenTuneDrawer={() => setTuneDrawerOpen(true)}
+                  onGoToPersonal={handleGoToPersonal}
+                  onCopiedAi={() => pushStatusToast("success", "已复制个人设计规范与样式变量给 AI")}
+                  onCopyError={(msg) => pushStatusToast("error", "复制失败", msg)}
+                />
 
-              <InspirationWorkspace
-                scope={scope}
-                boards={boards}
-                items={displayedInspirations}
-                totalCount={activeScopeTotalCount}
-                loading={loadingGallery || loadingFilterResults}
-                hasMore={!(searchQuery.trim() || activeColorFilter) && hasMoreInspirations}
-                loadingMore={loadingMoreInspirations}
-                onLoadMore={() => void loadMoreInspirations()}
-                searchQuery={searchQuery}
-                dimensionFilter={dimensionFilter}
-                activeColorFilter={activeColorFilter}
-                onClearAllFilters={handleClearAllFilters}
-                selectedItemId={inspectorId}
-                getThumb240Url={getThumb240Url}
-                getThumb480Url={getThumb480Url}
-                onOpenQuickLook={handleOpenQuickLookByItem}
-                onOpenInspector={handleOpenInspector}
-                onQuickSetAccent={handleQuickSetCardAccent}
-                onImportFiles={handleImportManualFiles}
-                onClearDemoBoard={() => void handleClearDemoBoard()}
-                onRestoreDemoBoard={() => void handleRestoreDemoBoard()}
-                hasDemoBoard={hasDemoBoard}
-                hasAnyPersonalItems={hasAnyPersonalItems}
-                busyAction={busyAction}
-                scrollElementRef={mainScrollRef}
-              />
-            </>
-          )}
-        </div>
-      </main>
+                <InspirationWorkspace
+                  scope={scope}
+                  boards={boards}
+                  items={visibleInspirations}
+                  totalCount={galleryTotalCount}
+                  loading={loadingGallery || loadingFilterResults}
+                  hasMore={
+                    studioView === "motion"
+                      ? false
+                      : !(searchQuery.trim() || activeColorFilter) && hasMoreInspirations
+                  }
+                  loadingMore={loadingMoreInspirations}
+                  onLoadMore={() => void loadMoreInspirations()}
+                  searchQuery={searchQuery}
+                  dimensionFilter={dimensionFilter}
+                  activeColorFilter={activeColorFilter}
+                  onClearAllFilters={handleClearAllFilters}
+                  selectedItemId={inspectorId}
+                  getThumb240Url={getThumb240Url}
+                  getThumb480Url={getThumb480Url}
+                  onOpenQuickLook={handleOpenQuickLookByItem}
+                  onOpenInspector={handleOpenInspector}
+                  onQuickSetAccent={handleQuickSetCardAccent}
+                  onImportFiles={handleImportManualFiles}
+                  onClearDemoBoard={() => void handleClearDemoBoard()}
+                  onRestoreDemoBoard={() => void handleRestoreDemoBoard()}
+                  hasDemoBoard={hasDemoBoard}
+                  hasAnyPersonalItems={hasAnyPersonalItems}
+                  busyAction={busyAction}
+                  scrollElementRef={mainScrollRef}
+                  headingOverride={studioView === "motion" ? "微交互与动效" : undefined}
+                  onAiReplicate={handleAiReplicateFromInspiration}
+                />
+              </>
+            )}
+          </div>
+        </main>
+      </div>
 
       {/* Slide-out Drawer: 微调我的风格 */}
       <Drawer
@@ -2524,40 +2664,8 @@ export function App() {
           </div>
         }
       >
-        <TasteWorkbench
-          tastes={tastes}
-          activeTaste={activeTasteDetail}
-          activeTasteSession={resolvedTasteRecord?.session ?? null}
-          isLoadingTaste={loadingActiveTaste}
-          workspaceReady={workspaceReady && refreshTrackerRef.current.isReadyFor(currentSession)}
-          activeTasteSlug={activeTasteSlug}
-          onSelectTasteSlug={setActiveTasteSlug}
-          boards={boards}
-          allInspirations={allInspirations}
-          hasMoreInspirations={hasMoreInspirations}
-          activeBoardSlug={tasteCorpusBoardSlug}
-          corpusScope={tasteCorpusScope}
-          onCorpusScopeChange={setTasteCorpusScope}
-          onSelectCorpusBoardSlug={setTasteCorpusBoardSlug}
-          session={currentSession}
-          getThumbUrl={getThumbForSize}
-          onSaveTaste={handleSaveTaste}
-          onToggleInspirationNoise={async (id, excluded) => {
-            await handleUpdateInspiration({ id, excludedFromTaste: excluded });
-          }}
-          onTriggerDistillation={handleTriggerTasteDistillation}
-          distillingBusy={distillingBusy}
-          hasPendingProposal={
-            Boolean(pendingDistillation) &&
-            pendingDistillation?.targetSlug === activeTasteSlug &&
-            isSameVaultSession(pendingDistillation?.targetSession, currentSession)
-          }
-          onOpenProposalDiff={() => setDiffDrawerOpen(true)}
-          onShowStatusToast={(tone, title, subtitle) => pushStatusToast(tone, title, subtitle)}
-          hostTheme={theme}
-        />
+        {tasteWorkbenchNode}
       </Drawer>
-
       {/* Slide-out Drawer: 灵感详情 */}
       <InspirationInspectorDrawer
         item={inspectorItem}
@@ -2578,6 +2686,7 @@ export function App() {
         }}
         onTriggerImageAnalysis={handleTriggerImageAnalysis}
         onExternalError={(msg) => pushStatusToast("error", "打开来源链接失败", msg)}
+        onAiReplicate={handleAiReplicateFromInspiration}
       />
 
       {/* Slide-out Drawer: 偏好与设置 */}
@@ -2662,47 +2771,6 @@ export function App() {
                 onRestoreDemoBoard={() => handleRestoreDemoBoard()}
                 onOpenAiKeyDrawer={() => setKeyDrawerOpen(true)}
                 busyAction={busyAction}
-              />
-            )}
-          </Suspense>
-        </PanelErrorBoundary>
-      </Drawer>
-
-      {/* Slide-out Drawer: 组件风格示例库 */}
-      <Drawer
-        open={componentsDrawerOpen}
-        onOpenChange={setComponentsDrawerOpen}
-        title="组件风格示例库"
-        description="实时预览你的风格在典型 UI 组件上的表现与代码模板"
-        ariaLabel="组件风格示例库抽屉"
-        side="right"
-        size="lg"
-      >
-        <PanelErrorBoundary
-          panelName="组件风格示例库"
-          variant="inline"
-          onClose={() => setComponentsDrawerOpen(false)}
-        >
-          <Suspense fallback={null}>
-            {componentsDrawerOpen && (
-              <ComponentsGallery
-                tastes={tastes}
-                activeTaste={activeTasteDetail}
-                activeTasteSlug={activeTasteSlug}
-                onSelectTasteSlug={setActiveTasteSlug}
-                components={components}
-                selectedComponent={selectedComponentDetail}
-                onSelectComponentSlug={setSelectedComponentSlug}
-                onShowStatusToast={(tone, title, subtitle) =>
-                  pushStatusToast(tone, title, subtitle)
-                }
-                onOpenAiKeyDrawer={(reasonHint) => {
-                  if (reasonHint) {
-                    setKeyDrawerReason(reasonHint);
-                  }
-                  setKeyDrawerOpen(true);
-                }}
-                hostTheme={theme}
               />
             )}
           </Suspense>
@@ -2832,12 +2900,18 @@ export function App() {
             language="zh-CN"
             onPasteUpload={() => collectInputRef.current?.click()}
             onNavigate={(href) => {
-              if (href.startsWith("/taste")) setTuneDrawerOpen(true);
-              else if (href.startsWith("/components")) setComponentsDrawerOpen(true);
+              if (href.startsWith("/taste")) setStudioView("taste");
+              else if (href.startsWith("/components")) setStudioView("components");
               else if (href.startsWith("/settings")) setSettingsDrawerOpen(true);
-              else setScope({ kind: "all" });
+              else {
+                setStudioView("all");
+                setScope({ kind: "all" });
+              }
             }}
-            onFilterBoard={(slug) => setScope({ kind: "board", slug })}
+            onFilterBoard={(slug) => {
+              setStudioView("all");
+              setScope({ kind: "board", slug });
+            }}
             onSelectInspiration={(item) => setInspectorId(item.id)}
             onToggleTheme={handleToggleTheme}
             onRebuildIndex={() => void handleRebuildIndex()}

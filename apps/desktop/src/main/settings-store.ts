@@ -41,7 +41,7 @@ export const AppSettingsSchema = z.strictObject({
   bridgePort: z.number().int().min(1024).max(65535).default(DEFAULT_BRIDGE_PORT),
   pairedExtensionOrigin: z.string().min(1).optional(),
   pairedAt: IsoDateTimeSchema.optional(),
-  theme: AppThemePreferenceSchema.default("light"),
+  theme: AppThemePreferenceSchema.default("dark"),
   ai: AiSettingsSchema.default({
     activeProvider: "gemini",
     openaiCompatible: {

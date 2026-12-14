@@ -98,7 +98,7 @@ const PALETTE_TRANSITION = {
 
 export function getBowerTheme(): "light" | "dark" {
   if (typeof document === "undefined") {
-    return "light";
+    return "dark";
   }
   return document.documentElement.classList.contains("dark") ? "dark" : "light";
 }
@@ -108,7 +108,7 @@ export function setBowerTheme(nextTheme: "light" | "dark"): "light" | "dark" {
     document.documentElement.classList.toggle("dark", nextTheme === "dark");
     document.documentElement.dataset.theme = nextTheme;
     document.documentElement.style.colorScheme = nextTheme;
-    document.documentElement.style.backgroundColor = nextTheme === "dark" ? "#111112" : "#F8F5EF";
+    document.documentElement.style.backgroundColor = nextTheme === "dark" ? "#09090B" : "#F8F5EF";
   }
   if (typeof window !== "undefined") {
     try {

@@ -1772,7 +1772,7 @@ describe("Stage 2c Renderer Acceptance", () => {
     expect(toastHtml).toContain("已收录 1 张灵感");
   });
 
-  it("12. Dual theme tokens (Dir A #F8F5EF & Dir B #111112), light default bootstrap, and --taste-* namespace isolation", () => {
+  it("12. Dual theme tokens (Gallery Light #F8F5EF & Studio Darkroom #09090B), dark default bootstrap, and --taste-* namespace isolation", () => {
     const globalsCss = fs.readFileSync(path.join(RENDERER_ROOT, "styles/globals.css"), "utf8");
     const bootstrapJs = fs.readFileSync(
       path.join(RENDERER_ROOT, "public/theme-bootstrap.js"),
@@ -1781,10 +1781,13 @@ describe("Stage 2c Renderer Acceptance", () => {
 
     expect(globalsCss).toContain("#F8F5EF");
     expect(globalsCss).toContain("#002B6B");
-    expect(globalsCss).toContain("#111112");
+    expect(globalsCss).toContain("#09090b");
+    expect(globalsCss).toContain("#0c0c0f");
+    expect(globalsCss).toContain("#111115");
     expect(globalsCss).toContain("@keyframes bower-toast-shrink");
     expect(globalsCss).toContain("prefers-reduced-motion");
     expect(globalsCss).toContain("text-rendering: auto");
+    expect(bootstrapJs).toContain('"dark"');
     expect(bootstrapJs).toContain('"light"');
     expect(bootstrapJs).toContain("bower:theme");
     expect(bootstrapJs).not.toContain("prefers-color-scheme");
@@ -2135,9 +2138,9 @@ describe("Stage 2c Renderer Acceptance", () => {
     expect(fullPaged.items.length).toBeGreaterThan(0);
     expect(fullPaged.items[0]?.paletteHex.length).toBeGreaterThan(0);
     const themeState = await getHostTheme(fullMockBridge);
-    expect(themeState?.resolvedTheme).toBe("light");
-    await syncHostTheme(fullMockBridge, "dark");
-    expect((await getHostTheme(fullMockBridge))?.resolvedTheme).toBe("dark");
+    expect(themeState?.resolvedTheme).toBe("dark");
+    await syncHostTheme(fullMockBridge, "light");
+    expect((await getHostTheme(fullMockBridge))?.resolvedTheme).toBe("light");
     const perfSnap = await getPerfDiagnostics(fullMockBridge);
     expect(perfSnap).not.toBeNull();
     expect(typeof perfSnap?.media.hitP95Ms).toBe("number");

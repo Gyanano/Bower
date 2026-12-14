@@ -78,12 +78,16 @@ export function StudioAiRunBadge({ isAiRunning, label }: { isAiRunning: boolean;
   return (
     <span
       data-ai-state={isAiRunning ? "running" : "idle"}
-      className={studioAiRunClassName(
-        "inline-flex items-center gap-1.5 rounded-[6px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--bower-host-ink-2)]",
-        isAiRunning,
-      )}
+      className="inline-flex items-center gap-1.5 rounded-[6px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--bower-host-ink-2)]"
     >
-      <Sparkles className="size-3" />
+      <span
+        className={studioAiRunClassName(
+          "relative inline-grid size-4 shrink-0 place-items-center rounded-full",
+          isAiRunning,
+        )}
+      >
+        <Sparkles className="size-3" />
+      </span>
       {label ?? (isAiRunning ? "AI 正在生成…" : "AI 空闲")}
     </span>
   );
@@ -94,6 +98,7 @@ export interface StudioAiPanelProps {
   state: StudioAiState;
   component: ComponentDetail | null;
   onShowStatusToast: (tone: "success" | "error" | "info", title: string, subtitle?: string) => void;
+  seedSourceId?: string | null;
 }
 
 export function StudioAiPanel({
@@ -101,6 +106,7 @@ export function StudioAiPanel({
   state,
   component,
   onShowStatusToast,
+  seedSourceId = null,
 }: StudioAiPanelProps) {
   const [viewMode, setViewMode] = React.useState<"diff" | "code">("diff");
   const proposal = getStudioProposal(state);
@@ -123,6 +129,19 @@ export function StudioAiPanel({
       setViewMode("diff");
     }
   }, [proposal]);
+
+  React.useEffect(() => {
+    if (!seedSourceId || state.sources.length === 0) {
+      return;
+    }
+    if (!state.sources.some((source) => source.id === seedSourceId)) {
+      return;
+    }
+    if (state.selectedSourceIds.includes(seedSourceId)) {
+      return;
+    }
+    controller.setSelectedSourceIds([seedSourceId]);
+  }, [controller, seedSourceId, state.selectedSourceIds, state.sources]);
 
   const isRunning = state.isAiRunning;
   const selectionFull = state.selectedSourceIds.length >= STUDIO_AI_MAX_SOURCES;
@@ -252,12 +271,16 @@ export function StudioAiPanel({
           onClick={() => {
             void controller.startReplication({ target: component });
           }}
-          className={studioAiRunClassName(
-            "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-transparent bg-[var(--bower-host-accent)] px-2.5 text-[12px] font-medium text-[var(--bower-host-accent-fg)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-accent-hover)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]",
-            isRunning,
-          )}
+          className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-transparent bg-[var(--bower-host-accent)] px-2.5 text-[12px] font-medium text-[var(--bower-host-accent-fg)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-accent-hover)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
         >
-          <Sparkles className="size-3.5" />
+          <span
+            className={studioAiRunClassName(
+              "relative inline-grid size-4 shrink-0 place-items-center rounded-full",
+              isRunning,
+            )}
+          >
+            <Sparkles className="size-3.5" />
+          </span>
           {component ? replicateLabel : "AI 复刻为新组件"}
         </button>
         {isRunning && state.activeJob && (
@@ -444,10 +467,7 @@ export function StudioAiPanel({
             onClick={() => {
               void controller.startRefine({ component });
             }}
-            className={studioAiRunClassName(
-              "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] font-medium text-[var(--bower-host-ink)] outline-none transition-colors duration-150 hover:border-[var(--bower-host-accent)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]",
-              isRunning,
-            )}
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] font-medium text-[var(--bower-host-ink)] outline-none transition-colors duration-150 hover:border-[var(--bower-host-accent)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
           >
             <Sparkles className="size-3.5" />
             继续 AI 二次微调

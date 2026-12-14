@@ -1,4 +1,10 @@
-import type { ComponentDetail, ComponentMeta, TasteDetail, TasteManifest } from "@bower/shared";
+import type {
+  ComponentDetail,
+  ComponentMeta,
+  TasteDetail,
+  TasteManifest,
+  VaultSessionRef,
+} from "@bower/shared";
 import { Boxes, Sparkles } from "lucide-react";
 import * as React from "react";
 import { CopyPromptButton } from "@/components/smoothui/copy-prompt-button";
@@ -20,6 +26,8 @@ export interface ComponentsGalleryProps {
   onShowStatusToast: (tone: "success" | "error" | "info", title: string, subtitle?: string) => void;
   onOpenAiKeyDrawer?: (reasonHint?: string) => void;
   hostTheme?: "light" | "dark";
+  session?: VaultSessionRef | null;
+  prefillSourceId?: string | null;
 }
 
 export const ComponentsGallery = React.memo(function ComponentsGallery({
@@ -32,7 +40,9 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
   onSelectComponentSlug,
   onShowStatusToast,
   onOpenAiKeyDrawer,
-  hostTheme = "light",
+  hostTheme = "dark",
+  session = null,
+  prefillSourceId = null,
 }: ComponentsGalleryProps) {
   const [reviewBg, setReviewBg] = React.useState<"light" | "dark">(hostTheme);
   const hostBridge = React.useMemo(
@@ -47,21 +57,19 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
   const fallbackTokens = React.useMemo(() => deriveTasteTokensCached({}).tokens, []);
   const activeTokens = activeTaste?.tokens ?? fallbackTokens;
 
-  // P2-7: memoize export payload instead of rebuilding DESIGN.md + CSS vars on every render
   const memoizedExportPayload = React.useMemo(
     () => (activeTaste ? buildTasteExportPayload(activeTaste, "agent") : ""),
     [activeTaste],
   );
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--bower-host-border)] pb-4">
-        <div>
-          <h3 className="display-voice text-[16px] text-[var(--bower-host-ink)]">
-            组件风格示例与源码模板
-          </h3>
-          <p className="mt-0.5 text-[12px] text-[var(--bower-host-ink-2)]">
-            随当前选中的个人风格实时变色与调整圆角间距
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[var(--bower-host-border)] pb-4">
+        <div className="min-w-0">
+          <h2 className="display-voice text-[20px] text-[var(--bower-host-ink)]">我的组件库</h2>
+          <p className="mt-1 max-w-2xl text-[12px] leading-relaxed text-[var(--bower-host-ink-2)]">
+            在封闭预览区查看真实效果，一键复制代码，用 AI
+            复刻或二次微调，并把组件导出成离线静态预览包。
           </p>
         </div>
 
@@ -110,28 +118,24 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
         </div>
       </div>
 
-      <LiveSpecimenSuite tokens={activeTokens} reviewBg={reviewBg} layout="showcase" />
-
-      {/* Stored Component Templates */}
-      <section className="space-y-3 rounded-[10px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] p-4">
+      <section className="space-y-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Boxes className="size-4 text-[var(--bower-host-accent)]" />
-            <h3 className="text-[14px] font-semibold text-[var(--bower-host-ink)]">
-              已保存的组件模板
-            </h3>
+            <h3 className="text-[14px] font-semibold text-[var(--bower-host-ink)]">已保存的组件</h3>
           </div>
           <span className="rounded-[5px] bg-[var(--bower-host-recess)] px-2 py-0.5 font-mono text-[11px] tabular-nums text-[var(--bower-host-ink-2)]">
-            {components.length} 个模板
+            {components.length} 个组件
           </span>
         </div>
 
         {components.length === 0 ? (
-          <div className="space-y-3">
-            <div className="flex items-center gap-2 rounded-[8px] bg-[var(--bower-host-well)] p-4 text-[12px] text-[var(--bower-host-ink-2)]">
+          <div className="space-y-4 rounded-[14px] border border-[var(--bower-host-border)] bg-[var(--bower-host-studio-surface)] p-4">
+            <div className="flex items-center gap-2 rounded-[9px] bg-[var(--bower-host-well)] px-4 py-3 text-[12px] text-[var(--bower-host-ink-2)]">
               <Sparkles className="size-4 shrink-0 text-[var(--bower-host-accent)]" />
               <span>
-                当前暂无已保存组件模板；上方 3 个活体示例组件可随时结合你的风格预览与复制。
+                当前还没有已保存的组件；选择一张灵感作为参考，写下一句话说明即可用 AI
+                复刻第一个组件。
               </span>
             </div>
             <ComponentStudio
@@ -145,23 +149,26 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
               onSelectComponentSlug={onSelectComponentSlug}
               onOpenAiKeyDrawer={onOpenAiKeyDrawer}
               hostTheme={hostTheme}
+              session={session}
+              prefillSourceId={prefillSourceId}
             />
           </div>
         ) : (
-          <div className="grid gap-4 lg:grid-cols-[0.7fr_1.3fr]">
-            <div className="space-y-2">
+          <div className="grid gap-4 xl:grid-cols-[300px_minmax(0,1fr)]">
+            <div className="flex flex-col gap-2">
               {components.map((comp) => {
                 const selected = selectedComponent?.meta.slug === comp.slug;
                 return (
                   <button
                     key={comp.slug}
                     type="button"
+                    data-selected={selected ? "true" : undefined}
                     onClick={() => onSelectComponentSlug(comp.slug)}
                     className={cn(
-                      "flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-[9px] border px-3 py-2.5 text-left transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]",
+                      "studio-hairline studio-spotlight flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-[12px] border px-3.5 py-3 text-left outline-none transition-[border-color,background-color,transform] duration-150 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]",
                       selected
-                        ? "border-transparent bg-[var(--bower-host-selected-bg)] text-[var(--bower-host-selected-ink)] shadow-[var(--bower-host-selected-ring)]"
-                        : "border-[var(--bower-host-border)] bg-[var(--bower-host-well)] hover:border-[var(--bower-host-border-strong)]",
+                        ? "border-transparent bg-[var(--bower-host-selected-bg)] text-[var(--bower-host-selected-ink)]"
+                        : "border-[var(--bower-host-border)] bg-[var(--bower-host-studio-surface)] hover:border-[var(--bower-host-border-strong)]",
                     )}
                   >
                     <div className="min-w-0 flex-1">
@@ -173,9 +180,14 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--bower-host-ink-3)]">
-                        {comp.category} · {comp.framework}
+                      <div className="mt-1 truncate font-mono text-[11px] text-[var(--bower-host-ink-3)]">
+                        {comp.slug}
                       </div>
+                      {comp.summary && (
+                        <p className="mt-1 line-clamp-2 text-[11.5px] leading-relaxed text-[var(--bower-host-ink-2)]">
+                          {comp.summary}
+                        </p>
+                      )}
                     </div>
                     <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--bower-host-ink-3)]">
                       v{comp.version}
@@ -185,7 +197,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
               })}
             </div>
 
-            <div className="min-w-0 space-y-2 rounded-[9px] bg-[var(--bower-host-well)] p-3">
+            <div className="studio-hairline min-w-0 space-y-2 rounded-[14px] border border-[var(--bower-host-border)] bg-[var(--bower-host-studio-surface)] p-4">
               <ComponentStudio
                 component={selectedComponent}
                 bridge={hostBridge}
@@ -198,10 +210,24 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
                 onSelectComponentSlug={onSelectComponentSlug}
                 onOpenAiKeyDrawer={onOpenAiKeyDrawer}
                 hostTheme={hostTheme}
+                session={session}
+                prefillSourceId={prefillSourceId}
               />
             </div>
           </div>
         )}
+      </section>
+
+      <section className="space-y-3 border-t border-[var(--bower-host-border)] pt-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-[14px] font-semibold text-[var(--bower-host-ink)]">风格活体示例</h3>
+            <p className="mt-0.5 text-[12px] text-[var(--bower-host-ink-2)]">
+              随当前选中的个人风格实时变色与调整圆角间距
+            </p>
+          </div>
+        </div>
+        <LiveSpecimenSuite tokens={activeTokens} reviewBg={reviewBg} layout="showcase" />
       </section>
     </div>
   );

@@ -182,11 +182,16 @@ describe("Track 1 frozen contracts C1-C5", () => {
     expect(resolveAppThemeState("system", true)).toEqual({
       theme: "system",
       resolvedTheme: "dark",
-      backgroundColor: "#111112",
+      backgroundColor: "#09090B",
     });
 
     const { bridge } = createMockBowerHostBridge({ seedStarterDemo: true });
     expect(await bridge.app.getTheme()).toEqual({
+      theme: "dark",
+      resolvedTheme: "dark",
+      backgroundColor: "#09090B",
+    });
+    expect(await bridge.app.setTheme("light")).toEqual({
       theme: "light",
       resolvedTheme: "light",
       backgroundColor: "#F8F5EF",
@@ -194,7 +199,7 @@ describe("Track 1 frozen contracts C1-C5", () => {
     expect(await bridge.app.setTheme("dark")).toEqual({
       theme: "dark",
       resolvedTheme: "dark",
-      backgroundColor: "#111112",
+      backgroundColor: "#09090B",
     });
     const perf = await bridge.app.getPerfDiagnostics();
     expect(perf.media.lruCapacity).toBe(4096);

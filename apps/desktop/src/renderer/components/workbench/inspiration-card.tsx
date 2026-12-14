@@ -1,4 +1,4 @@
-import { Eye, Palette, Play } from "lucide-react";
+import { Eye, Palette, Play, Sparkles } from "lucide-react";
 import * as React from "react";
 import { type InspirationViewItem, resolveMediaBadgeKind } from "@/lib/host-bridge-adapter";
 import { cn } from "@/lib/utils";
@@ -12,6 +12,7 @@ export interface InspirationCardProps {
   onOpenQuickLook: (item: InspirationViewItem) => void;
   onQuickSetAccent: (item: InspirationViewItem) => void;
   onHoverVideoChange?: (item: InspirationViewItem | null, anchor: HTMLElement | null) => void;
+  onAiReplicate?: (item: InspirationViewItem) => void;
 }
 
 export function formatMediaDuration(durationMs: number | undefined): string {
@@ -37,6 +38,7 @@ export const InspirationCard = React.memo(function InspirationCard({
   onOpenQuickLook,
   onQuickSetAccent,
   onHoverVideoChange,
+  onAiReplicate,
 }: InspirationCardProps) {
   const [failedPrimaryUrl, setFailedPrimaryUrl] = React.useState(false);
   const [prevThumbUrl, setPrevThumbUrl] = React.useState(thumbUrl);
@@ -136,6 +138,18 @@ export const InspirationCard = React.memo(function InspirationCard({
           >
             <Eye className="size-3" />
           </button>
+          {onAiReplicate && (
+            <button
+              type="button"
+              onClick={() => onAiReplicate(item)}
+              title="AI 复刻此组件"
+              aria-label={`AI 复刻此组件 ${displayTitle}`}
+              className="inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-[6px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-2 text-[11.5px] font-medium text-[var(--bower-host-ink)] shadow-sm transition-colors duration-120 hover:border-transparent hover:bg-[var(--bower-host-accent)] hover:text-[var(--bower-host-accent-fg)] focus-visible:outline-none focus-visible:ring-[2px] focus-visible:ring-[var(--bower-host-ring)]"
+            >
+              <Sparkles className="size-3" />
+              <span>AI 复刻</span>
+            </button>
+          )}
         </div>
       </div>
 

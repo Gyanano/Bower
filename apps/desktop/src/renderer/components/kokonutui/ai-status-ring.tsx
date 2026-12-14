@@ -15,6 +15,7 @@ export interface AiStatusRingProps {
   maxTags?: number;
   className?: string;
   onTagClick?: (tag: string) => void;
+  rainbowActive?: boolean;
 }
 
 const SIZE_MAP: Record<
@@ -49,6 +50,7 @@ export function AiStatusRing({
   maxTags = 6,
   className,
   onTagClick,
+  rainbowActive = false,
 }: AiStatusRingProps) {
   const prefersReducedMotion = useReducedMotion();
   const dimensions = SIZE_MAP[size];
@@ -89,7 +91,10 @@ export function AiStatusRing({
       <div className="flex items-center gap-3.5">
         <div
           role="img"
-          className="relative flex shrink-0 items-center justify-center"
+          className={cn(
+            "relative flex shrink-0 items-center justify-center rounded-full",
+            rainbowActive && status === "processing" && "ai-rainbow-active",
+          )}
           style={{ width: dimensions.box, height: dimensions.box }}
           aria-label={label ?? defaultStatusLabel(status)}
         >
