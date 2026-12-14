@@ -187,6 +187,18 @@ function createMainWindow(): BrowserWindow {
     deepLinkRouter.markDidFinishLoad(win.webContents);
     if (SMOKE_EXIT_MS > 0) {
       setTimeout(() => {
+        const status = vaultManager.getStatus();
+        console.info(
+          "[Bower] smoke diagnostics:",
+          JSON.stringify({
+            theme: currentThemeState,
+            perf: perfTracker.getDiagnostics(vaultManager.getThumbCacheStats()),
+            vault: {
+              isOpen: status.isOpen,
+              counts: status.counts,
+            },
+          }),
+        );
         app.quit();
       }, SMOKE_EXIT_MS);
     }

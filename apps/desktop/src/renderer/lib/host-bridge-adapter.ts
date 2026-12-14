@@ -1,19 +1,25 @@
-import type {
-  BoardEntity,
-  BowerHostBridge,
-  CaptureSource,
-  ComponentMeta,
-  DimensionTag,
-  ImportImageResult,
-  InspirationMeta,
-  InspirationStatus,
-  TasteManifest,
-  VaultCounts,
-  VaultEvent,
+import {
+  type AppThemePreference,
+  type AppThemeState,
+  type BoardEntity,
+  type BowerHostBridge,
+  type CaptureSource,
+  type ComponentMeta,
+  type DimensionTag,
+  type ImportImageResult,
+  type InspirationListItem,
+  type InspirationListPageInput,
+  type InspirationMeta,
+  type InspirationStatus,
+  oklchToDisplayHex,
+  type PerfDiagnostics,
+  type TasteManifest,
+  type ThumbSize,
+  type VaultCounts,
+  type VaultEvent,
 } from "@bower/shared";
-import { oklchToDisplayHex } from "./utils";
 
-export type ThumbSize = 96 | 240 | 480 | 960;
+export type { ThumbSize };
 export type HostTheme = "light" | "dark";
 
 export interface InspirationViewItem extends InspirationMeta {
@@ -56,15 +62,7 @@ export interface ImportImageBinaryMeta {
   isDemo?: boolean;
 }
 
-export interface PerfDiagnosticsSnapshot {
-  coldStartMs?: number;
-  readyToShowMs?: number;
-  lastReconcileMs?: number;
-  thumbCacheHits?: number;
-  thumbCacheMisses?: number;
-  ipcCounts?: Record<string, number>;
-  [key: string]: unknown;
-}
+export type PerfDiagnosticsSnapshot = PerfDiagnostics;
 
 export interface IncrementalWorkspaceState {
   inspirations: readonly InspirationViewItem[];
@@ -151,10 +149,10 @@ export function getOrComputePaletteHex(
 }
 
 export function hydrateInspiration(
-  item: InspirationMeta,
+  item: InspirationMeta | InspirationListItem,
   prev?: InspirationViewItem,
 ): InspirationViewItem {
-  const serverPaletteHex = (item as { paletteHex?: readonly string[] }).paletteHex;
+  const serverPaletteHex = "paletteHex" in item ? item.paletteHex : undefined;
   if (prev && isSameInspirationPayload(prev, item)) {
     if (!serverPaletteHex || arraysEqual(prev.paletteHex, serverPaletteHex)) {
       return prev;
@@ -168,7 +166,7 @@ export function hydrateInspiration(
 }
 
 export function hydrateInspirationsList(
-  items: readonly InspirationMeta[],
+  items: readonly (InspirationMeta | InspirationListItem)[],
   prevById?: ReadonlyMap<string, InspirationViewItem>,
 ): InspirationViewItem[] {
   return items.map((item) => hydrateInspiration(item, prevById?.get(item.id)));
@@ -184,8 +182,7 @@ export function getThumbUrl(
   if (!bridge || !sha256) {
     return "";
   }
-  const thumbFn = bridge.media.getThumbUrl as (sha: string, thumbSize?: ThumbSize) => string;
-  const baseUrl = thumbFn.length >= 2 ? thumbFn(sha256, size) : thumbFn(sha256);
+  const baseUrl = bridge.media.getThumbUrl(sha256, size);
   if (size && size !== 480 && !baseUrl.endsWith(`/${size}`)) {
     const matched = BOWER_THUMB_SHA_PATTERN.exec(baseUrl);
     if (matched) {
@@ -202,45 +199,23 @@ export async function listInspirationsPage(
 ): Promise<ListInspirationsPageResult> {
   const limit = input.limit ?? 60;
   const offset = input.offset ?? 0;
-  const extendedInspirations = bridge.inspirations as unknown as {
-    listPage?: (query: ListInspirationsPageInput) => Promise<
-      | InspirationMeta[]
-      | {
-          items: InspirationMeta[];
-          total?: number;
-          hasMore?: boolean;
-          nextOffset?: number;
-          nextCursor?: string;
-        }
-    >;
-  };
 
-  if (typeof extendedInspirations.listPage === "function") {
-    const res = await extendedInspirations.listPage({
-      ...input,
-      limit,
-      offset,
+  if (typeof bridge.inspirations.listPage === "function") {
+    const pageInput: InspirationListPageInput = {
+      ...(input.boardSlug !== undefined ? { boardSlug: input.boardSlug } : {}),
+      ...(input.dimension !== undefined ? { dimension: input.dimension } : {}),
       includeDemo: input.includeDemo ?? true,
+      offset,
+      limit,
       compact: input.compact ?? true,
-    });
-    if (Array.isArray(res)) {
-      const items = hydrateInspirationsList(res, prevById);
-      return {
-        items,
-        hasMore: res.length >= limit,
-        nextOffset: offset + res.length,
-      };
-    }
+    };
+    const res = await bridge.inspirations.listPage(pageInput);
     const items = hydrateInspirationsList(res.items, prevById);
     return {
       items,
-      hasMore: Boolean(
-        res.hasMore ??
-          (res.total !== undefined ? offset + items.length < res.total : items.length >= limit),
-      ),
+      hasMore: res.hasMore,
       total: res.total,
-      nextOffset: res.nextOffset ?? offset + items.length,
-      nextCursor: res.nextCursor,
+      nextOffset: res.nextOffset ?? undefined,
     };
   }
 
@@ -293,12 +268,9 @@ export async function importImageBinary(
   meta: ImportImageBinaryMeta = {},
 ): Promise<ImportImageResult> {
   const bytes = new Uint8Array(await file.arrayBuffer());
-  const importFn = bridge.inspirations.importImage as unknown as (
-    payload: Record<string, unknown>,
-  ) => Promise<ImportImageResult>;
 
   try {
-    return await importFn({
+    return await bridge.inspirations.importImage({
       ...meta,
       bytes,
     });
@@ -321,30 +293,46 @@ export async function importImageBinary(
   }
 }
 
+export async function getHostTheme(
+  bridge: Pick<BowerHostBridge, "app"> | null | undefined,
+): Promise<AppThemeState | null> {
+  if (!bridge?.app || typeof bridge.app.getTheme !== "function") {
+    return null;
+  }
+  try {
+    return await bridge.app.getTheme();
+  } catch {
+    return null;
+  }
+}
+
 export async function syncHostTheme(
   bridge: Pick<BowerHostBridge, "app"> | null | undefined,
-  theme: HostTheme,
+  theme: AppThemePreference,
+  options?: { persistToHost?: boolean },
 ): Promise<void> {
+  const domTheme: HostTheme = theme === "dark" ? "dark" : "light";
   if (typeof document !== "undefined") {
-    document.documentElement.classList.toggle("dark", theme === "dark");
-    document.documentElement.dataset.theme = theme;
-    document.documentElement.style.colorScheme = theme;
-    document.documentElement.style.backgroundColor = theme === "dark" ? "#111112" : "#F8F5EF";
+    document.documentElement.classList.toggle("dark", domTheme === "dark");
+    document.documentElement.dataset.theme = domTheme;
+    document.documentElement.style.colorScheme = domTheme;
+    document.documentElement.style.backgroundColor = domTheme === "dark" ? "#111112" : "#F8F5EF";
   }
   if (typeof window !== "undefined") {
     try {
-      window.localStorage.setItem("bower:theme", theme);
-      window.localStorage.setItem("bower-theme", theme);
+      window.localStorage.setItem("bower:theme", domTheme);
+      window.localStorage.setItem("bower-theme", domTheme);
     } catch {
       // Ignore storage failures in restricted contexts.
     }
   }
-  const appWithTheme = bridge?.app as unknown as
-    | { setTheme?: (nextTheme: HostTheme) => Promise<unknown> }
-    | undefined;
-  if (typeof appWithTheme?.setTheme === "function") {
+  if (
+    options?.persistToHost !== false &&
+    bridge?.app &&
+    typeof bridge.app.setTheme === "function"
+  ) {
     try {
-      await appWithTheme.setTheme(theme);
+      await bridge.app.setTheme(theme);
     } catch {
       // Theme sync with native window background is best-effort.
     }
@@ -353,15 +341,12 @@ export async function syncHostTheme(
 
 export async function getPerfDiagnostics(
   bridge: Pick<BowerHostBridge, "app"> | null | undefined,
-): Promise<PerfDiagnosticsSnapshot | null> {
-  const appWithPerf = bridge?.app as unknown as
-    | { getPerfDiagnostics?: () => Promise<PerfDiagnosticsSnapshot> }
-    | undefined;
-  if (typeof appWithPerf?.getPerfDiagnostics !== "function") {
+): Promise<PerfDiagnostics | null> {
+  if (!bridge?.app || typeof bridge.app.getPerfDiagnostics !== "function") {
     return null;
   }
   try {
-    return await appWithPerf.getPerfDiagnostics();
+    return await bridge.app.getPerfDiagnostics();
   } catch {
     return null;
   }
@@ -407,25 +392,29 @@ export function applyIncrementalVaultEvent(
   state: IncrementalWorkspaceState,
   event: VaultEvent,
 ): IncrementalPatchResult {
-  const ext = event as VaultEvent & {
-    requiresFullRefresh?: boolean;
-    entity?: string;
-    action?: string;
-    inspiration?: InspirationMeta;
-    board?: BoardEntity;
-    taste?: TasteManifest;
-    tasteSummary?: TasteManifest;
-    component?: ComponentMeta;
-    counts?: VaultCounts;
-    id?: string;
-    slug?: string;
-  };
-
-  if (ext.requiresFullRefresh === true) {
-    return { handled: false, needsFullRefresh: true };
+  if (event.type === "vault:reconciled") {
+    return {
+      handled: false,
+      needsFullRefresh: true,
+      nextCounts: event.counts,
+    };
   }
 
-  if (event.type === "vault:reconciled") {
+  if (event.type === "vault:switched" || event.type === "vault:closed") {
+    return {
+      handled: false,
+      needsFullRefresh: true,
+    };
+  }
+
+  if (event.type === "extension:activity" || event.type === "ai:job:updated") {
+    return {
+      handled: false,
+      needsFullRefresh: false,
+    };
+  }
+
+  if (event.requiresFullRefresh === true) {
     return {
       handled: false,
       needsFullRefresh: true,
@@ -435,17 +424,19 @@ export function applyIncrementalVaultEvent(
 
   if (
     event.type === "inspiration:created" ||
-    (ext.entity === "inspiration" && ext.action === "created")
+    (event.type === "entity-mutation" &&
+      event.entity === "inspiration" &&
+      event.action === "created")
   ) {
-    if (!ext.inspiration) {
-      return { handled: false, needsFullRefresh: true };
+    if (!event.inspiration) {
+      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
     }
-    const patched = patchInspirationArray(state.inspirations, ext.inspiration, "created");
+    const patched = patchInspirationArray(state.inspirations, event.inspiration, "created");
     return {
       handled: true,
       needsFullRefresh: false,
       nextInspirations: patched.next,
-      nextCounts: ext.counts,
+      nextCounts: event.counts,
       shouldPulseRibbon: true,
       createdInspirationId: patched.hydrated.id,
       updatedInspiration: patched.hydrated,
@@ -454,54 +445,66 @@ export function applyIncrementalVaultEvent(
 
   if (
     event.type === "inspiration:updated" ||
-    (ext.entity === "inspiration" && ext.action === "updated")
+    (event.type === "entity-mutation" &&
+      event.entity === "inspiration" &&
+      event.action === "updated")
   ) {
-    if (!ext.inspiration) {
-      return { handled: false, needsFullRefresh: true };
+    if (!event.inspiration) {
+      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
     }
-    const patched = patchInspirationArray(state.inspirations, ext.inspiration, "updated");
+    const patched = patchInspirationArray(state.inspirations, event.inspiration, "updated");
     return {
       handled: true,
       needsFullRefresh: false,
       nextInspirations: patched.next,
-      nextCounts: ext.counts,
+      nextCounts: event.counts,
       updatedInspiration: patched.hydrated,
     };
   }
 
   if (
     event.type === "inspiration:deleted" ||
-    (ext.entity === "inspiration" && ext.action === "deleted")
+    (event.type === "entity-mutation" &&
+      event.entity === "inspiration" &&
+      event.action === "deleted")
   ) {
-    const deletedId = ext.id;
+    const deletedId = event.id;
     if (!deletedId) {
-      return { handled: false, needsFullRefresh: true };
+      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
     }
     return {
       handled: true,
       needsFullRefresh: false,
       nextInspirations: state.inspirations.filter((item) => item.id !== deletedId),
-      nextCounts: ext.counts,
+      nextCounts: event.counts,
       deletedInspirationId: deletedId,
     };
   }
 
-  if (event.type === "board:upserted" || (ext.entity === "board" && ext.action === "upserted")) {
-    if (!ext.board) {
-      return { handled: false, needsFullRefresh: true };
+  if (
+    event.type === "board:upserted" ||
+    (event.type === "entity-mutation" &&
+      event.entity === "board" &&
+      (event.action === "created" || event.action === "updated"))
+  ) {
+    if (!event.board) {
+      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
     }
     return {
       handled: true,
       needsFullRefresh: false,
-      nextBoards: patchBySlug(state.boards, ext.board),
-      nextCounts: ext.counts,
+      nextBoards: patchBySlug(state.boards, event.board),
+      nextCounts: event.counts,
     };
   }
 
-  if (event.type === "board:deleted" || (ext.entity === "board" && ext.action === "deleted")) {
-    const slug = ext.slug;
+  if (
+    event.type === "board:deleted" ||
+    (event.type === "entity-mutation" && event.entity === "board" && event.action === "deleted")
+  ) {
+    const slug = event.slug;
     if (!slug) {
-      return { handled: false, needsFullRefresh: true };
+      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
     }
     return {
       handled: true,
@@ -512,72 +515,83 @@ export function applyIncrementalVaultEvent(
           ? { ...item, boardSlugs: item.boardSlugs.filter((s) => s !== slug) }
           : item,
       ),
-      nextCounts: ext.counts,
+      nextCounts: event.counts,
     };
   }
 
-  const tastePayload = ext.taste ?? ext.tasteSummary;
-  if (event.type === "taste:upserted" || (ext.entity === "taste" && ext.action === "upserted")) {
+  if (
+    event.type === "taste:upserted" ||
+    (event.type === "entity-mutation" &&
+      event.entity === "taste" &&
+      (event.action === "created" || event.action === "updated"))
+  ) {
+    const tastePayload =
+      event.type === "taste:upserted" ? (event.tasteSummary ?? event.taste) : event.tasteSummary;
     if (!tastePayload) {
-      return { handled: false, needsFullRefresh: true };
+      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
     }
     return {
       handled: true,
       needsFullRefresh: false,
       nextTastes: patchBySlug(state.tastes, tastePayload),
-      nextCounts: ext.counts,
+      nextCounts: event.counts,
       upsertedTasteSlug: tastePayload.slug,
     };
   }
 
-  if (event.type === "taste:deleted" || (ext.entity === "taste" && ext.action === "deleted")) {
-    const slug = ext.slug;
+  if (
+    event.type === "taste:deleted" ||
+    (event.type === "entity-mutation" && event.entity === "taste" && event.action === "deleted")
+  ) {
+    const slug = event.slug;
     if (!slug) {
-      return { handled: false, needsFullRefresh: true };
+      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
     }
     return {
       handled: true,
       needsFullRefresh: false,
       nextTastes: state.tastes.filter((t) => t.slug !== slug),
-      nextCounts: ext.counts,
+      nextCounts: event.counts,
       deletedTasteSlug: slug,
     };
   }
 
   if (
     event.type === "component:upserted" ||
-    (ext.entity === "component" && ext.action === "upserted")
+    (event.type === "entity-mutation" &&
+      event.entity === "component" &&
+      (event.action === "created" || event.action === "updated"))
   ) {
-    if (!ext.component) {
-      return { handled: false, needsFullRefresh: true };
+    if (!event.component) {
+      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
     }
     return {
       handled: true,
       needsFullRefresh: false,
-      nextComponents: patchBySlug(state.components, ext.component),
-      nextCounts: ext.counts,
+      nextComponents: patchBySlug(state.components, event.component),
+      nextCounts: event.counts,
     };
   }
 
   if (
     event.type === "component:deleted" ||
-    (ext.entity === "component" && ext.action === "deleted")
+    (event.type === "entity-mutation" && event.entity === "component" && event.action === "deleted")
   ) {
-    const slug = ext.slug;
+    const slug = event.slug;
     if (!slug) {
-      return { handled: false, needsFullRefresh: true };
+      return { handled: false, needsFullRefresh: true, nextCounts: event.counts };
     }
     return {
       handled: true,
       needsFullRefresh: false,
       nextComponents: state.components.filter((c) => c.slug !== slug),
-      nextCounts: ext.counts,
+      nextCounts: event.counts,
     };
   }
 
   return {
     handled: false,
     needsFullRefresh: true,
-    nextCounts: ext.counts,
+    nextCounts: event.counts,
   };
 }

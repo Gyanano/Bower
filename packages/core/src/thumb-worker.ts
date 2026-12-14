@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
@@ -136,12 +137,45 @@ if (parentPort) {
 }
 `;
 
+function preferAsarUnpackedPath(resolvedPath: string): string {
+  const unpackedCandidate = resolvedPath.replace(
+    /([\\/])app\.asar([\\/])/i,
+    "$1app.asar.unpacked$2",
+  );
+  if (unpackedCandidate !== resolvedPath && fs.existsSync(unpackedCandidate)) {
+    return unpackedCandidate;
+  }
+  return resolvedPath;
+}
+
 function resolveSharpModulePath(): string {
   if (typeof __filename === "string" && __filename.length > 0) {
-    return createRequire(__filename).resolve("sharp");
+    try {
+      return preferAsarUnpackedPath(createRequire(__filename).resolve("sharp"));
+    } catch {
+      // Fallback to alternative resolution candidates below.
+    }
   }
   if (typeof require === "function" && typeof require.resolve === "function") {
-    return require.resolve("sharp");
+    try {
+      return preferAsarUnpackedPath(require.resolve("sharp"));
+    } catch {
+      // Fallback to manifest candidates below.
+    }
+  }
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  if (typeof resourcesPath === "string" && resourcesPath.length > 0) {
+    const unpackedSharp = path.join(
+      resourcesPath,
+      "app.asar.unpacked",
+      "node_modules",
+      "sharp",
+      "dist",
+      "index.cjs",
+    );
+    if (fs.existsSync(unpackedSharp)) {
+      return unpackedSharp;
+    }
   }
   const candidates = [
     path.join(process.cwd(), "packages", "core", "package.json"),
@@ -150,7 +184,7 @@ function resolveSharpModulePath(): string {
   ];
   for (const manifestPath of candidates) {
     try {
-      return createRequire(manifestPath).resolve("sharp");
+      return preferAsarUnpackedPath(createRequire(manifestPath).resolve("sharp"));
     } catch {
       // Try next workspace manifest candidate.
     }

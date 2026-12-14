@@ -71,6 +71,7 @@ import {
 import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
 import {
   applyIncrementalVaultEvent,
+  getHostTheme,
   getOrComputePaletteHex,
   type HostTheme,
   hydrateInspiration,
@@ -230,12 +231,16 @@ export function App() {
   const refreshTrackerRef = useRef(createWorkspaceRefreshTracker());
   const toastSeqRef = useRef(0);
   const pulseTimerRef = useRef<number | null>(null);
+  const themeHydratedRef = useRef(!hasHostBridge());
+  const userToggledThemeRef = useRef(false);
+  const vaultCountsRef = useRef<VaultStatus["counts"] | undefined>(undefined);
 
   inspirationsRef.current = allInspirations;
   boardsRef.current = boards;
   tastesRef.current = tastes;
   componentsRef.current = components;
   activeTasteRecordRef.current = activeTasteRecord;
+  vaultCountsRef.current = vaultStatus?.counts;
 
   const currentSession: VaultSessionRef | null = useMemo(() => {
     if (!vaultStatus?.isOpen || !vaultStatus.vaultInstanceKey) {
@@ -317,20 +322,53 @@ export function App() {
     setStatusToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  // Hydrate authoritative host theme (Electron main settings.json) on mount before writing back
+  useEffect(() => {
+    if (!hasHostBridge()) {
+      return;
+    }
+    let cancelled = false;
+    void getHostTheme(getHostBridge()).then((hostState) => {
+      if (cancelled) {
+        return;
+      }
+      themeHydratedRef.current = true;
+      if (hostState && !userToggledThemeRef.current) {
+        const resolved: HostTheme = hostState.resolvedTheme === "dark" ? "dark" : "light";
+        void syncHostTheme(null, resolved, { persistToHost: false });
+        setTheme((prev) => (prev === resolved ? prev : resolved));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Theme sync (Direction A default light <-> Direction B dark)
   useEffect(() => {
-    void syncHostTheme(hasHostBridge() ? getHostBridge() : null, theme);
+    const persistToHost = themeHydratedRef.current;
+    void syncHostTheme(hasHostBridge() && persistToHost ? getHostBridge() : null, theme, {
+      persistToHost,
+    });
   }, [theme]);
 
   useEffect(() => {
     const handleThemeChange = (event: Event) => {
       const detail = (event as CustomEvent<HostTheme>).detail;
       if (detail === "light" || detail === "dark") {
+        userToggledThemeRef.current = true;
+        themeHydratedRef.current = true;
         setTheme(detail);
       }
     };
     window.addEventListener("bower-theme-change", handleThemeChange);
     return () => window.removeEventListener("bower-theme-change", handleThemeChange);
+  }, []);
+
+  const handleToggleTheme = useCallback(() => {
+    userToggledThemeRef.current = true;
+    themeHydratedRef.current = true;
+    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   }, []);
 
   // Clear secret drafts whenever Settings Drawer closes (SPEC-R3-2)
@@ -397,7 +435,7 @@ export function App() {
 
   // Full workspace bootstrap / vault switch / manual reconcile ONLY (never called on routine single edits)
   const refreshWorkspaceData = useCallback(
-    async (options?: { initialColdLoad?: boolean }) => {
+    async (options?: { initialColdLoad?: boolean; retriedAfterDeferredSeed?: boolean }) => {
       if (!hasHostBridge()) return;
       const bridge = getHostBridge();
       const batchId = refreshTrackerRef.current.beginBatch();
@@ -504,6 +542,14 @@ export function App() {
           return compList[0]?.slug ?? "";
         });
         setWorkspaceReady(true);
+
+        if (
+          inspPage.items.length === 0 &&
+          latestStatus.counts.inspirations > 0 &&
+          !options?.retriedAfterDeferredSeed
+        ) {
+          void refreshWorkspaceData({ retriedAfterDeferredSeed: true });
+        }
       } catch (error) {
         if (refreshTrackerRef.current.getSnapshot().batchId === batchId) {
           setWorkspaceReady(false);
@@ -942,7 +988,7 @@ export function App() {
           boards: boardsRef.current,
           tastes: tastesRef.current,
           components: componentsRef.current,
-          counts: vaultStatus?.counts,
+          counts: vaultCountsRef.current,
         },
         classified.event,
       );
@@ -970,7 +1016,6 @@ export function App() {
     refreshWorkspaceData,
     resetWorkspaceForTransition,
     triggerRibbonPulse,
-    vaultStatus?.counts,
   ]);
 
   // Derived scope counts & filtered items
@@ -1982,7 +2027,7 @@ export function App() {
           <Button
             variant="icon"
             size="sm"
-            onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+            onClick={handleToggleTheme}
             aria-label={theme === "dark" ? "切换至浅色画廊" : "切换至光学暗房"}
             title={theme === "dark" ? "切换至浅色画廊" : "切换至光学暗房"}
           >

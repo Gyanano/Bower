@@ -67,6 +67,8 @@ import {
 } from "@/lib/deep-link-controller";
 import {
   applyIncrementalVaultEvent,
+  getHostTheme,
+  getPerfDiagnostics,
   hydrateInspiration,
   type InspirationViewItem,
   importImageBinary,
@@ -2091,6 +2093,21 @@ describe("Stage 2c Renderer Acceptance", () => {
       "dark",
     );
     expect(setThemeSpy).toHaveBeenCalledWith("dark");
+
+    // Strongly-typed Track 1 C1-C5 end-to-end against createMockBowerHostBridge
+    const { bridge: fullMockBridge } = createMockBowerHostBridge({ seedStarterDemo: true });
+    expect(resolveAdapterThumbUrl(fullMockBridge, sha, 96)).toBe(`bower-media://thumb/${sha}/96`);
+    expect(resolveAdapterThumbUrl(fullMockBridge, sha, 480)).toBe(`bower-media://thumb/${sha}`);
+    const fullPaged = await listInspirationsPage(fullMockBridge, { limit: 60, offset: 0 });
+    expect(fullPaged.items.length).toBeGreaterThan(0);
+    expect(fullPaged.items[0]?.paletteHex.length).toBeGreaterThan(0);
+    const themeState = await getHostTheme(fullMockBridge);
+    expect(themeState?.resolvedTheme).toBe("light");
+    await syncHostTheme(fullMockBridge, "dark");
+    expect((await getHostTheme(fullMockBridge))?.resolvedTheme).toBe("dark");
+    const perfSnap = await getPerfDiagnostics(fullMockBridge);
+    expect(perfSnap).not.toBeNull();
+    expect(typeof perfSnap?.media.hitP95Ms).toBe("number");
   });
 
   it("17. Static guards: 0 transition-all, 0 backdrop-blur, 0 setInterval, memo card, sourcemap off & clean main copy", () => {

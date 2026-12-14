@@ -1,10 +1,20 @@
-import type { AppInfo, ExtensionBridgeStatus, VaultStatus } from "@bower/shared";
+import type { AppInfo, ExtensionBridgeStatus, PerfDiagnostics, VaultStatus } from "@bower/shared";
 import { ChevronDown, RefreshCw, Save } from "lucide-react";
 import * as React from "react";
 import { Button, Input } from "@/components/ui";
 import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
-import { getPerfDiagnostics, type PerfDiagnosticsSnapshot } from "@/lib/host-bridge-adapter";
+import { getPerfDiagnostics } from "@/lib/host-bridge-adapter";
 import { cn, formatShortDate } from "@/lib/utils";
+
+function formatPerfMs(val: number | null | undefined): string {
+  return typeof val === "number" && Number.isFinite(val) ? `${val.toFixed(1)} ms` : "—";
+}
+
+function formatPerfBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
 
 export interface AdvancedDiagnosticsSectionProps {
   bridgeAvailable: boolean;
@@ -31,7 +41,7 @@ export function AdvancedDiagnosticsSection({
 }: AdvancedDiagnosticsSectionProps) {
   const [expanded, setExpanded] = React.useState(false);
   const [portDraft, setPortDraft] = React.useState(String(extensionStatus?.port ?? 39482));
-  const [perfData, setPerfData] = React.useState<PerfDiagnosticsSnapshot | null>(null);
+  const [perfData, setPerfData] = React.useState<PerfDiagnostics | null>(null);
   const [loadingPerf, setLoadingPerf] = React.useState(false);
 
   React.useEffect(() => {
@@ -220,9 +230,62 @@ export function AdvancedDiagnosticsSection({
             </dl>
 
             {perfData && (
-              <pre className="max-h-36 overflow-auto rounded-[7px] bg-[var(--bower-host-well)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--bower-host-ink-2)]">
-                {JSON.stringify(perfData, null, 2)}
-              </pre>
+              <div className="space-y-2 rounded-[7px] bg-[var(--bower-host-well)] p-2.5 text-[11px]">
+                <div className="grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-4">
+                  <div>
+                    <div className="text-[var(--bower-host-ink-3)]">whenReady</div>
+                    <div className="font-mono tabular-nums text-[var(--bower-host-ink)]">
+                      {formatPerfMs(perfData.coldStart.whenReadyMs)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[var(--bower-host-ink-3)]">windowCreated</div>
+                    <div className="font-mono tabular-nums text-[var(--bower-host-ink)]">
+                      {formatPerfMs(perfData.coldStart.windowCreatedMs)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[var(--bower-host-ink-3)]">readyToShow</div>
+                    <div className="font-mono tabular-nums text-[var(--bower-host-ink)]">
+                      {formatPerfMs(perfData.coldStart.readyToShowMs)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[var(--bower-host-ink-3)]">didFinishLoad</div>
+                    <div className="font-mono tabular-nums text-[var(--bower-host-ink)]">
+                      {formatPerfMs(perfData.coldStart.didFinishLoadMs)}
+                    </div>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-x-4 gap-y-1 border-t border-[var(--bower-host-border)] pt-2 sm:grid-cols-4">
+                  <div>
+                    <div className="text-[var(--bower-host-ink-3)]">媒体缓存命中率</div>
+                    <div className="font-mono tabular-nums text-[var(--bower-host-ink)]">
+                      {perfData.media.hits + perfData.media.misses > 0
+                        ? `${Math.round((perfData.media.hits / (perfData.media.hits + perfData.media.misses)) * 100)}% (${perfData.media.hits}/${perfData.media.hits + perfData.media.misses})`
+                        : "0% (0/0)"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[var(--bower-host-ink-3)]">热命中 p95</div>
+                    <div className="font-mono tabular-nums text-[var(--bower-host-ink)]">
+                      {formatPerfMs(perfData.media.hitP95Ms)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[var(--bower-host-ink-3)]">缩略图 LRU</div>
+                    <div className="font-mono tabular-nums text-[var(--bower-host-ink)]">
+                      {perfData.media.lruSize} / {perfData.media.lruCapacity}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[var(--bower-host-ink-3)]">IPC 调用 / 载荷</div>
+                    <div className="font-mono tabular-nums text-[var(--bower-host-ink)]">
+                      {perfData.ipc.totalCalls} 次 · {formatPerfBytes(perfData.ipc.totalBytes)}
+                    </div>
+                  </div>
+                </div>
+              </div>
             )}
           </div>
         </div>
