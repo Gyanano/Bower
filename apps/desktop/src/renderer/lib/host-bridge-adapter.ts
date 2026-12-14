@@ -5,6 +5,7 @@ import {
   BowerError,
   type BowerHostBridge,
   type CaptureSource,
+  type ComponentDetail,
   type ComponentMeta,
   type DimensionTag,
   type ImportImageResult,
@@ -996,4 +997,44 @@ export function applyIncrementalVaultEvent(
     nextCounts: event.counts,
     ...(nextScopeCounts ? { nextScopeCounts } : {}),
   };
+}
+
+export function hydrateComponentMeta(meta: ComponentMeta): ComponentMeta {
+  return {
+    ...meta,
+    sourceInspirationIds: [...meta.sourceInspirationIds],
+    ...(meta.tags ? { tags: [...meta.tags] } : {}),
+    ...(meta.runtimeDeps ? { runtimeDeps: [...meta.runtimeDeps] } : {}),
+  };
+}
+
+export function hydrateComponentDetail(
+  detail: ComponentDetail | null | undefined,
+): ComponentDetail | null {
+  if (!detail) {
+    return null;
+  }
+  return {
+    meta: hydrateComponentMeta(detail.meta),
+    code: detail.code,
+  };
+}
+
+export function hydrateComponentsList(
+  components: readonly ComponentMeta[],
+  prevBySlug?: ReadonlyMap<string, ComponentMeta>,
+): ComponentMeta[] {
+  return components.map((component) => {
+    const prev = prevBySlug?.get(component.slug);
+    if (
+      prev &&
+      prev.version === component.version &&
+      prev.updatedAt === component.updatedAt &&
+      prev.name === component.name &&
+      prev.status === component.status
+    ) {
+      return prev;
+    }
+    return hydrateComponentMeta(component);
+  });
 }

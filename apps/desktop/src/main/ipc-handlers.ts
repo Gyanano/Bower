@@ -25,6 +25,7 @@ import {
   DeleteComponentInputSchema,
   DeleteInspirationInputSchema,
   DeleteTasteInputSchema,
+  deriveTasteTokens,
   ExportComponentBundleInputSchema,
   type ExtensionBridgeStatus,
   FilterInspirationsByColorInputSchema,
@@ -45,6 +46,7 @@ import {
   OpenVaultInputSchema,
   type PerfDiagnostics,
   RestoreDemoBoardInputSchema,
+  renderTasteCssVariables,
   resolveAppThemeState,
   SearchInspirationsInputSchema,
   SetAiApiKeyInputSchema,
@@ -75,6 +77,7 @@ import type { DesktopStartupState } from "./bootstrap.js";
 import type { BridgeCredentialsStore } from "./bridge-credentials.js";
 import type { ExtensionBridgeServer } from "./extension-bridge.js";
 import type { MainPerfTracker } from "./perf-diagnostics.js";
+import { PreviewCompiler, resolveSandboxAssetsDir } from "./preview-compiler.js";
 import type { DeepLinkRouter } from "./protocol.js";
 import type { AiKeyOriginBindingStore } from "./safe-storage.js";
 import { type AllowedRendererEntry, assertTrustedIpcEvent } from "./security.js";
@@ -145,6 +148,7 @@ export function registerIpcHandlers(deps: {
   aiJobManager?: AiJobManager;
   extensionBridge?: ExtensionBridgeServer;
   loadDemoImages?: () => Promise<StarterDemoImagesMap>;
+  previewCompiler?: PreviewCompiler;
   waitForBootstrap?: () => Promise<unknown>;
   waitForExtensionBridge?: () => Promise<unknown>;
   perfTracker?: MainPerfTracker;
@@ -163,6 +167,7 @@ export function registerIpcHandlers(deps: {
     aiJobManager,
     extensionBridge,
     loadDemoImages,
+    previewCompiler,
     waitForBootstrap,
     waitForExtensionBridge,
     perfTracker,
@@ -173,6 +178,12 @@ export function registerIpcHandlers(deps: {
   const fallbackAiConfigMutex = new AsyncMutex();
   let fallbackBridgePort = DEFAULT_BRIDGE_PORT;
   let fallbackTheme: AppThemePreference = "light";
+  const activePreviewCompiler =
+    previewCompiler ??
+    new PreviewCompiler({
+      vaultManager,
+      assetsDir: resolveSandboxAssetsDir(),
+    });
 
   const registerTrackedIpc = <T>(
     channel: string,
@@ -520,8 +531,19 @@ export function registerIpcHandlers(deps: {
 
   registerTrackedIpc(IPC_CHANNELS.components.upsert, async (_event, rawInput) => {
     await ensureBootstrapped();
-    const input = UpsertComponentInputSchema.parse(rawInput);
-    return vaultManager.upsertComponent(input);
+    const rawRecord =
+      rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+        ? (rawInput as Record<string, unknown>)
+        : {};
+    const { expectedVersion, expectedInstanceUid, ...baseInput } = rawRecord;
+    const input = UpsertComponentInputSchema.parse(baseInput);
+    return vaultManager.upsertComponent({
+      ...input,
+      ...(expectedVersion !== undefined ? { expectedVersion: expectedVersion as number } : {}),
+      ...(expectedInstanceUid !== undefined
+        ? { expectedInstanceUid: expectedInstanceUid as string }
+        : {}),
+    });
   });
 
   registerTrackedIpc(IPC_CHANNELS.components.delete, async (_event, rawInput) => {
@@ -531,8 +553,41 @@ export function registerIpcHandlers(deps: {
   });
 
   registerTrackedIpc(IPC_CHANNELS.components.compilePreview, async (_event, rawInput) => {
-    CompileComponentPreviewInputSchema.parse(rawInput);
-    throw new BowerError("NOT_IMPLEMENTED", "components.compilePreview is not implemented yet");
+    await ensureBootstrapped();
+    const input = CompileComponentPreviewInputSchema.parse(rawInput);
+    let source = input.code;
+    let runtimeDeps = input.runtimeDeps;
+    let previewParams = input.previewParams;
+    let tasteSlug = input.tasteSlug;
+    if (input.slug) {
+      const detail = await vaultManager.getComponent(input.slug);
+      if (!detail) {
+        throw new BowerError("COMPONENT_NOT_FOUND", `Component not found: ${input.slug}`, {
+          slug: input.slug,
+        });
+      }
+      source = source ?? detail.code;
+      runtimeDeps = runtimeDeps ?? detail.meta.runtimeDeps;
+      previewParams = previewParams ?? detail.meta.previewParams;
+      tasteSlug = tasteSlug ?? detail.meta.tasteSlug;
+    }
+    if (!source) {
+      throw new BowerError("VALIDATION_ERROR", "Either slug or code must be provided");
+    }
+    let tokens = deriveTasteTokens({}).tokens;
+    if (tasteSlug) {
+      const taste = await vaultManager.getTaste(tasteSlug);
+      if (taste) {
+        tokens = taste.tokens;
+      }
+    }
+    return activePreviewCompiler.compile({
+      source,
+      runtimeDeps,
+      previewParams,
+      tasteTokensCss: renderTasteCssVariables(tokens),
+      forceRecompile: input.forceRecompile,
+    });
   });
 
   registerTrackedIpc(IPC_CHANNELS.components.applyAiProposal, async (_event, rawInput) => {

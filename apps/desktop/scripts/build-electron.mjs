@@ -18,8 +18,13 @@ async function runBuild() {
     format: "cjs",
     target: "node22",
     sourcemap: true,
-    external: ["electron", "sharp", "node:sqlite"],
+    external: ["electron", "esbuild", "sharp", "node:sqlite"],
   });
+
+  const sandboxAssetsSrc = path.join(desktopDir, "src/main/sandbox-assets");
+  const sandboxAssetsDest = path.join(desktopDir, "dist/main/sandbox-assets");
+  fs.rmSync(sandboxAssetsDest, { recursive: true, force: true });
+  fs.cpSync(sandboxAssetsSrc, sandboxAssetsDest, { recursive: true });
 
   await build({
     entryPoints: [path.join(desktopDir, "src/preload/index.ts")],

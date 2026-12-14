@@ -3,6 +3,8 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import {
+  type AiComponentProposal,
+  type AiProviderId,
   type ApplyInspirationAiAnalysisInput,
   ApplyInspirationAiAnalysisInputSchema,
   type ApplyTasteAiProposalInput,
@@ -26,9 +28,11 @@ import {
   type ClipReceipt,
   ClipReceiptSchema,
   type ColorFilteredInspirationItem,
+  type ComponentAiReplication,
   type ComponentDetail,
   type ComponentMeta,
   ComponentMetaSchema,
+  type ComponentRuntimeDep,
   DEFAULT_THUMB_SIZE,
   DESIGN_MD_DERIVED_END,
   DESIGN_MD_DERIVED_START,
@@ -50,6 +54,7 @@ import {
   type InspirationScopeCounts,
   isThumbSize,
   type ListInspirationsQuery,
+  MAX_COMPONENT_SOURCE_CHARS,
   type RebuildIndexResult,
   type RestoreDemoBoardInput,
   RestoreDemoBoardInputSchema,
@@ -272,6 +277,367 @@ export interface ResolvedBlobMediaEntry {
 }
 
 const DEFAULT_BLOB_LRU_CAPACITY = 1024;
+
+const COMPONENT_IMPORT_ALLOWLIST = new Map<string, ComponentRuntimeDep>([
+  ["react", "react"],
+  ["react/jsx-runtime", "react"],
+  ["react/jsx-dev-runtime", "react"],
+  ["react-dom", "react-dom"],
+  ["react-dom/client", "react-dom"],
+  ["lucide-react", "lucide-react"],
+  ["motion", "motion"],
+  ["motion/react", "motion"],
+]);
+
+export function componentImportRequiresRuntimeDep(specifier: string): ComponentRuntimeDep | null {
+  return COMPONENT_IMPORT_ALLOWLIST.get(specifier) ?? null;
+}
+
+const COMPONENT_FORBIDDEN_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
+  { label: "dynamic import()", pattern: /\bimport\s*\(/ },
+  { label: "eval()", pattern: /\beval\s*\(/ },
+  { label: "new Function", pattern: /\bnew\s+Function\b/ },
+  { label: "fetch()", pattern: /\b(?:window|globalThis|self)\s*\.\s*fetch\b|\bfetch\s*\(/ },
+  { label: "XMLHttpRequest", pattern: /\bXMLHttpRequest\b/ },
+  { label: "WebSocket", pattern: /\bWebSocket\b/ },
+  { label: "EventSource", pattern: /\bEventSource\b/ },
+  { label: "window.parent/top/opener", pattern: /\bwindow\s*\.\s*(?:parent|top|opener)\b/ },
+  {
+    label: "parent document access",
+    pattern: /\b(?:parent|top)\s*\.\s*(?:document|location|frames)\b/,
+  },
+  { label: "document.cookie", pattern: /\bdocument\s*\.\s*cookie\b/ },
+  { label: "localStorage", pattern: /\blocalStorage\b/ },
+  { label: "sessionStorage", pattern: /\bsessionStorage\b/ },
+  { label: "indexedDB", pattern: /\bindexedDB\b/ },
+  { label: "require()", pattern: /\brequire\s*\(/ },
+  {
+    label: "process access",
+    pattern: /\bprocess\s*\.\s*(?:env|platform|versions|binding)\b/,
+  },
+  { label: "window.open", pattern: /\bwindow\s*\.\s*open\s*\(/ },
+  { label: "sendBeacon", pattern: /\bnavigator\s*\.\s*sendBeacon\b/ },
+  { label: "document.write", pattern: /\bdocument\s*\.\s*(?:write|writeln)\b/ },
+];
+
+type ComponentScanMode =
+  "code" | "templateExpr" | "template" | "single" | "double" | "line" | "block";
+
+function sanitizeComponentSource(source: string): { withoutComments: string; codeOnly: string } {
+  const withoutComments: string[] = [];
+  const codeOnly: string[] = [];
+  let mode: ComponentScanMode = "code";
+  const modeStack: ComponentScanMode[] = [];
+  const templateBraceDepths: number[] = [];
+  const pushBoth = (value: string) => {
+    withoutComments.push(value);
+    codeOnly.push(value);
+  };
+  const pushBlank = (value: string) => {
+    withoutComments.push(value);
+    codeOnly.push(value === "\n" ? "\n" : /^\s+$/.test(value) ? value : " ".repeat(value.length));
+  };
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i] ?? "";
+    const next = source[i + 1] ?? "";
+
+    if (mode === "line") {
+      if (ch === "\n") {
+        mode = modeStack.pop() ?? "code";
+        pushBoth("\n");
+      } else {
+        pushBlank(ch);
+      }
+      i += 1;
+      continue;
+    }
+
+    if (mode === "block") {
+      if (ch === "*" && next === "/") {
+        mode = modeStack.pop() ?? "code";
+        pushBlank("  ");
+        i += 2;
+        continue;
+      }
+      pushBlank(ch);
+      i += 1;
+      continue;
+    }
+
+    if (mode === "single" || mode === "double") {
+      const quote = mode === "single" ? "'" : '"';
+      if (ch === "\\" && i + 1 < n) {
+        pushBlank(ch);
+        pushBlank(next);
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        mode = modeStack.pop() ?? "code";
+        withoutComments.push(ch);
+        codeOnly.push(" ");
+        i += 1;
+        continue;
+      }
+      if (ch === "\n") {
+        mode = modeStack.pop() ?? "code";
+        pushBoth("\n");
+        i += 1;
+        continue;
+      }
+      pushBlank(ch);
+      i += 1;
+      continue;
+    }
+
+    if (mode === "template") {
+      if (ch === "\\" && i + 1 < n) {
+        pushBlank(ch);
+        pushBlank(next);
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        mode = modeStack.pop() ?? "code";
+        withoutComments.push(ch);
+        codeOnly.push(" ");
+        i += 1;
+        continue;
+      }
+      if (ch === "$" && next === "{") {
+        modeStack.push("template");
+        mode = "templateExpr";
+        templateBraceDepths.push(0);
+        withoutComments.push("${");
+        codeOnly.push("  ");
+        i += 2;
+        continue;
+      }
+      pushBlank(ch);
+      i += 1;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      modeStack.push(mode);
+      mode = "line";
+      pushBlank("  ");
+      i += 2;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      modeStack.push(mode);
+      mode = "block";
+      pushBlank("  ");
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      modeStack.push(mode);
+      mode = "double";
+      withoutComments.push(ch);
+      codeOnly.push(" ");
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      modeStack.push(mode);
+      mode = "single";
+      withoutComments.push(ch);
+      codeOnly.push(" ");
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      modeStack.push(mode);
+      mode = "template";
+      withoutComments.push(ch);
+      codeOnly.push(" ");
+      i += 1;
+      continue;
+    }
+
+    if (mode === "templateExpr") {
+      if (ch === "{") {
+        templateBraceDepths[templateBraceDepths.length - 1] =
+          (templateBraceDepths[templateBraceDepths.length - 1] ?? 0) + 1;
+        pushBoth(ch);
+        i += 1;
+        continue;
+      }
+      if (ch === "}") {
+        const depth = templateBraceDepths[templateBraceDepths.length - 1] ?? 0;
+        if (depth === 0) {
+          templateBraceDepths.pop();
+          mode = modeStack.pop() ?? "code";
+          pushBoth(ch);
+        } else {
+          templateBraceDepths[templateBraceDepths.length - 1] = depth - 1;
+          pushBoth(ch);
+        }
+        i += 1;
+        continue;
+      }
+    }
+
+    pushBoth(ch);
+    i += 1;
+  }
+  return {
+    withoutComments: withoutComments.join(""),
+    codeOnly: codeOnly.join(""),
+  };
+}
+
+function extractComponentImportSpecifiers(withoutComments: string): string[] {
+  const specifiers: string[] = [];
+  const patterns = [
+    /\bimport\s+(?:type\s+)?(?:[^;"']*?\s+from\s+)?["']([^"']+)["']/g,
+    /\bexport\s+(?:type\s+)?[^;"']*?\s+from\s+["']([^"']+)["']/g,
+  ];
+  for (const pattern of patterns) {
+    for (const match of withoutComments.matchAll(pattern)) {
+      const specifier = match[1];
+      if (specifier && !specifiers.includes(specifier)) {
+        specifiers.push(specifier);
+      }
+    }
+  }
+  return specifiers;
+}
+
+export interface ComponentSourceValidationOptions {
+  runtimeDeps?: readonly ComponentRuntimeDep[];
+}
+
+export interface ComponentSourceValidationResult {
+  imports: string[];
+  requiredRuntimeDeps: ComponentRuntimeDep[];
+}
+
+export function validateComponentSource(
+  source: string,
+  options?: ComponentSourceValidationOptions,
+): ComponentSourceValidationResult {
+  if (typeof source !== "string" || source.trim().length === 0) {
+    throw new BowerError("COMPONENT_SOURCE_INVALID", "Component source cannot be empty");
+  }
+  const byteLength = Buffer.byteLength(source, "utf8");
+  if (source.length > MAX_COMPONENT_SOURCE_CHARS || byteLength > MAX_COMPONENT_SOURCE_CHARS) {
+    throw new BowerError(
+      "COMPONENT_SOURCE_INVALID",
+      `Component source exceeds ${MAX_COMPONENT_SOURCE_CHARS} byte limit`,
+      { chars: source.length, bytes: byteLength, maxBytes: MAX_COMPONENT_SOURCE_CHARS },
+    );
+  }
+  const { withoutComments, codeOnly } = sanitizeComponentSource(source);
+  for (const { label, pattern } of COMPONENT_FORBIDDEN_PATTERNS) {
+    if (pattern.test(codeOnly)) {
+      throw new BowerError(
+        "COMPONENT_SOURCE_INVALID",
+        `Component source contains forbidden ${label}`,
+        { rule: label },
+      );
+    }
+  }
+  const imports = extractComponentImportSpecifiers(withoutComments);
+  const required = new Set<ComponentRuntimeDep>();
+  const declared = options?.runtimeDeps ? new Set(options.runtimeDeps) : null;
+  for (const specifier of imports) {
+    const mapped = COMPONENT_IMPORT_ALLOWLIST.get(specifier);
+    if (!mapped) {
+      throw new BowerError(
+        "COMPONENT_IMPORT_NOT_ALLOWED",
+        `Component import "${specifier}" is not allowed`,
+        {
+          specifier,
+          allowed: [...COMPONENT_IMPORT_ALLOWLIST.keys()],
+        },
+      );
+    }
+    if (declared && !declared.has(mapped)) {
+      throw new BowerError(
+        "COMPONENT_IMPORT_NOT_ALLOWED",
+        `Component import "${specifier}" requires declared runtimeDeps "${mapped}"`,
+        { specifier, requiredDep: mapped },
+      );
+    }
+    required.add(mapped);
+  }
+  return { imports, requiredRuntimeDeps: [...required] };
+}
+
+async function writeComponentPairAtomic(params: {
+  vaultDir: string;
+  codePath: string;
+  metaPath: string;
+  code: string;
+  meta: ComponentMeta;
+  previousCode: string | null;
+}): Promise<void> {
+  try {
+    await writeFileAtomic(params.codePath, params.code, { rootDir: params.vaultDir });
+    await writeJsonAtomic(params.metaPath, params.meta, { rootDir: params.vaultDir });
+  } catch (err) {
+    try {
+      if (params.previousCode !== null) {
+        await writeFileAtomic(params.codePath, params.previousCode, { rootDir: params.vaultDir });
+      } else {
+        await removeFileIfExists(params.codePath);
+      }
+    } catch {
+      // Ignore rollback cleanup errors after primary write failure.
+    }
+    throw err;
+  }
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertOptionalExpectedLock(input: {
+  expectedVersion?: unknown;
+  expectedInstanceUid?: unknown;
+}): void {
+  if (
+    input.expectedVersion !== undefined &&
+    (typeof input.expectedVersion !== "number" ||
+      !Number.isInteger(input.expectedVersion) ||
+      input.expectedVersion < 1)
+  ) {
+    throw new BowerError("VALIDATION_ERROR", "expectedVersion must be a positive integer");
+  }
+  if (
+    input.expectedInstanceUid !== undefined &&
+    (typeof input.expectedInstanceUid !== "string" || !UUID_PATTERN.test(input.expectedInstanceUid))
+  ) {
+    throw new BowerError("VALIDATION_ERROR", "expectedInstanceUid must be a valid UUID");
+  }
+}
+
+export interface UpsertComponentLockOptions {
+  expectedVersion?: number;
+  expectedInstanceUid?: string;
+}
+
+export type UpsertComponentWithLockInput = UpsertComponentInput & UpsertComponentLockOptions;
+
+export interface ApplyComponentAiProposalCoreInput {
+  session: VaultSessionRef;
+  slug: string;
+  expectedInstanceUid?: string;
+  expectedVersion?: number;
+  proposal: AiComponentProposal;
+  jobId?: string;
+  provider?: AiProviderId;
+  model?: string;
+  promptHash?: string;
+  promptVersion?: string;
+  brief?: string;
+  sourceInspirationIds?: string[];
+  aiReplication?: ComponentAiReplication;
+}
 
 export function computeVaultInstanceKey(vaultId: string, canonicalVaultDir: string): string {
   return crypto
@@ -2587,16 +2953,61 @@ export class VaultManager {
     options?: { rejectDemoForAi?: boolean; session?: VaultSessionRef },
   ): Promise<{ entity: TasteDetail; backfilled: boolean }>;
   async ensureEntityInstanceUid(
-    entityType: "inspiration" | "taste",
+    entityType: "component",
     idOrSlug: string,
     options?: { rejectDemoForAi?: boolean; session?: VaultSessionRef },
-  ): Promise<{ entity: InspirationMeta | TasteDetail; backfilled: boolean }> {
+  ): Promise<{ entity: ComponentDetail; backfilled: boolean }>;
+  async ensureEntityInstanceUid(
+    entityType: "inspiration" | "taste" | "component",
+    idOrSlug: string,
+    options?: { rejectDemoForAi?: boolean; session?: VaultSessionRef },
+  ): Promise<{ entity: InspirationMeta | TasteDetail | ComponentDetail; backfilled: boolean }> {
     return this.runWithContextLock(async (ctx) => {
       if (options?.session) {
         this.assertSessionMatches(ctx, options.session);
       }
       if (ctx.needsReconcile) {
         await this.reconcileAuthoritativeState(ctx);
+      }
+      if (entityType === "component") {
+        const existing = await this.getComponentOnContext(ctx, idOrSlug);
+        if (!existing) {
+          throw new BowerError("COMPONENT_NOT_FOUND", `Component not found: ${idOrSlug}`, {
+            slug: idOrSlug,
+          });
+        }
+        if (options?.rejectDemoForAi && existing.meta.isDemo === true) {
+          throw new BowerError(
+            "DEMO_ASSET_READONLY_FOR_AI",
+            `Demo component "${existing.meta.slug}" cannot trigger AI operations`,
+            { slug: existing.meta.slug },
+          );
+        }
+        if (existing.meta.instanceUid) {
+          return { entity: existing, backfilled: false };
+        }
+        this.setContextDirtyState(ctx, true);
+        const nextMeta = ComponentMetaSchema.parse({
+          ...existing.meta,
+          instanceUid: crypto.randomUUID(),
+          updatedAt: new Date().toISOString(),
+        });
+        const componentDir = assertSafeDirectChildEntry(ctx.vaultDir, "components", nextMeta.slug);
+        const metaPath = assertNoSymlinkAlongSegments(componentDir, ["meta.json"]);
+        await writeJsonAtomic(metaPath, nextMeta, { rootDir: ctx.vaultDir });
+        await ctx.indexManager.syncComponentFile(nextMeta, metaPath);
+        this.setContextDirtyState(ctx, false);
+        this.emitVaultEvent(ctx, {
+          type: "component:upserted",
+          ...this.createEventBase(ctx),
+          entity: "component",
+          action: "updated",
+          slug: nextMeta.slug,
+          component: nextMeta,
+          counts: ctx.indexManager.getCounts(),
+          requiresFullRefresh: false,
+        });
+        return { entity: { meta: nextMeta, code: existing.code }, backfilled: true };
       }
       if (entityType === "inspiration") {
         const existing = await this.getInspirationOnContext(ctx, idOrSlug);
@@ -3892,20 +4303,59 @@ export class VaultManager {
     return this.getComponentOnContext(ctx, slug);
   }
 
-  async upsertComponent(rawInput: UpsertComponentInput): Promise<ComponentDetail> {
-    const input = UpsertComponentInputSchema.parse(rawInput);
+  async upsertComponent(rawInput: UpsertComponentWithLockInput): Promise<ComponentDetail> {
+    const { expectedVersion, expectedInstanceUid, ...baseInput } = rawInput;
+    assertOptionalExpectedLock({ expectedVersion, expectedInstanceUid });
+    const input = UpsertComponentInputSchema.parse(baseInput);
+    const effectiveRuntimeDeps = input.runtimeDeps;
+    validateComponentSource(input.code, { runtimeDeps: effectiveRuntimeDeps });
     return this.runWriteWithContextLock(async (ctx) => {
-      this.setContextDirtyState(ctx, true);
       const existing = await this.getComponentOnContext(ctx, input.slug);
+      if (expectedInstanceUid !== undefined) {
+        if (!existing || existing.meta.instanceUid !== expectedInstanceUid) {
+          throw new BowerError(
+            "ENTITY_INSTANCE_MISMATCH",
+            `Component "${input.slug}" instanceUid mismatch`,
+            {
+              slug: input.slug,
+              expectedInstanceUid,
+              actualInstanceUid: existing?.meta.instanceUid ?? null,
+            },
+          );
+        }
+      }
+      if (expectedVersion !== undefined) {
+        if (!existing || existing.meta.version !== expectedVersion) {
+          throw new BowerError("VERSION_CONFLICT", `Component "${input.slug}" version conflict`, {
+            slug: input.slug,
+            expectedVersion,
+            actualVersion: existing?.meta.version ?? null,
+          });
+        }
+      }
+      const mergedRuntimeDeps =
+        input.runtimeDeps !== undefined
+          ? [...new Set(input.runtimeDeps)]
+          : existing?.meta.runtimeDeps;
+      if (input.runtimeDeps === undefined && existing?.meta.runtimeDeps !== undefined) {
+        validateComponentSource(input.code, { runtimeDeps: existing.meta.runtimeDeps });
+      }
       const now = new Date().toISOString();
-
       const meta = ComponentMetaSchema.parse({
         slug: input.slug,
+        instanceUid: existing?.meta.instanceUid ?? input.instanceUid ?? crypto.randomUUID(),
         name: input.name,
         category: input.category,
         framework: "react-tailwind",
-        tasteSlug: input.tasteSlug,
+        tasteSlug: input.tasteSlug ?? existing?.meta.tasteSlug,
         sourceInspirationIds: [...new Set(input.sourceInspirationIds)],
+        summary: input.summary ?? existing?.meta.summary,
+        tags: input.tags !== undefined ? [...new Set(input.tags)] : existing?.meta.tags,
+        origin: input.origin ?? existing?.meta.origin,
+        runtimeDeps: mergedRuntimeDeps,
+        previewParams: input.previewParams ?? existing?.meta.previewParams,
+        aiReplication: input.aiReplication ?? existing?.meta.aiReplication,
+        publication: input.publication ?? existing?.meta.publication,
         isStarterTemplate: input.isStarterTemplate ?? existing?.meta.isStarterTemplate,
         isDemo: input.isDemo ?? existing?.meta.isDemo,
         status: input.status,
@@ -3919,8 +4369,138 @@ export class VaultManager {
       const codePath = assertNoSymlinkAlongSegments(componentDir, ["Component.tsx"]);
       const normalizedCode = ensureEndsWithNewline(input.code);
 
-      await writeJsonAtomic(metaPath, meta, { rootDir: ctx.vaultDir });
-      await writeFileAtomic(codePath, normalizedCode, { rootDir: ctx.vaultDir });
+      this.setContextDirtyState(ctx, true);
+      await writeComponentPairAtomic({
+        vaultDir: ctx.vaultDir,
+        codePath,
+        metaPath,
+        code: normalizedCode,
+        meta,
+        previousCode: existing?.code ?? null,
+      });
+      await ctx.indexManager.syncComponentFile(meta, metaPath);
+      this.setContextDirtyState(ctx, false);
+
+      this.emitVaultEvent(ctx, {
+        type: "component:upserted",
+        ...this.createEventBase(ctx),
+        entity: "component",
+        action: existing ? "updated" : "created",
+        slug: meta.slug,
+        component: meta,
+        counts: ctx.indexManager.getCounts(),
+        requiresFullRefresh: false,
+      });
+
+      return { meta, code: normalizedCode };
+    });
+  }
+
+  async applyComponentAiProposal(
+    rawInput: ApplyComponentAiProposalCoreInput,
+  ): Promise<ComponentDetail> {
+    const { proposal } = rawInput;
+    validateComponentSource(proposal.code, { runtimeDeps: proposal.runtimeDeps });
+    return this.runWithContextLock(async (ctx) => {
+      this.assertSessionMatches(ctx, rawInput.session);
+      if (ctx.needsReconcile) {
+        await this.reconcileAuthoritativeState(ctx);
+      }
+      const existing = await this.getComponentOnContext(ctx, rawInput.slug);
+      if (existing?.meta.isDemo === true) {
+        throw new BowerError(
+          "DEMO_ASSET_READONLY_FOR_AI",
+          `Demo component "${rawInput.slug}" cannot accept AI proposals`,
+          { slug: rawInput.slug },
+        );
+      }
+      if (rawInput.expectedInstanceUid !== undefined) {
+        if (!existing || existing.meta.instanceUid !== rawInput.expectedInstanceUid) {
+          throw new BowerError(
+            "ENTITY_INSTANCE_MISMATCH",
+            `Component "${rawInput.slug}" instanceUid mismatch`,
+            {
+              slug: rawInput.slug,
+              expectedInstanceUid: rawInput.expectedInstanceUid,
+              actualInstanceUid: existing?.meta.instanceUid ?? null,
+            },
+          );
+        }
+      }
+      if (rawInput.expectedVersion !== undefined) {
+        if (!existing || existing.meta.version !== rawInput.expectedVersion) {
+          throw new BowerError(
+            "VERSION_CONFLICT",
+            `Component "${rawInput.slug}" version conflict`,
+            {
+              slug: rawInput.slug,
+              expectedVersion: rawInput.expectedVersion,
+              actualVersion: existing?.meta.version ?? null,
+            },
+          );
+        }
+      }
+      const now = new Date().toISOString();
+      const sourceIds =
+        rawInput.sourceInspirationIds && rawInput.sourceInspirationIds.length > 0
+          ? [...new Set(rawInput.sourceInspirationIds)]
+          : [...(existing?.meta.sourceInspirationIds ?? [])];
+      const mergedTags = [
+        ...new Set([...(existing?.meta.tags ?? []), ...proposal.aestheticTags]),
+      ].slice(0, 24);
+      const aiReplication =
+        rawInput.aiReplication ??
+        (rawInput.provider && rawInput.model && rawInput.promptHash
+          ? {
+              sourceInspirationIds:
+                sourceIds.length > 0 ? sourceIds : [rawInput.jobId ?? rawInput.slug],
+              provider: rawInput.provider,
+              model: rawInput.model,
+              promptHash: rawInput.promptHash,
+              promptVersion: rawInput.promptVersion,
+              brief: rawInput.brief,
+              createdAt: now,
+              baseComponentSlug: existing?.meta.slug,
+              baseComponentVersion: existing?.meta.version,
+              jobId: rawInput.jobId,
+            }
+          : existing?.meta.aiReplication);
+      const meta = ComponentMetaSchema.parse({
+        slug: rawInput.slug,
+        instanceUid: existing?.meta.instanceUid ?? crypto.randomUUID(),
+        name: existing?.meta.name ?? rawInput.slug,
+        category: existing?.meta.category ?? "micro-interaction",
+        framework: "react-tailwind",
+        tasteSlug: existing?.meta.tasteSlug,
+        sourceInspirationIds: sourceIds,
+        summary: proposal.summary,
+        tags: mergedTags,
+        origin: "ai-replicate",
+        runtimeDeps: [...new Set(proposal.runtimeDeps)],
+        previewParams: proposal.previewParams ?? existing?.meta.previewParams,
+        aiReplication,
+        publication: existing?.meta.publication,
+        isStarterTemplate: existing?.meta.isStarterTemplate,
+        isDemo: existing?.meta.isDemo,
+        status: existing?.meta.status ?? "draft",
+        version: existing ? existing.meta.version + 1 : 1,
+        createdAt: existing?.meta.createdAt ?? now,
+        updatedAt: now,
+      });
+      const componentDir = assertSafeDirectChildEntry(ctx.vaultDir, "components", meta.slug);
+      const metaPath = assertNoSymlinkAlongSegments(componentDir, ["meta.json"]);
+      const codePath = assertNoSymlinkAlongSegments(componentDir, ["Component.tsx"]);
+      const normalizedCode = ensureEndsWithNewline(proposal.code);
+
+      this.setContextDirtyState(ctx, true);
+      await writeComponentPairAtomic({
+        vaultDir: ctx.vaultDir,
+        codePath,
+        metaPath,
+        code: normalizedCode,
+        meta,
+        previousCode: existing?.code ?? null,
+      });
       await ctx.indexManager.syncComponentFile(meta, metaPath);
       this.setContextDirtyState(ctx, false);
 
