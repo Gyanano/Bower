@@ -126,7 +126,7 @@ export default defineComponent({
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
         const active = document.activeElement;
-        if (!(active instanceof HTMLElement) || !modal.contains(active)) {
+        if (!(active instanceof HTMLElement) || !modal.contains(active) || active === modal) {
           event.preventDefault();
           (event.shiftKey ? last : first).focus();
           return;
