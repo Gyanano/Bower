@@ -3,7 +3,7 @@ layout: home
 
 hero:
   name: Bower
-  text: 把散落的视觉灵感，炼成你的个人设计系统与组件库
+  text: '把散落的<span class="nowrap">视觉灵感</span>，<span class="nowrap">炼成</span><span class="nowrap">你的</span><span class="nowrap">个人</span><span class="nowrap">设计系统</span>与<span class="nowrap">组件库</span>'
   tagline: 免登录、本地优先的桌面视觉工作台。收图与动效、1 图提炼审美基因、零密钥编写并导出可复用 React + Tailwind 组件——全部数据安静留在你的硬盘里。
   actions:
     - theme: brand
@@ -25,29 +25,13 @@ features:
     details: 无需配置 AI Key 即可手工新建、对照参考 MP4 50/50 分屏调校、在离线 Tailwind 沙盒中实时预览，并导出双击即可离线打开的静态预览包；配置密钥后还可按需 AI 复刻与微调。
 ---
 
-<div class="bower-hero-showcase">
-  <img
-    src="/screenshots/hero-gallery-dark.png"
-    alt="Bower 暗色摄影棚主工作台：顶置审美名片与多格式灵感画廊"
-    class="bower-shot bower-shot-dark"
-  />
-  <img
-    src="/screenshots/hero-gallery-light.png"
-    alt="Bower 浅色画廊主工作台：暖纸编辑风格与高留白画廊"
-    class="bower-shot bower-shot-light"
-  />
-  <p class="bower-shot-caption">
-    默认打开即进入零色偏「摄影棚暗色」，一键切换至温润「浅色画廊」——点击文档右上角主题开关即可预览双色气质。
-  </p>
-</div>
-
 ## 从收集到代码，三步形成你的审美复利
 
 大多数灵感工具只走到「收藏夹吃灰」就停住了。Bower 把碎片化的好看画面，串成一条顺手的本地创作链路：
 
 | 阶段            | 你在 Bower 里做什么                                                               | 你立刻得到什么                                                                   |
 | :-------------- | :-------------------------------------------------------------------------------- | :------------------------------------------------------------------------------- |
-| **1. 收集素材** | 拖入文件、`Ctrl/⌘ + V` 粘贴截图，或用浏览器扩展一键剪藏网页图与 MP4 动效          | 按画板、关键词、关注维度与相似色系瞬间检索的本地视觉资产库                       |
+| **1. 收集素材** | 拖入文件、<kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>V</kbd> 粘贴截图，或用浏览器扩展一键剪藏网页图与 MP4 动效 | 按画板、关键词、关注维度与相似色系瞬间检索的本地视觉资产库 |
 | **2. 提炼审美** | 挑一个顺眼的主色锚点，微调留白、圆角、表面层级与纸面色温，写下 2 条个人审美原则   | 实时可见的风格标本，以及一键复制给 AI Coding 工具的 `DESIGN.md` 与 `tokens.json` |
 | **3. 沉淀组件** | 在「我的组件库」对照参考素材手工编写或用 AI 复刻，并在离线沙盒里切换亮/暗画布验收 | 可直接复制进项目的 React + Tailwind 源码，以及发给队友双击即看的离线静态预览包   |
 

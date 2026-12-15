@@ -5,7 +5,7 @@
 把散落在硬盘和浏览器里的视觉参考，沉淀为个人审美基因（Taste DNA），再转化为可实时预览、可一键复制、可离线导出的 React + Tailwind 组件库。
 
 <p align="center">
-  <a href="docs/index.md"><strong>阅读完整文档（快速开始与使用指南）→</strong></a>
+  <a href="docs/guide/quick-start.md"><strong>阅读完整文档（快速开始与使用指南）→</strong></a>
   ·
   <a href="https://github.com/Gyanano/Bower/releases">下载桌面端（Windows / macOS）</a>
   ·
@@ -26,7 +26,7 @@
 
 1. 前往 [Releases](https://github.com/Gyanano/Bower/releases) 下载并安装 Windows / macOS 桌面端（免登录、打开即自动建库）。
 2. 拖入你的第一批灵感图、MP4 动效或按 `Ctrl/⌘ + V` 粘贴截图，30 秒点亮顶部「我的审美名片」。
-3. 进入左侧「我的组件库」，直接点击 **`+ 新建组件`** 或选素材 **`对照参考`** 编写并导出离线预览包。
+3. 进入左侧「我的组件库」，直接点击 **「+ 新建组件」** 或选素材 **「对照参考」** 编写并导出离线预览包。
 
 查看图文并茂的 **[3 分钟快速开始](docs/guide/quick-start.md)**、**[浏览器扩展配对](docs/guide/browser-extension.md)** 与 **[云同步最佳实践](docs/guide/vault-and-sync.md)**。
 
