@@ -14,8 +14,11 @@
     "lint:fix": "biome check --write .",
     "test": "vitest run --maxWorkers=4 --exclude \"**/phase1-benchmarks.test.ts\" && vitest run packages/core/src/__tests__/phase1-benchmarks.test.ts --maxWorkers=1 && vitest run --config browser-extension/vitest.config.ts --maxWorkers=4",
     "test:extension": "vitest run --config browser-extension/vitest.config.ts",
+    "build:extension": "node scripts/build-extension.mjs",
+    "brand:generate": "node apps/desktop/scripts/generate-brand-assets.mjs",
+    "brand:verify": "node apps/desktop/scripts/verify-brand-assets.mjs",
     "build:desktop:dir": "corepack pnpm run build && corepack pnpm --filter @bower/desktop pack:dir",
-    "build:desktop": "corepack pnpm run build && corepack pnpm --filter @bower/desktop pack"
+    "build:desktop": "corepack pnpm run build && corepack pnpm --filter @bower/desktop run pack"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",

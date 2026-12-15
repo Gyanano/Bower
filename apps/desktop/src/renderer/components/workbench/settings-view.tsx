@@ -10,6 +10,7 @@ import {
 } from "@bower/shared";
 import { AlertTriangle, Copy, FolderOpen, Puzzle, RotateCcw } from "lucide-react";
 import * as React from "react";
+import { BowerMark } from "@/components/brand/bower-mark";
 import { ModelPresetInput, SecretKeyInput } from "@/components/kokonutui/secret-key-input";
 import { Button, ConfirmDialog, SegmentedControl, Switch } from "@/components/ui";
 import { AdvancedDiagnosticsSection } from "@/components/workbench/advanced-diagnostics-section";
@@ -628,7 +629,25 @@ export function SettingsView({
         </div>
       </section>
 
-      {/* 4. Default-collapsed Advanced & Diagnostics */}
+      {/* 4. About Bower */}
+      <section className="space-y-3 rounded-[10px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] p-3.5">
+        <div className="flex items-center gap-3">
+          <span className="flex size-10 shrink-0 items-center justify-center rounded-[10px] bg-[#09090B] text-[#F3F2ED]">
+            <BowerMark className="size-6" />
+          </span>
+          <div className="min-w-0">
+            <h3 className="text-[14px] font-semibold text-[var(--bower-host-ink)]">关于 Bower</h3>
+            <p className="text-[12px] text-[var(--bower-host-ink-2)]">
+              本地优先设计素材工作台 · v{appInfo?.version ?? "—"}
+            </p>
+          </div>
+        </div>
+        <p className="text-[11.5px] leading-relaxed text-[var(--bower-host-ink-3)]">
+          P2 · 纯三片折纸 B 官方标识。所有素材与索引保留在你的本地 Vault 中，离线可用。
+        </p>
+      </section>
+
+      {/* 5. Default-collapsed Advanced & Diagnostics */}
       <AdvancedDiagnosticsSection
         bridgeAvailable={bridgeAvailable}
         appInfo={appInfo}

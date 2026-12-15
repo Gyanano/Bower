@@ -130,6 +130,14 @@ function installSecurityPolicies(allowedEntry: AllowedRendererEntry): void {
   );
 }
 
+function resolveWindowIconPath(): string {
+  const iconFile = process.platform === "win32" ? "icon.ico" : "icon.png";
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, iconFile);
+  }
+  return path.resolve(__dirname, "../../resources", iconFile);
+}
+
 function createMainWindow(): BrowserWindow {
   const preloadPath = path.resolve(__dirname, "../preload/index.cjs");
   const win = new BrowserWindow({
@@ -140,6 +148,7 @@ function createMainWindow(): BrowserWindow {
     show: false,
     backgroundColor: currentThemeState.backgroundColor,
     title: "Bower",
+    icon: resolveWindowIconPath(),
     webPreferences: {
       preload: preloadPath,
       contextIsolation: true,

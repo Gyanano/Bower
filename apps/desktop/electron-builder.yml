@@ -5,6 +5,7 @@ artifactName: Bower-${os}-${arch}-v${version}.${ext}
 
 directories:
   output: ../../release
+  buildResources: resources
 
 afterPack: ./scripts/after-pack.cjs
 
@@ -28,6 +29,10 @@ extraResources:
     to: starter-demo
   - from: resources/sandbox-runtime
     to: sandbox-runtime
+  - from: resources/icon.ico
+    to: icon.ico
+  - from: resources/icon.png
+    to: icon.png
 
 protocols:
   - name: Bower Deep Link
@@ -35,6 +40,7 @@ protocols:
       - bower
 
 win:
+  icon: resources/icon.ico
   target:
     - target: nsis
       arch:
@@ -52,6 +58,7 @@ nsis:
   shortcutName: Bower
 
 mac:
+  icon: resources/icon.icns
   category: public.app-category.graphics-design
   target:
     - target: dmg
@@ -67,3 +74,7 @@ mac:
       - CFBundleURLName: app.bower.desktop
         CFBundleURLSchemes:
           - bower
+
+linux:
+  icon: resources/icons
+  category: Graphics

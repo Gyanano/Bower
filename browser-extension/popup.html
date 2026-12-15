@@ -4,7 +4,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Bower Clipper</title>
-    <link rel="icon" type="image/png" href="icons/icon-32.png" />
+    <link rel="icon" type="image/svg+xml" href="icons/favicon.svg" />
+    <link rel="alternate icon" type="image/png" href="icons/icon-32.png" />
     <style>
       :root {
         color-scheme: light dark;
@@ -89,6 +90,18 @@
         width: 34px;
         height: 34px;
         border-radius: 9px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #09090b;
+        color: #f3f2ed;
+        flex-shrink: 0;
+      }
+
+      .brand-logo svg {
+        width: 22px;
+        height: 22px;
+        display: block;
       }
 
       h1 {
@@ -310,7 +323,18 @@
       <section class="card">
         <div class="brand-row">
           <div class="brand-left">
-            <img src="icons/icon-48.png" alt="Bower" class="brand-logo" />
+            <span class="brand-logo" role="img" aria-label="Bower">
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 64 64"
+                fill="currentColor"
+                aria-hidden="true"
+              >
+                <path d="M32.5 17.5 L43.5 5.5 L54.5 9.8 L60.0 17.2 L46.8 23.2 Z" />
+                <path d="M31.8 21.0 L35.6 22.3 L35.6 50.8 L4.0 60.5 Z" />
+                <path d="M39.0 23.5 L50.6 27.4 L54.0 39.0 L39.0 60.0 Z" />
+              </svg>
+            </span>
             <div>
               <h1>Bower 灵感采集</h1>
               <p class="subhead">端到端 AEAD 加密本地回环同步</p>

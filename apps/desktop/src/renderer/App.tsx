@@ -28,6 +28,7 @@ import {
 import { AlertTriangle, FolderOpen, RefreshCw } from "lucide-react";
 import * as React from "react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BowerMark } from "@/components/brand/bower-mark";
 import { AiStatusRing } from "@/components/kokonutui/ai-status-ring";
 import type { CommandPaletteNavItem } from "@/components/smoothui/command-palette";
 import type { QuickLookItem } from "@/components/smoothui/quick-look-modal";
@@ -3161,6 +3162,7 @@ export function App() {
       <div className="relative z-10 flex min-w-0 flex-1 flex-col">
         <header className="studio-topbar-panel studio-hairline relative z-10 flex min-h-[68px] shrink-0 flex-wrap items-center gap-3 border-b border-[var(--bower-host-border)] px-5 py-3 md:px-7">
           <div className="flex min-w-0 items-center gap-2.5">
+            <BowerMark className="size-5 shrink-0 text-[var(--bower-host-ink)]" />
             <h1 className="truncate text-[18px] font-semibold tracking-[-0.015em] text-[var(--bower-host-ink)]">
               {studioViewTitle}
             </h1>
