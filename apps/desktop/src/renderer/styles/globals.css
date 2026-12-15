@@ -244,6 +244,7 @@
   --bn-segment-shadow: 0 1px 2px rgba(17, 17, 20, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.8);
   --bn-swatch-ring: #111114;
   --bn-swatch-ring-soft: rgba(17, 17, 20, 0.12);
+  --bn-swatch-border: rgba(17, 17, 20, 0.18);
   --bn-card-selected-ring: rgba(17, 17, 20, 0.45);
   --bn-card-selected-shadow: rgba(17, 17, 20, 0.06);
   --bn-range-accent: #111114;
@@ -281,6 +282,7 @@
   --bn-segment-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 1px 4px rgba(0, 0, 0, 0.45);
   --bn-swatch-ring: #ffffff;
   --bn-swatch-ring-soft: rgba(255, 255, 255, 0.18);
+  --bn-swatch-border: rgba(255, 255, 255, 0.22);
   --bn-card-selected-ring: rgba(255, 255, 255, 0.45);
   --bn-card-selected-shadow: rgba(255, 255, 255, 0.06);
   --bn-range-accent: #e2e8f0;
@@ -705,6 +707,9 @@ input.bn-range::-moz-range-thumb {
 ::-webkit-scrollbar-thumb {
   background: var(--bower-host-border-strong);
   border-radius: 999px;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 @media (prefers-reduced-motion: reduce) {

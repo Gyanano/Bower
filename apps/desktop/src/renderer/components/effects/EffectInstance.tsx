@@ -101,7 +101,7 @@ export function EffectInstance({
     return (
       <div
         className={cn(
-          "flex h-full w-full items-center justify-center overflow-hidden bg-[#09090B] p-5",
+          "flex h-full w-full items-center justify-center overflow-hidden bg-transparent p-5",
           className,
         )}
         style={style}
@@ -160,7 +160,10 @@ export function EffectInstance({
   if (effectId === "magnetic-dock-pill") {
     return (
       <div
-        className={cn("flex h-full w-full items-center justify-center bg-[#09090B] p-4", className)}
+        className={cn(
+          "flex h-full w-full items-center justify-center bg-transparent p-4",
+          className,
+        )}
         style={style}
         data-effect-instance="magnetic-dock-pill"
       >
@@ -183,7 +186,7 @@ export function EffectInstance({
           loading={readBoolean(merged, "loading", false)}
           disabled={readBoolean(merged, "disabled", false)}
           accentHex={accentHex}
-          ringGapColor="#09090B"
+          ringGapColor="#14141B"
         >
           进入暗房
         </MagneticDockPill>
@@ -198,7 +201,7 @@ export function EffectInstance({
       return (
         <div
           className={cn(
-            "flex h-full w-full items-center justify-center overflow-hidden bg-[#09090B] p-3",
+            "flex h-full w-full items-center justify-center overflow-hidden bg-transparent p-3",
             className,
           )}
           style={style}
@@ -225,7 +228,7 @@ export function EffectInstance({
     return (
       <div
         className={cn(
-          "flex h-full w-full items-center justify-center overflow-hidden bg-[#09090B] p-8",
+          "flex h-full w-full items-center justify-center overflow-hidden bg-transparent p-8",
           className,
         )}
         style={style}
@@ -271,7 +274,7 @@ export function EffectInstance({
   return (
     <div
       className={cn(
-        "flex h-full w-full items-center justify-center bg-[#09090B] text-[12px] text-[#A3A3A9]",
+        "flex h-full w-full items-center justify-center bg-transparent text-[12px] text-[#A3A3A9]",
         className,
       )}
       style={style}

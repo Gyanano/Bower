@@ -114,14 +114,29 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
           className="relative isolate grid min-h-[clamp(236px,30vh,320px)] cursor-pointer items-center overflow-hidden rounded-[16px]"
           style={{
             boxShadow: `inset 0 0 0 1px ${BN_TOKENS.line}`,
-            background: "linear-gradient(105deg, #0d0d11 0%, #0b0b0e 58%, #0a0a0d 100%)",
+            background: "#0D0D11",
             color: "#ECECEF",
             paddingLeft: "3.4vw",
           }}
         >
+          <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-0">
+            <EffectInstance
+              effectId={activeHero.id}
+              accentHex={activeHero.accentHex}
+              className="h-full w-full"
+            />
+          </div>
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-0 -z-10"
+            className="pointer-events-none absolute inset-0 z-[1]"
+            style={{
+              background:
+                "linear-gradient(90deg, #0D0D11 0%, #0D0D11 28%, rgba(13,13,17,0.72) 48%, rgba(13,13,17,0.14) 72%, transparent 100%)",
+            }}
+          />
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-[2]"
             style={{
               background:
                 "radial-gradient(ellipse 52% 115% at 24% 12%, rgba(226,232,240,0.07), transparent 68%)",
@@ -129,7 +144,7 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
           />
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-0 -z-10"
+            className="pointer-events-none absolute inset-0 z-[2]"
             style={{
               backgroundImage: "radial-gradient(rgba(226,232,240,0.13) 0.7px, transparent 0.9px)",
               backgroundSize: "17px 17px",
@@ -140,32 +155,10 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
           />
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-0 -z-10"
+            className="pointer-events-none absolute inset-0 z-[2]"
             style={{
               background:
                 "radial-gradient(ellipse 52% 145% at 78% 50%, rgba(148,185,255,0.10), transparent 72%)",
-            }}
-          />
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 right-0 z-0 w-[58%]"
-            style={{
-              maskImage: "linear-gradient(to right, transparent 0%, black 30%)",
-              WebkitMaskImage: "linear-gradient(to right, transparent 0%, black 30%)",
-            }}
-          >
-            <EffectInstance
-              effectId={activeHero.id}
-              accentHex={activeHero.accentHex}
-              className="h-full w-full"
-            />
-          </div>
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 right-0 z-0 w-[58%]"
-            style={{
-              background:
-                "linear-gradient(90deg, #0d0d11 0%, rgba(13,13,17,0.88) 14%, rgba(13,13,17,0.32) 34%, transparent 54%)",
             }}
           />
 
@@ -309,10 +302,11 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
             data-effect-card={effect.id}
           >
             <div
-              className="relative isolate grid aspect-[1.82] place-items-center overflow-hidden rounded-[11px] border border-white/[0.08]"
+              className="relative isolate grid aspect-[1.82] place-items-center overflow-hidden rounded-[11px]"
               style={{
                 background:
-                  "radial-gradient(ellipse 78% 62% at 50% 0%, rgba(226,232,240,0.10), transparent 70%), #111115",
+                  "radial-gradient(ellipse 72% 58% at 50% 0%, rgba(186,210,255,0.09), transparent 72%), #14141B",
+                border: "1px solid rgba(255,255,255,0.09)",
                 boxShadow: "inset 0 1px 0 rgba(255,255,255,0.06)",
               }}
             >

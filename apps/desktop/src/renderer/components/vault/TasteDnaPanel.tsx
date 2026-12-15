@@ -199,7 +199,7 @@ export function TasteDnaPanel({
                   aria-pressed={active}
                   onClick={() => onSelectPrimary(colorValue)}
                   className={cn(
-                    "size-5 cursor-pointer rounded-full border border-black/20 outline-none transition-transform duration-150 hover:scale-110 focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] disabled:cursor-not-allowed disabled:opacity-40",
+                    "size-5 cursor-pointer rounded-full border border-[var(--bn-swatch-border)] outline-none transition-transform duration-150 hover:scale-110 focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] disabled:cursor-not-allowed disabled:opacity-40",
                     active &&
                       "ring-2 ring-[var(--bn-swatch-ring)] ring-offset-2 ring-offset-[var(--bn-bar)] shadow-[0_0_0_4px_var(--bn-swatch-ring-soft)]",
                   )}

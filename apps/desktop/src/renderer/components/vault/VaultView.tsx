@@ -486,7 +486,7 @@ export function VaultView({
               onChange={(event) =>
                 applySnapshot((prev) => ({ ...prev, searchQuery: event.target.value }))
               }
-              placeholder="搜索标题、备注或标签…"
+              placeholder="搜索标题、标签"
               aria-label="搜索暗房素材"
               className="h-full min-w-0 flex-1 bg-transparent text-[11.5px] text-[var(--bn-ink)] outline-none placeholder:text-[var(--bn-dim)]"
             />
