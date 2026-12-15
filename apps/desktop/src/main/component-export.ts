@@ -18,7 +18,11 @@ import {
   SANDBOX_PREVIEW_ASSETS,
   type VaultSessionRef,
 } from "@bower/shared";
-import type { PreviewCompiler } from "./preview-compiler.js";
+import {
+  type PreviewCompiler,
+  resolvePreviewCacheEntryDir,
+  verifyPreviewCacheKeyMarker,
+} from "./preview-compiler.js";
 
 const MAX_EXPORT_ASSET_BYTES = 4 * 1024 * 1024;
 const EXPORT_FILES: readonly ComponentExportFileName[] = [...SANDBOX_PREVIEW_ASSETS, "meta.json"];
@@ -214,6 +218,7 @@ function sanitizePreviewParamsForExport(params: unknown): Record<string, unknown
       record.background === "host" ||
       record.background === "light" ||
       record.background === "dark" ||
+      record.background === "checker" ||
       record.background === "taste"
         ? record.background
         : "taste",
@@ -485,8 +490,16 @@ export async function exportComponentBundle(
   }
   const cacheDir = assertCanonicalPathInside(
     previewRoot,
-    path.resolve(previewRoot, compiled.cacheKey),
+    resolvePreviewCacheEntryDir(previewRoot, compiled.cacheKey),
   );
+  const markerMatches = await verifyPreviewCacheKeyMarker(previewRoot, cacheDir, compiled.cacheKey);
+  if (!markerMatches) {
+    throw new BowerError(
+      "COMPONENT_COMPILE_FAILED",
+      "Preview cache key verification failed for static export",
+      { cacheKey: compiled.cacheKey },
+    );
+  }
 
   const assets = new Map<string, Uint8Array>();
   for (const assetName of SANDBOX_PREVIEW_ASSETS) {

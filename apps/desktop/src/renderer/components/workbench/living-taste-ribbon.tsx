@@ -5,7 +5,7 @@ import type {
   SpacingScale,
   TasteDetail,
 } from "@bower/shared";
-import { RADIUS_TABLE, renderTasteCssVariables } from "@bower/shared";
+import { RADIUS_TABLE, renderTasteCssVariables, tryParseColorToOklch } from "@bower/shared";
 import { SlidersHorizontal } from "lucide-react";
 import * as React from "react";
 import { CopyPromptButton } from "@/components/smoothui/copy-prompt-button";
@@ -34,10 +34,16 @@ export interface LivingTasteRibbonProps {
   onCopyError: (message: string) => void;
 }
 
-const WARMTH_LABELS: Record<NeutralWarmth, string> = {
+const LIGHT_WARMTH_LABELS: Record<NeutralWarmth, string> = {
   cool: "冷灰底色",
   neutral: "纯白底色",
   warm: "暖纸底色",
+};
+
+const DARK_WARMTH_LABELS: Record<NeutralWarmth, string> = {
+  cool: "冷深底色",
+  neutral: "深灰底色",
+  warm: "暖炭底色",
 };
 
 const RADIUS_LABELS: Record<RadiusScale, string> = {
@@ -79,7 +85,13 @@ export const LivingTasteRibbon = React.memo(function LivingTasteRibbon({
   const elevation = tokens?.elevationScale ?? "flat";
   const spacing = tokens?.spacingScale ?? "balanced";
 
-  const summaryText = `${WARMTH_LABELS[warmth]} · ${RADIUS_LABELS[radius]} · ${ELEVATION_LABELS[elevation]} · ${SPACING_LABELS[spacing]}`;
+  const canvasColorRaw = tokens?.color?.["bg.canvas"]?.$value;
+  const parsedCanvas =
+    typeof canvasColorRaw === "string" ? tryParseColorToOklch(canvasColorRaw) : null;
+  const isDarkGround = parsedCanvas !== null && parsedCanvas.L < 0.48;
+  const warmthLabels = isDarkGround ? DARK_WARMTH_LABELS : LIGHT_WARMTH_LABELS;
+
+  const summaryText = `${warmthLabels[warmth]} · ${RADIUS_LABELS[radius]} · ${ELEVATION_LABELS[elevation]} · ${SPACING_LABELS[spacing]}`;
 
   const exportData = React.useMemo(() => {
     if (!activeTaste) return undefined;
@@ -93,14 +105,14 @@ export const LivingTasteRibbon = React.memo(function LivingTasteRibbon({
   const countLabel = isViewingDemo
     ? "当前为新手示范画板"
     : evidenceCount > 0
-      ? `已从 ${evidenceCount} 张灵感自动提炼`
+      ? `已从 ${evidenceCount} 张灵感自动提炼（不含演练板）`
       : "收集 1 张图即可自动提炼";
 
   return (
     <section
       aria-label="我的审美名片"
       className={cn(
-        "flex min-h-[76px] items-center justify-between gap-4 rounded-[12px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-[18px] py-3.5 shadow-[var(--bower-host-card-shadow)] transition-[border-color,box-shadow] duration-200",
+        "flex min-h-[56px] max-h-[62px] items-center justify-between gap-4 rounded-[12px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-4 py-2 shadow-[var(--bower-host-card-shadow)] transition-[border-color,box-shadow] duration-200",
         pulsing && "taste-ribbon-pulse",
       )}
     >

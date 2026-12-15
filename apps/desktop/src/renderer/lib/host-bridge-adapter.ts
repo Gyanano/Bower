@@ -73,12 +73,20 @@ export interface ImportImageBinaryMeta {
   expectedSession?: VaultSessionRef;
 }
 
+export interface ImportBatchProgress {
+  completed: number;
+  total: number;
+  currentName: string;
+}
+
 export interface SessionBoundImportBatchInput {
   bridge: Pick<BowerHostBridge, "inspirations">;
   files: readonly File[];
   captureSource: CaptureSource;
   boardSlugs: readonly string[];
   getCurrentSession: () => VaultSessionRef | null;
+  onProgress?: (progress: ImportBatchProgress) => void;
+  onItemImported?: (item: InspirationViewItem, progress: ImportBatchProgress) => void;
 }
 
 export interface SessionBoundImportBatchResult {
@@ -542,6 +550,100 @@ export async function importImageBinary(
   }
 }
 
+export interface ImportBatchTrackHandle {
+  batchId: number;
+  generation: number;
+  displayProgress: ImportBatchProgress;
+}
+
+export interface ImportBatchProgressUpdateResult {
+  accepted: boolean;
+  displayProgress: ImportBatchProgress | null;
+}
+
+export interface ImportBatchTracker {
+  beginBatch: (
+    session: VaultSessionRef,
+    total: number,
+    initialName?: string,
+  ) => ImportBatchTrackHandle;
+  updateProgress: (
+    batchId: number,
+    generation: number,
+    currentSession: VaultSessionRef | null | undefined,
+    progress: ImportBatchProgress,
+  ) => ImportBatchProgressUpdateResult;
+  finishBatch: (batchId: number, generation: number) => ImportBatchProgressUpdateResult;
+  resetForVaultTransition: () => null;
+  getDisplayProgress: () => ImportBatchProgress | null;
+  getGeneration: () => number;
+}
+
+export function createImportBatchTracker(): ImportBatchTracker {
+  let generation = 1;
+  let seq = 0;
+  const activeBatches = new Map<
+    number,
+    { session: VaultSessionRef; progress: ImportBatchProgress }
+  >();
+
+  const pickLatestProgress = (): ImportBatchProgress | null => {
+    let latest: ImportBatchProgress | null = null;
+    for (const entry of activeBatches.values()) {
+      latest = entry.progress;
+    }
+    return latest;
+  };
+
+  return {
+    beginBatch: (session, total, initialName) => {
+      const batchId = ++seq;
+      const initialProgress: ImportBatchProgress = {
+        completed: 0,
+        total,
+        currentName: initialName?.trim() || "素材",
+      };
+      activeBatches.set(batchId, {
+        session: {
+          vaultInstanceKey: session.vaultInstanceKey,
+          vaultEpoch: session.vaultEpoch,
+        },
+        progress: initialProgress,
+      });
+      return {
+        batchId,
+        generation,
+        displayProgress: pickLatestProgress() ?? initialProgress,
+      };
+    },
+    updateProgress: (batchId, batchGeneration, currentSession, progress) => {
+      if (batchGeneration !== generation) {
+        return { accepted: false, displayProgress: pickLatestProgress() };
+      }
+      const existing = activeBatches.get(batchId);
+      if (!existing || !sessionsMatch(currentSession, existing.session)) {
+        return { accepted: false, displayProgress: pickLatestProgress() };
+      }
+      existing.progress = progress;
+      return { accepted: true, displayProgress: pickLatestProgress() };
+    },
+    finishBatch: (batchId, batchGeneration) => {
+      if (batchGeneration !== generation) {
+        return { accepted: false, displayProgress: pickLatestProgress() };
+      }
+      activeBatches.delete(batchId);
+      return { accepted: true, displayProgress: pickLatestProgress() };
+    },
+    resetForVaultTransition: () => {
+      generation += 1;
+      activeBatches.clear();
+      return null;
+    },
+    getDisplayProgress: () => pickLatestProgress(),
+    getGeneration: () => generation,
+  };
+}
+
 export async function runSessionBoundImageImportBatch(
   input: SessionBoundImportBatchInput,
 ): Promise<SessionBoundImportBatchResult> {
@@ -562,8 +664,21 @@ export async function runSessionBoundImageImportBatch(
   const isSessionCurrent = () => sessionsMatch(input.getCurrentSession(), captureSession);
   const importedItems: InspirationViewItem[] = [];
   const failedFiles: Array<{ fileName: string; error: unknown }> = [];
+  const total = input.files.length;
 
-  for (const file of input.files) {
+  if (total > 0) {
+    input.onProgress?.({
+      completed: 0,
+      total,
+      currentName: input.files[0]?.name?.trim() || "素材",
+    });
+  }
+
+  for (let index = 0; index < input.files.length; index += 1) {
+    const file = input.files[index];
+    if (!file) {
+      continue;
+    }
     if (!isSessionCurrent()) {
       return {
         captureSession,
@@ -572,8 +687,8 @@ export async function runSessionBoundImageImportBatch(
         failedFiles: [],
       };
     }
+    const cleanName = file.name?.trim() || `clipboard-${Date.now()}.png`;
     try {
-      const cleanName = file.name?.trim() || `clipboard-${Date.now()}.png`;
       const baseTitle = cleanName.replace(/\.[^.]+$/, "").trim() || "灵感截图";
       const res = await importImageBinary(
         input.bridge,
@@ -595,7 +710,15 @@ export async function runSessionBoundImageImportBatch(
           failedFiles: [],
         };
       }
-      importedItems.push(hydrateInspiration(res.inspiration));
+      const hydrated = hydrateInspiration(res.inspiration);
+      importedItems.push(hydrated);
+      const progress: ImportBatchProgress = {
+        completed: index + 1,
+        total,
+        currentName: cleanName,
+      };
+      input.onItemImported?.(hydrated, progress);
+      input.onProgress?.(progress);
     } catch (error) {
       const errCode =
         typeof error === "object" &&
@@ -617,6 +740,11 @@ export async function runSessionBoundImageImportBatch(
         };
       }
       failedFiles.push({ fileName: file.name || "截图", error });
+      input.onProgress?.({
+        completed: index + 1,
+        total,
+        currentName: cleanName,
+      });
     }
   }
 

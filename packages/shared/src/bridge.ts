@@ -81,6 +81,7 @@ export interface BowerHostBridge {
     getStartupState(): Promise<VaultStartupState>;
     openVault(input: OpenVaultInput): Promise<VaultStatus>;
     selectVaultDirectory(): Promise<SelectVaultDirectoryResult>;
+    openVaultDirectory(): Promise<void>;
     rebuildIndex(): Promise<RebuildIndexResult>;
     clearDemoBoard(input: ClearDemoBoardInput): Promise<ClearDemoBoardResult>;
     restoreDemoBoard(input: RestoreDemoBoardInput): Promise<RestoreDemoBoardResult>;

@@ -150,6 +150,18 @@ async function runBuild() {
   fs.rmSync(sandboxAssetsDest, { recursive: true, force: true });
   fs.cpSync(sandboxAssetsSrc, sandboxAssetsDest, { recursive: true });
 
+  const tailwindIndexPath = requireFromDesktop.resolve("tailwindcss/index.css");
+  const cleanTailwindIndex = fs
+    .readFileSync(tailwindIndexPath, "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "");
+  if (!cleanTailwindIndex.trim()) {
+    throw new Error("Bundled tailwindcss/index.css is empty");
+  }
+  if (/https?:\/\//i.test(cleanTailwindIndex)) {
+    throw new Error("Bundled tailwindcss/index.css unexpectedly contains remote URLs");
+  }
+  fs.writeFileSync(path.join(sandboxAssetsDest, "tailwind-index.css"), cleanTailwindIndex, "utf8");
+
   await buildSandboxRuntime();
 
   await build({

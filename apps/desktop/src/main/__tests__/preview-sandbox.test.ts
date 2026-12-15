@@ -14,7 +14,10 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   computePreviewCacheKey,
   PREVIEW_BASE_VERSION,
+  PREVIEW_CACHE_META_FILE,
   PreviewCompiler,
+  resolvePreviewCacheEntryDir,
+  toShortPreviewHash,
 } from "../preview-compiler.js";
 import {
   buildSandboxPreviewCsp,
@@ -167,7 +170,7 @@ describe("preview compiler and sandbox protocol", () => {
       throw new Error("preview root missing");
     }
     expect(rootDir.startsWith(path.join(root, "cache"))).toBe(true);
-    const previewDir = path.join(rootDir, parsed.cacheKey);
+    const previewDir = resolvePreviewCacheEntryDir(rootDir, parsed.cacheKey);
     expect(fs.existsSync(path.join(previewDir, "index.html"))).toBe(true);
     expect(fs.existsSync(path.join(previewDir, "bundle.js"))).toBe(true);
     expect(fs.existsSync(path.join(previewDir, "tokens.css"))).toBe(true);
@@ -231,7 +234,7 @@ describe("preview compiler and sandbox protocol", () => {
     if (!rootDir) {
       throw new Error("preview root missing");
     }
-    const previewDir = path.join(rootDir, cacheKey);
+    const previewDir = resolvePreviewCacheEntryDir(rootDir, cacheKey);
     await fsp.rm(previewDir, { recursive: true, force: true });
     expect(fs.existsSync(previewDir)).toBe(false);
 
@@ -375,9 +378,9 @@ describe("preview compiler and sandbox protocol", () => {
       }
       const remaining = await fsp.readdir(lruPreviewRoot);
       expect(remaining).toHaveLength(2);
-      expect(remaining).toContain(keys[1]);
-      expect(remaining).toContain(keys[2]);
-      expect(remaining).not.toContain(keys[0]);
+      expect(remaining).toContain(toShortPreviewHash(keys[1] ?? ""));
+      expect(remaining).toContain(toShortPreviewHash(keys[2] ?? ""));
+      expect(remaining).not.toContain(toShortPreviewHash(keys[0] ?? ""));
     } finally {
       lruVault.close();
     }
@@ -606,8 +609,14 @@ describe("preview compiler and sandbox protocol", () => {
     expect(compiledA.cacheKey).not.toBe(compiledB.cacheKey);
     const rootDir = compiler.getPreviewRoot();
     if (!rootDir) throw new Error("preview root missing");
-    const htmlA = await fsp.readFile(path.join(rootDir, compiledA.cacheKey, "index.html"), "utf8");
-    const htmlB = await fsp.readFile(path.join(rootDir, compiledB.cacheKey, "index.html"), "utf8");
+    const htmlA = await fsp.readFile(
+      path.join(resolvePreviewCacheEntryDir(rootDir, compiledA.cacheKey), "index.html"),
+      "utf8",
+    );
+    const htmlB = await fsp.readFile(
+      path.join(resolvePreviewCacheEntryDir(rootDir, compiledB.cacheKey), "index.html"),
+      "utf8",
+    );
     expect(htmlA).toContain("并发 A");
     expect(htmlA).not.toContain("并发 B");
     expect(htmlB).toContain("并发 B");
@@ -693,7 +702,7 @@ describe("preview compiler and sandbox protocol", () => {
       });
       const rootDir = sessionCompiler.getPreviewRoot();
       if (!rootDir) throw new Error("preview root missing");
-      const cacheDir = path.join(rootDir, compiled.cacheKey);
+      const cacheDir = resolvePreviewCacheEntryDir(rootDir, compiled.cacheKey);
       const externalDir = path.join(isolatedRoot, "external-cache");
       await fsp.mkdir(externalDir, { recursive: true });
       const sentinelPath = path.join(externalDir, "bundle.js");
@@ -718,6 +727,126 @@ describe("preview compiler and sandbox protocol", () => {
         await fsp.unlink(junctionPath).catch(() => undefined);
       }
       await sessionVault.close().catch(() => undefined);
+    }
+  });
+
+  it("[N4] verifies full 64-hex cacheKey marker and rejects same-16-hex-prefix tail mismatch on protocol serve & cache hit", async () => {
+    const rootDir = compiler.getPreviewRoot();
+    if (!rootDir) {
+      throw new Error("preview root missing");
+    }
+    const compiled = await compiler.compile({
+      source: VALID_COMPONENT_SOURCE,
+      runtimeDeps: ["react"],
+      tasteTokensCss: DEFAULT_TASTE_CSS,
+      forceRecompile: true,
+    });
+    const entryDir = resolvePreviewCacheEntryDir(rootDir, compiled.cacheKey);
+    const markerPath = path.join(entryDir, PREVIEW_CACHE_META_FILE);
+    expect((await fsp.readFile(markerPath, "utf8")).trim()).toBe(compiled.cacheKey);
+
+    registerSandboxProtocolHandler({
+      resolvePreviewRoot: () => compiler.getPreviewRoot(),
+      allowedEntry: {
+        kind: "file",
+        filePath: path.normalize("C:\\Bower\\dist\\renderer\\index.html"),
+        fileUrl: "file:///C:/Bower/dist/renderer/index.html",
+      },
+    });
+
+    const flippedLastChar = compiled.cacheKey.endsWith("0") ? "1" : "0";
+    const collidingPrefixKey = `${compiled.cacheKey.slice(0, 63)}${flippedLastChar}`;
+    expect(toShortPreviewHash(collidingPrefixKey)).toBe(toShortPreviewHash(compiled.cacheKey));
+
+    expect(
+      (await callSandboxHandler(`bower-sandbox://preview/${compiled.cacheKey}/index.html`)).status,
+    ).toBe(200);
+    expect(
+      (await callSandboxHandler(`bower-sandbox://preview/${collidingPrefixKey}/index.html`)).status,
+    ).toBe(404);
+
+    await fsp.writeFile(markerPath, `${collidingPrefixKey}\n`, "utf8");
+    expect(
+      (await callSandboxHandler(`bower-sandbox://preview/${compiled.cacheKey}/index.html`)).status,
+    ).toBe(404);
+    const recompiled = await compiler.compile({
+      source: VALID_COMPONENT_SOURCE,
+      runtimeDeps: ["react"],
+      tasteTokensCss: DEFAULT_TASTE_CSS,
+    });
+    expect(recompiled.cacheKey).toBe(compiled.cacheKey);
+    expect((await fsp.readFile(markerPath, "utf8")).trim()).toBe(compiled.cacheKey);
+    expect(
+      (await callSandboxHandler(`bower-sandbox://preview/${compiled.cacheKey}/index.html`)).status,
+    ).toBe(200);
+  });
+
+  it("writes cache-key.txt marker LAST after all preview assets and avoids partial marker on write failure", async () => {
+    const rootDir = compiler.getPreviewRoot();
+    if (!rootDir) {
+      throw new Error("preview root missing");
+    }
+    const writeOrder: string[] = [];
+    const origRename = fsp.rename.bind(fsp);
+    const partialSource = [
+      'import { useState } from "react";',
+      "export default function PartialOrderGuard() {",
+      "  const [n, setN] = useState(1);",
+      '  return <button type="button" className="px-3 py-1" onClick={() => setN(n + 1)}>{n}</button>;',
+      "}",
+      "",
+    ].join("\n");
+
+    let failIndexOnce = true;
+    const renameSpy = vi.spyOn(fsp, "rename").mockImplementation(async (oldPath, newPath) => {
+      const destName = path.basename(String(newPath));
+      writeOrder.push(destName);
+      if (failIndexOnce && destName === "index.html") {
+        failIndexOnce = false;
+        throw Object.assign(new Error("Simulated index.html EIO"), { code: "EIO" });
+      }
+      return origRename(oldPath, newPath);
+    });
+
+    let expectedCacheKey = "";
+    const entriesBeforeFail = new Set(fs.readdirSync(rootDir));
+    try {
+      await expect(
+        compiler.compile({
+          source: partialSource,
+          runtimeDeps: ["react"],
+          tasteTokensCss: DEFAULT_TASTE_CSS,
+          forceRecompile: true,
+        }),
+      ).rejects.toMatchObject({ code: "ATOMIC_WRITE_FAILED" });
+
+      for (const entryName of fs.readdirSync(rootDir)) {
+        if (!entriesBeforeFail.has(entryName)) {
+          expect(fs.existsSync(path.join(rootDir, entryName, PREVIEW_CACHE_META_FILE))).toBe(false);
+        }
+      }
+
+      writeOrder.length = 0;
+      const compiled = await compiler.compile({
+        source: partialSource,
+        runtimeDeps: ["react"],
+        tasteTokensCss: DEFAULT_TASTE_CSS,
+        forceRecompile: true,
+      });
+      expectedCacheKey = compiled.cacheKey;
+      const entryDir = resolvePreviewCacheEntryDir(rootDir, expectedCacheKey);
+      expect(writeOrder).toEqual([
+        "bundle.js",
+        "tokens.css",
+        "preview-base.css",
+        "index.html",
+        PREVIEW_CACHE_META_FILE,
+      ]);
+      expect(
+        (await fsp.readFile(path.join(entryDir, PREVIEW_CACHE_META_FILE), "utf8")).trim(),
+      ).toBe(expectedCacheKey);
+    } finally {
+      renameSpy.mockRestore();
     }
   });
 });

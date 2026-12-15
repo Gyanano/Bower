@@ -51,7 +51,11 @@ import {
   isTrimmedAiProposalCode,
   STUDIO_AI_TRIMMED_CODE_PLACEHOLDER,
 } from "@/lib/host-bridge-adapter";
-import { PreviewCompiler } from "../../main/preview-compiler";
+import {
+  formatPreviewSessionPartition,
+  PREVIEW_CACHE_DIR_NAME,
+  PreviewCompiler,
+} from "../../main/preview-compiler";
 
 const SESSION_KEY = "a".repeat(64);
 const SESSION = { vaultInstanceKey: SESSION_KEY, vaultEpoch: 1 };
@@ -868,7 +872,10 @@ describe("Studio AI renderer integration", () => {
 
     const accepted = await controller.acceptProposal();
     expect(accepted?.meta.version).toBe(2);
-    expect(acceptedContexts.at(-1)).toEqual({ initiatingComponentSlug: "studio-card" });
+    expect(acceptedContexts.at(-1)).toMatchObject({
+      initiatingComponentSlug: "studio-card",
+      initiatingInstanceUid: COMPONENT_UID,
+    });
     expect(
       isComponentEditorOwner("studio-card", acceptedContexts.at(-1)?.initiatingComponentSlug),
     ).toBe(true);
@@ -1096,14 +1103,139 @@ describe("Studio AI renderer integration", () => {
       expect(compilePromise).not.toBeNull();
       const partitionDir = path.join(
         statusBCacheDir,
-        "component-previews",
-        statusBKey,
-        String(statusB.vaultEpoch),
+        PREVIEW_CACHE_DIR_NAME,
+        formatPreviewSessionPartition(statusBKey, statusB.vaultEpoch),
       );
       expect(await collectFilesRecursive(partitionDir)).toEqual([]);
+      expect(
+        await collectFilesRecursive(path.join(statusBCacheDir, PREVIEW_CACHE_DIR_NAME)),
+      ).toEqual([]);
     } finally {
       await vaultB.close().catch(() => undefined);
       await fsp.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
+  });
+
+  it("[B6] preserves B's unsaved draft when delayed AI adopt of A finishes, and discards adopt result on Vault A->B switch", async () => {
+    const fake = createFakeStudioBridge();
+    const acceptedEvents: Array<{
+      detail: ComponentDetail;
+      initiatingComponentSlug: string | null;
+      initiatingEditGeneration?: number;
+    }> = [];
+    let activeSlug = "studio-card";
+    let activeEditGen = 1;
+    const liveSession: { vaultInstanceKey: string; vaultEpoch: number } | null = {
+      vaultInstanceKey: SESSION_KEY,
+      vaultEpoch: 1,
+    };
+
+    const controller = new StudioAiController({
+      bridge: fake.bridge,
+      getSession: async () => liveSession,
+      getComponent: () =>
+        activeSlug === "studio-card"
+          ? (fake.components.get("studio-card") ?? null)
+          : makeDetail({
+              meta: makeMeta({
+                slug: "comp-b",
+                instanceUid: "22222222-2222-4222-8222-222222222222",
+                name: "Component B",
+              }),
+              code: "// unsaved B",
+            }),
+      getEditGeneration: () => activeEditGen,
+      onProposalAccepted: (detail, context) => {
+        acceptedEvents.push({
+          detail,
+          initiatingComponentSlug: context.initiatingComponentSlug,
+          initiatingEditGeneration: context.initiatingEditGeneration,
+        });
+      },
+    });
+    controller.attach();
+    await controller.loadSources();
+    controller.setSelectedSourceIds(["insp_img"]);
+    controller.setBrief("Delayed AI adopt test");
+    const job = await controller.startReplication();
+    fake.completeJob(job?.jobId ?? "", makeProposal());
+    await waitForCondition(() => controller.getState().proposalJob !== null);
+
+    // 1. Delayed applyAiProposal for studio-card (A), switch to comp-b (B) mid-flight
+    let releaseApply!: (detail: ComponentDetail) => void;
+    vi.spyOn(fake.bridge.components, "applyAiProposal").mockImplementationOnce(
+      async () =>
+        await new Promise<ComponentDetail>((resolve) => {
+          releaseApply = resolve;
+        }),
+    );
+    const adoptPromise = controller.acceptProposal();
+    await waitForCondition(() => typeof releaseApply === "function");
+
+    activeSlug = "comp-b";
+    activeEditGen = 2;
+    const adoptedA = makeDetail({
+      meta: makeMeta({ slug: "studio-card", version: 2 }),
+      code: V2_CODE,
+    });
+    releaseApply(adoptedA);
+    const result1 = await adoptPromise;
+    expect(result1?.meta.slug).toBe("studio-card");
+    expect(acceptedEvents.at(-1)?.initiatingComponentSlug).toBe("studio-card");
+    expect(acceptedEvents.at(-1)?.initiatingEditGeneration).toBe(1);
+    expect(activeSlug).toBe("comp-b");
+    expect(activeEditGen).toBe(2);
+
+    // 2. Vault switch A->B while applyAiProposal is in flight -> discards completely
+    const fake2 = createFakeStudioBridge();
+    const accepted2: ComponentDetail[] = [];
+    const toasts2: string[] = [];
+    let session2: { vaultInstanceKey: string; vaultEpoch: number } | null = {
+      vaultInstanceKey: SESSION_KEY,
+      vaultEpoch: 1,
+    };
+    const controller2 = new StudioAiController({
+      bridge: fake2.bridge,
+      getSession: async () => session2,
+      getComponent: () => fake2.components.get("studio-card") ?? null,
+      onShowStatusToast: (_tone, title) => toasts2.push(title),
+      onProposalAccepted: (detail) => accepted2.push(detail),
+    });
+    controller2.attach();
+    await controller2.loadSources();
+    controller2.setSelectedSourceIds(["insp_img"]);
+    controller2.setBrief("Vault switch adopt test");
+    const job2 = await controller2.startReplication();
+    fake2.completeJob(job2?.jobId ?? "", makeProposal());
+    await waitForCondition(() => controller2.getState().proposalJob !== null);
+
+    let releaseApply2!: (detail: ComponentDetail) => void;
+    vi.spyOn(fake2.bridge.components, "applyAiProposal").mockImplementationOnce(
+      async () =>
+        await new Promise<ComponentDetail>((resolve) => {
+          releaseApply2 = resolve;
+        }),
+    );
+    const adoptPromise2 = controller2.acceptProposal();
+    await waitForCondition(() => typeof releaseApply2 === "function");
+
+    session2 = { vaultInstanceKey: "b".repeat(64), vaultEpoch: 2 };
+    fake2.emitVaultEvent({
+      type: "vault:switched",
+      vaultInstanceKey: "b".repeat(64),
+      vaultEpoch: 2,
+      ts: FIXED_TIME,
+      vaultDir: "/mock/vault-b",
+      vaultId: "550e8400-e29b-41d4-a716-446655440000",
+      demoClearGeneration: 0,
+    });
+    releaseApply2(
+      makeDetail({ meta: makeMeta({ slug: "studio-card", version: 2 }), code: V2_CODE }),
+    );
+    const result2 = await adoptPromise2;
+    expect(result2).toBeNull();
+    expect(accepted2).toEqual([]);
+    expect(toasts2).not.toContain("已存入我的组件库");
+    expect(controller2.getState().lastAppliedDetail).toBeNull();
   });
 });

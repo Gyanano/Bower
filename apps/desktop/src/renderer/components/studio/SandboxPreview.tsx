@@ -7,6 +7,25 @@ export type SandboxPreviewStatus = "loading" | "ready" | "error";
 export interface SandboxPreviewParsedMessage {
   type: "ready" | "error";
   message?: string;
+  cacheKey?: string;
+}
+
+const PREVIEW_URL_CACHE_KEY_PATTERN = /^bower-sandbox:\/\/preview\/([0-9a-f]{64})\/index\.html$/i;
+
+function resolveExpectedCacheKey(
+  cacheKey: string | null | undefined,
+  resolvedUrl: string | null | undefined,
+): string | null {
+  if (cacheKey && /^[0-9a-f]{64}$/i.test(cacheKey)) {
+    return cacheKey.toLowerCase();
+  }
+  if (resolvedUrl) {
+    const match = PREVIEW_URL_CACHE_KEY_PATTERN.exec(resolvedUrl);
+    if (match?.[1]) {
+      return match[1].toLowerCase();
+    }
+  }
+  return null;
 }
 
 export function parseSandboxPreviewMessage(data: unknown): SandboxPreviewParsedMessage | null {
@@ -26,7 +45,7 @@ export function parseSandboxPreviewMessage(data: unknown): SandboxPreviewParsedM
   }
   const record = candidate as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (key !== "source" && key !== "type" && key !== "message") {
+    if (key !== "source" && key !== "type" && key !== "message" && key !== "cacheKey") {
       return null;
     }
   }
@@ -41,11 +60,17 @@ export function parseSandboxPreviewMessage(data: unknown): SandboxPreviewParsedM
       return null;
     }
   }
+  if (record.cacheKey !== undefined) {
+    if (typeof record.cacheKey !== "string" || !/^[0-9a-f]{64}$/i.test(record.cacheKey)) {
+      return null;
+    }
+  }
   return {
     type: record.type,
     ...(typeof record.message === "string" && record.message.length > 0
       ? { message: record.message }
       : {}),
+    ...(typeof record.cacheKey === "string" ? { cacheKey: record.cacheKey.toLowerCase() } : {}),
   };
 }
 
@@ -95,6 +120,7 @@ export interface SandboxPreviewProps {
   title?: string;
   className?: string;
   active?: boolean;
+  canvasColorScheme?: "light" | "dark";
   onStatusChange?: (status: SandboxPreviewStatus, message?: string) => void;
 }
 
@@ -104,6 +130,7 @@ export function SandboxPreview({
   title = "组件预览",
   className,
   active = true,
+  canvasColorScheme,
   onStatusChange,
 }: SandboxPreviewProps) {
   const ownerRef = React.useRef<symbol | null>(null);
@@ -115,6 +142,7 @@ export function SandboxPreview({
   const [status, setStatus] = React.useState<SandboxPreviewStatus>("loading");
   const [message, setMessage] = React.useState<string | null>(null);
   const iframeRef = React.useRef<HTMLIFrameElement | null>(null);
+  const resolvedUrlRef = React.useRef<string | null>(null);
 
   const resolvedUrl = React.useMemo(() => {
     if (previewUrl) {
@@ -141,6 +169,7 @@ export function SandboxPreview({
 
   const isActiveOwner =
     shouldParticipate && (activePreviewOwner === null || activePreviewOwner === owner);
+  resolvedUrlRef.current = resolvedUrl;
 
   React.useEffect(() => {
     if (!resolvedUrl) {
@@ -149,6 +178,11 @@ export function SandboxPreview({
     setStatus("loading");
     setMessage(null);
   }, [resolvedUrl]);
+
+  const expectedCacheKey = React.useMemo(
+    () => resolveExpectedCacheKey(cacheKey, resolvedUrl),
+    [cacheKey, resolvedUrl],
+  );
 
   React.useEffect(() => {
     if (!isActiveOwner || !resolvedUrl) {
@@ -163,6 +197,9 @@ export function SandboxPreview({
       if (!parsed) {
         return;
       }
+      if (parsed.cacheKey && expectedCacheKey && parsed.cacheKey !== expectedCacheKey) {
+        return;
+      }
       setStatus(parsed.type);
       const nextMessage = parsed.type === "error" ? (parsed.message ?? "预览运行出错") : undefined;
       setMessage(nextMessage ?? null);
@@ -172,7 +209,42 @@ export function SandboxPreview({
     return () => {
       window.removeEventListener("message", handleMessage);
     };
-  }, [isActiveOwner, resolvedUrl, onStatusChange]);
+  }, [expectedCacheKey, isActiveOwner, resolvedUrl, onStatusChange]);
+
+  React.useEffect(() => {
+    const iframe = iframeRef.current;
+    if (!isActiveOwner) {
+      if (iframe) {
+        try {
+          iframe.src = "about:blank";
+        } catch {
+          // Ignore detached iframe teardown errors.
+        }
+      }
+      return;
+    }
+    const activeUrl = resolvedUrlRef.current;
+    if (
+      iframe &&
+      activeUrl &&
+      (iframe.getAttribute("src") !== activeUrl || iframe.src === "about:blank")
+    ) {
+      try {
+        iframe.src = activeUrl;
+      } catch {
+        // Ignore detached iframe assignment errors.
+      }
+    }
+    return () => {
+      if (iframe) {
+        try {
+          iframe.src = "about:blank";
+        } catch {
+          // Ignore detached iframe teardown errors.
+        }
+      }
+    };
+  }, [isActiveOwner]);
 
   if (!isActiveOwner || !resolvedUrl) {
     return (
@@ -200,6 +272,7 @@ export function SandboxPreview({
         referrerPolicy="no-referrer"
         allow=""
         title={title}
+        style={canvasColorScheme ? { colorScheme: canvasColorScheme } : undefined}
         className="block h-full w-full border-0 bg-transparent"
       />
       {status === "loading" && (

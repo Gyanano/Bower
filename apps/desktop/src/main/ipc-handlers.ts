@@ -415,6 +415,20 @@ export function registerIpcHandlers(deps: {
     };
   });
 
+  registerTrackedIpc(IPC_CHANNELS.vault.openVaultDirectory, async () => {
+    await ensureBootstrapped();
+    const status = vaultManager.getStatus();
+    if (!status.isOpen || !status.vaultDir) {
+      throw new BowerError("VAULT_NOT_OPEN", "A Vault must be open to open its directory");
+    }
+    if (typeof shell.openPath === "function") {
+      const errorMessage = await shell.openPath(status.vaultDir);
+      if (errorMessage) {
+        throw new BowerError("INTERNAL_ERROR", errorMessage, { vaultDir: status.vaultDir });
+      }
+    }
+  });
+
   registerTrackedIpc(IPC_CHANNELS.vault.rebuildIndex, async () => {
     await ensureBootstrapped();
     return vaultManager.rebuildIndex();
@@ -542,15 +556,63 @@ export function registerIpcHandlers(deps: {
     return vaultManager.applyTasteAiProposal(input);
   });
 
+  const isFatalComponentReadError = (error: unknown): boolean =>
+    BowerError.isBowerError(error) &&
+    (error.code === "VAULT_TARGET_MISMATCH" ||
+      error.code === "VAULT_NOT_OPEN" ||
+      error.code === "VAULT_CONFLICT_DETECTED" ||
+      error.code === "VAULT_RECOVERY_REQUIRED");
+
   registerTrackedIpc(IPC_CHANNELS.components.list, async () => {
     await ensureBootstrapped();
-    return vaultManager.listComponents();
+    const originSession = vaultManager.getSessionRef();
+    const listed = vaultManager.listComponents();
+    assertActiveVaultSession(originSession, IPC_CHANNELS.components.list);
+    const missing = listed.filter((item) => !item.instanceUid?.trim());
+    if (missing.length === 0) {
+      return listed;
+    }
+    for (const item of missing) {
+      assertActiveVaultSession(originSession, IPC_CHANNELS.components.list);
+      try {
+        await vaultManager.ensureEntityInstanceUid("component", item.slug, {
+          session: originSession,
+        });
+      } catch (error) {
+        if (isFatalComponentReadError(error)) {
+          throw error;
+        }
+        assertActiveVaultSession(originSession, IPC_CHANNELS.components.list);
+      }
+    }
+    assertActiveVaultSession(originSession, IPC_CHANNELS.components.list);
+    const refreshed = vaultManager.listComponents();
+    assertActiveVaultSession(originSession, IPC_CHANNELS.components.list);
+    return refreshed;
   });
 
   registerTrackedIpc(IPC_CHANNELS.components.get, async (_event, rawInput) => {
     await ensureBootstrapped();
     const { slug } = GetComponentInputSchema.parse(rawInput);
-    return vaultManager.getComponent(slug);
+    const originSession = vaultManager.getSessionRef();
+    const detail = await vaultManager.getComponent(slug, { session: originSession });
+    assertActiveVaultSession(originSession, IPC_CHANNELS.components.get);
+    if (!detail || detail.meta.instanceUid?.trim()) {
+      return detail;
+    }
+    try {
+      const { entity } = await vaultManager.ensureEntityInstanceUid("component", slug, {
+        session: originSession,
+      });
+      assertActiveVaultSession(originSession, IPC_CHANNELS.components.get);
+      return entity;
+    } catch (error) {
+      if (isFatalComponentReadError(error)) {
+        throw error;
+      }
+      assertActiveVaultSession(originSession, IPC_CHANNELS.components.get);
+      return detail;
+    }
   });
 
   registerTrackedIpc(IPC_CHANNELS.components.upsert, async (_event, rawInput) => {
@@ -634,6 +696,7 @@ export function registerIpcHandlers(deps: {
       runtimeDeps,
       previewParams,
       tasteTokensCss: renderTasteCssVariables(tokens),
+      hostTheme: input.hostTheme,
       forceRecompile: input.forceRecompile,
     });
   });

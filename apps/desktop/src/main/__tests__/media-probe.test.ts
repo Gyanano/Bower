@@ -181,7 +181,7 @@ describe("VideoPosterProbe", () => {
     expect(String(harness.loadFile.mock.calls[0]?.[0])).toContain("video-probe.html");
     const script = String(harness.executeJavaScript.mock.calls[0]?.[0]);
     expect(script).toContain(buildMediaBlobUrl(VALID_SHA, SESSION_KEY));
-    expect(script).toContain("frameCount = 1");
+    expect(script).toContain("frameCount = 4");
     expect(harness.destroy).toHaveBeenCalledTimes(1);
     expect(harness.isDestroyed()).toBe(true);
 
@@ -362,5 +362,66 @@ describe("extractVideoKeyframes", () => {
     expect(html).toContain("media-src bower-media:");
     expect(html).toContain("script-src 'none'");
     expect(html).not.toContain("allow-same-origin");
+  });
+
+  it("[N3] skips corrupt individual frames in 1 bad + 3 good probe and fails cleanly when all frames are bad", async () => {
+    await ensurePosterFixture();
+    const vividBuffer = await sharp({
+      create: { width: 64, height: 36, channels: 3, background: { r: 235, g: 80, b: 20 } },
+    })
+      .jpeg({ quality: 90 })
+      .toBuffer();
+    const vividJpeg = new Uint8Array(vividBuffer);
+    const vividDataUrl = `data:image/jpeg;base64,${Buffer.from(vividJpeg).toString("base64")}`;
+
+    const badPlusThree = await createProbe(async () =>
+      makeOutcome({
+        frames: ["not-a-jpeg", posterDataUrl, vividDataUrl, posterDataUrl],
+        timesMs: [100, 200, 300, 400],
+      }),
+    );
+    const partialRes = await badPlusThree.probe.probePoster({
+      absPath: "/tmp/partial-bad.mp4",
+      sha256: VALID_SHA,
+      mimeType: "video/mp4",
+      sessionKey: SESSION_KEY,
+    });
+    expect(partialRes.sampleFramesJpeg).toHaveLength(3);
+    expect(Buffer.from(partialRes.posterJpeg).equals(Buffer.from(vividJpeg))).toBe(true);
+    expect(badPlusThree.getHarness().destroy).toHaveBeenCalledTimes(1);
+
+    const corruptBytesButValidHeader = new Uint8Array([0xff, 0xd8, 0xff, 0x00, 0x11]);
+    const corruptDataUrl = `data:image/jpeg;base64,${Buffer.from(corruptBytesButValidHeader).toString("base64")}`;
+    const scoreSkipProbe = await createProbe(
+      async () =>
+        makeOutcome({
+          frames: [corruptDataUrl, posterDataUrl, vividDataUrl, posterDataUrl],
+          timesMs: [100, 200, 300, 400],
+        }),
+      { validateFrame: async () => undefined },
+    );
+    const scoredRes = await scoreSkipProbe.probe.probePoster({
+      absPath: "/tmp/score-skip.mp4",
+      sha256: VALID_SHA,
+      mimeType: "video/mp4",
+      sessionKey: SESSION_KEY,
+    });
+    expect(Buffer.from(scoredRes.posterJpeg).equals(Buffer.from(vividJpeg))).toBe(true);
+
+    const allBadProbe = await createProbe(async () =>
+      makeOutcome({
+        frames: ["bad-1", "bad-2", "bad-3", "bad-4"],
+        timesMs: [100, 200, 300, 400],
+      }),
+    );
+    await expect(
+      allBadProbe.probe.probePoster({
+        absPath: "/tmp/all-bad.mp4",
+        sha256: VALID_SHA,
+        mimeType: "video/mp4",
+        sessionKey: SESSION_KEY,
+      }),
+    ).rejects.toMatchObject({ code: "MEDIA_PROBE_FAILED" });
+    expect(allBadProbe.getHarness().destroy).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,17 +1,19 @@
-import type {
-  BowerHostBridge,
-  CompileComponentPreviewResult,
-  ComponentDetail,
-  ComponentMeta,
-  ComponentPreviewBackground,
-  ComponentPreviewParams,
-  ComponentPublication,
-  TasteDetail,
-  TasteManifest,
-  UpsertComponentInput,
-  VaultSessionRef,
+import {
+  type BowerHostBridge,
+  type CompileComponentPreviewResult,
+  type ComponentDetail,
+  type ComponentMeta,
+  type ComponentPreviewBackground,
+  type ComponentPreviewParams,
+  type ComponentPublication,
+  formatMediaSessionKey,
+  type TasteDetail,
+  type TasteManifest,
+  tryParseColorToOklch,
+  type UpsertComponentInput,
+  type VaultSessionRef,
 } from "@bower/shared";
-import { Download, RefreshCw, Save } from "lucide-react";
+import { Columns2, Download, Pause, Play, RefreshCw, Save } from "lucide-react";
 import * as React from "react";
 import { ComponentCodePanel } from "@/components/studio/ComponentCodePanel";
 import { PreviewControls } from "@/components/studio/PreviewControls";
@@ -23,6 +25,14 @@ import {
   getStudioProposalPreview,
   type StudioAiBridgeLike,
 } from "@/components/studio/studio-ai";
+import {
+  hydrateInspiration,
+  type InspirationViewItem,
+  getBlobUrl as resolveBridgeBlobUrl,
+  getThumbUrl as resolveBridgeThumbUrl,
+  resolveMediaBadgeKind,
+} from "@/lib/host-bridge-adapter";
+import { cn } from "@/lib/utils";
 
 export const DEFAULT_PREVIEW_PARAMS: ComponentPreviewParams = {
   viewport: { width: 720, height: 480 },
@@ -38,7 +48,88 @@ const STAGE_BACKGROUND: Record<ComponentPreviewBackground, string> = {
   host: "var(--bower-host-surface)",
   light: "#f8f5ef",
   dark: "#09090b",
+  checker: "#16161a",
 };
+
+function getStageContainerStyle(
+  background: ComponentPreviewBackground,
+  hostTheme: "light" | "dark",
+): React.CSSProperties {
+  if (background === "checker") {
+    return {
+      backgroundColor: hostTheme === "dark" ? "#16161a" : "#f4f4f6",
+      backgroundImage:
+        "linear-gradient(45deg, rgba(128,128,128,0.14) 25%, transparent 25%), linear-gradient(-45deg, rgba(128,128,128,0.14) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, rgba(128,128,128,0.14) 75%), linear-gradient(-45deg, transparent 75%, rgba(128,128,128,0.14) 75%)",
+      backgroundSize: "16px 16px",
+      backgroundPosition: "0 0, 0 8px, 8px -8px, -8px 0",
+    };
+  }
+  return { background: STAGE_BACKGROUND[background] };
+}
+
+function resolveCanvasColorScheme(
+  background: ComponentPreviewBackground,
+  hostTheme: "light" | "dark",
+  activeTaste: TasteDetail | null,
+): "light" | "dark" {
+  if (background === "dark") {
+    return "dark";
+  }
+  if (background === "light") {
+    return "light";
+  }
+  if (background === "taste") {
+    const rawBg = activeTaste?.tokens?.color?.["bg.canvas"]?.$value;
+    const parsed = typeof rawBg === "string" ? tryParseColorToOklch(rawBg) : null;
+    if (parsed) {
+      return parsed.L < 0.52 ? "dark" : "light";
+    }
+  }
+  return hostTheme;
+}
+
+export function isInteractiveKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) {
+    return false;
+  }
+  const tag = target.tagName.toLowerCase();
+  if (
+    tag === "input" ||
+    tag === "textarea" ||
+    tag === "select" ||
+    tag === "button" ||
+    tag === "a" ||
+    tag === "summary"
+  ) {
+    return true;
+  }
+  if (target instanceof HTMLElement && target.isContentEditable) {
+    return true;
+  }
+  if (typeof target.closest === "function") {
+    return Boolean(
+      target.closest(
+        'button, a, summary, [role="button"], [contenteditable=""], [contenteditable="true"]',
+      ),
+    );
+  }
+  return false;
+}
+
+export function shouldIgnoreSpaceVideoShortcut(
+  event: Pick<
+    KeyboardEvent,
+    "defaultPrevented" | "repeat" | "ctrlKey" | "metaKey" | "altKey" | "target"
+  >,
+  activeElement?: Element | null,
+): boolean {
+  if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
+    return true;
+  }
+  return (
+    isInteractiveKeyboardTarget(event.target) || isInteractiveKeyboardTarget(activeElement ?? null)
+  );
+}
 
 export function parseComponentTags(raw: string): string[] {
   const seen = new Set<string>();
@@ -171,6 +262,63 @@ export function isComponentEditorOwner(
   return (currentSlug ?? "") === (targetSlug ?? "");
 }
 
+function isSameStudioSession(
+  a: VaultSessionRef | null | undefined,
+  b: VaultSessionRef | null | undefined,
+): boolean {
+  return Boolean(
+    a && b && a.vaultInstanceKey === b.vaultInstanceKey && a.vaultEpoch === b.vaultEpoch,
+  );
+}
+
+export function isComponentAsyncResultOwned(params: {
+  currentSession?: VaultSessionRef | null;
+  originSession?: VaultSessionRef | null;
+  currentSlug: string | null | undefined;
+  targetSlug: string | null | undefined;
+  currentInstanceUid?: string | null;
+  targetInstanceUid?: string | null;
+  currentGeneration?: number;
+  expectedGeneration?: number;
+}): boolean {
+  if (params.originSession && !isSameStudioSession(params.currentSession, params.originSession)) {
+    return false;
+  }
+  if (!isComponentEditorOwner(params.currentSlug, params.targetSlug)) {
+    return false;
+  }
+  if (params.targetInstanceUid && params.currentInstanceUid) {
+    if (params.targetInstanceUid !== params.currentInstanceUid) {
+      return false;
+    }
+  }
+  if (
+    params.expectedGeneration !== undefined &&
+    params.currentGeneration !== undefined &&
+    params.currentGeneration !== params.expectedGeneration
+  ) {
+    return false;
+  }
+  return true;
+}
+
+interface DraftBaseLock {
+  slug: string;
+  version: number;
+  instanceUid: string | null;
+}
+
+function toDraftBaseLock(detail: ComponentDetail | null): DraftBaseLock | null {
+  if (!detail) {
+    return null;
+  }
+  return {
+    slug: detail.meta.slug,
+    version: detail.meta.version,
+    instanceUid: detail.meta.instanceUid ?? null,
+  };
+}
+
 export interface ComponentStudioProps {
   component: ComponentDetail | null;
   bridge?: Partial<BowerHostBridge> | null;
@@ -179,9 +327,17 @@ export interface ComponentStudioProps {
   activeTasteSlug: string;
   onSelectTasteSlug: (slug: string) => void;
   onShowStatusToast: (tone: "success" | "error" | "info", title: string, subtitle?: string) => void;
-  onComponentUpdated?: (detail: ComponentDetail) => void;
+  onComponentCreated?: (detail: ComponentDetail, originSession?: VaultSessionRef | null) => void;
+  onComponentUpdated?: (
+    detail: ComponentDetail,
+    originSession?: VaultSessionRef | null,
+    options?: { listOnly?: boolean },
+  ) => void;
   onSelectComponentSlug?: (slug: string) => void;
   onOpenAiKeyDrawer?: (reasonHint?: string) => void;
+  onCreateManualFromSources?: (sourceIds: string[]) => void;
+  creatingManualDraft?: boolean;
+  inspirations?: readonly InspirationViewItem[];
   hostTheme?: "light" | "dark";
   session?: VaultSessionRef | null;
   prefillSourceId?: string | null;
@@ -195,13 +351,21 @@ export function ComponentStudio({
   activeTasteSlug,
   onSelectTasteSlug,
   onShowStatusToast,
+  onComponentCreated,
   onComponentUpdated,
   onSelectComponentSlug,
   onOpenAiKeyDrawer,
+  onCreateManualFromSources,
+  creatingManualDraft = false,
+  inspirations = [],
+  hostTheme = "dark",
   session = null,
   prefillSourceId = null,
 }: ComponentStudioProps) {
   const [savedDetail, setSavedDetail] = React.useState<ComponentDetail | null>(component);
+  const [draftBase, setDraftBase] = React.useState<DraftBaseLock | null>(() =>
+    toDraftBaseLock(component),
+  );
   const [draftCode, setDraftCode] = React.useState(component?.code ?? "");
   const [draftName, setDraftName] = React.useState(component?.meta.name ?? "");
   const [draftSummary, setDraftSummary] = React.useState(component?.meta.summary ?? "");
@@ -222,10 +386,55 @@ export function ComponentStudio({
   const [saveError, setSaveError] = React.useState<string | null>(null);
   const [exporting, setExporting] = React.useState(false);
   const [exportError, setExportError] = React.useState<string | null>(null);
+  const [reloadingLatest, setReloadingLatest] = React.useState(false);
+  const [compareReferenceOpen, setCompareReferenceOpen] = React.useState(false);
+  const [refVideoPlaying, setRefVideoPlaying] = React.useState(true);
+  const [refVideoSpeed, setRefVideoSpeed] = React.useState<1 | 0.5>(1);
+  const [refVideoTime, setRefVideoTime] = React.useState(0);
+  const [refVideoDuration, setRefVideoDuration] = React.useState(0);
+  const refVideoRef = React.useRef<HTMLVideoElement | null>(null);
   const [refreshNonce, setRefreshNonce] = React.useState(0);
   const saveInFlightRef = React.useRef(false);
+  const saveTokenRef = React.useRef(0);
+  const reloadTokenRef = React.useRef(0);
+  const editGenerationRef = React.useRef(0);
+  const draftDirtyRef = React.useRef(false);
+  const draftBaseRef = React.useRef<DraftBaseLock | null>(toDraftBaseLock(component));
 
-  const latestDetail = savedDetail ?? component;
+  const applyDraftBase = React.useCallback((detail: ComponentDetail | null) => {
+    const next = toDraftBaseLock(detail);
+    draftBaseRef.current = next;
+    setDraftBase(next);
+  }, []);
+
+  const componentSessionKey = session ? `${session.vaultInstanceKey}:${session.vaultEpoch}` : "";
+  const componentIdentityKey = `${componentSessionKey}:${component?.meta.slug ?? ""}`;
+  const prevIdentityKeyRef = React.useRef(componentIdentityKey);
+  const isSameIdentityRender = prevIdentityKeyRef.current === componentIdentityKey;
+  const sessionRef = React.useRef<VaultSessionRef | null>(session);
+  sessionRef.current = session;
+  const hasExplicitSessionRef = React.useRef(Boolean(session));
+  if (session) {
+    hasExplicitSessionRef.current = true;
+  }
+
+  const effectiveSavedDetail =
+    savedDetail && isSameIdentityRender && component
+      ? savedDetail.meta.slug === component.meta.slug
+        ? savedDetail
+        : null
+      : savedDetail && !component && isSameIdentityRender
+        ? savedDetail
+        : null;
+  const effectiveDraftBase: DraftBaseLock | null =
+    isSameIdentityRender && draftBase && component && draftBase.slug === component.meta.slug
+      ? draftBase
+      : component
+        ? toDraftBaseLock(component)
+        : isSameIdentityRender
+          ? draftBase
+          : null;
+  const latestDetail = effectiveSavedDetail ?? component;
   const latestDetailRef = React.useRef<ComponentDetail | null>(latestDetail);
   latestDetailRef.current = latestDetail;
   const activeTasteSlugRef = React.useRef(activeTasteSlug);
@@ -233,19 +442,114 @@ export function ComponentStudio({
   const componentSlug = component?.meta.slug ?? "";
   const componentSlugRef = React.useRef(componentSlug);
   componentSlugRef.current = componentSlug;
+  const componentInstanceUid =
+    effectiveDraftBase?.instanceUid ?? component?.meta.instanceUid ?? null;
+  const componentInstanceUidRef = React.useRef<string | null>(componentInstanceUid);
+  componentInstanceUidRef.current = componentInstanceUid;
+
+  const markDraftEdited = React.useCallback(() => {
+    draftDirtyRef.current = true;
+    editGenerationRef.current += 1;
+  }, []);
+
+  const updateDraftName = React.useCallback(
+    (value: string) => {
+      markDraftEdited();
+      setDraftName(value);
+    },
+    [markDraftEdited],
+  );
+  const updateDraftTagsText = React.useCallback(
+    (value: string) => {
+      markDraftEdited();
+      setDraftTagsText(value);
+    },
+    [markDraftEdited],
+  );
+  const updateDraftSummary = React.useCallback(
+    (value: string) => {
+      markDraftEdited();
+      setDraftSummary(value);
+    },
+    [markDraftEdited],
+  );
+  const updateDraftCode = React.useCallback(
+    (value: string) => {
+      markDraftEdited();
+      setDraftCode(value);
+    },
+    [markDraftEdited],
+  );
+  const updateDraftPreviewParams = React.useCallback(
+    (next: ComponentPreviewParams) => {
+      markDraftEdited();
+      setPreviewParams(next);
+    },
+    [markDraftEdited],
+  );
+  const updateDraftPublication = React.useCallback(
+    (next: ComponentPublication) => {
+      markDraftEdited();
+      setPublication(next);
+    },
+    [markDraftEdited],
+  );
 
   const { controller: aiController, state: aiState } = useStudioAi({
     bridge: bridge as StudioAiBridgeLike,
+    getSession: async () => sessionRef.current,
     getComponent: () => latestDetailRef.current,
     getTasteSlug: () => activeTasteSlugRef.current || latestDetailRef.current?.meta.tasteSlug || "",
+    getEditGeneration: () => editGenerationRef.current,
     onShowStatusToast,
     onOpenAiKeyDrawer,
     onProposalAccepted: (detail, context) => {
-      if (!isComponentEditorOwner(componentSlugRef.current, context.initiatingComponentSlug)) {
-        onComponentUpdated?.(detail);
+      const sessionMismatch =
+        Boolean(context.originSession) &&
+        ((Boolean(sessionRef.current) &&
+          !isSameStudioSession(sessionRef.current, context.originSession)) ||
+          (hasExplicitSessionRef.current && !sessionRef.current));
+      if (sessionMismatch) {
         return;
       }
+      const stillOwned = isComponentAsyncResultOwned({
+        currentSession: sessionRef.current,
+        originSession: hasExplicitSessionRef.current ? context.originSession : null,
+        currentSlug: componentSlugRef.current,
+        targetSlug: context.initiatingComponentSlug,
+        currentInstanceUid: draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
+        targetInstanceUid: context.initiatingInstanceUid,
+        currentGeneration: editGenerationRef.current,
+        expectedGeneration: context.initiatingEditGeneration,
+      });
+      if (!stillOwned) {
+        onComponentUpdated?.(detail, context.originSession, { listOnly: true });
+        const stillSameComponent = isComponentAsyncResultOwned({
+          currentSession: sessionRef.current,
+          originSession: hasExplicitSessionRef.current ? context.originSession : null,
+          currentSlug: componentSlugRef.current,
+          targetSlug: detail.meta.slug,
+          currentInstanceUid: draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
+          targetInstanceUid: context.initiatingInstanceUid,
+        });
+        if (stillSameComponent) {
+          const currentBase = draftBaseRef.current;
+          if (
+            detail.meta.instanceUid &&
+            currentBase?.instanceUid &&
+            detail.meta.instanceUid !== currentBase.instanceUid
+          ) {
+            setSaveError("组件实例已变化，请重新载入后再保存");
+          } else if (!currentBase || detail.meta.version > currentBase.version) {
+            setSaveError(`组件版本已更新（最新 v${detail.meta.version}），请重新载入后再保存`);
+          }
+        }
+        return;
+      }
+      editGenerationRef.current += 1;
+      draftDirtyRef.current = false;
       setSavedDetail(detail);
+      applyDraftBase(detail);
       setDraftCode(detail.code);
       setDraftName(detail.meta.name);
       setDraftSummary(detail.meta.summary ?? "");
@@ -255,32 +559,97 @@ export function ComponentStudio({
       setCompileError(null);
       setSaveError(null);
       setRefreshNonce((value) => value + 1);
-      onComponentUpdated?.(detail);
-      if (detail.meta.slug !== component?.meta.slug) {
-        onSelectComponentSlug?.(detail.meta.slug);
+      if (detail.meta.slug !== componentSlugRef.current) {
+        if (onComponentCreated) {
+          onComponentCreated(detail, context.originSession);
+        } else {
+          onComponentUpdated?.(detail, context.originSession);
+          onSelectComponentSlug?.(detail.meta.slug);
+        }
+      } else {
+        onComponentUpdated?.(detail, context.originSession);
       }
     },
   });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: componentSessionKey resets AI proposal & sources on vault session switch
   React.useEffect(() => {
     aiController.dismissProposal();
     if (componentSlug) {
       aiController.setSelectedSourceIds(latestDetailRef.current?.meta.sourceInspirationIds ?? []);
     }
-  }, [aiController, componentSlug]);
+  }, [aiController, componentSlug, componentSessionKey]);
 
   React.useEffect(() => {
-    setSavedDetail(component);
-    setDraftCode(component?.code ?? "");
-    setDraftName(component?.meta.name ?? "");
-    setDraftSummary(component?.meta.summary ?? "");
-    setDraftTagsText((component?.meta.tags ?? []).join("，"));
-    setPreviewParams(component?.meta.previewParams ?? DEFAULT_PREVIEW_PARAMS);
-    setPublication(normalizePublication(component?.meta.publication));
-    setPreviewResult(null);
-    setCompileError(null);
-    setSaveError(null);
-    setPreviewStatus("loading");
-  }, [component]);
+    const identityChanged = prevIdentityKeyRef.current !== componentIdentityKey;
+    prevIdentityKeyRef.current = componentIdentityKey;
+    if (identityChanged) {
+      editGenerationRef.current += 1;
+      draftDirtyRef.current = false;
+      saveInFlightRef.current = false;
+      setSaving(false);
+      setReloadingLatest(false);
+      setSavedDetail(component);
+      applyDraftBase(component);
+      setDraftCode(component?.code ?? "");
+      setDraftName(component?.meta.name ?? "");
+      setDraftSummary(component?.meta.summary ?? "");
+      setDraftTagsText((component?.meta.tags ?? []).join("，"));
+      setPreviewParams(component?.meta.previewParams ?? DEFAULT_PREVIEW_PARAMS);
+      setPublication(normalizePublication(component?.meta.publication));
+      setPreviewResult(null);
+      setCompileError(null);
+      setSaveError(null);
+      setExportError(null);
+      setPreviewStatus("loading");
+      setCompareReferenceOpen(false);
+      setRefVideoPlaying(true);
+      setRefVideoSpeed(1);
+      setRefVideoTime(0);
+      setRefVideoDuration(0);
+      return;
+    }
+    if (!component) {
+      return;
+    }
+    const currentBase = draftBaseRef.current;
+    const incomingVersionChanged = Boolean(
+      currentBase && component.meta.version > currentBase.version,
+    );
+    const incomingInstanceChanged = Boolean(
+      currentBase?.instanceUid &&
+        component.meta.instanceUid &&
+        component.meta.instanceUid !== currentBase.instanceUid,
+    );
+    if (draftDirtyRef.current) {
+      if (incomingInstanceChanged) {
+        setSaveError("组件实例已变化，请重新载入后再保存");
+      } else if (incomingVersionChanged) {
+        setSaveError(`组件版本已更新（最新 v${component.meta.version}），请重新载入后再保存`);
+      }
+      return;
+    }
+    setSavedDetail((prev) => {
+      if (!prev || prev.meta.slug !== component.meta.slug) {
+        return component;
+      }
+      return component.meta.version >= prev.meta.version ? component : prev;
+    });
+    if (
+      !currentBase ||
+      currentBase.slug !== component.meta.slug ||
+      incomingVersionChanged ||
+      incomingInstanceChanged ||
+      (!currentBase.instanceUid && Boolean(component.meta.instanceUid))
+    ) {
+      applyDraftBase(component);
+    }
+    setDraftCode(component.code);
+    setDraftName(component.meta.name);
+    setDraftSummary(component.meta.summary ?? "");
+    setDraftTagsText((component.meta.tags ?? []).join("，"));
+    setPreviewParams(component.meta.previewParams ?? DEFAULT_PREVIEW_PARAMS);
+    setPublication(normalizePublication(component.meta.publication));
+  }, [applyDraftBase, component, componentIdentityKey]);
 
   const compilePreview = bridge?.components?.compilePreview;
 
@@ -291,7 +660,9 @@ export function ComponentStudio({
       setCompiling(false);
       return;
     }
-    const code = draftCode.trim().length > 0 ? draftCode : component.code;
+    const useCurrentDraft =
+      prevIdentityKeyRef.current === componentIdentityKey && draftCode.trim().length > 0;
+    const code = useCurrentDraft ? draftCode : component.code;
     const delayMs = refreshNonce > 0 ? 30 : 180;
     let cancelled = false;
     const timer = setTimeout(() => {
@@ -303,6 +674,7 @@ export function ComponentStudio({
         runtimeDeps: component.meta.runtimeDeps,
         previewParams,
         tasteSlug: activeTasteSlug || component.meta.tasteSlug,
+        hostTheme,
         forceRecompile: false,
       })
         .then((result) => {
@@ -330,15 +702,101 @@ export function ComponentStudio({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [component, compilePreview, draftCode, previewParams, activeTasteSlug, refreshNonce, session]);
+  }, [
+    component,
+    compilePreview,
+    draftCode,
+    previewParams,
+    activeTasteSlug,
+    hostTheme,
+    refreshNonce,
+    session,
+    componentIdentityKey,
+  ]);
 
-  const displayedDetail = savedDetail ?? component;
+  const displayedDetail = latestDetail;
+
+  const linkedReferenceItem = React.useMemo<InspirationViewItem | null>(() => {
+    const candidateIds = [
+      ...(displayedDetail?.meta.sourceInspirationIds ?? []),
+      ...(prefillSourceId ? [prefillSourceId] : []),
+    ];
+    for (const id of candidateIds) {
+      const existing = inspirations.find((item) => item.id === id);
+      if (existing) {
+        return existing;
+      }
+      const sourceMeta = aiState.sources.find((item) => item.id === id);
+      if (sourceMeta) {
+        return hydrateInspiration(sourceMeta);
+      }
+    }
+    return null;
+  }, [aiState.sources, displayedDetail?.meta.sourceInspirationIds, inspirations, prefillSourceId]);
+
+  const linkedReferenceKind = linkedReferenceItem
+    ? resolveMediaBadgeKind(linkedReferenceItem)
+    : "image";
+  const isLinkedReferenceVideo = Boolean(linkedReferenceItem) && linkedReferenceKind === "video";
+  const mediaBridge = bridge?.media ? (bridge as Pick<BowerHostBridge, "media">) : null;
+  const sessionKey = session ? formatMediaSessionKey(session) : undefined;
+  const linkedRefBlobUrl = linkedReferenceItem
+    ? resolveBridgeBlobUrl(mediaBridge, linkedReferenceItem.blobSha256, sessionKey) ||
+      `bower-media://blob/${linkedReferenceItem.blobSha256}${
+        sessionKey ? `?v=${encodeURIComponent(sessionKey)}` : ""
+      }`
+    : "";
+  const linkedRefThumbUrl = linkedReferenceItem
+    ? resolveBridgeThumbUrl(mediaBridge, linkedReferenceItem.blobSha256, 480, sessionKey) ||
+      `bower-media://thumb/${linkedReferenceItem.blobSha256}/480${
+        sessionKey ? `?v=${encodeURIComponent(sessionKey)}` : ""
+      }`
+    : "";
+
+  React.useEffect(() => {
+    if (!compareReferenceOpen || !linkedReferenceItem) {
+      return;
+    }
+    const video = refVideoRef.current;
+    if (!video) {
+      return;
+    }
+    video.playbackRate = refVideoSpeed;
+  }, [refVideoSpeed, compareReferenceOpen, linkedReferenceItem]);
+
+  React.useEffect(() => {
+    if (!compareReferenceOpen || !isLinkedReferenceVideo) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.code !== "Space" && event.key !== " ") {
+        return;
+      }
+      if (shouldIgnoreSpaceVideoShortcut(event, document.activeElement)) {
+        return;
+      }
+      const video = refVideoRef.current;
+      if (!video) {
+        return;
+      }
+      event.preventDefault();
+      if (video.paused) {
+        void video.play();
+        setRefVideoPlaying(true);
+      } else {
+        video.pause();
+        setRefVideoPlaying(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [compareReferenceOpen, isLinkedReferenceVideo]);
 
   if (!displayedDetail) {
     return (
       <div className="space-y-3">
-        <section className="flex h-24 items-center justify-center rounded-[9px] bg-[var(--bower-host-well)] p-4 text-center text-[12px] text-[var(--bower-host-ink-3)]">
-          请从左侧选择组件以打开预览与复制面板，或直接使用 AI 复刻生成新组件
+        <section className="flex h-20 items-center justify-center rounded-[9px] bg-[var(--bower-host-well)] p-4 text-center text-[12px] text-[var(--bower-host-ink-3)]">
+          请从左侧选择组件，或直接点击「+ 新建组件」与下方的参考草稿入口开始创作
         </section>
         <StudioAiPanel
           controller={aiController}
@@ -346,6 +804,8 @@ export function ComponentStudio({
           component={null}
           onShowStatusToast={onShowStatusToast}
           seedSourceId={prefillSourceId}
+          onCreateManualFromSources={onCreateManualFromSources}
+          creatingManualDraft={creatingManualDraft}
         />
       </div>
     );
@@ -375,11 +835,18 @@ export function ComponentStudio({
     if (saving || saveInFlightRef.current || aiState.applyingProposal) {
       return;
     }
+    const baseLock = draftBaseRef.current ?? effectiveDraftBase;
+    const targetSlug = baseLock?.slug ?? displayedDetail.meta.slug;
+    const expectedVersion = baseLock?.version ?? displayedDetail.meta.version;
+    const targetInstanceUid = baseLock?.instanceUid ?? displayedDetail.meta.instanceUid ?? null;
+    const originSessionSnapshot = sessionRef.current;
+    const startGeneration = editGenerationRef.current;
+    const saveToken = ++saveTokenRef.current;
     saveInFlightRef.current = true;
     setSaving(true);
     setSaveError(null);
     try {
-      let resolvedSession = session;
+      let resolvedSession = originSessionSnapshot;
       if (!resolvedSession && bridge.vault && typeof bridge.vault.getStatus === "function") {
         const status = await bridge.vault.getStatus();
         if (status.isOpen && status.vaultInstanceKey) {
@@ -392,36 +859,101 @@ export function ComponentStudio({
       if (!resolvedSession) {
         throw new Error("本地库尚未就绪，请稍后再试");
       }
-      if (!displayedDetail.meta.instanceUid) {
+      if (
+        originSessionSnapshot &&
+        !isSameStudioSession(sessionRef.current, originSessionSnapshot)
+      ) {
+        return;
+      }
+      let effectiveMeta = displayedDetail.meta;
+      let expectedInstanceUid = targetInstanceUid;
+      if (!expectedInstanceUid && typeof bridge.components?.get === "function") {
+        const refreshed = await bridge.components.get(targetSlug);
+        if (
+          originSessionSnapshot &&
+          !isSameStudioSession(sessionRef.current, originSessionSnapshot)
+        ) {
+          return;
+        }
+        if (refreshed) {
+          if (refreshed.meta.version !== expectedVersion) {
+            throw new Error("组件版本已更新，请重新载入后再保存");
+          }
+          if (refreshed.meta.instanceUid) {
+            expectedInstanceUid = refreshed.meta.instanceUid;
+            effectiveMeta = refreshed.meta;
+          }
+        }
+      }
+      if (!expectedInstanceUid) {
         throw new Error("组件实例信息已变化，请重新载入后再保存");
       }
       const input = buildComponentUpsertInput({
-        meta: displayedDetail.meta,
+        meta: effectiveMeta,
         code: draftCode,
         name: draftName,
         summary: draftSummary,
         tagsText: draftTagsText,
         previewParams,
         publication,
-        tasteSlug: activeTasteSlug || displayedDetail.meta.tasteSlug,
+        tasteSlug: activeTasteSlug || effectiveMeta.tasteSlug,
         session: resolvedSession,
-        expectedVersion: displayedDetail.meta.version,
-        expectedInstanceUid: displayedDetail.meta.instanceUid,
+        expectedVersion,
+        expectedInstanceUid,
         createOnly: false,
       });
       const detail = await bridge.components.upsert(input);
-      if (isComponentEditorOwner(componentSlugRef.current, displayedDetail.meta.slug)) {
-        setSavedDetail(detail);
+      const effectiveOriginSession = originSessionSnapshot ?? resolvedSession;
+      if (sessionRef.current && !isSameStudioSession(sessionRef.current, effectiveOriginSession)) {
+        return;
       }
-      onComponentUpdated?.(detail);
+      if (originSessionSnapshot && !sessionRef.current) {
+        return;
+      }
+      const stillSameComponent = isComponentAsyncResultOwned({
+        currentSession: sessionRef.current,
+        originSession: originSessionSnapshot,
+        currentSlug: componentSlugRef.current,
+        targetSlug,
+        currentInstanceUid: draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
+        targetInstanceUid: expectedInstanceUid,
+      });
+      if (stillSameComponent) {
+        setSavedDetail(detail);
+        applyDraftBase(detail);
+        if (editGenerationRef.current === startGeneration) {
+          draftDirtyRef.current = false;
+        }
+        onComponentUpdated?.(detail, effectiveOriginSession);
+      } else {
+        onComponentUpdated?.(detail, effectiveOriginSession, { listOnly: true });
+      }
       onShowStatusToast("success", "组件已保存", `${detail.meta.name} · v${detail.meta.version}`);
     } catch (error) {
-      const message = formatStudioError(error);
-      setSaveError(message);
-      onShowStatusToast("error", "保存组件失败", message);
+      const stillSession =
+        !originSessionSnapshot || isSameStudioSession(sessionRef.current, originSessionSnapshot);
+      if (stillSession) {
+        const message = formatStudioError(error);
+        if (
+          isComponentAsyncResultOwned({
+            currentSession: sessionRef.current,
+            originSession: originSessionSnapshot,
+            currentSlug: componentSlugRef.current,
+            targetSlug,
+            currentInstanceUid:
+              draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
+            targetInstanceUid,
+          })
+        ) {
+          setSaveError(message);
+        }
+        onShowStatusToast("error", "保存组件失败", message);
+      }
     } finally {
-      saveInFlightRef.current = false;
-      setSaving(false);
+      if (saveTokenRef.current === saveToken) {
+        saveInFlightRef.current = false;
+        setSaving(false);
+      }
     }
   };
 
@@ -429,10 +961,13 @@ export function ComponentStudio({
     if (!displayedDetail || typeof bridge?.components?.exportBundle !== "function" || exporting) {
       return;
     }
+    const originSessionSnapshot = sessionRef.current;
+    const targetSlug = displayedDetail.meta.slug;
+    const targetInstanceUid = displayedDetail.meta.instanceUid ?? null;
     setExporting(true);
     setExportError(null);
     try {
-      let resolvedSession = session;
+      let resolvedSession = originSessionSnapshot;
       if (!resolvedSession && bridge.vault && typeof bridge.vault.getStatus === "function") {
         const status = await bridge.vault.getStatus();
         if (status.isOpen && status.vaultInstanceKey) {
@@ -447,13 +982,34 @@ export function ComponentStudio({
       }
       const result = await bridge.components.exportBundle({
         session: resolvedSession,
-        slug: displayedDetail.meta.slug,
+        slug: targetSlug,
       });
+      if (
+        originSessionSnapshot &&
+        !isSameStudioSession(sessionRef.current, originSessionSnapshot)
+      ) {
+        return;
+      }
       onShowStatusToast("success", "静态预览包已导出", result.exportDir);
     } catch (error) {
-      const message = formatStudioError(error);
-      setExportError(message);
-      onShowStatusToast("error", "导出静态预览包失败", message);
+      const stillSession =
+        !originSessionSnapshot || isSameStudioSession(sessionRef.current, originSessionSnapshot);
+      if (stillSession) {
+        const message = formatStudioError(error);
+        if (
+          isComponentAsyncResultOwned({
+            currentSession: sessionRef.current,
+            originSession: originSessionSnapshot,
+            currentSlug: componentSlugRef.current,
+            targetSlug,
+            currentInstanceUid: componentInstanceUidRef.current,
+            targetInstanceUid,
+          })
+        ) {
+          setExportError(message);
+        }
+        onShowStatusToast("error", "导出静态预览包失败", message);
+      }
     } finally {
       setExporting(false);
     }
@@ -468,6 +1024,138 @@ export function ComponentStudio({
   const aiProposalPreview = getStudioProposalPreview(aiState);
   const proposalVisible = Boolean(aiProposal && aiState.proposalJob);
 
+  const canReloadLatest =
+    Boolean(displayedDetail) && typeof bridge?.components?.get === "function" && !reloadingLatest;
+  const isConflictError =
+    Boolean(
+      saveError &&
+        /实例信息已变化|实例已变化|重新载入|version conflict|instanceuid|VERSION_CONFLICT|ENTITY_INSTANCE_MISMATCH/i.test(
+          saveError,
+        ),
+    ) || !(effectiveDraftBase?.instanceUid ?? displayedDetail.meta.instanceUid);
+
+  const handleReloadLatest = async () => {
+    if (!displayedDetail || typeof bridge?.components?.get !== "function" || reloadingLatest) {
+      return;
+    }
+    const baseLock = draftBaseRef.current ?? effectiveDraftBase;
+    const targetSlug = baseLock?.slug ?? displayedDetail.meta.slug;
+    const targetInstanceUid = baseLock?.instanceUid ?? displayedDetail.meta.instanceUid ?? null;
+    const originSessionSnapshot = sessionRef.current;
+    const startGeneration = editGenerationRef.current;
+    const reloadToken = ++reloadTokenRef.current;
+    setReloadingLatest(true);
+    try {
+      const latest = await bridge.components.get(targetSlug);
+      if (
+        originSessionSnapshot &&
+        !isSameStudioSession(sessionRef.current, originSessionSnapshot)
+      ) {
+        return;
+      }
+      if (!latest) {
+        if (
+          isComponentAsyncResultOwned({
+            currentSession: sessionRef.current,
+            originSession: originSessionSnapshot,
+            currentSlug: componentSlugRef.current,
+            targetSlug,
+            currentInstanceUid:
+              draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
+            targetInstanceUid,
+          })
+        ) {
+          onShowStatusToast("error", "重新载入失败", "未在本地库中找到该组件");
+        }
+        return;
+      }
+      const stillOwned = isComponentAsyncResultOwned({
+        currentSession: sessionRef.current,
+        originSession: originSessionSnapshot,
+        currentSlug: componentSlugRef.current,
+        targetSlug,
+        currentInstanceUid: draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
+        targetInstanceUid,
+        currentGeneration: editGenerationRef.current,
+        expectedGeneration: startGeneration,
+      });
+      if (!stillOwned) {
+        onComponentUpdated?.(latest, originSessionSnapshot, { listOnly: true });
+        const stillSameComponent = isComponentAsyncResultOwned({
+          currentSession: sessionRef.current,
+          originSession: originSessionSnapshot,
+          currentSlug: componentSlugRef.current,
+          targetSlug,
+          currentInstanceUid: draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
+          targetInstanceUid,
+        });
+        if (stillSameComponent) {
+          const currentBase = draftBaseRef.current;
+          if (
+            latest.meta.instanceUid &&
+            currentBase?.instanceUid &&
+            latest.meta.instanceUid !== currentBase.instanceUid
+          ) {
+            setSaveError("组件实例已变化，请重新载入后再保存");
+          } else if (!currentBase || latest.meta.version > currentBase.version) {
+            setSaveError(`组件版本已更新（最新 v${latest.meta.version}），请重新载入后再保存`);
+          }
+        }
+        return;
+      }
+      editGenerationRef.current += 1;
+      draftDirtyRef.current = false;
+      setSavedDetail(latest);
+      applyDraftBase(latest);
+      setDraftCode(latest.code);
+      setDraftName(latest.meta.name);
+      setDraftSummary(latest.meta.summary ?? "");
+      setDraftTagsText((latest.meta.tags ?? []).join("，"));
+      setPreviewParams(latest.meta.previewParams ?? DEFAULT_PREVIEW_PARAMS);
+      setPublication(normalizePublication(latest.meta.publication));
+      setSaveError(null);
+      setCompileError(null);
+      setRefreshNonce((value) => value + 1);
+      onComponentUpdated?.(latest, originSessionSnapshot);
+      onShowStatusToast(
+        "info",
+        "已重新载入最新组件",
+        `${latest.meta.name} · v${latest.meta.version}`,
+      );
+    } catch (error) {
+      const stillSession =
+        !originSessionSnapshot || isSameStudioSession(sessionRef.current, originSessionSnapshot);
+      if (stillSession) {
+        const message = formatStudioError(error);
+        if (
+          isComponentAsyncResultOwned({
+            currentSession: sessionRef.current,
+            originSession: originSessionSnapshot,
+            currentSlug: componentSlugRef.current,
+            targetSlug,
+            currentInstanceUid:
+              draftBaseRef.current?.instanceUid ?? componentInstanceUidRef.current,
+            targetInstanceUid,
+          })
+        ) {
+          setSaveError(message);
+        }
+        onShowStatusToast("error", "重新载入失败", message);
+      }
+    } finally {
+      if (reloadTokenRef.current === reloadToken) {
+        setReloadingLatest(false);
+      }
+    }
+  };
+
+  const canvasColorScheme = resolveCanvasColorScheme(
+    previewParams.background,
+    hostTheme,
+    activeTaste,
+  );
+  const stageContainerStyle = getStageContainerStyle(previewParams.background, hostTheme);
+
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -477,7 +1165,7 @@ export function ComponentStudio({
               {draftName.trim() || displayedDetail.meta.name}
             </h3>
             <span className="rounded-[5px] bg-[var(--bower-host-recess)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--bower-host-ink-2)]">
-              v{displayedDetail.meta.version}
+              v{effectiveDraftBase?.version ?? displayedDetail.meta.version}
             </span>
           </div>
           <p className="mt-0.5 font-mono text-[11px] text-[var(--bower-host-ink-3)]">
@@ -541,109 +1229,218 @@ export function ComponentStudio({
       {(saveError || exportError) && (
         <div
           role="alert"
-          className="rounded-[7px] bg-[var(--bower-host-danger-soft)] px-3 py-2 text-[12px] text-[var(--bower-host-danger)]"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-[7px] bg-[var(--bower-host-danger-soft)] px-3 py-2 text-[12px] text-[var(--bower-host-danger)]"
         >
-          {saveError ?? exportError}
+          <span>{saveError ?? exportError}</span>
+          {saveError && isConflictError && canReloadLatest && (
+            <button
+              type="button"
+              onClick={() => void handleReloadLatest()}
+              disabled={reloadingLatest}
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border border-[var(--bower-host-danger)]/35 bg-[var(--bower-host-surface)] px-2.5 text-[11.5px] font-medium text-[var(--bower-host-ink)] transition-colors duration-150 hover:bg-[var(--bower-host-surface-hover)] disabled:opacity-50"
+            >
+              <RefreshCw className="size-3" />
+              <span>{reloadingLatest ? "载入中…" : "重新载入最新"}</span>
+            </button>
+          )}
         </div>
       )}
 
-      <div className="grid gap-2 sm:grid-cols-2">
-        <label className="flex flex-col gap-1 text-[11px] text-[var(--bower-host-ink-2)]">
-          组件名称
-          <input
-            type="text"
-            value={draftName}
-            maxLength={120}
-            onChange={(event) => setDraftName(event.target.value)}
-            className="h-8 rounded-[7px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] text-[var(--bower-host-ink)] outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
+      <div className="space-y-2 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] p-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <PreviewControls
+            params={previewParams}
+            onChange={updateDraftPreviewParams}
+            className="min-w-0 flex-1"
           />
-        </label>
-        <label className="flex flex-col gap-1 text-[11px] text-[var(--bower-host-ink-2)]">
-          审美标签（逗号分隔）
-          <input
-            type="text"
-            value={draftTagsText}
-            onChange={(event) => setDraftTagsText(event.target.value)}
-            className="h-8 rounded-[7px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] text-[var(--bower-host-ink)] outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-[11px] text-[var(--bower-host-ink-2)] sm:col-span-2">
-          一句话说明
-          <input
-            type="text"
-            value={draftSummary}
-            maxLength={1000}
-            onChange={(event) => setDraftSummary(event.target.value)}
-            className="h-8 rounded-[7px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] text-[var(--bower-host-ink)] outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
-          />
-        </label>
-      </div>
-
-      <div className="space-y-2 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] p-3">
-        <PreviewControls params={previewParams} onChange={setPreviewParams} />
-        <div
-          className="overflow-auto rounded-[9px] border border-[var(--bower-host-border)] p-3"
-          style={{ background: STAGE_BACKGROUND[previewParams.background] }}
-        >
-          <div className="mx-auto" style={{ width: scaledWidth, height: scaledHeight }}>
-            <div
-              style={{
-                width: previewParams.viewport.width,
-                height: previewParams.viewport.height,
-                transform: `scale(${previewParams.scale})`,
-                transformOrigin: "top left",
-              }}
+          {linkedReferenceItem && (
+            <button
+              type="button"
+              aria-pressed={compareReferenceOpen}
+              onClick={() => setCompareReferenceOpen((prev) => !prev)}
+              className={cn(
+                "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] border px-2.5 text-[11.5px] font-medium outline-none transition-colors duration-150 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]",
+                compareReferenceOpen
+                  ? "border-transparent bg-[var(--bower-host-selected-bg)] text-[var(--bower-host-selected-ink)]"
+                  : "border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] text-[var(--bower-host-ink)] hover:border-[var(--bower-host-accent)]",
+              )}
             >
-              {proposalVisible ? (
-                aiProposalPreview ? (
-                  <SandboxPreview
-                    cacheKey={aiProposalPreview.cacheKey}
-                    previewUrl={aiProposalPreview.previewUrl}
-                    title={`${aiProposalPreview.summary} 预览`}
-                    active
-                    onStatusChange={(status) => {
-                      setPreviewStatus(status);
+              <Columns2 className="size-3.5" />
+              <span>对照参考</span>
+            </button>
+          )}
+        </div>
+
+        <div
+          className={cn(
+            compareReferenceOpen && linkedReferenceItem ? "grid gap-3 md:grid-cols-2" : undefined,
+          )}
+        >
+          {compareReferenceOpen && linkedReferenceItem && (
+            <div className="flex min-h-[260px] flex-col justify-between gap-2 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] p-2.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--bower-host-ink-2)]">
+                <span className="truncate font-medium">
+                  参考素材 · {linkedReferenceItem.title || "未命名灵感"}
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-[var(--bower-host-ink-3)]">
+                  {isLinkedReferenceVideo ? "动效对比" : "静态对照"}
+                </span>
+              </div>
+
+              <div className="relative flex min-h-[200px] flex-1 items-center justify-center overflow-hidden rounded-[7px] border border-[var(--bower-host-anti-bleed)] bg-[var(--bower-host-well)] p-2">
+                {isLinkedReferenceVideo ? (
+                  <video
+                    ref={refVideoRef}
+                    key={linkedReferenceItem.id}
+                    src={linkedRefBlobUrl}
+                    poster={linkedRefThumbUrl}
+                    autoPlay
+                    muted
+                    loop
+                    playsInline
+                    onLoadedMetadata={(event) => {
+                      const duration = event.currentTarget.duration;
+                      setRefVideoDuration(Number.isFinite(duration) ? duration : 0);
+                      event.currentTarget.playbackRate = refVideoSpeed;
                     }}
+                    onTimeUpdate={(event) => {
+                      setRefVideoTime(event.currentTarget.currentTime);
+                    }}
+                    onPlay={() => setRefVideoPlaying(true)}
+                    onPause={() => setRefVideoPlaying(false)}
+                    className="max-h-[320px] max-w-full rounded-[6px] object-contain"
                   />
-                ) : aiState.proposalCompileError ? (
+                ) : (
+                  <img
+                    src={linkedRefBlobUrl || linkedRefThumbUrl}
+                    alt={linkedReferenceItem.title || "参考素材"}
+                    className="max-h-[320px] max-w-full rounded-[6px] object-contain"
+                  />
+                )}
+              </div>
+
+              {isLinkedReferenceVideo && (
+                <div className="flex items-center gap-2 rounded-[7px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] px-2.5 py-1.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const video = refVideoRef.current;
+                      if (!video) return;
+                      if (video.paused) {
+                        void video.play();
+                        setRefVideoPlaying(true);
+                      } else {
+                        video.pause();
+                        setRefVideoPlaying(false);
+                      }
+                    }}
+                    aria-label={refVideoPlaying ? "暂停参考视频" : "播放参考视频"}
+                    title="播放 / 暂停 (Space)"
+                    className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-[5px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-2 font-medium text-[var(--bower-host-ink)]"
+                  >
+                    {refVideoPlaying ? <Pause className="size-3" /> : <Play className="size-3" />}
+                    <span>{refVideoPlaying ? "暂停" : "播放"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setRefVideoSpeed((prev) => (prev === 1 ? 0.5 : 1))}
+                    aria-label="切换参考播放倍速"
+                    className="inline-flex h-6 shrink-0 cursor-pointer items-center rounded-[5px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-2 font-mono text-[11px] tabular-nums text-[var(--bower-host-ink)]"
+                  >
+                    {refVideoSpeed === 0.5 ? "0.5x" : "1x"}
+                  </button>
+
+                  <input
+                    type="range"
+                    aria-label="参考视频逐帧进度"
+                    min={0}
+                    max={refVideoDuration > 0 ? refVideoDuration : 1}
+                    step={0.02}
+                    value={Math.min(refVideoTime, refVideoDuration > 0 ? refVideoDuration : 1)}
+                    onChange={(event) => {
+                      const nextTime = Number.parseFloat(event.target.value);
+                      setRefVideoTime(nextTime);
+                      const video = refVideoRef.current;
+                      if (video && Number.isFinite(nextTime)) {
+                        video.pause();
+                        video.currentTime = nextTime;
+                        setRefVideoPlaying(false);
+                      }
+                    }}
+                    className="min-w-0 flex-1 accent-[var(--bower-host-accent)]"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          <div
+            className="overflow-auto rounded-[9px] border border-[var(--bower-host-border)] p-3"
+            style={stageContainerStyle}
+          >
+            <div className="mx-auto" style={{ width: scaledWidth, height: scaledHeight }}>
+              <div
+                style={{
+                  width: previewParams.viewport.width,
+                  height: previewParams.viewport.height,
+                  transform: `scale(${previewParams.scale})`,
+                  transformOrigin: "top left",
+                }}
+              >
+                {proposalVisible ? (
+                  aiProposalPreview ? (
+                    <SandboxPreview
+                      cacheKey={aiProposalPreview.cacheKey}
+                      previewUrl={aiProposalPreview.previewUrl}
+                      title={`${aiProposalPreview.summary} 预览`}
+                      active
+                      canvasColorScheme={canvasColorScheme}
+                      onStatusChange={(status) => {
+                        setPreviewStatus(status);
+                      }}
+                    />
+                  ) : aiState.proposalCompileError ? (
+                    <div
+                      role="alert"
+                      className="flex h-full w-full items-center justify-center rounded-[7px] bg-[var(--bower-host-danger-soft)] p-4 text-center text-[12px] text-[var(--bower-host-danger)]"
+                    >
+                      {aiState.proposalCompileError}
+                    </div>
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center text-[12px] text-[var(--bower-host-ink-3)]">
+                      正在准备 AI 提案预览…
+                    </div>
+                  )
+                ) : compileError ? (
                   <div
                     role="alert"
                     className="flex h-full w-full items-center justify-center rounded-[7px] bg-[var(--bower-host-danger-soft)] p-4 text-center text-[12px] text-[var(--bower-host-danger)]"
                   >
-                    {aiState.proposalCompileError}
+                    {compileError}
                   </div>
+                ) : previewResult ? (
+                  <SandboxPreview
+                    cacheKey={previewResult.cacheKey}
+                    previewUrl={previewResult.previewUrl}
+                    title={`${displayedDetail.meta.name} 预览`}
+                    active
+                    canvasColorScheme={canvasColorScheme}
+                    onStatusChange={(status, message) => {
+                      setPreviewStatus(status);
+                      if (status === "error" && message) {
+                        setCompileError(null);
+                      }
+                    }}
+                  />
                 ) : (
                   <div className="flex h-full w-full items-center justify-center text-[12px] text-[var(--bower-host-ink-3)]">
-                    正在准备 AI 提案预览…
+                    {compiling || typeof compilePreview === "function"
+                      ? "正在准备预览…"
+                      : "当前环境暂不可预览"}
                   </div>
-                )
-              ) : compileError ? (
-                <div
-                  role="alert"
-                  className="flex h-full w-full items-center justify-center rounded-[7px] bg-[var(--bower-host-danger-soft)] p-4 text-center text-[12px] text-[var(--bower-host-danger)]"
-                >
-                  {compileError}
-                </div>
-              ) : previewResult ? (
-                <SandboxPreview
-                  cacheKey={previewResult.cacheKey}
-                  previewUrl={previewResult.previewUrl}
-                  title={`${displayedDetail.meta.name} 预览`}
-                  active
-                  onStatusChange={(status, message) => {
-                    setPreviewStatus(status);
-                    if (status === "error" && message) {
-                      setCompileError(null);
-                    }
-                  }}
-                />
-              ) : (
-                <div className="flex h-full w-full items-center justify-center text-[12px] text-[var(--bower-host-ink-3)]">
-                  {compiling || typeof compilePreview === "function"
-                    ? "正在准备预览…"
-                    : "当前环境暂不可预览"}
-                </div>
-              )}
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -675,20 +1472,56 @@ export function ComponentStudio({
         </div>
       </div>
 
+      <div className="grid gap-2 sm:grid-cols-2">
+        <label className="flex flex-col gap-1 text-[11px] text-[var(--bower-host-ink-2)]">
+          组件名称
+          <input
+            type="text"
+            value={draftName}
+            maxLength={120}
+            onChange={(event) => updateDraftName(event.target.value)}
+            className="h-8 rounded-[7px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] text-[var(--bower-host-ink)] outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-[11px] text-[var(--bower-host-ink-2)]">
+          审美标签（逗号分隔）
+          <input
+            type="text"
+            value={draftTagsText}
+            onChange={(event) => updateDraftTagsText(event.target.value)}
+            className="h-8 rounded-[7px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] text-[var(--bower-host-ink)] outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-[11px] text-[var(--bower-host-ink-2)] sm:col-span-2">
+          一句话说明
+          <input
+            type="text"
+            value={draftSummary}
+            maxLength={1000}
+            onChange={(event) => updateDraftSummary(event.target.value)}
+            className="h-8 rounded-[7px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] text-[var(--bower-host-ink)] outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
+          />
+        </label>
+      </div>
+
       <StudioAiPanel
         controller={aiController}
         state={aiState}
         component={displayedDetail}
         onShowStatusToast={onShowStatusToast}
         seedSourceId={prefillSourceId}
+        onCreateManualFromSources={onCreateManualFromSources}
+        creatingManualDraft={creatingManualDraft}
       />
 
       <label className="flex flex-col gap-1 text-[11px] text-[var(--bower-host-ink-2)]">
         组件源码
         <textarea
+          aria-label="组件 TSX 源码编辑器"
+          data-testid="component-code-editor"
           value={draftCode}
           spellCheck={false}
-          onChange={(event) => setDraftCode(event.target.value)}
+          onChange={(event) => updateDraftCode(event.target.value)}
           className="min-h-44 w-full resize-y rounded-[7px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] p-3 font-mono text-[11px] leading-relaxed text-[var(--bower-host-ink-2)] outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
         />
       </label>
@@ -698,7 +1531,7 @@ export function ComponentStudio({
       <PublicationPanel
         publication={publication}
         componentSlug={displayedDetail.meta.slug}
-        onChange={setPublication}
+        onChange={updateDraftPublication}
       />
     </div>
   );

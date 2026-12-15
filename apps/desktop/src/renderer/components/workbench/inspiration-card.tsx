@@ -1,12 +1,14 @@
 import { Eye, Palette, Play, Sparkles } from "lucide-react";
 import * as React from "react";
 import { type InspirationViewItem, resolveMediaBadgeKind } from "@/lib/host-bridge-adapter";
+import { isTallFullPageDimensions } from "@/lib/media-layout";
 import { cn } from "@/lib/utils";
 
 export interface InspirationCardProps {
   item: InspirationViewItem;
   thumbUrl: string;
   fallbackThumbUrl: string;
+  animatedGifUrl?: string;
   isSelected: boolean;
   onOpenInspector: (item: InspirationViewItem) => void;
   onOpenQuickLook: (item: InspirationViewItem) => void;
@@ -33,6 +35,7 @@ export const InspirationCard = React.memo(function InspirationCard({
   item,
   thumbUrl,
   fallbackThumbUrl,
+  animatedGifUrl,
   isSelected,
   onOpenInspector,
   onOpenQuickLook,
@@ -42,21 +45,43 @@ export const InspirationCard = React.memo(function InspirationCard({
 }: InspirationCardProps) {
   const [failedPrimaryUrl, setFailedPrimaryUrl] = React.useState(false);
   const [prevThumbUrl, setPrevThumbUrl] = React.useState(thumbUrl);
+  const [gifHovering, setGifHovering] = React.useState(false);
+  const [loadedDims, setLoadedDims] = React.useState<{ width: number; height: number } | null>(
+    null,
+  );
 
   if (prevThumbUrl !== thumbUrl) {
     setPrevThumbUrl(thumbUrl);
     setFailedPrimaryUrl(false);
   }
 
-  const resolvedSrc = failedPrimaryUrl ? fallbackThumbUrl : thumbUrl || fallbackThumbUrl;
+  const resolvedStaticSrc = failedPrimaryUrl ? fallbackThumbUrl : thumbUrl || fallbackThumbUrl;
   const displayTitle = item.title?.trim() || "未命名灵感";
   const isEmptyTitle = !item.title?.trim();
   const primaryHex = item.paletteHex[0] ?? "#8E8E93";
   const mediaBadgeKind = resolveMediaBadgeKind(item);
   const durationLabel = formatMediaDuration(item.durationMs);
+  const effectiveWidth = item.width ?? loadedDims?.width;
+  const effectiveHeight = item.height ?? loadedDims?.height;
+  const isTallPage =
+    mediaBadgeKind !== "video" &&
+    mediaBadgeKind !== "gif" &&
+    isTallFullPageDimensions(effectiveWidth, effectiveHeight);
+  const resolvedSrc =
+    mediaBadgeKind === "gif" && gifHovering && animatedGifUrl ? animatedGifUrl : resolvedStaticSrc;
 
   return (
     <article
+      onMouseEnter={() => {
+        if (mediaBadgeKind === "gif" && animatedGifUrl) {
+          setGifHovering(true);
+        }
+      }}
+      onMouseLeave={() => {
+        if (gifHovering) {
+          setGifHovering(false);
+        }
+      }}
       onPointerEnter={(event) => {
         if (mediaBadgeKind === "video" && onHoverVideoChange) {
           onHoverVideoChange(item, event.currentTarget);
@@ -75,8 +100,13 @@ export const InspirationCard = React.memo(function InspirationCard({
           : "border-[var(--bower-host-border)]",
       )}
     >
-      {/* 4:3 object-contain mat well */}
-      <div className="relative flex aspect-[4/3] w-full shrink-0 items-center justify-center overflow-hidden rounded-[var(--bower-host-well-radius)] border border-[var(--bower-host-anti-bleed)] bg-[var(--bower-host-well)] p-2.5">
+      {/* 4:3 well: Hero-anchored top-crop for tall pages, tight p-1.5 object-contain for standard frames */}
+      <div
+        className={cn(
+          "relative flex aspect-[4/3] w-full shrink-0 items-center justify-center overflow-hidden rounded-[var(--bower-host-well-radius)] border border-[var(--bower-host-anti-bleed)] bg-[var(--bower-host-well)]",
+          isTallPage ? "p-0" : "p-1.5",
+        )}
+      >
         <button
           type="button"
           onClick={() => onOpenInspector(item)}
@@ -89,17 +119,49 @@ export const InspirationCard = React.memo(function InspirationCard({
               alt={displayTitle}
               loading="lazy"
               decoding="async"
+              onLoad={(event) => {
+                if (item.width && item.height) {
+                  return;
+                }
+                const w = event.currentTarget.naturalWidth;
+                const h = event.currentTarget.naturalHeight;
+                if (w > 0 && h > 0) {
+                  setLoadedDims((prev) =>
+                    prev && prev.width === w && prev.height === h ? prev : { width: w, height: h },
+                  );
+                }
+              }}
               onError={() => {
+                if (
+                  mediaBadgeKind === "gif" &&
+                  gifHovering &&
+                  animatedGifUrl &&
+                  resolvedSrc === animatedGifUrl
+                ) {
+                  setGifHovering(false);
+                  return;
+                }
                 if (!failedPrimaryUrl && fallbackThumbUrl && fallbackThumbUrl !== thumbUrl) {
                   setFailedPrimaryUrl(true);
                 }
               }}
-              className="max-h-full max-w-full w-auto h-auto rounded-[4px] border border-[var(--bower-host-anti-bleed)] object-contain select-none"
+              className={cn(
+                "select-none",
+                isTallPage
+                  ? "h-full w-full object-cover object-top"
+                  : "max-h-full max-w-full w-auto h-auto rounded-[4px] border border-[var(--bower-host-anti-bleed)] object-contain",
+              )}
             />
           ) : (
             <span className="text-[12px] text-[var(--bower-host-ink-3)]">暂无预览</span>
           )}
         </button>
+
+        {isTallPage && (
+          <span className="pointer-events-none absolute bottom-2 left-2 inline-flex items-center rounded-[5px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--bower-host-ink)]">
+            长页
+          </span>
+        )}
 
         {mediaBadgeKind === "video" && (
           <span className="pointer-events-none absolute bottom-2 left-2 inline-flex items-center gap-1 rounded-[5px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--bower-host-ink)]">
@@ -172,7 +234,7 @@ export const InspirationCard = React.memo(function InspirationCard({
         </span>
         <span
           title={`提取主色 ${primaryHex.toUpperCase()}`}
-          className="size-[9px] shrink-0 rounded-full border border-[var(--bower-host-anti-bleed)]"
+          className="size-[9px] shrink-0 rounded-full border border-[var(--bower-host-anti-bleed)] ring-1 ring-inset ring-black/12 dark:ring-white/18"
           style={{ backgroundColor: primaryHex }}
         />
       </button>

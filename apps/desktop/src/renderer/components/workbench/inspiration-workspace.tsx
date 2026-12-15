@@ -5,7 +5,7 @@ import * as React from "react";
 import { Button, Pill } from "@/components/ui";
 import { InspirationCard } from "@/components/workbench/inspiration-card";
 import { type CaptureScope, DIMENSION_ITEMS, isDemoBoard } from "@/lib/capture-routing";
-import { type InspirationViewItem, isVideoFile } from "@/lib/host-bridge-adapter";
+import { type InspirationViewItem, resolveMediaBadgeKind } from "@/lib/host-bridge-adapter";
 
 export interface InspirationWorkspaceProps {
   scope: CaptureScope;
@@ -23,6 +23,7 @@ export interface InspirationWorkspaceProps {
   selectedItemId?: string | null;
   getThumb240Url: (sha256: string) => string;
   getThumb480Url: (sha256: string) => string;
+  getAnimatedGifUrl?: (sha256: string) => string;
   onOpenQuickLook: (item: InspirationViewItem) => void;
   onOpenInspector: (item: InspirationViewItem) => void;
   onQuickSetAccent: (item: InspirationViewItem) => void;
@@ -118,6 +119,7 @@ export function InspirationWorkspace({
   selectedItemId,
   getThumb240Url,
   getThumb480Url,
+  getAnimatedGifUrl,
   onOpenQuickLook,
   onOpenInspector,
   onQuickSetAccent,
@@ -203,22 +205,6 @@ export function InspirationWorkspace({
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [hoverVideo, clearHoverVideo]);
-
-  React.useEffect(() => {
-    const handleVideoDropCapture = (event: DragEvent) => {
-      const fileList = event.dataTransfer?.files;
-      if (!fileList || fileList.length === 0) {
-        return;
-      }
-      const videos = Array.from(fileList).filter((file) => isVideoFile(file));
-      if (videos.length === 0) {
-        return;
-      }
-      onImportFiles(videos);
-    };
-    window.addEventListener("drop", handleVideoDropCapture, { capture: true });
-    return () => window.removeEventListener("drop", handleVideoDropCapture, { capture: true });
-  }, [onImportFiles]);
 
   const measureGeometry = React.useCallback(() => {
     const el = gridHostRef.current;
@@ -329,7 +315,7 @@ export function InspirationWorkspace({
   }, [hasMore, loadingMore, onLoadMore, rows.length, virtualRows]);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-3.5">
       <input
         ref={fileInputRef}
         type="file"
@@ -345,46 +331,38 @@ export function InspirationWorkspace({
         }}
       />
 
-      {/* Soft Gallery Intro Row */}
-      <div className="flex flex-wrap items-baseline justify-between gap-3">
-        <div className="flex min-w-0 flex-wrap items-baseline gap-2.5">
-          <h1 className="display-voice max-w-[360px] truncate text-[24px] text-[var(--bower-host-ink)]">
-            {scopeTitle}
-          </h1>
-          <span className="font-mono text-[12px] tabular-nums text-[var(--bower-host-ink-3)]">
-            {displayCount} 项
-          </span>
-          {viewingDemo && (
-            <span className="rounded-[6px] bg-[var(--bower-host-accent-soft)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--bower-host-accent-soft-ink)]">
-              新手示范
-            </span>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {hasActiveFilters && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {activeDimensionLabel && (
-                <Pill selected onClick={onClearAllFilters}>
-                  维度：{activeDimensionLabel} ×
-                </Pill>
-              )}
-              {activeColorFilter && (
-                <Pill selected onClick={onClearAllFilters}>
-                  <span
-                    className="size-2.5 rounded-full border border-[var(--bower-host-anti-bleed)]"
-                    style={{ backgroundColor: activeColorFilter.swatchHex }}
-                  />
-                  <span>{activeColorFilter.label} ×</span>
-                </Pill>
-              )}
-              {searchQuery.trim() && (
-                <Pill selected onClick={onClearAllFilters}>
-                  关键词：{searchQuery.trim()} ×
-                </Pill>
-              )}
-            </div>
-          )}
+      {(hasActiveFilters || viewingDemo) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {viewingDemo && (
+              <span className="rounded-[6px] bg-[var(--bower-host-accent-soft)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--bower-host-accent-soft-ink)]">
+                新手示范 · {scopeTitle} · {displayCount} 项
+              </span>
+            )}
+            {hasActiveFilters && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {activeDimensionLabel && (
+                  <Pill selected onClick={onClearAllFilters}>
+                    维度：{activeDimensionLabel} ×
+                  </Pill>
+                )}
+                {activeColorFilter && (
+                  <Pill selected onClick={onClearAllFilters}>
+                    <span
+                      className="size-2.5 rounded-full border border-[var(--bower-host-anti-bleed)]"
+                      style={{ backgroundColor: activeColorFilter.swatchHex }}
+                    />
+                    <span>{activeColorFilter.label} ×</span>
+                  </Pill>
+                )}
+                {searchQuery.trim() && (
+                  <Pill selected onClick={onClearAllFilters}>
+                    关键词：{searchQuery.trim()} ×
+                  </Pill>
+                )}
+              </div>
+            )}
+          </div>
 
           {viewingDemo && (
             <Button
@@ -397,12 +375,8 @@ export function InspirationWorkspace({
               <span>清除演练板</span>
             </Button>
           )}
-
-          <span className="hidden text-[12.5px] text-[var(--bower-host-ink-3)] md:inline">
-            直接拖入或按 Ctrl+V 随时收图 · 点击任意作品查看或取色
-          </span>
         </div>
-      </div>
+      )}
 
       {/* Gallery Body */}
       <div ref={gridHostRef} className="min-w-0">
@@ -474,6 +448,11 @@ export function InspirationWorkspace({
                     item={item}
                     thumbUrl={getThumb240Url(item.blobSha256)}
                     fallbackThumbUrl={getThumb480Url(item.blobSha256)}
+                    animatedGifUrl={
+                      resolveMediaBadgeKind(item) === "gif"
+                        ? getAnimatedGifUrl?.(item.blobSha256)
+                        : undefined
+                    }
                     isSelected={selectedItemId === item.id}
                     onOpenInspector={onOpenInspector}
                     onOpenQuickLook={handleOpenQuickLook}
@@ -507,6 +486,11 @@ export function InspirationWorkspace({
                       item={item}
                       thumbUrl={getThumb240Url(item.blobSha256)}
                       fallbackThumbUrl={getThumb480Url(item.blobSha256)}
+                      animatedGifUrl={
+                        resolveMediaBadgeKind(item) === "gif"
+                          ? getAnimatedGifUrl?.(item.blobSha256)
+                          : undefined
+                      }
                       isSelected={selectedItemId === item.id}
                       onOpenInspector={onOpenInspector}
                       onOpenQuickLook={handleOpenQuickLook}

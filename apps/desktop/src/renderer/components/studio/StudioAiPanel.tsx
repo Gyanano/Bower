@@ -38,6 +38,9 @@ export function useStudioAi(options: StudioAiControllerOptions): {
         getSession: async () => (await optionsRef.current.getSession?.()) ?? null,
         getComponent: () => optionsRef.current.getComponent?.() ?? null,
         getTasteSlug: () => optionsRef.current.getTasteSlug?.() ?? "",
+        getEditGeneration: optionsRef.current.getEditGeneration
+          ? () => optionsRef.current.getEditGeneration?.() ?? 0
+          : undefined,
         onShowStatusToast: (tone, title, subtitle) =>
           optionsRef.current.onShowStatusToast?.(tone, title, subtitle),
         onOpenAiKeyDrawer: (reasonHint) => optionsRef.current.onOpenAiKeyDrawer?.(reasonHint),
@@ -100,6 +103,8 @@ export interface StudioAiPanelProps {
   component: ComponentDetail | null;
   onShowStatusToast: (tone: "success" | "error" | "info", title: string, subtitle?: string) => void;
   seedSourceId?: string | null;
+  onCreateManualFromSources?: (sourceIds: string[]) => void;
+  creatingManualDraft?: boolean;
 }
 
 export function StudioAiPanel({
@@ -108,6 +113,8 @@ export function StudioAiPanel({
   component,
   onShowStatusToast,
   seedSourceId = null,
+  onCreateManualFromSources,
+  creatingManualDraft = false,
 }: StudioAiPanelProps) {
   const [viewMode, setViewMode] = React.useState<"diff" | "code">("diff");
   const proposal = getStudioProposal(state);
@@ -122,8 +129,10 @@ export function StudioAiPanel({
     if (!state.keyStatusLoaded || state.keyConfigured) {
       return null;
     }
-    return "尚未配置 AI 密钥；点击 AI 按钮会打开密钥配置，预览、编辑与复制仍可正常使用。";
+    return "尚未配置 AI 密钥；手工新建、预览、编辑与导出不受影响，点击 AI 按钮时按需配置。";
   }, [state.keyConfigured, state.keyStatusLoaded]);
+  const showAiError =
+    Boolean(state.error) && !(reconcileNotice && /未配置.*密钥|API\s*Key/i.test(state.error ?? ""));
 
   React.useEffect(() => {
     if (!proposal) {
@@ -176,7 +185,7 @@ export function StudioAiPanel({
         </div>
       )}
 
-      {state.error && (
+      {showAiError && (
         <div
           role="alert"
           className="rounded-[7px] bg-[var(--bower-host-danger-soft)] px-3 py-2 text-[12px] text-[var(--bower-host-danger)]"
@@ -284,6 +293,16 @@ export function StudioAiPanel({
           </span>
           {component ? replicateLabel : "AI 复刻为新组件"}
         </button>
+        {onCreateManualFromSources && state.selectedSourceIds.length > 0 && (
+          <button
+            type="button"
+            disabled={creatingManualDraft}
+            onClick={() => onCreateManualFromSources(state.selectedSourceIds)}
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] font-medium text-[var(--bower-host-ink)] outline-none transition-colors duration-150 hover:border-[var(--bower-host-accent)] hover:bg-[var(--bower-host-surface-hover)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
+          >
+            {creatingManualDraft ? "创建中…" : "基于此参考新建组件"}
+          </button>
+        )}
         {isRunning && state.activeJob && (
           <button
             type="button"

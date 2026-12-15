@@ -1883,7 +1883,9 @@ describe("Stage 2c Renderer Acceptance", () => {
     expect(settingsHtml).not.toContain("FTS5");
     expect(settingsHtml).not.toContain("Localhost Encrypted Bridge");
     expect(settingsHtml).not.toContain("Server ID");
-    expect(settingsHtml).not.toContain("C:\\Vault\\Test");
+    expect(settingsHtml).toContain("C:\\Vault\\Test");
+    expect(settingsHtml).not.toContain("C:\\Vault\\Test\\.cache");
+    expect(settingsHtml).not.toContain("index.sqlite");
 
     const inspectorSrc = fs.readFileSync(
       path.join(RENDERER_ROOT, "components/workbench/inspiration-inspector-drawer.tsx"),

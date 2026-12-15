@@ -150,8 +150,8 @@ export function AiKeyDrawer({
       onOpenChange={(nextOpen) => {
         if (!nextOpen) onClose();
       }}
-      title="配置 AI 分析密钥"
-      description="仅在点击视觉分析或风格归纳时按需使用"
+      title="按需配置 AI 密钥"
+      description="仅在点击视觉分析、风格归纳或 AI 复刻时按需使用，不阻塞本地素材与手工组件创作"
       ariaLabel="按需配置 AI 服务密钥"
       side="right"
       size="sm"

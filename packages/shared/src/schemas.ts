@@ -274,7 +274,13 @@ export const ComponentPreviewViewportSchema = z.strictObject({
 });
 export type ComponentPreviewViewport = z.infer<typeof ComponentPreviewViewportSchema>;
 
-export const ComponentPreviewBackgroundSchema = z.enum(["host", "light", "dark", "taste"]);
+export const ComponentPreviewBackgroundSchema = z.enum([
+  "host",
+  "light",
+  "dark",
+  "taste",
+  "checker",
+]);
 export type ComponentPreviewBackground = z.infer<typeof ComponentPreviewBackgroundSchema>;
 
 export const ComponentPreviewPropValueSchema = z.union([

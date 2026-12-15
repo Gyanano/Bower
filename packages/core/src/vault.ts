@@ -197,6 +197,11 @@ export interface VaultManagerTestHooks {
     slug: string;
     file: "tokens.json" | "DESIGN.md" | "manifest.json";
   }) => Promise<void> | void;
+  beforeComponentIndexSync?: (info: {
+    vaultDir: string;
+    slug: string;
+    instanceUid?: string;
+  }) => Promise<void> | void;
   onContextLockWait?: (info: { vaultDir: string }) => void;
   onPreviousLockWait?: (info: { previousVaultDir: string; nextVaultDir: string }) => void;
 }
@@ -637,6 +642,27 @@ async function writeComponentPairAtomic(params: {
     }
     throw err;
   }
+}
+
+const READ_ONLY_ERRNO_CODES = new Set(["EPERM", "EACCES", "EROFS"]);
+
+function isReadOnlyWriteError(error: unknown): boolean {
+  if (BowerError.isBowerError(error)) {
+    if (error.code !== "ATOMIC_WRITE_FAILED") {
+      return false;
+    }
+    const errnoCode = error.details?.errnoCode;
+    if (typeof errnoCode === "string" && READ_ONLY_ERRNO_CODES.has(errnoCode)) {
+      return true;
+    }
+    const cause = error.details?.cause;
+    return typeof cause === "string" && /\b(EPERM|EACCES|EROFS)\b/.test(cause);
+  }
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" && READ_ONLY_ERRNO_CODES.has(code);
+  }
+  return false;
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1483,6 +1509,19 @@ export class VaultManager {
       }
 
       const { counts } = await ctx.indexManager.rebuildFromVault();
+      const missingComponents = ctx.indexManager
+        .listComponents()
+        .filter((item) => !item.instanceUid?.trim());
+      for (const item of missingComponents) {
+        const existingComponent = await this.getComponentOnContext(ctx, item.slug);
+        if (existingComponent) {
+          await this.backfillComponentInstanceUidLocked(ctx, existingComponent, item.slug, {
+            emitEvent: false,
+            manageDirtyState: false,
+            skipOnReadOnlyDiskWrite: true,
+          });
+        }
+      }
       this.refreshOwnedBlobShas(ctx);
       this.clearMediaCaches();
       this.setContextDirtyState(ctx, false);
@@ -2452,6 +2491,7 @@ export class VaultManager {
         if (this.closingCount > 0 || this.activeContext !== switchedCtx) {
           throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
         }
+        const healedComponents = await this.healLegacyComponentInstanceUidsOnContext(switchedCtx);
         if (
           openOptions?.seedStarterDemo &&
           !openOptions?.deferStarterDemo &&
@@ -2472,6 +2512,13 @@ export class VaultManager {
             }
           } catch {
             // Starter demo seeding is auxiliary to an already committed Vault switch.
+          }
+        }
+        if (healedComponents > 0) {
+          try {
+            return this.buildStatus(switchedCtx);
+          } catch {
+            return status;
           }
         }
         return status;
@@ -2803,6 +2850,8 @@ export class VaultManager {
         throw new BowerError("VAULT_NOT_OPEN", "Vault is closing");
       }
 
+      const healedComponents = await this.healLegacyComponentInstanceUidsOnContext(candidateCtx);
+
       if (
         openOptions?.seedStarterDemo &&
         !openOptions?.deferStarterDemo &&
@@ -2823,6 +2872,14 @@ export class VaultManager {
           }
         } catch {
           // Starter demo seeding is auxiliary to an already committed Vault open.
+        }
+      }
+
+      if (healedComponents > 0) {
+        try {
+          return this.buildStatus(candidateCtx);
+        } catch {
+          return prebuiltStatus;
         }
       }
 
@@ -3015,6 +3072,11 @@ export class VaultManager {
     };
   }
 
+  isReconcileNeeded(): boolean {
+    const ctx = this.activeContext;
+    return Boolean(ctx && !ctx.closed && ctx.needsReconcile);
+  }
+
   getIndexJournalMode(): string | null {
     const ctx = this.activeContext;
     return ctx && !ctx.closed ? ctx.indexManager.getJournalMode() : null;
@@ -3114,6 +3176,108 @@ export class VaultManager {
     return this.getInspirationOnContext(ctx, id);
   }
 
+  private async backfillComponentInstanceUidLocked(
+    ctx: VaultContext,
+    existing: ComponentDetail,
+    requestedSlug: string,
+    options?: {
+      emitEvent?: boolean;
+      manageDirtyState?: boolean;
+      skipOnReadOnlyDiskWrite?: boolean;
+    },
+  ): Promise<{ entity: ComponentDetail; backfilled: boolean }> {
+    const safeSlug = assertSafeSlug(requestedSlug, "componentSlug");
+    if (existing.meta.slug !== safeSlug) {
+      throw new BowerError(
+        "VAULT_CONFLICT_DETECTED",
+        `Component meta directory mismatch: components/${safeSlug}/meta.json has slug "${existing.meta.slug}"`,
+        {
+          relPath: `components/${safeSlug}/meta.json`,
+          expectedSlug: safeSlug,
+          actualSlug: existing.meta.slug,
+        },
+      );
+    }
+    if (existing.meta.instanceUid?.trim()) {
+      return { entity: existing, backfilled: false };
+    }
+    const nextMeta = ComponentMetaSchema.parse({
+      ...existing.meta,
+      instanceUid: crypto.randomUUID(),
+      updatedAt: new Date().toISOString(),
+    });
+    const componentDir = assertSafeDirectChildEntry(ctx.vaultDir, "components", safeSlug);
+    const metaPath = assertNoSymlinkAlongSegments(componentDir, ["meta.json"]);
+    try {
+      await writeJsonAtomic(metaPath, nextMeta, { rootDir: ctx.vaultDir });
+    } catch (writeErr) {
+      if (options?.skipOnReadOnlyDiskWrite && isReadOnlyWriteError(writeErr)) {
+        return { entity: existing, backfilled: false };
+      }
+      throw writeErr;
+    }
+    if (options?.manageDirtyState !== false) {
+      this.setContextDirtyState(ctx, true);
+    }
+    await this.options.testHooks?.beforeComponentIndexSync?.({
+      vaultDir: ctx.vaultDir,
+      slug: safeSlug,
+      instanceUid: nextMeta.instanceUid,
+    });
+    await ctx.indexManager.syncComponentFile(nextMeta, metaPath);
+    if (options?.manageDirtyState !== false) {
+      this.setContextDirtyState(ctx, false);
+    }
+    if (options?.emitEvent !== false) {
+      this.emitVaultEvent(ctx, {
+        type: "component:upserted",
+        ...this.createEventBase(ctx),
+        entity: "component",
+        action: "updated",
+        slug: nextMeta.slug,
+        component: nextMeta,
+        counts: ctx.indexManager.getCounts(),
+        requiresFullRefresh: false,
+      });
+    }
+    return { entity: { meta: nextMeta, code: existing.code }, backfilled: true };
+  }
+
+  private async healLegacyComponentInstanceUidsOnContext(ctx: VaultContext): Promise<number> {
+    if (this.closingCount > 0 || this.activeContext !== ctx || ctx.closed) {
+      return 0;
+    }
+    const missing = ctx.indexManager.listComponents().filter((item) => !item.instanceUid?.trim());
+    if (missing.length === 0) {
+      return 0;
+    }
+    let healed = 0;
+    const session: VaultSessionRef = {
+      vaultInstanceKey: ctx.vaultInstanceKey,
+      vaultEpoch: ctx.vaultEpoch,
+    };
+    for (const item of missing) {
+      if (this.closingCount > 0 || this.activeContext !== ctx || ctx.closed) {
+        break;
+      }
+      try {
+        const result = await this.ensureEntityInstanceUid("component", item.slug, { session });
+        if (result.backfilled) {
+          healed += 1;
+        }
+      } catch (error) {
+        if (
+          BowerError.isBowerError(error) &&
+          (error.code === "VAULT_TARGET_MISMATCH" || error.code === "VAULT_NOT_OPEN")
+        ) {
+          break;
+        }
+        // Best-effort auto-heal; read-only or conflicted components remain isolated.
+      }
+    }
+    return healed;
+  }
+
   /**
    * [B3] Ensures an inspiration or taste has a persisted UUIDv4 `instanceUid`
    * (backfilling Phase 0 legacy entities under the write lock before returning).
@@ -3159,31 +3323,12 @@ export class VaultManager {
             { slug: existing.meta.slug },
           );
         }
-        if (existing.meta.instanceUid) {
+        if (existing.meta.instanceUid?.trim()) {
           return { entity: existing, backfilled: false };
         }
-        this.setContextDirtyState(ctx, true);
-        const nextMeta = ComponentMetaSchema.parse({
-          ...existing.meta,
-          instanceUid: crypto.randomUUID(),
-          updatedAt: new Date().toISOString(),
+        return this.backfillComponentInstanceUidLocked(ctx, existing, idOrSlug, {
+          emitEvent: true,
         });
-        const componentDir = assertSafeDirectChildEntry(ctx.vaultDir, "components", nextMeta.slug);
-        const metaPath = assertNoSymlinkAlongSegments(componentDir, ["meta.json"]);
-        await writeJsonAtomic(metaPath, nextMeta, { rootDir: ctx.vaultDir });
-        await ctx.indexManager.syncComponentFile(nextMeta, metaPath);
-        this.setContextDirtyState(ctx, false);
-        this.emitVaultEvent(ctx, {
-          type: "component:upserted",
-          ...this.createEventBase(ctx),
-          entity: "component",
-          action: "updated",
-          slug: nextMeta.slug,
-          component: nextMeta,
-          counts: ctx.indexManager.getCounts(),
-          requiresFullRefresh: false,
-        });
-        return { entity: { meta: nextMeta, code: existing.code }, backfilled: true };
       }
       if (entityType === "inspiration") {
         const existing = await this.getInspirationOnContext(ctx, idOrSlug);
@@ -3202,7 +3347,6 @@ export class VaultManager {
         if (existing.instanceUid) {
           return { entity: existing, backfilled: false };
         }
-        this.setContextDirtyState(ctx, true);
         const next = InspirationMetaSchema.parse({
           ...existing,
           instanceUid: crypto.randomUUID(),
@@ -3214,6 +3358,7 @@ export class VaultManager {
           `${next.id}.json`,
         );
         await writeJsonAtomic(metaPath, next, { rootDir: ctx.vaultDir });
+        this.setContextDirtyState(ctx, true);
         await ctx.indexManager.syncInspirationFile(next, metaPath);
         this.setContextDirtyState(ctx, false);
         this.emitVaultEvent(ctx, {
@@ -3246,7 +3391,6 @@ export class VaultManager {
       if (existing.manifest.instanceUid) {
         return { entity: existing, backfilled: false };
       }
-      this.setContextDirtyState(ctx, true);
       const nextManifest = TasteManifestSchema.parse({
         ...existing.manifest,
         instanceUid: crypto.randomUUID(),
@@ -3255,6 +3399,7 @@ export class VaultManager {
       const tasteDir = assertSafeDirectChildEntry(ctx.vaultDir, "tastes", nextManifest.slug);
       const manifestPath = assertNoSymlinkAlongSegments(tasteDir, ["manifest.json"]);
       await writeJsonAtomic(manifestPath, nextManifest, { rootDir: ctx.vaultDir });
+      this.setContextDirtyState(ctx, true);
       await ctx.indexManager.syncTasteFile(nextManifest, manifestPath);
       this.setContextDirtyState(ctx, false);
       this.emitVaultEvent(ctx, {
@@ -4768,13 +4913,35 @@ export class VaultManager {
 
     const codePath = assertNoSymlinkAlongSegments(componentDir, ["Component.tsx"]);
     const meta = ComponentMetaSchema.parse(await readJsonFile(metaPath));
+    if (meta.slug !== safeSlug) {
+      throw new BowerError(
+        "VAULT_CONFLICT_DETECTED",
+        `Component meta directory mismatch: components/${safeSlug}/meta.json has slug "${meta.slug}"`,
+        {
+          relPath: `components/${safeSlug}/meta.json`,
+          expectedSlug: safeSlug,
+          actualSlug: meta.slug,
+        },
+      );
+    }
     const code = fs.existsSync(codePath) ? await fsp.readFile(codePath, "utf8") : "";
     return { meta, code };
   }
 
-  async getComponent(slug: string): Promise<ComponentDetail | null> {
+  async getComponent(
+    slug: string,
+    options?: { session?: VaultSessionRef },
+  ): Promise<ComponentDetail | null> {
     const ctx = this.requireActiveContext();
-    return this.getComponentOnContext(ctx, slug);
+    if (options?.session) {
+      this.assertSessionMatches(ctx, options.session);
+    }
+    const detail = await this.getComponentOnContext(ctx, slug);
+    if (options?.session) {
+      const current = this.requireActiveContext();
+      this.assertSessionMatches(current, options.session);
+    }
+    return detail;
   }
 
   async upsertComponent(rawInput: UpsertComponentWithLockInput): Promise<ComponentDetail> {
