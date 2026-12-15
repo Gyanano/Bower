@@ -3477,4 +3477,72 @@ describe("Stage 2c Renderer Acceptance", () => {
       extensionClipBlock.indexOf("advancePaginationOffset"),
     );
   });
+
+  it("26. [Stage 2C] App.tsx assembles Bower Next 4-view shell (vault default) with Explore/Lab, Studio 50/50, 3-column Vault and quota-state account pill", () => {
+    const appSrc = fs.readFileSync(path.join(RENDERER_ROOT, "App.tsx"), "utf8");
+
+    // 4-view shell replaces legacy single-column sidebar while keeping 7 guarded overlays
+    expect(appSrc).toContain(
+      'import { BowerNextShell, type BowerNextView } from "@/components/shell";',
+    );
+    expect(appSrc).toContain("<BowerNextShell");
+    expect(appSrc).toContain('useState<BowerNextView>("vault")');
+    expect(appSrc).toContain("<VaultView");
+    expect(appSrc).toContain("<ExploreView onOpenEffect={handleOpenEffect}");
+    expect(appSrc).toContain("<EffectLabView");
+    expect(appSrc).toContain("<ComponentsGallery");
+    expect(appSrc).toContain("<PublishComponentDrawer");
+    expect(appSrc).not.toContain("<StudioSidebar");
+    expect(appSrc).not.toContain("#sim");
+
+    // Navigation closed loops: explore -> lab, vault -> studio 50/50, vault -> lab accent sync
+    expect(appSrc).toContain("handleOpenEffect");
+    expect(appSrc).toContain("initialReferenceInspiration={studioReference}");
+    expect(appSrc).toContain("onQuickSetAccent={handleQuickSetCardAccent}");
+    expect(appSrc).toContain("onSyncToLab={handleVaultSyncToLab}");
+    expect(appSrc).toContain("buildVaultStudioHandoff");
+    expect(appSrc).toContain("buildVaultAccentSyncPayload");
+    expect(appSrc).toContain("onAccountClick={() => setAccountPopoverOpen((open) => !open)}");
+    expect(appSrc).toContain("createQuotaMachine");
+    expect(appSrc).toContain("onOpenExtensionGuide={() => setPairingModalOpen(true)}");
+    expect(appSrc).toContain("松开以收集到本机");
+
+    // Quota account pill persists via localStorage-backed quota machine and stays offline-capable
+    expect(appSrc).toContain('storage: typeof window !== "undefined" ? window.localStorage : null');
+    expect(appSrc).toContain("getQuotaBalanceCopy(quotaState.mode, quotaState.quota)");
+    expect(appSrc).toContain("离线免登录，本地暗房完整可用");
+
+    // 1280x800 full-stage composition: all 4 views rendered inside h-full stage with sticky lab dock
+    expect(appSrc).toContain('className="h-full"');
+    const effectLabSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/lab/EffectLabView.tsx"),
+      "utf8",
+    );
+    expect(effectLabSrc).toContain('data-testid="effect-lab-dock"');
+    expect(effectLabSrc).toContain("sticky bottom-0");
+    expect(effectLabSrc).toContain("复制带参 AI Prompt");
+    expect(effectLabSrc).toContain("复制带参 React");
+
+    // Vault three-column & 8-dim Taste DNA live under components/vault
+    const vaultFiles = fs.readdirSync(path.join(RENDERER_ROOT, "components/vault"));
+    expect(vaultFiles).toEqual(
+      expect.arrayContaining([
+        "VaultView.tsx",
+        "VaultSidebar.tsx",
+        "VaultInspector.tsx",
+        "TasteDnaPanel.tsx",
+      ]),
+    );
+    const vaultSidebarSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/vault/VaultSidebar.tsx"),
+      "utf8",
+    );
+    expect(vaultSidebarSrc).toContain("data-vault-sidebar");
+    const vaultViewSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/vault/VaultView.tsx"),
+      "utf8",
+    );
+    expect(vaultViewSrc).toContain("vault-drop-overlay");
+    expect((appSrc.match(/<PanelErrorBoundary\b/g) ?? []).length).toBe(7);
+  });
 });

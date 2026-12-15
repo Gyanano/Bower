@@ -17,8 +17,8 @@
     "build:extension": "node scripts/build-extension.mjs",
     "brand:generate": "node apps/desktop/scripts/generate-brand-assets.mjs",
     "brand:verify": "node apps/desktop/scripts/verify-brand-assets.mjs",
-    "build:desktop:dir": "pnpm run build && pnpm --filter @bower/desktop run pack:dir",
-    "build:desktop": "pnpm run build && pnpm --filter @bower/desktop run pack"
+    "build:desktop:dir": "corepack pnpm run build && corepack pnpm --filter @bower/desktop run pack:dir",
+    "build:desktop": "corepack pnpm run build && corepack pnpm --filter @bower/desktop run pack"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",

@@ -327,7 +327,8 @@ describe("Track D studio optics and packaging guards", () => {
     }
 
     const appSrc = fs.readFileSync(path.join(RENDERER_ROOT, "App.tsx"), "utf8");
-    expect(appSrc).toContain("<StudioSidebar");
+    expect(appSrc).toContain("<BowerNextShell");
+    expect(appSrc).toContain("<VaultView");
     expect(appSrc).toContain("<StudioAmbientLayer");
     expect(appSrc).not.toContain("componentsDrawerOpen");
     expect((appSrc.match(/<PanelErrorBoundary\b/g) ?? []).length).toBe(7);

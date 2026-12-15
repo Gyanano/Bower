@@ -70,6 +70,7 @@ export interface BowerNextShellProps {
   onPublishComponent?: () => void;
   onOpenVault?: () => void;
   onOpenSettings?: () => void;
+  onAccountClick?: () => void;
   paletteOpen?: boolean;
   onPaletteOpenChange?: (open: boolean) => void;
   paletteItems?: readonly BowerPaletteCommand[];
@@ -123,6 +124,7 @@ export function BowerNextShell({
   onPublishComponent,
   onOpenVault,
   onOpenSettings,
+  onAccountClick,
   paletteOpen,
   onPaletteOpenChange,
   paletteItems,
@@ -286,22 +288,43 @@ export function BowerNextShell({
             <span>发布组件</span>
           </button>
 
-          <span
-            data-bn-account-state={onlineAccount ? "authenticated" : "offline"}
-            className="inline-flex h-7 max-w-[170px] shrink-0 items-center gap-1.5 rounded-full border border-[var(--bn-line)] bg-[var(--bn-box)] px-2.5 text-[11px] text-[var(--bn-dim)]"
-            title={
-              onlineAccount
-                ? `${planLabel}${displayName ? ` · ${displayName}` : ""}`
-                : "离线免登录，本地功能完整可用"
-            }
-          >
-            {onlineAccount ? (
-              <User className="size-3.5 shrink-0 text-[var(--bn-gold)]" aria-hidden="true" />
-            ) : (
-              <WifiOff className="size-3.5 shrink-0" aria-hidden="true" />
-            )}
-            <span className="truncate">{accountLabel}</span>
-          </span>
+          {onAccountClick ? (
+            <button
+              type="button"
+              data-bn-account-state={onlineAccount ? "authenticated" : "offline"}
+              onClick={() => onAccountClick()}
+              className="inline-flex h-7 max-w-[170px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--bn-line)] bg-[var(--bn-box)] px-2.5 text-[11px] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:border-[var(--bn-gold)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+              title={
+                onlineAccount
+                  ? `${planLabel}${displayName ? ` · ${displayName}` : ""} · 点击查看剩余次数或切换账号`
+                  : "离线免登录，本地功能完整可用 · 点击登录或切换"
+              }
+            >
+              {onlineAccount ? (
+                <User className="size-3.5 shrink-0 text-[var(--bn-gold)]" aria-hidden="true" />
+              ) : (
+                <WifiOff className="size-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span className="truncate">{accountLabel}</span>
+            </button>
+          ) : (
+            <span
+              data-bn-account-state={onlineAccount ? "authenticated" : "offline"}
+              className="inline-flex h-7 max-w-[170px] shrink-0 items-center gap-1.5 rounded-full border border-[var(--bn-line)] bg-[var(--bn-box)] px-2.5 text-[11px] text-[var(--bn-dim)]"
+              title={
+                onlineAccount
+                  ? `${planLabel}${displayName ? ` · ${displayName}` : ""}`
+                  : "离线免登录，本地功能完整可用"
+              }
+            >
+              {onlineAccount ? (
+                <User className="size-3.5 shrink-0 text-[var(--bn-gold)]" aria-hidden="true" />
+              ) : (
+                <WifiOff className="size-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span className="truncate">{accountLabel}</span>
+            </span>
+          )}
 
           <button
             type="button"

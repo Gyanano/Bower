@@ -1,6 +1,7 @@
 import type {
   ComponentDetail,
   ComponentMeta,
+  InspirationMeta,
   TasteDetail,
   TasteManifest,
   VaultSessionRef,
@@ -38,6 +39,8 @@ export interface ComponentsGalleryProps {
   hostTheme?: "light" | "dark";
   session?: VaultSessionRef | null;
   prefillSourceId?: string | null;
+  initialReferenceInspiration?: InspirationMeta | null;
+  onOpenPublishDrawer?: (defaultName?: string) => void;
 }
 
 export const ComponentsGallery = React.memo(function ComponentsGallery({
@@ -58,6 +61,8 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
   hostTheme = "dark",
   session = null,
   prefillSourceId = null,
+  initialReferenceInspiration = null,
+  onOpenPublishDrawer,
 }: ComponentsGalleryProps) {
   const [reviewBg, setReviewBg] = React.useState<"light" | "dark">(hostTheme);
   const [creatingDraft, setCreatingDraft] = React.useState(false);
@@ -235,6 +240,8 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
               hostTheme={hostTheme}
               session={session}
               prefillSourceId={prefillSourceId}
+              initialReferenceInspiration={initialReferenceInspiration}
+              onOpenPublishDrawer={onOpenPublishDrawer}
             />
           </div>
         ) : (
@@ -301,6 +308,8 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
                 hostTheme={hostTheme}
                 session={session}
                 prefillSourceId={prefillSourceId}
+                initialReferenceInspiration={initialReferenceInspiration}
+                onOpenPublishDrawer={onOpenPublishDrawer}
               />
             </div>
           </div>

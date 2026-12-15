@@ -227,6 +227,7 @@ export function extractClipboardImageFiles(
 
 export const ACCEPTED_DROPPED_IMAGE_EXT_PATTERN = /\.(png|jpe?g|webp|gif|avif)$/i;
 export const ACCEPTED_DROPPED_VIDEO_EXT_PATTERN = /\.(mp4|webm)$/i;
+export const ACCEPTED_DROPPED_HTML_EXT_PATTERN = /\.(html?|xhtml|mhtml)$/i;
 export const ACCEPTED_DROPPED_VIDEO_MIMES = new Set(["video/mp4", "video/webm"]);
 
 export function isSupportedDroppedMediaFile(file: Pick<File, "type" | "name">): boolean {
@@ -240,6 +241,13 @@ export function isSupportedDroppedMediaFile(file: Pick<File, "type" | "name">): 
   if (
     ACCEPTED_DROPPED_VIDEO_MIMES.has(mime) ||
     ACCEPTED_DROPPED_VIDEO_EXT_PATTERN.test(file.name)
+  ) {
+    return true;
+  }
+  if (
+    mime === "text/html" ||
+    mime === "application/xhtml+xml" ||
+    ACCEPTED_DROPPED_HTML_EXT_PATTERN.test(file.name)
   ) {
     return true;
   }
