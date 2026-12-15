@@ -202,13 +202,20 @@
   --bower-link-underline: rgba(244, 244, 245, 0.38);
 }
 
-/* Strip backdrop-filter blur from header/curtain for sharp studio clarity */
+/* Strip backdrop-filter blur and slow theme transitions for instant 0ms switch */
+.VPNav.VPNav,
 .VPNavBar.VPNavBar,
+.VPNavBar.VPNavBar .title,
+.VPNavBar.VPNavBar .content-body,
+.VPNavBar.VPNavBar .divider-line,
+.VPNavBar.VPNavBar .curtain,
 .VPNavBar.has-sidebar .content,
 .VPNavBar.has-sidebar .curtain,
-.VPLocalNav.VPLocalNav {
+.VPLocalNav.VPLocalNav,
+.VPSidebar.VPSidebar {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
+  transition: none;
 }
 
 .VPNavBar {
@@ -358,11 +365,20 @@
 .vp-doc :not(pre) > code {
   border: 1px solid var(--vp-c-divider);
   padding: 2px 6px;
+  transition: none;
 }
 
 .vp-doc div[class*="language-"] {
   border: 1px solid var(--vp-c-border);
   border-radius: 10px;
+  transition: none;
+}
+
+.vp-doc blockquote,
+.vp-doc blockquote > p,
+.vp-doc .custom-block,
+.vp-doc tr {
+  transition: none;
 }
 
 /* Guarantee Shiki comment tokens stay >= 4.5:1 in both themes */
@@ -515,14 +531,17 @@
   -webkit-overflow-scrolling: touch;
 }
 
+.vp-doc .kbd-combo {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  vertical-align: baseline;
+}
+
 .vp-doc th,
 .vp-doc td {
   vertical-align: top;
-}
-
-.vp-doc td:has(kbd),
-.vp-doc th:has(kbd) {
-  white-space: nowrap;
 }
 
 .vp-doc pre,

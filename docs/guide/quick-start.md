@@ -30,7 +30,7 @@ Bower 不需要注册账号，也不强制配置任何 AI 密钥。从下载打�
 你可以通过任意一种顺手的方式把素材放进 Bower：
 
 - **直接拖拽**：把电脑里的图片（PNG/JPG/WebP/GIF/AVIF）、微交互录屏（MP4/WebM）或超长网页全页截图，直接拖进 Bower 窗口任意位置（哪怕正停留在「我的组件库」也能直接拖入）。
-- **粘贴截图**：用系统或截图软件截好图，切回 Bower 按 <kbd>Ctrl</kbd> + <kbd>V</kbd>（macOS 为 <kbd>⌘</kbd> + <kbd>V</kbd>），零弹窗直接入库。
+- **粘贴截图**：用系统或截图软件截好图，切回 Bower 按 <span class="kbd-combo"><kbd>Ctrl</kbd> + <kbd>V</kbd></span>（macOS 为 <span class="kbd-combo"><kbd>⌘</kbd> + <kbd>V</kbd></span>），零弹窗直接入库。
 - **批量选择**：点击左上角 **「+ 收集素材」** 按钮一次导入多张素材，底部会显示平滑的实时导入进度条。
 
 导入后试试这三个顺手的动作：
