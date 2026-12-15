@@ -16,3 +16,5 @@ desktop.ini
 *.log
 docs/.vitepress/dist/
 docs/.vitepress/cache/
+.vercel
+.env*

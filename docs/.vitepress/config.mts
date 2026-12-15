@@ -8,6 +8,44 @@ export default defineConfig({
   cleanUrls: true,
   srcExclude: ["architecture-v3.md"],
   head: [["link", { rel: "icon", type: "image/png", href: "/favicon.png" }]],
+  markdown: {
+    config(md) {
+      const defaultImageRule = md.renderer.rules.image;
+      md.renderer.rules.image = (tokens, idx, options, env, self) => {
+        const rendered = defaultImageRule
+          ? defaultImageRule(tokens, idx, options, env, self)
+          : self.renderToken(tokens, idx, options);
+        const token = tokens[idx];
+        if (!token) {
+          return rendered;
+        }
+        const classAttr = token.attrGet("class") ?? "";
+        if (classAttr.split(/\s+/).includes("no-lightbox")) {
+          return rendered;
+        }
+        let linkDepth = 0;
+        for (let i = 0; i < idx; i += 1) {
+          const prev = tokens[i];
+          if (prev?.type === "link_open") {
+            linkDepth += 1;
+          } else if (prev?.type === "link_close" && linkDepth > 0) {
+            linkDepth -= 1;
+          }
+        }
+        if (linkDepth > 0) {
+          return rendered;
+        }
+        const rawAlt = token.children
+          ? self.renderInlineAsText(token.children, options, env)
+          : token.content;
+        const trimmedAlt = rawAlt.trim();
+        const ariaLabel = md.utils.escapeHtml(
+          trimmedAlt ? `放大查看截图：${trimmedAlt}` : "放大查看截图",
+        );
+        return `<button type="button" class="bower-shot-trigger" data-bower-lightbox-trigger aria-label="${ariaLabel}">${rendered}</button>`;
+      };
+    },
+  },
   themeConfig: {
     logo: "/logo.png",
     siteTitle: "Bower",
