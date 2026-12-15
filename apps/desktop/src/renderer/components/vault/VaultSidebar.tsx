@@ -9,7 +9,6 @@ import {
   FolderPlus,
   Pencil,
   Plus,
-  Tag,
   Trash2,
 } from "lucide-react";
 import * as React from "react";
@@ -69,7 +68,7 @@ function RowButton({
       aria-current={active ? "true" : undefined}
       onClick={onClick}
       className={cn(
-        "flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-[7px] px-1.5 text-left text-[11.5px] outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]",
+        "flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-left text-[11.5px] outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]",
         active
           ? "bg-[var(--bn-hi)] font-medium text-[var(--bn-ink)]"
           : "text-[var(--bn-dim)] hover:bg-[var(--bn-box)] hover:text-[var(--bn-ink)]",
@@ -171,7 +170,7 @@ export function VaultSidebar({
     <aside
       data-vault-sidebar=""
       aria-label="暗房侧栏"
-      className="flex w-[220px] shrink-0 flex-col border-r border-[var(--bn-line)] bg-[var(--bn-bar)]"
+      className="flex w-[228px] shrink-0 flex-col border-r border-[var(--bn-line)] bg-[var(--bn-bar)]"
     >
       <div className="flex h-9 shrink-0 items-center justify-between border-b border-[var(--bn-line)] px-3">
         <span className="text-[10.5px] font-semibold tracking-[0.08em] text-[var(--bn-dim)]">
@@ -182,7 +181,7 @@ export function VaultSidebar({
           onClick={onCollapse}
           aria-label="折叠左栏"
           title="折叠左栏"
-          className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[6px] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:bg-[var(--bn-box)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+          className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[6px] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:bg-[var(--bn-box)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
         >
           <ChevronRight className="size-3.5 rotate-180" aria-hidden="true" />
         </button>
@@ -259,7 +258,7 @@ export function VaultSidebar({
               onClick={() => beginCreateFolder(null)}
               aria-label="新建根文件夹"
               title="新建文件夹"
-              className="inline-flex size-5 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:bg-[var(--bn-box)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+              className="inline-flex size-5 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:bg-[var(--bn-box)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
             >
               <FolderPlus className="size-3.5" aria-hidden="true" />
             </button>
@@ -278,7 +277,7 @@ export function VaultSidebar({
                 onChange={(event) => setNewFolderName(event.target.value)}
                 placeholder={creatingParentId ? "子文件夹名称" : "文件夹名称"}
                 aria-label="新文件夹名称"
-                className="h-6 min-w-0 flex-1 rounded-[5px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-1.5 text-[11px] text-[var(--bn-ink)] outline-none focus:border-[var(--bn-gold)]"
+                className="h-6 min-w-0 flex-1 rounded-[5px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-1.5 text-[11px] text-[var(--bn-ink)] outline-none focus:border-[var(--bn-accent)]"
               />
               <button
                 type="submit"
@@ -309,7 +308,7 @@ export function VaultSidebar({
               return (
                 <div key={board.slug}>
                   <div
-                    className="group flex items-center gap-0.5"
+                    className="group relative flex items-center gap-0.5"
                     style={{ paddingLeft: depth * 12 }}
                   >
                     {hasChildren ? (
@@ -318,7 +317,7 @@ export function VaultSidebar({
                         onClick={() => onToggleFolderExpanded(board.slug)}
                         aria-label={`${expanded ? "收起" : "展开"}子文件夹 ${board.name}`}
                         aria-expanded={expanded}
-                        className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bn-dim)] outline-none hover:bg-[var(--bn-box)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                        className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bn-dim)] outline-none hover:bg-[var(--bn-box)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
                       >
                         {expanded ? (
                           <ChevronDown className="size-3" aria-hidden="true" />
@@ -342,7 +341,7 @@ export function VaultSidebar({
                           value={renameDraft}
                           onChange={(event) => setRenameDraft(event.target.value)}
                           aria-label="重命名文件夹"
-                          className="h-6 min-w-0 flex-1 rounded-[5px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-1.5 text-[11px] text-[var(--bn-ink)] outline-none focus:border-[var(--bn-gold)]"
+                          className="h-6 min-w-0 flex-1 rounded-[5px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-1.5 text-[11px] text-[var(--bn-ink)] outline-none focus:border-[var(--bn-accent)]"
                         />
                         <button
                           type="submit"
@@ -380,36 +379,38 @@ export function VaultSidebar({
                             {counts.folders[board.slug] ?? 0}
                           </span>
                         </RowButton>
-                        <button
-                          type="button"
-                          onClick={() => beginCreateFolder(board.slug)}
-                          aria-label={`新建子文件夹 ${board.name}`}
-                          title="新建子文件夹"
-                          className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bn-dim)] opacity-0 outline-none transition-opacity duration-150 hover:text-[var(--bn-ink)] focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)] group-hover:opacity-100"
-                        >
-                          <Plus className="size-3" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRenamingSlug(board.slug);
-                            setRenameDraft(board.name);
-                          }}
-                          aria-label={`重命名文件夹 ${board.name}`}
-                          title="重命名"
-                          className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bn-dim)] opacity-0 outline-none transition-opacity duration-150 hover:text-[var(--bn-ink)] focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)] group-hover:opacity-100"
-                        >
-                          <Pencil className="size-3" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeletingFolder(board)}
-                          aria-label={`删除文件夹 ${board.name}`}
-                          title="删除文件夹"
-                          className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bn-dim)] opacity-0 outline-none transition-opacity duration-150 hover:text-[var(--bower-host-danger)] focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)] group-hover:opacity-100"
-                        >
-                          <Trash2 className="size-3" aria-hidden="true" />
-                        </button>
+                        <div className="pointer-events-none absolute right-1 top-1/2 z-10 flex -translate-y-1/2 items-center gap-0.5 rounded-[6px] bg-[var(--bn-bar)] pl-1 opacity-0 shadow-[-8px_0_8px_var(--bn-bar)] transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+                          <button
+                            type="button"
+                            onClick={() => beginCreateFolder(board.slug)}
+                            aria-label={`新建子文件夹 ${board.name}`}
+                            title="新建子文件夹"
+                            className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:bg-[var(--bn-box)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
+                          >
+                            <Plus className="size-3" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingSlug(board.slug);
+                              setRenameDraft(board.name);
+                            }}
+                            aria-label={`重命名文件夹 ${board.name}`}
+                            title="重命名"
+                            className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:bg-[var(--bn-box)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
+                          >
+                            <Pencil className="size-3" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeletingFolder(board)}
+                            aria-label={`删除文件夹 ${board.name}`}
+                            title="删除文件夹"
+                            className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[5px] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bower-host-danger)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
+                          >
+                            <Trash2 className="size-3" aria-hidden="true" />
+                          </button>
+                        </div>
                       </>
                     )}
                   </div>
@@ -437,7 +438,7 @@ export function VaultSidebar({
                       type="button"
                       onClick={() => onToggleTagGroup(group.name)}
                       aria-expanded={showTags}
-                      className="flex w-full cursor-pointer items-center gap-1 rounded-[6px] px-2 py-1 text-left text-[11px] font-medium text-[var(--bn-dim)] outline-none hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                      className="flex w-full cursor-pointer items-center gap-1 rounded-[6px] px-2 py-1 text-left text-[11px] font-medium text-[var(--bn-dim)] outline-none hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
                     >
                       {showTags ? (
                         <ChevronDown className="size-3" aria-hidden="true" />
@@ -459,7 +460,10 @@ export function VaultSidebar({
                               testId={`vault-tag-${tag.path}`}
                               onClick={() => onSelect({ kind: "tag", tag: tag.path })}
                             >
-                              <Tag className="size-3 shrink-0" aria-hidden="true" />
+                              <span
+                                className="size-1.5 shrink-0 rounded-full bg-current opacity-35"
+                                aria-hidden="true"
+                              />
                               <span className="min-w-0 flex-1 truncate">
                                 {group.name === "标签" ? tag.label : `${group.name}/${tag.label}`}
                               </span>

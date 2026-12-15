@@ -110,7 +110,10 @@ export function TasteDnaPanel({
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="vault-taste-dna-panel">
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-3.5 py-3">
+      <div
+        className="bn-scroll-stable min-h-0 flex-1 space-y-4 overflow-y-auto px-3.5 py-3"
+        style={{ scrollbarGutter: "stable" }}
+      >
         <div className="flex items-center justify-between gap-2">
           <div>
             <p className="text-[12px] font-semibold text-[var(--bn-ink)]">
@@ -147,11 +150,16 @@ export function TasteDnaPanel({
                     entries.map((entry) => (
                       <li
                         key={entry.name}
-                        className="flex items-center justify-between gap-2 text-[10px] leading-4 text-[var(--bn-dim)]"
+                        className="flex items-start justify-between gap-2 text-[10px] leading-4 text-[var(--bn-dim)]"
                       >
-                        <span className="truncate font-mono">{entry.name}</span>
+                        <span className="shrink-0 font-mono">{entry.name}</span>
                         <span
-                          className="max-w-[110px] truncate font-mono text-[var(--bn-ink)]"
+                          className={cn(
+                            "font-mono text-[var(--bn-ink)]",
+                            dim.key === "motion"
+                              ? "min-w-0 flex-1 break-all text-right"
+                              : "max-w-[110px] truncate",
+                          )}
                           title={entry.value}
                         >
                           {entry.value}
@@ -172,7 +180,10 @@ export function TasteDnaPanel({
             <span className="text-[11.5px] font-medium text-[var(--bn-ink)]">主色色卡</span>
             <span className="text-[10px] text-[var(--bn-dim)]">点选即设为暗房锚点</span>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div
+            className="grid grid-cols-6 justify-items-center gap-2"
+            data-testid="taste-palette-grid"
+          >
             {palette.slice(0, 12).map((colorValue, index) => {
               const hex = oklchToDisplayHex(colorValue);
               const active =
@@ -188,9 +199,9 @@ export function TasteDnaPanel({
                   aria-pressed={active}
                   onClick={() => onSelectPrimary(colorValue)}
                   className={cn(
-                    "size-5 cursor-pointer rounded-full border border-black/20 outline-none transition-transform duration-150 hover:scale-110 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)] disabled:cursor-not-allowed disabled:opacity-40",
+                    "size-5 cursor-pointer rounded-full border border-black/20 outline-none transition-transform duration-150 hover:scale-110 focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] disabled:cursor-not-allowed disabled:opacity-40",
                     active &&
-                      "ring-2 ring-[var(--bn-gold)] ring-offset-1 ring-offset-[var(--bn-bar)]",
+                      "ring-2 ring-[var(--bn-swatch-ring)] ring-offset-2 ring-offset-[var(--bn-bar)] shadow-[0_0_0_4px_var(--bn-swatch-ring-soft)]",
                   )}
                   style={{ background: hex }}
                 />
@@ -270,7 +281,7 @@ export function TasteDnaPanel({
           disabled={!taste || !canPersist}
           onClick={onAiTasteProposal}
           data-testid="taste-dna-ai-proposal"
-          className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2.5 text-[11.5px] font-medium text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-gold)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)] disabled:cursor-not-allowed disabled:opacity-45"
+          className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2.5 text-[11.5px] font-medium text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-accent)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] disabled:cursor-not-allowed disabled:opacity-45"
         >
           <Sparkles className="size-3.5" aria-hidden="true" />
           <span>AI Taste 提议</span>
@@ -280,7 +291,7 @@ export function TasteDnaPanel({
           type="button"
           onClick={onSyncToLab}
           data-testid="taste-dna-sync-lab"
-          className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2.5 text-[11.5px] font-medium text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-gold)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+          className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2.5 text-[11.5px] font-medium text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-accent)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
         >
           <Palette className="size-3.5" aria-hidden="true" />
           <span>同步暗房主色至 Effect Lab</span>
@@ -301,7 +312,7 @@ export function TasteDnaPanel({
           type="button"
           onClick={() => void handleCopyDesignMd()}
           data-testid="taste-dna-copy-design-md"
-          className="inline-flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[9px] bg-[var(--bn-cta-bg)] px-3 text-[12px] font-semibold text-[var(--bn-cta-ink)] outline-none transition-opacity duration-150 hover:opacity-90 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+          className="bn-cta inline-flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[9px] px-3 text-[12px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bn-bar)]"
         >
           {copied ? (
             <Check className="size-3.5" aria-hidden="true" />

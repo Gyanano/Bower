@@ -195,7 +195,7 @@ export function PublishComponentDrawer({
                   key={item.id}
                   className="inline-flex items-center gap-1.5"
                   style={{
-                    color: active || done ? BN_TOKENS.gold : BN_TOKENS.dim,
+                    color: active || done ? BN_TOKENS.accent : BN_TOKENS.dim,
                     fontFamily: BN_MONO,
                   }}
                 >
@@ -275,7 +275,7 @@ export function PublishComponentDrawer({
                   >
                     <span
                       className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full"
-                      style={{ background: "rgba(255,202,121,0.16)", color: BN_TOKENS.gold }}
+                      style={{ background: "rgba(226,232,240,0.14)", color: BN_TOKENS.accent }}
                     >
                       <Check className="size-3" aria-hidden="true" />
                     </span>
@@ -317,7 +317,7 @@ export function PublishComponentDrawer({
                   color: BN_TOKENS.dim,
                 }}
               >
-                <div style={{ color: BN_TOKENS.gold }}>
+                <div style={{ color: BN_TOKENS.accent }}>
                   {BOWER_PUBLISH_CONTRACT.method} {BOWER_PUBLISH_CONTRACT.path}
                 </div>
                 <div className="mt-1">provider: {BOWER_PUBLISH_CONTRACT.provider}</div>
@@ -329,7 +329,7 @@ export function PublishComponentDrawer({
                 <div
                   role="status"
                   className="rounded-[8px] px-3 py-2 text-[12px]"
-                  style={{ background: "rgba(255,202,121,0.14)", color: BN_TOKENS.gold }}
+                  style={{ background: "rgba(226,232,240,0.12)", color: BN_TOKENS.accent }}
                 >
                   模拟发布完成 · 组件未上传。正式环境将按 bower-web 发布契约提交体检结果并等待审核。
                 </div>

@@ -1216,7 +1216,7 @@ export function ContrastGuardBadge({
         "rounded-[9px] border px-3 py-2.5",
         summary.allPassed
           ? "border-[var(--bower-host-success)]/30 bg-[var(--bower-host-success-soft)]"
-          : "border-amber-500/45 bg-amber-500/10",
+          : "border-[var(--bower-host-border-strong)] bg-[var(--bower-host-warning-soft)]",
       )}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1224,7 +1224,7 @@ export function ContrastGuardBadge({
           {summary.allPassed ? (
             <ShieldCheck className="size-4 shrink-0 text-[var(--bower-host-success)]" />
           ) : (
-            <AlertTriangle className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <AlertTriangle className="size-4 shrink-0 text-[var(--bower-host-ink-2)]" />
           )}
           <span className="tabular-nums">{summary.headline}</span>
         </div>
@@ -1241,7 +1241,9 @@ export function ContrastGuardBadge({
         <div
           className={cn(
             "mt-2 space-y-1 border-t pt-2",
-            summary.allPassed ? "border-[var(--bower-host-success)]/20" : "border-amber-500/25",
+            summary.allPassed
+              ? "border-[var(--bower-host-success)]/20"
+              : "border-[var(--bower-host-border-strong)]",
           )}
         >
           {rows.map((row) => (
@@ -1256,8 +1258,8 @@ export function ContrastGuardBadge({
                   <CheckCircle2 className="size-3 text-[var(--bower-host-success)]" />
                 ) : (
                   <>
-                    <AlertTriangle className="size-3 text-amber-600 dark:text-amber-400" />
-                    <span className="text-[11px] text-amber-700 dark:text-amber-300">
+                    <AlertTriangle className="size-3 text-[var(--bower-host-ink-2)]" />
+                    <span className="text-[11px] text-[var(--bower-host-ink-2)]">
                       未达 {row.requiredRatio}:1
                     </span>
                   </>

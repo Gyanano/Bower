@@ -259,10 +259,10 @@ describe("Track D studio optics and packaging guards", () => {
       expect(lightVars[required]).toBeDefined();
       expect(darkVars[required]).toBeDefined();
     }
-    expect(darkVars["--bower-host-studio-bg"]?.toLowerCase()).toBe("#09090b");
-    expect(darkVars["--bower-host-studio-panel"]?.toLowerCase()).toBe("#0c0c0f");
-    expect(darkVars["--bower-host-studio-surface"]?.toLowerCase()).toBe("#111115");
-    expect(lightVars["--bower-host-studio-bg"]?.toLowerCase()).toBe("#f8f5ef");
+    expect(darkVars["--bower-host-studio-bg"]?.toLowerCase()).toBe("#0b0b0e");
+    expect(darkVars["--bower-host-studio-panel"]?.toLowerCase()).toBe("#101014");
+    expect(darkVars["--bower-host-studio-surface"]?.toLowerCase()).toBe("#17171d");
+    expect(lightVars["--bower-host-studio-bg"]?.toLowerCase()).toBe("#f7f7f8");
 
     for (const [themeName, vars] of [
       ["light", lightVars],

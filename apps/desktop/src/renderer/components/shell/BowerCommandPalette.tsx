@@ -1,4 +1,19 @@
-import { Search } from "lucide-react";
+import {
+  Archive,
+  Boxes,
+  Command,
+  Compass,
+  Folder,
+  Image as ImageIcon,
+  Layers,
+  Moon,
+  Palette,
+  Search,
+  Sparkles,
+  Sun,
+  Tag,
+  Upload,
+} from "lucide-react";
 import * as React from "react";
 import { cn } from "@/lib/utils";
 
@@ -319,6 +334,56 @@ function buildPaletteItems(props: BowerCommandPaletteProps): BowerPaletteCommand
   return built;
 }
 
+const VIEW_PALETTE_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
+  vault: Archive,
+  explore: Compass,
+  lab: Sparkles,
+  studio: Boxes,
+};
+
+function resolvePaletteIcon(
+  item: BowerPaletteCommand,
+  theme: "light" | "dark" | undefined,
+): React.ReactNode {
+  if (item.icon) {
+    return item.icon;
+  }
+  const iconClass = "size-3.5";
+  if (item.group === "views") {
+    const viewId = item.id.replace(/^view:/, "");
+    const Icon = VIEW_PALETTE_ICONS[viewId] ?? Compass;
+    return <Icon className={iconClass} aria-hidden="true" />;
+  }
+  switch (item.group) {
+    case "effects":
+      return <Sparkles className={iconClass} aria-hidden="true" />;
+    case "vault":
+      return <ImageIcon className={iconClass} aria-hidden="true" />;
+    case "vault-folders":
+      return <Folder className={iconClass} aria-hidden="true" />;
+    case "vault-tags":
+      return <Tag className={iconClass} aria-hidden="true" />;
+    case "studio":
+      return <Boxes className={iconClass} aria-hidden="true" />;
+    case "taste":
+      return <Palette className={iconClass} aria-hidden="true" />;
+    case "actions":
+      if (item.id.includes("theme")) {
+        return theme === "light" ? (
+          <Moon className={iconClass} aria-hidden="true" />
+        ) : (
+          <Sun className={iconClass} aria-hidden="true" />
+        );
+      }
+      if (item.id.includes("publish")) {
+        return <Upload className={iconClass} aria-hidden="true" />;
+      }
+      return <Command className={iconClass} aria-hidden="true" />;
+    default:
+      return <Layers className={iconClass} aria-hidden="true" />;
+  }
+}
+
 function navigatorPlatformLabel(): string {
   if (typeof navigator === "undefined") {
     return "Ctrl";
@@ -408,7 +473,7 @@ export function BowerCommandPalette(props: BowerCommandPaletteProps): React.Reac
     // biome-ignore lint/a11y/noStaticElementInteractions: backdrop pointer dismissal closes the palette dialog
     <div
       role="presentation"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/45 px-4 pt-[12vh]"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-md px-4 pt-[12vh]"
       data-bower-command-palette=""
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
@@ -420,7 +485,7 @@ export function BowerCommandPalette(props: BowerCommandPaletteProps): React.Reac
         role="dialog"
         aria-modal="true"
         aria-label="快速查找"
-        className="w-full max-w-[640px] overflow-hidden rounded-[16px] border border-[var(--bn-line)] bg-[var(--bn-bar)] text-[var(--bn-ink)] shadow-[0_24px_70px_rgba(0,0,0,0.38)]"
+        className="w-full max-w-[640px] overflow-hidden rounded-[16px] border border-[var(--bn-line)] bg-[var(--surface-elevated)] text-[var(--bn-ink)] shadow-[0_24px_80px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.06)]"
       >
         <div className="flex items-center gap-2.5 border-b border-[var(--bn-line)] px-4 py-3">
           <Search className="size-4 shrink-0 text-[var(--bn-dim)]" aria-hidden="true" />
@@ -496,14 +561,24 @@ export function BowerCommandPalette(props: BowerCommandPaletteProps): React.Reac
                   data-bower-palette-item={item.id}
                   className={cn(
                     "flex w-full cursor-pointer items-center gap-3 rounded-[10px] px-3 py-2.5 text-left outline-none transition-colors duration-120",
-                    active ? "bg-[var(--bn-hi)] text-[var(--bn-ink)]" : "text-[var(--bn-ink)]",
+                    active
+                      ? "bg-[var(--bn-hi)] text-[var(--bn-ink)] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                      : "text-[var(--bn-ink)] hover:bg-[var(--bn-bg)]",
                   )}
                   onMouseEnter={() => setActiveIndex(index)}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => selectItem(item)}
                 >
-                  <span className="flex size-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[var(--bn-dim)]">
-                    {item.icon ?? <Search className="size-3.5" aria-hidden="true" />}
+                  <span
+                    data-palette-icon={item.group ?? "general"}
+                    className={cn(
+                      "flex size-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--bn-line)]",
+                      active
+                        ? "bg-[var(--bn-box)] text-[var(--bn-ink)]"
+                        : "bg-[var(--bn-bg)] text-[var(--bn-dim)]",
+                    )}
+                  >
+                    {resolvePaletteIcon(item, props.theme)}
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-[13px] font-medium">{item.title}</span>
@@ -529,6 +604,14 @@ export function BowerCommandPalette(props: BowerCommandPaletteProps): React.Reac
               );
             })
           )}
+        </div>
+
+        <div
+          data-testid="palette-footer"
+          className="flex h-8 shrink-0 items-center justify-between border-t border-[var(--bn-line)] bg-[var(--bn-bg)]/60 px-4 font-mono text-[10.5px] text-[var(--bn-dim)]"
+        >
+          <span>↑↓ 导航 · ↵ 打开 · Esc 关闭</span>
+          <span className="hidden sm:inline">Bower Command</span>
         </div>
       </div>
     </div>

@@ -36,7 +36,7 @@ function ModalShell({
     // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click delegates to the close action
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: "rgba(3,3,5,0.5)", backdropFilter: "blur(4px)" }}
+      style={{ background: "rgba(3,3,5,0.62)", backdropFilter: "blur(4px)" }}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -50,10 +50,10 @@ function ModalShell({
         style={{
           width,
           maxWidth: "calc(100vw - 32px)",
-          background: BN_TOKENS.bar,
+          background: "var(--surface-elevated)",
           color: BN_TOKENS.ink,
           border: `1px solid ${BN_TOKENS.line}`,
-          boxShadow: "0 28px 90px rgba(0,0,0,0.28)",
+          boxShadow: "0 24px 80px rgba(0,0,0,0.75), inset 0 1px 0 rgba(255,255,255,0.06)",
           fontFamily: BN_FONT,
         }}
       >
@@ -112,9 +112,9 @@ export function LoginDialog({
       >
         <div
           className="flex items-center gap-2 text-[12px] font-medium"
-          style={{ color: BN_TOKENS.gold }}
+          style={{ color: BN_TOKENS.ink }}
         >
-          <Sparkles className="size-3.5" aria-hidden="true" />
+          <Sparkles className="size-3.5" aria-hidden="true" style={{ color: BN_TOKENS.accent }} />
           已暂存 · {effectTitle || "当前特效"}
         </div>
         <p
@@ -130,8 +130,8 @@ export function LoginDialog({
         type="button"
         onClick={onLocalSignIn}
         data-testid="login-local-signin"
-        className="flex h-[42px] w-full cursor-pointer items-center justify-center gap-2 rounded-[8px] border-0 text-[13px] font-semibold"
-        style={{ background: BN_TOKENS.ink, color: BN_TOKENS.bg }}
+        className="bn-cta flex h-[42px] w-full cursor-pointer items-center justify-center gap-2 rounded-[8px] border-0 text-[13px] font-semibold"
+        style={{ background: BN_TOKENS.ctaBg, color: BN_TOKENS.ctaInk }}
       >
         本地开发体验登录{isCopy ? `并复制 ${actionText}` : ""}
       </button>
@@ -193,10 +193,12 @@ export function ZeroQuotaDialog({
           style={{ background: BN_TOKENS.box, border: `1px solid ${BN_TOKENS.line}` }}
         >
           <div className="flex items-center gap-2">
-            <Sparkles className="size-4" aria-hidden="true" style={{ color: BN_TOKENS.gold }} />
-            <h3 className="m-0 text-[15px] font-semibold">Pro 早鸟</h3>
+            <Sparkles className="size-4" aria-hidden="true" style={{ color: BN_TOKENS.accent }} />
+            <h3 className="m-0 text-[15px] font-semibold" style={{ color: BN_TOKENS.ink }}>
+              Pro 早鸟
+            </h3>
           </div>
-          <b className="text-[17px]" style={{ color: BN_TOKENS.gold }}>
+          <b className="text-[19px] tracking-[-0.01em]" style={{ color: BN_TOKENS.ink }}>
             {PRO_PRICING.yearlyLabel}
           </b>
           <p className="m-0 flex-1 text-[12px] leading-relaxed" style={{ color: BN_TOKENS.dim }}>
@@ -207,8 +209,8 @@ export function ZeroQuotaDialog({
             type="button"
             onClick={onUpgradePro}
             data-testid="zero-upgrade-pro"
-            className="flex h-[42px] w-full cursor-pointer items-center justify-center rounded-[8px] border-0 text-[13px] font-semibold"
-            style={{ background: BN_TOKENS.ink, color: BN_TOKENS.bg }}
+            className="bn-cta flex h-[42px] w-full cursor-pointer items-center justify-center rounded-[8px] border-0 text-[13px] font-semibold"
+            style={{ background: BN_TOKENS.ctaBg, color: BN_TOKENS.ctaInk }}
           >
             模拟开通 Pro
           </button>
@@ -219,10 +221,16 @@ export function ZeroQuotaDialog({
           style={{ background: BN_TOKENS.box, border: `1px solid ${BN_TOKENS.line}` }}
         >
           <div className="flex items-center gap-2">
-            <ShieldCheck className="size-4" aria-hidden="true" style={{ color: BN_TOKENS.gold }} />
-            <h3 className="m-0 text-[15px] font-semibold">发布组件换次</h3>
+            <ShieldCheck
+              className="size-4"
+              aria-hidden="true"
+              style={{ color: BN_TOKENS.accent }}
+            />
+            <h3 className="m-0 text-[15px] font-semibold" style={{ color: BN_TOKENS.ink }}>
+              发布组件换次
+            </h3>
           </div>
-          <b className="text-[17px]" style={{ color: BN_TOKENS.gold }}>
+          <b className="text-[19px] tracking-[-0.01em]" style={{ color: BN_TOKENS.ink }}>
             {PUBLISH_QUOTA_RULES.firstOrder} → {PUBLISH_QUOTA_RULES.steady}
           </b>
           <p className="m-0 text-[12px] leading-relaxed" style={{ color: BN_TOKENS.dim }}>
@@ -246,14 +254,18 @@ export function ZeroQuotaDialog({
         </div>
       </div>
 
-      <div
+      <details
+        data-testid="qualified-use-rules"
         className="rounded-[10px] p-4"
         style={{ background: BN_TOKENS.box, border: `1px solid ${BN_TOKENS.line}` }}
       >
-        <div className="text-[12px] font-medium" style={{ color: BN_TOKENS.ink }}>
-          Qualified Use 防刷铁律
-        </div>
-        <ul className="m-0 mt-2 grid list-none gap-1.5 p-0 md:grid-cols-2">
+        <summary
+          className="cursor-pointer select-none text-[12px] font-medium"
+          style={{ color: BN_TOKENS.dim }}
+        >
+          Qualified Use 防刷铁律 · {QUALIFIED_USE_RULES.length} 条规则
+        </summary>
+        <ul className="m-0 mt-3 grid list-none gap-1.5 p-0 md:grid-cols-2">
           {QUALIFIED_USE_RULES.map((rule) => (
             <li
               key={rule.id}
@@ -263,7 +275,7 @@ export function ZeroQuotaDialog({
               <Check
                 className="mt-0.5 size-3 shrink-0"
                 aria-hidden="true"
-                style={{ color: BN_TOKENS.gold }}
+                style={{ color: BN_TOKENS.accent }}
               />
               <span>
                 <span style={{ color: BN_TOKENS.ink }}>{rule.title}</span>：{rule.detail}
@@ -271,7 +283,7 @@ export function ZeroQuotaDialog({
             </li>
           ))}
         </ul>
-      </div>
+      </details>
     </ModalShell>
   );
 }

@@ -235,13 +235,13 @@ export function VaultInspector({
     <aside
       data-vault-inspector=""
       aria-label="暗房属性栏"
-      className="flex w-[268px] shrink-0 flex-col border-l border-[var(--bn-line)] bg-[var(--bn-bar)]"
+      className="flex w-[260px] shrink-0 flex-col border-l border-[var(--bn-line)] bg-[var(--bn-bar)]"
     >
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-[var(--bn-line)] px-2">
         <div
           role="tablist"
           aria-label="右栏面板切换"
-          className="flex min-w-0 flex-1 rounded-[8px] bg-[var(--bn-box)] p-0.5"
+          className="flex min-w-0 flex-1 rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-bg)] p-[3px] shadow-[inset_0_1px_2px_rgba(0,0,0,0.28)]"
         >
           <button
             type="button"
@@ -250,9 +250,9 @@ export function VaultInspector({
             data-testid="vault-inspector-tab-properties"
             onClick={() => onModeChange("properties")}
             className={cn(
-              "h-6 min-w-0 flex-1 cursor-pointer rounded-[6px] px-2 text-[11px] font-medium outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]",
+              "h-6 min-w-0 flex-1 cursor-pointer rounded-[6px] px-2 text-[11px] font-medium outline-none transition-[background-color,color,box-shadow] duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]",
               mode === "properties"
-                ? "bg-[var(--bn-bar)] text-[var(--bn-ink)]"
+                ? "bg-[var(--bn-box)] text-[var(--bn-ink)] shadow-[var(--bn-segment-shadow)]"
                 : "text-[var(--bn-dim)] hover:text-[var(--bn-ink)]",
             )}
           >
@@ -265,9 +265,9 @@ export function VaultInspector({
             data-testid="vault-inspector-tab-taste"
             onClick={() => onModeChange("taste")}
             className={cn(
-              "h-6 min-w-0 flex-1 cursor-pointer rounded-[6px] px-2 text-[11px] font-medium outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]",
+              "h-6 min-w-0 flex-1 cursor-pointer rounded-[6px] px-2 text-[11px] font-medium outline-none transition-[background-color,color,box-shadow] duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]",
               mode === "taste"
-                ? "bg-[var(--bn-bar)] text-[var(--bn-ink)]"
+                ? "bg-[var(--bn-box)] text-[var(--bn-ink)] shadow-[var(--bn-segment-shadow)]"
                 : "text-[var(--bn-dim)] hover:text-[var(--bn-ink)]",
             )}
           >
@@ -279,7 +279,7 @@ export function VaultInspector({
           onClick={onCollapse}
           aria-label="折叠右栏"
           title="折叠右栏"
-          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:bg-[var(--bn-box)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:bg-[var(--bn-box)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
         >
           <ChevronRight className="size-3.5" aria-hidden="true" />
         </button>
@@ -302,7 +302,8 @@ export function VaultInspector({
         </div>
       ) : (
         <div
-          className="min-h-0 flex-1 overflow-y-auto px-3 py-3"
+          className="bn-scroll-stable min-h-0 flex-1 overflow-y-auto px-3 py-3"
+          style={{ scrollbarGutter: "stable" }}
           data-testid="vault-properties-panel"
         >
           {selectedItem ? (
@@ -354,7 +355,7 @@ export function VaultInspector({
                 <button
                   type="button"
                   onClick={() => onQuickSetAccent(selectedItem)}
-                  className="inline-flex h-7 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2 text-[11px] font-medium text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-gold)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                  className="inline-flex h-7 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2 text-[11px] font-medium text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-accent)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
                 >
                   <span
                     className="size-2 rounded-full border border-[var(--bn-line)] ring-1 ring-black/15"
@@ -378,7 +379,7 @@ export function VaultInspector({
                     }
                   }}
                   aria-label="素材标题"
-                  className="h-8 w-full rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-2 text-[12px] text-[var(--bn-ink)] outline-none focus:border-[var(--bn-gold)]"
+                  className="h-8 w-full rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-2 text-[12px] text-[var(--bn-ink)] outline-none focus:border-[var(--bn-accent)]"
                 />
               </label>
 
@@ -391,7 +392,7 @@ export function VaultInspector({
                   rows={3}
                   aria-label="素材备注"
                   placeholder="记录这页打动你的地方…"
-                  className="w-full resize-y rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-2 py-1.5 text-[11.5px] leading-relaxed text-[var(--bn-ink)] outline-none focus:border-[var(--bn-gold)]"
+                  className="w-full resize-y rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-2 py-1.5 text-[11.5px] leading-relaxed text-[var(--bn-ink)] outline-none focus:border-[var(--bn-accent)]"
                 />
               </label>
 
@@ -408,7 +409,7 @@ export function VaultInspector({
                     <button
                       type="button"
                       onClick={() => void handleOpenSource()}
-                      className="inline-flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[11px] text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-gold)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                      className="inline-flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[11px] text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-accent)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
                     >
                       <ExternalLink className="size-3" aria-hidden="true" />
                       打开来源
@@ -416,7 +417,7 @@ export function VaultInspector({
                     <button
                       type="button"
                       onClick={() => void handleCopySource()}
-                      className="inline-flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[11px] text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-gold)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                      className="inline-flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[11px] text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-accent)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
                     >
                       <Copy className="size-3" aria-hidden="true" />
                       复制链接
@@ -440,9 +441,9 @@ export function VaultInspector({
                         aria-pressed={active}
                         onClick={() => handleToggleFolder(board.slug)}
                         className={cn(
-                          "inline-flex h-6 max-w-full cursor-pointer items-center gap-1 rounded-[6px] border px-1.5 text-[10.5px] outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]",
+                          "inline-flex h-6 max-w-full cursor-pointer items-center gap-1 rounded-[6px] border px-1.5 text-[10.5px] outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]",
                           active
-                            ? "border-[var(--bn-gold)] bg-[var(--bn-box)] text-[var(--bn-ink)]"
+                            ? "border-[var(--bn-accent)] bg-[var(--bn-box)] text-[var(--bn-ink)]"
                             : "border-[var(--bn-line)] bg-transparent text-[var(--bn-dim)] hover:text-[var(--bn-ink)]",
                         )}
                       >
@@ -494,7 +495,7 @@ export function VaultInspector({
                     onChange={(event) => setTagDraft(event.target.value)}
                     placeholder="添加标签，如 分组/标签"
                     aria-label="添加标签"
-                    className="h-7 min-w-0 flex-1 rounded-[6px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-2 text-[11px] text-[var(--bn-ink)] outline-none focus:border-[var(--bn-gold)]"
+                    className="h-7 min-w-0 flex-1 rounded-[6px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-2 text-[11px] text-[var(--bn-ink)] outline-none focus:border-[var(--bn-accent)]"
                   />
                   <button
                     type="submit"
@@ -510,7 +511,7 @@ export function VaultInspector({
                 type="button"
                 data-testid="vault-send-to-studio"
                 onClick={() => onSendToStudio(selectedItem)}
-                className="inline-flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[9px] bg-[var(--bn-cta-bg)] px-3 text-[12px] font-semibold text-[var(--bn-cta-ink)] outline-none transition-opacity duration-150 hover:opacity-90 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                className="bn-cta inline-flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[9px] px-3 text-[12px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bn-bar)]"
               >
                 <Send className="size-3.5" aria-hidden="true" />
                 <span>送入组件工坊 50/50 复刻</span>
@@ -520,7 +521,7 @@ export function VaultInspector({
                 <button
                   type="button"
                   onClick={() => void onRestoreItem(selectedItem.id)}
-                  className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2.5 text-[11.5px] font-medium text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-gold)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                  className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2.5 text-[11.5px] font-medium text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-accent)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
                 >
                   <RotateCcw className="size-3.5" aria-hidden="true" />
                   <span>还原素材</span>
@@ -529,7 +530,7 @@ export function VaultInspector({
                 <button
                   type="button"
                   onClick={() => void onTrashItem(selectedItem.id)}
-                  className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border border-[var(--bn-line)] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--bower-host-danger)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-danger-soft)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                  className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border border-[var(--bn-line)] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--bower-host-danger)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-danger-soft)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
                 >
                   <Trash2 className="size-3.5" aria-hidden="true" />
                   <span>移入回收站</span>
@@ -539,7 +540,7 @@ export function VaultInspector({
           ) : selectedFolder ? (
             <div className="space-y-3.5" data-testid="vault-folder-properties">
               <div className="flex items-center gap-2">
-                <span className="flex size-8 items-center justify-center rounded-[8px] bg-[var(--bn-box)] text-[var(--bn-gold)]">
+                <span className="flex size-8 items-center justify-center rounded-[8px] bg-[var(--bn-box)] text-[var(--bn-accent)]">
                   <FolderOpen className="size-4" aria-hidden="true" />
                 </span>
                 <div className="min-w-0">
@@ -566,7 +567,7 @@ export function VaultInspector({
                       }
                     }}
                     aria-label="文件夹名称"
-                    className="h-8 min-w-0 flex-1 rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-2 text-[12px] text-[var(--bn-ink)] outline-none focus:border-[var(--bn-gold)]"
+                    className="h-8 min-w-0 flex-1 rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-2 text-[12px] text-[var(--bn-ink)] outline-none focus:border-[var(--bn-accent)]"
                   />
                   <button
                     type="button"
@@ -586,7 +587,7 @@ export function VaultInspector({
               <button
                 type="button"
                 onClick={() => setConfirmDeleteFolderOpen(true)}
-                className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border border-[var(--bn-line)] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--bower-host-danger)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-danger-soft)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                className="inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border border-[var(--bn-line)] bg-transparent px-2.5 text-[11.5px] font-medium text-[var(--bower-host-danger)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-danger-soft)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
               >
                 <Trash2 className="size-3.5" aria-hidden="true" />
                 <span>删除文件夹</span>

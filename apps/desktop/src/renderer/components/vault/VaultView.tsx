@@ -139,11 +139,13 @@ const SIZE_FILTERS: ReadonlyArray<{ value: VaultSizeFilter; label: string }> = [
 
 function FilterPill({
   active,
+  emphasized = false,
   onClick,
   children,
   testId,
 }: {
   active: boolean;
+  emphasized?: boolean;
   onClick: () => void;
   children: React.ReactNode;
   testId?: string;
@@ -152,13 +154,16 @@ function FilterPill({
     <button
       type="button"
       data-testid={testId}
+      data-lit={active && emphasized ? "true" : "false"}
       aria-pressed={active}
       onClick={onClick}
       className={cn(
-        "inline-flex h-6 shrink-0 cursor-pointer items-center rounded-[6px] px-2 text-[10.5px] font-medium outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]",
-        active
-          ? "bg-[var(--bn-cta-bg)] text-[var(--bn-cta-ink)]"
-          : "bg-[var(--bn-box)] text-[var(--bn-dim)] hover:text-[var(--bn-ink)]",
+        "inline-flex h-[20px] shrink-0 cursor-pointer items-center rounded-[6px] border px-1 text-[9.5px] font-medium outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] focus-visible:shadow-[0_0_0_4px_var(--bn-glow)]",
+        active && emphasized
+          ? "border-[var(--bn-filter-active-border)] bg-[var(--bn-filter-active-bg)] text-[var(--bn-filter-active-ink)] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+          : active
+            ? "border-transparent bg-transparent text-[var(--bn-ink)]"
+            : "border-transparent bg-transparent text-[var(--bn-dim)] hover:text-[var(--bn-ink)]",
       )}
     >
       {children}
@@ -436,7 +441,10 @@ export function VaultView({
       )}
 
       <section className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--bn-line)] bg-[var(--bn-bar)] px-3 py-2">
+        <div
+          data-testid="vault-toolbar"
+          className="flex h-10 shrink-0 items-center gap-1.5 overflow-hidden border-b border-[var(--bn-line)] bg-[var(--bn-bar)] px-3"
+        >
           <button
             type="button"
             onClick={() =>
@@ -444,7 +452,7 @@ export function VaultView({
             }
             aria-label={snapshot.leftCollapsed ? "展开左栏" : "折叠左栏"}
             title={snapshot.leftCollapsed ? "展开左栏" : "折叠左栏"}
-            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
           >
             <PanelLeft className="size-3.5" aria-hidden="true" />
           </button>
@@ -455,7 +463,7 @@ export function VaultView({
             disabled={!canGoBackVaultHistory(history)}
             aria-label="后退"
             title="后退"
-            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)] disabled:cursor-not-allowed disabled:opacity-35"
+            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] disabled:cursor-not-allowed disabled:opacity-35"
           >
             <ArrowLeft className="size-3.5" aria-hidden="true" />
           </button>
@@ -465,12 +473,12 @@ export function VaultView({
             disabled={!canGoForwardVaultHistory(history)}
             aria-label="前进"
             title="前进"
-            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)] disabled:cursor-not-allowed disabled:opacity-35"
+            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] disabled:cursor-not-allowed disabled:opacity-35"
           >
             <ArrowRight className="size-3.5" aria-hidden="true" />
           </button>
 
-          <label className="relative flex h-7 min-w-[130px] flex-1 items-center gap-1.5 rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-2 focus-within:border-[var(--bn-gold)]">
+          <label className="relative flex h-7 min-w-[96px] flex-1 items-center gap-1.5 rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-2 focus-within:border-[var(--bn-accent)] focus-within:shadow-[0_0_0_3px_var(--bn-glow)]">
             <Search className="size-3.5 shrink-0 text-[var(--bn-dim)]" aria-hidden="true" />
             <input
               type="search"
@@ -495,6 +503,61 @@ export function VaultView({
           </label>
 
           <div
+            role="toolbar"
+            className="flex shrink-0 items-center gap-0.5"
+            aria-label="按颜色筛选"
+            data-testid="vault-color-filter"
+          >
+            <span
+              aria-hidden="true"
+              className="mr-0.5 inline-block size-4 shrink-0 rounded-full border border-[var(--bn-line)]"
+              style={{
+                background:
+                  "conic-gradient(from 0deg, #e5484d, #f5a524, #d4d44a, #46c46a, #38bdf8, #6366f1, #b45cf0, #e5484d)",
+              }}
+            />
+            {COLOR_SWATCHES.map((swatch) =>
+              swatch.oklch === null ? (
+                <button
+                  key={swatch.id}
+                  type="button"
+                  onClick={() => applySnapshot((prev) => ({ ...prev, colorFilter: null }))}
+                  aria-label="清空颜色"
+                  title="清空颜色"
+                  className="inline-flex size-4 cursor-pointer items-center justify-center rounded-full border border-[var(--bn-line)] bg-[var(--bn-box)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
+                >
+                  <X className="size-2.5" aria-hidden="true" />
+                </button>
+              ) : (
+                <button
+                  key={swatch.id}
+                  type="button"
+                  aria-label={`按颜色筛选：${swatch.label}`}
+                  title={`按颜色筛选：${swatch.label}`}
+                  aria-pressed={snapshot.colorFilter?.oklch === swatch.oklch}
+                  onClick={() => {
+                    const targetOklch = swatch.oklch;
+                    if (!targetOklch) return;
+                    applySnapshot((prev) => ({
+                      ...prev,
+                      colorFilter:
+                        prev.colorFilter?.oklch === targetOklch
+                          ? null
+                          : { oklch: targetOklch, hex: swatch.hex, label: swatch.label },
+                    }));
+                  }}
+                  className={cn(
+                    "size-3.5 cursor-pointer rounded-full border border-black/20 outline-none transition-transform duration-150 hover:scale-110 focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]",
+                    snapshot.colorFilter?.oklch === swatch.oklch &&
+                      "ring-2 ring-[var(--bn-accent)] ring-offset-1 ring-offset-[var(--bn-bar)]",
+                  )}
+                  style={{ background: swatch.hex }}
+                />
+              ),
+            )}
+          </div>
+
+          <div
             className="flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-2"
             title="缩略图大小"
           >
@@ -513,9 +576,10 @@ export function VaultView({
               }
               aria-label="缩略图大小"
               data-testid="vault-zoom-slider"
-              className="h-1 w-[74px] cursor-pointer accent-[var(--bn-gold)]"
+              className="bn-range w-[56px]"
+              style={{ "--bn-range-percent": `${zoomSlider}%` } as React.CSSProperties}
             />
-            <span className="w-[34px] shrink-0 text-right font-mono text-[10px] tabular-nums text-[var(--bn-dim)]">
+            <span className="w-[32px] shrink-0 text-right font-mono text-[10px] tabular-nums text-[var(--bn-dim)]">
               {snapshot.zoomWidth}px
             </span>
           </div>
@@ -529,7 +593,7 @@ export function VaultView({
               aria-haspopup="menu"
               aria-expanded={collectMenuOpen}
               onClick={() => setCollectMenuOpen((open) => !open)}
-              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] bg-[var(--bn-cta-bg)] px-2.5 text-[11.5px] font-semibold text-[var(--bn-cta-ink)] outline-none transition-opacity duration-150 hover:opacity-90 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+              className="bn-cta inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] px-2.5 text-[11.5px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bn-bar)]"
             >
               <Plus className="size-3.5" aria-hidden="true" />
               <span>收集</span>
@@ -539,7 +603,7 @@ export function VaultView({
               <div
                 role="menu"
                 data-testid="vault-collect-menu"
-                className="absolute right-0 top-8 z-40 w-[196px] rounded-[10px] border border-[var(--bn-line)] bg-[var(--bn-bar)] p-1 shadow-[0_18px_44px_rgba(0,0,0,0.28)]"
+                className="bn-elevated absolute right-0 top-8 z-40 w-[196px] rounded-[10px] border border-[var(--bn-line)] bg-[var(--surface-elevated)] p-1"
               >
                 <button
                   type="button"
@@ -548,7 +612,7 @@ export function VaultView({
                     setCollectMenuOpen(false);
                     fileInputRef.current?.click();
                   }}
-                  className="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[11.5px] text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:bg-[var(--bn-box)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[11.5px] text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:bg-[var(--bn-box)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
                 >
                   <FolderPlus className="size-3.5 text-[var(--bn-dim)]" aria-hidden="true" />
                   <span className="min-w-0 flex-1">
@@ -565,9 +629,9 @@ export function VaultView({
                     setCollectMenuOpen(false);
                     onOpenExtensionGuide?.();
                   }}
-                  className="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[11.5px] text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:bg-[var(--bn-box)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[11.5px] text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:bg-[var(--bn-box)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
                 >
-                  <span className="flex size-4 items-center justify-center rounded-[4px] bg-[var(--bn-box)] font-mono text-[9px] text-[var(--bn-gold)]">
+                  <span className="flex size-4 items-center justify-center rounded-[4px] bg-[var(--bn-box)] font-mono text-[9px] text-[var(--bn-accent)]">
                     55
                   </span>
                   <span className="min-w-0 flex-1">
@@ -601,103 +665,28 @@ export function VaultView({
             }
             aria-label={snapshot.rightCollapsed ? "展开右栏" : "折叠右栏"}
             title={snapshot.rightCollapsed ? "展开右栏" : "折叠右栏"}
-            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
           >
             <PanelRight className="size-3.5" aria-hidden="true" />
           </button>
-
-          {isTrashMode && (
-            <div className="flex shrink-0 items-center gap-1.5" data-testid="vault-trash-actions">
-              <button
-                type="button"
-                disabled={!selectedTrashedItem}
-                onClick={() => {
-                  if (!selectedTrashedItem) return;
-                  void Promise.resolve(onRestoreItem?.(selectedTrashedItem.id));
-                }}
-                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2 text-[11px] font-medium text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-gold)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)] disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <RotateCcw className="size-3" aria-hidden="true" />
-                还原选中
-              </button>
-              <button
-                type="button"
-                onClick={() => setEmptyTrashConfirmOpen(true)}
-                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--bn-line)] bg-transparent px-2 text-[11px] font-medium text-[var(--bower-host-danger)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-danger-soft)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
-              >
-                <Trash2 className="size-3" aria-hidden="true" />
-                清空回收站
-              </button>
-            </div>
-          )}
         </div>
 
         <div
-          className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-[var(--bn-line)] bg-[var(--bn-bar)] px-3 py-2"
+          className="flex h-9 shrink-0 flex-nowrap items-center gap-1.5 overflow-hidden border-b border-[var(--bn-line)] bg-[var(--bn-bar)] px-2"
           data-testid="vault-filter-bar"
         >
           <div
             role="toolbar"
-            className="flex items-center gap-1"
-            aria-label="按颜色筛选"
-            data-testid="vault-color-filter"
+            className="flex shrink-0 items-center gap-0.5"
+            aria-label="按时间筛选"
           >
-            <span
-              aria-hidden="true"
-              className="mr-0.5 inline-block size-5 shrink-0 rounded-full border border-[var(--bn-line)]"
-              style={{
-                background:
-                  "conic-gradient(from 0deg, #e5484d, #f5a524, #d4d44a, #46c46a, #38bdf8, #6366f1, #b45cf0, #e5484d)",
-              }}
-            />
-            {COLOR_SWATCHES.map((swatch) =>
-              swatch.oklch === null ? (
-                <button
-                  key={swatch.id}
-                  type="button"
-                  onClick={() => applySnapshot((prev) => ({ ...prev, colorFilter: null }))}
-                  aria-label="清空颜色"
-                  title="清空颜色"
-                  className="inline-flex size-5 cursor-pointer items-center justify-center rounded-full border border-[var(--bn-line)] bg-[var(--bn-box)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
-                >
-                  <X className="size-2.5" aria-hidden="true" />
-                </button>
-              ) : (
-                <button
-                  key={swatch.id}
-                  type="button"
-                  aria-label={`按颜色筛选：${swatch.label}`}
-                  title={`按颜色筛选：${swatch.label}`}
-                  aria-pressed={snapshot.colorFilter?.oklch === swatch.oklch}
-                  onClick={() => {
-                    const targetOklch = swatch.oklch;
-                    if (!targetOklch) return;
-                    applySnapshot((prev) => ({
-                      ...prev,
-                      colorFilter:
-                        prev.colorFilter?.oklch === targetOklch
-                          ? null
-                          : { oklch: targetOklch, hex: swatch.hex, label: swatch.label },
-                    }));
-                  }}
-                  className={cn(
-                    "size-4 cursor-pointer rounded-full border border-black/20 outline-none transition-transform duration-150 hover:scale-110 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]",
-                    snapshot.colorFilter?.oklch === swatch.oklch &&
-                      "ring-2 ring-[var(--bn-gold)] ring-offset-1 ring-offset-[var(--bn-bar)]",
-                  )}
-                  style={{ background: swatch.hex }}
-                />
-              ),
-            )}
-          </div>
-
-          <div role="toolbar" className="flex flex-wrap items-center gap-1" aria-label="按时间筛选">
-            <span className="text-[10px] text-[var(--bn-dim)]">时间</span>
+            <span className="text-[9.5px] text-[var(--bn-dim)]">时间</span>
             {TIME_FILTERS.map((option) => (
               <FilterPill
                 key={option.value}
                 testId={`vault-time-${option.value}`}
                 active={snapshot.timeFilter === option.value}
+                emphasized={option.value !== "all"}
                 onClick={() => applySnapshot((prev) => ({ ...prev, timeFilter: option.value }))}
               >
                 {option.label}
@@ -705,13 +694,18 @@ export function VaultView({
             ))}
           </div>
 
-          <div role="toolbar" className="flex flex-wrap items-center gap-1" aria-label="按类型筛选">
-            <span className="text-[10px] text-[var(--bn-dim)]">类型</span>
+          <div
+            role="toolbar"
+            className="flex shrink-0 items-center gap-0.5"
+            aria-label="按类型筛选"
+          >
+            <span className="text-[9.5px] text-[var(--bn-dim)]">类型</span>
             {TYPE_FILTERS.map((option) => (
               <FilterPill
                 key={option.value}
                 testId={`vault-type-${option.value}`}
                 active={snapshot.typeFilter === option.value}
+                emphasized={option.value !== "all"}
                 onClick={() => applySnapshot((prev) => ({ ...prev, typeFilter: option.value }))}
               >
                 {option.label}
@@ -719,13 +713,18 @@ export function VaultView({
             ))}
           </div>
 
-          <div role="toolbar" className="flex flex-wrap items-center gap-1" aria-label="按尺寸筛选">
-            <span className="text-[10px] text-[var(--bn-dim)]">尺寸</span>
+          <div
+            role="toolbar"
+            className="flex shrink-0 items-center gap-0.5"
+            aria-label="按尺寸筛选"
+          >
+            <span className="text-[9.5px] text-[var(--bn-dim)]">尺寸</span>
             {SIZE_FILTERS.map((option) => (
               <FilterPill
                 key={option.value}
                 testId={`vault-size-${option.value}`}
                 active={snapshot.sizeFilter === option.value}
+                emphasized={option.value !== "all"}
                 onClick={() => applySnapshot((prev) => ({ ...prev, sizeFilter: option.value }))}
               >
                 {option.label}
@@ -733,10 +732,38 @@ export function VaultView({
             ))}
           </div>
 
-          <span className="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-[var(--bn-dim)]">
+          <span className="ml-auto shrink-0 font-mono text-[9.5px] tabular-nums text-[var(--bn-dim)]">
             {filteredItems.length} 项 · {columns} 列
           </span>
         </div>
+
+        {isTrashMode && (
+          <div
+            className="flex h-9 shrink-0 items-center gap-1.5 border-b border-[var(--bn-line)] bg-[var(--bn-bar)] px-3"
+            data-testid="vault-trash-actions"
+          >
+            <button
+              type="button"
+              disabled={!selectedTrashedItem}
+              onClick={() => {
+                if (!selectedTrashedItem) return;
+                void Promise.resolve(onRestoreItem?.(selectedTrashedItem.id));
+              }}
+              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2 text-[11px] font-medium text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-accent)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <RotateCcw className="size-3" aria-hidden="true" />
+              还原选中
+            </button>
+            <button
+              type="button"
+              onClick={() => setEmptyTrashConfirmOpen(true)}
+              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] border border-[var(--bn-line)] bg-transparent px-2 text-[11px] font-medium text-[var(--bower-host-danger)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-danger-soft)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
+            >
+              <Trash2 className="size-3" aria-hidden="true" />
+              清空回收站
+            </button>
+          </div>
+        )}
 
         <div className="relative min-h-0 flex-1 overflow-y-auto px-3.5 py-3">
           <div ref={gridHostRef}>
@@ -774,10 +801,10 @@ export function VaultView({
                       data-vault-card={item.id}
                       data-selected={selected ? "true" : undefined}
                       className={cn(
-                        "group relative overflow-hidden rounded-[10px] border bg-[var(--bn-bar)] transition-colors duration-150",
+                        "group relative overflow-hidden rounded-[10px] border bg-[var(--bn-bar)] transition-[border-color,box-shadow,transform] duration-150",
                         selected
-                          ? "border-[var(--bn-gold)]"
-                          : "border-[var(--bn-line)] hover:border-[var(--bn-gold)]",
+                          ? "border-transparent ring-1 ring-[rgba(17,17,20,0.45)] shadow-[0_0_0_3px_rgba(17,17,20,0.06)] dark:ring-white/45 dark:shadow-[0_0_0_3px_rgba(255,255,255,0.06)]"
+                          : "border-[var(--bn-line)] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] ring-1 ring-inset ring-white/[0.06] hover:border-[var(--bn-accent)]/35",
                       )}
                     >
                       <button
@@ -785,7 +812,7 @@ export function VaultView({
                         onClick={() => setSelectedId(item.id)}
                         onDoubleClick={() => onOpenQuickLook?.(item)}
                         aria-label={`选中素材 ${item.title || "未命名素材"}`}
-                        className="block w-full cursor-pointer text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--bn-gold)]"
+                        className="block w-full cursor-pointer text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--bn-accent)]"
                       >
                         <div className="relative aspect-[4/3] overflow-hidden bg-[var(--bn-box)]">
                           <img
@@ -806,7 +833,7 @@ export function VaultView({
                           />
                           <span
                             data-vault-badge={badge}
-                            className="absolute right-1.5 top-1.5 rounded-[5px] border border-[var(--bn-line)] bg-[var(--bn-bar)] px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-[var(--bn-ink)]"
+                            className="absolute right-1.5 top-1.5 rounded-[5px] border border-white/10 bg-black/55 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide text-white backdrop-blur-md"
                           >
                             {badge}
                           </span>
@@ -831,7 +858,7 @@ export function VaultView({
                           aria-label={`送入组件工坊 50/50 ${item.title || "素材"}`}
                           title="送入组件工坊 50/50"
                           onClick={() => onSendToStudio?.(item)}
-                          className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] bg-[var(--bn-cta-bg)] px-2 text-[10px] font-semibold text-[var(--bn-cta-ink)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                          className="bn-cta inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[10px] font-semibold outline-none backdrop-blur-md focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
                         >
                           50/50
                         </button>
@@ -842,7 +869,7 @@ export function VaultView({
                             aria-label={`还原 ${item.title || "素材"}`}
                             title="还原"
                             onClick={() => void Promise.resolve(onRestoreItem?.(item.id))}
-                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] border border-[var(--bn-line)] bg-[var(--bn-bar)] px-2 text-[10px] font-medium text-[var(--bn-ink)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] border border-white/10 bg-black/55 px-2 text-[10px] font-medium text-white outline-none backdrop-blur-md focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
                           >
                             <RotateCcw className="size-3" aria-hidden="true" />
                             还原
@@ -854,7 +881,7 @@ export function VaultView({
                             aria-label={`移入回收站 ${item.title || "素材"}`}
                             title="移入回收站"
                             onClick={() => void Promise.resolve(onTrashItem?.(item.id))}
-                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] border border-[var(--bn-line)] bg-[var(--bn-bar)] px-2 text-[10px] font-medium text-[var(--bn-ink)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+                            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-[6px] border border-white/10 bg-black/55 px-2 text-[10px] font-medium text-white outline-none backdrop-blur-md focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
                           >
                             <Trash2 className="size-3" aria-hidden="true" />
                             回收站
@@ -874,7 +901,7 @@ export function VaultView({
                 type="button"
                 disabled={loadingMore}
                 onClick={onLoadMore}
-                className="inline-flex h-8 cursor-pointer items-center rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-3 text-[11.5px] text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-gold)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)] disabled:opacity-45"
+                className="inline-flex h-8 cursor-pointer items-center rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-3 text-[11.5px] text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-accent)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] disabled:opacity-45"
               >
                 {loadingMore ? "正在加载…" : "加载更多素材"}
               </button>
@@ -884,7 +911,7 @@ export function VaultView({
           {dragActive && (
             <div
               data-testid="vault-drop-overlay"
-              className="pointer-events-none absolute inset-2 z-30 flex items-center justify-center rounded-[12px] border-2 border-dashed border-[var(--bn-gold)] bg-[var(--bn-bar)]/95"
+              className="pointer-events-none absolute inset-2 z-30 flex items-center justify-center rounded-[12px] border-2 border-dashed border-[var(--bn-accent)] bg-[var(--bn-bar)]/95 shadow-[0_0_0_4px_var(--bn-glow)]"
             >
               <div className="text-center">
                 <p className="text-[14px] font-semibold text-[var(--bn-ink)]">松开以收集到本机</p>

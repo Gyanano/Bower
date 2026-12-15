@@ -114,8 +114,8 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
           className="relative isolate grid min-h-[clamp(236px,30vh,320px)] cursor-pointer items-center overflow-hidden rounded-[16px]"
           style={{
             boxShadow: `inset 0 0 0 1px ${BN_TOKENS.line}`,
-            background: "#151517",
-            color: "#E8E6E2",
+            background: "linear-gradient(105deg, #0d0d11 0%, #0b0b0e 58%, #0a0a0d 100%)",
+            color: "#ECECEF",
             paddingLeft: "3.4vw",
           }}
         >
@@ -123,29 +123,36 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 -z-10"
             style={{
-              background: `radial-gradient(ellipse 44% 110% at 67% 45%, ${activeHero.accentHex}, transparent)`,
-              opacity: 0.17,
+              background:
+                "radial-gradient(ellipse 52% 115% at 24% 12%, rgba(226,232,240,0.07), transparent 68%)",
             }}
           />
           <div
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 -z-10"
             style={{
-              backgroundImage: "radial-gradient(rgba(238,238,255,0.25) 0.7px, transparent 0.9px)",
+              backgroundImage: "radial-gradient(rgba(226,232,240,0.13) 0.7px, transparent 0.9px)",
               backgroundSize: "17px 17px",
-              opacity: 0.55,
+              opacity: 0.3,
+              maskImage: "linear-gradient(90deg, black 0%, transparent 62%)",
+              WebkitMaskImage: "linear-gradient(90deg, black 0%, transparent 62%)",
             }}
           />
           <div
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 -z-10"
             style={{
-              background: `radial-gradient(ellipse 52% 145% at 78% 50%, ${activeHero.accentHex}33, transparent 72%)`,
+              background:
+                "radial-gradient(ellipse 52% 145% at 78% 50%, rgba(148,185,255,0.10), transparent 72%)",
             }}
           />
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 right-0 -z-10 w-[54%]"
+            className="pointer-events-none absolute inset-y-0 right-0 z-0 w-[58%]"
+            style={{
+              maskImage: "linear-gradient(to right, transparent 0%, black 30%)",
+              WebkitMaskImage: "linear-gradient(to right, transparent 0%, black 30%)",
+            }}
           >
             <EffectInstance
               effectId={activeHero.id}
@@ -153,10 +160,21 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
               className="h-full w-full"
             />
           </div>
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 right-0 z-0 w-[58%]"
+            style={{
+              background:
+                "linear-gradient(90deg, #0d0d11 0%, rgba(13,13,17,0.88) 14%, rgba(13,13,17,0.32) 34%, transparent 54%)",
+            }}
+          />
 
           <div className="relative z-10 max-w-[56%] pb-8 pt-7">
-            <div className="flex items-center gap-2 text-[13px]" style={{ color: BN_TOKENS.gold }}>
-              <Sparkles className="size-4" aria-hidden="true" />
+            <div
+              className="inline-flex items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-[11px] tracking-[0.08em]"
+              style={{ color: BN_TOKENS.accent }}
+            >
+              <Sparkles className="size-3.5" aria-hidden="true" />
               <span>编辑精选</span>
               <span style={{ color: BN_TOKENS.dim, fontFamily: "ui-monospace, Menlo, monospace" }}>
                 {String(heroIndex + 1).padStart(2, "0")} /{" "}
@@ -185,8 +203,13 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
                 event.stopPropagation();
                 onOpenEffect(activeHero.id);
               }}
-              className="inline-flex h-[38px] cursor-pointer items-center gap-2 rounded-[8px] px-4 text-[13px] font-semibold"
-              style={{ background: BN_TOKENS.ink, color: BN_TOKENS.bg, border: 0 }}
+              className="inline-flex h-[38px] cursor-pointer items-center gap-2 rounded-[8px] px-4 text-[13px] font-semibold transition-[filter,transform] duration-150 hover:brightness-[1.04] active:translate-y-[0.5px]"
+              style={{
+                background: BN_TOKENS.ctaBg,
+                color: BN_TOKENS.ctaInk,
+                border: 0,
+                boxShadow: "inset 0 1px 0 rgba(255,255,255,0.9)",
+              }}
             >
               进入调参
               <ArrowUpRight className="size-4" aria-hidden="true" />
@@ -286,10 +309,11 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
             data-effect-card={effect.id}
           >
             <div
-              className="relative isolate grid aspect-[1.82] place-items-center overflow-hidden rounded-[11px]"
+              className="relative isolate grid aspect-[1.82] place-items-center overflow-hidden rounded-[11px] border border-white/[0.08]"
               style={{
-                background: "#151517",
-                boxShadow: `inset 0 0 0 1px ${BN_TOKENS.line}`,
+                background:
+                  "radial-gradient(ellipse 78% 62% at 50% 0%, rgba(226,232,240,0.10), transparent 70%), #111115",
+                boxShadow: "inset 0 1px 0 rgba(255,255,255,0.06)",
               }}
             >
               <EffectInstance
@@ -300,7 +324,11 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
               />
               <span
                 className="pointer-events-none absolute bottom-2.5 right-2.5 inline-flex translate-y-1 items-center gap-1 rounded-[7px] px-3 py-1.5 text-[12px] font-semibold opacity-0 transition-[opacity,transform] duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-focus-visible:translate-y-0 group-focus-visible:opacity-100"
-                style={{ background: BN_TOKENS.ink, color: BN_TOKENS.bg }}
+                style={{
+                  background: BN_TOKENS.ctaBg,
+                  color: BN_TOKENS.ctaInk,
+                  boxShadow: "inset 0 1px 0 rgba(255,255,255,0.9)",
+                }}
               >
                 进入调参
                 <ArrowUpRight className="size-3.5" aria-hidden="true" />

@@ -178,7 +178,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
               onClick={() =>
                 void handleCreateManualDraft(prefillSourceId ? [prefillSourceId] : undefined)
               }
-              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-transparent bg-[var(--bower-host-accent)] px-3 text-[12px] font-medium text-[var(--bower-host-accent-fg)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-accent-hover)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
+              className="bn-cta inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-transparent px-3 text-[12px] font-medium outline-none disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
             >
               <Plus className="size-3.5" />
               <span>{creatingDraft ? "创建中…" : "新建组件"}</span>
@@ -218,7 +218,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
                 onClick={() =>
                   void handleCreateManualDraft(prefillSourceId ? [prefillSourceId] : undefined)
                 }
-                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] border border-transparent bg-[var(--bower-host-accent)] px-3 text-[12px] font-medium text-[var(--bower-host-accent-fg)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-accent-hover)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
+                className="bn-cta inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] border border-transparent px-3 text-[12px] font-medium outline-none disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
               >
                 <Plus className="size-3.5" />
                 <span>新建组件</span>

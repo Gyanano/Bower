@@ -123,7 +123,6 @@ export function BowerNextShell({
   onThemeChange,
   account,
   onPublishComponent,
-  onOpenVault,
   onOpenSettings,
   onAccountClick,
   paletteOpen,
@@ -243,22 +242,22 @@ export function BowerNextShell({
   return (
     <div
       className={cn(
-        "flex h-screen w-screen flex-col overflow-hidden bg-[var(--bn-bar)] text-[var(--bn-ink)]",
+        "flex h-screen w-screen flex-col overflow-hidden bg-[var(--bn-shell)] text-[var(--bn-ink)]",
         className,
       )}
       data-bower-next-shell=""
       data-theme={currentTheme}
       data-active-view={currentView}
     >
-      <header className="flex h-11 shrink-0 items-center gap-3 border-b border-[var(--bn-line)] bg-[var(--bn-bar)] px-3">
+      <header className="flex h-11 shrink-0 items-center gap-3 border-b border-[var(--bn-line)] bg-[var(--bn-shell)] px-3">
         <div className="flex shrink-0 items-center gap-2">
-          <span className="flex size-6 items-center justify-center rounded-[7px] bg-[var(--bn-bg)] text-[var(--bn-ink)]">
+          <span className="flex size-6 items-center justify-center rounded-[7px] border border-white/[0.06] bg-white/[0.04] text-[var(--bn-ink)]">
             <BowerMark title="" className="size-4" />
           </span>
           <span className="text-[14px] font-semibold tracking-[-0.015em] text-[var(--bn-ink)]">
             Bower
           </span>
-          <span className="rounded-[5px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-[0.08em] text-[var(--bn-gold)]">
+          <span className="rounded-[5px] text-zinc-400 bg-white/[0.05] border border-white/[0.08] px-1.5 py-0.5 font-mono text-[9px] font-semibold tracking-[0.08em]">
             NEXT
           </span>
         </div>
@@ -270,7 +269,7 @@ export function BowerNextShell({
             aria-label="快速查找"
             aria-keyshortcuts={isMac ? "Meta+K" : "Control+K"}
             onClick={() => changePaletteOpen(true)}
-            className="flex h-7 w-full max-w-[360px] cursor-pointer items-center justify-between gap-2 rounded-full border border-[var(--bn-line)] bg-[var(--bn-bg)] px-3 text-[11.5px] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:border-[var(--bn-gold)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+            className="flex h-7 w-full max-w-[360px] cursor-pointer items-center justify-between gap-2 rounded-full border border-[var(--bn-line)] bg-[var(--bn-bg)] px-3 text-[11.5px] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:border-[var(--bn-accent)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] focus-visible:shadow-[0_0_0_4px_var(--bn-glow)]"
           >
             <span className="flex min-w-0 items-center gap-2">
               <Search className="size-3.5 shrink-0" aria-hidden="true" />
@@ -286,7 +285,7 @@ export function BowerNextShell({
           <button
             type="button"
             onClick={() => onPublishComponent?.()}
-            className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--bn-cta-bg)] px-3 text-[11.5px] font-semibold text-[var(--bn-cta-ink)] outline-none transition-opacity duration-150 hover:opacity-90 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+            className="bn-cta inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[11.5px] font-semibold outline-none focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bn-shell)]"
           >
             <Upload className="size-3.5" aria-hidden="true" />
             <span>发布组件</span>
@@ -297,7 +296,7 @@ export function BowerNextShell({
               type="button"
               data-bn-account-state={onlineAccount ? "authenticated" : "offline"}
               onClick={() => onAccountClick()}
-              className="inline-flex h-7 max-w-[170px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--bn-line)] bg-[var(--bn-box)] px-2.5 text-[11px] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:border-[var(--bn-gold)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+              className="inline-flex h-7 max-w-[170px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--bn-line)] bg-[var(--bn-box)] px-2.5 text-[11px] text-[var(--bn-dim)] shadow-[var(--bn-highlight)] outline-none transition-colors duration-150 hover:border-[var(--bn-accent)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
               title={
                 onlineAccount
                   ? `${planLabel}${displayName ? ` · ${displayName}` : ""} · 点击查看剩余次数或切换账号`
@@ -305,7 +304,7 @@ export function BowerNextShell({
               }
             >
               {onlineAccount ? (
-                <User className="size-3.5 shrink-0 text-[var(--bn-gold)]" aria-hidden="true" />
+                <User className="size-3.5 shrink-0 text-[var(--bn-accent)]" aria-hidden="true" />
               ) : (
                 <WifiOff className="size-3.5 shrink-0" aria-hidden="true" />
               )}
@@ -322,7 +321,7 @@ export function BowerNextShell({
               }
             >
               {onlineAccount ? (
-                <User className="size-3.5 shrink-0 text-[var(--bn-gold)]" aria-hidden="true" />
+                <User className="size-3.5 shrink-0 text-[var(--bn-accent)]" aria-hidden="true" />
               ) : (
                 <WifiOff className="size-3.5 shrink-0" aria-hidden="true" />
               )}
@@ -332,20 +331,10 @@ export function BowerNextShell({
 
           <button
             type="button"
-            onClick={() => onOpenVault?.()}
-            aria-label="打开 Vault"
-            title="打开 Vault"
-            className="inline-flex h-7 cursor-pointer items-center justify-center rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-bg)] px-2 text-[11px] font-medium text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
-          >
-            Vault
-          </button>
-
-          <button
-            type="button"
             onClick={() => onOpenSettings?.()}
             aria-label="设置"
             title="设置"
-            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-bg)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:border-[var(--bn-accent)]/40 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
           >
             <Settings className="size-3.5" aria-hidden="true" />
           </button>
@@ -356,7 +345,7 @@ export function BowerNextShell({
             onClick={toggleTheme}
             aria-label={currentTheme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
             title={currentTheme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
-            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-bg)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
+            className="inline-flex size-7 cursor-pointer items-center justify-center rounded-[8px] border border-[var(--bn-line)] bg-[var(--bn-box)] text-[var(--bn-dim)] outline-none transition-colors duration-150 hover:border-[var(--bn-accent)]/40 hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
           >
             {currentTheme === "dark" ? (
               <Sun className="size-3.5" aria-hidden="true" />
@@ -370,7 +359,7 @@ export function BowerNextShell({
       <div className="flex min-h-0 flex-1">
         <nav
           aria-label="主导航"
-          className="flex w-16 shrink-0 flex-col items-center gap-1.5 bg-[var(--bn-bar)] px-1.5 py-2"
+          className="flex w-16 shrink-0 flex-col items-center gap-1.5 border-r border-[var(--bn-line)] bg-[var(--bn-shell)] px-1.5 py-2"
         >
           {BOWER_NEXT_VIEWS.map((meta) => {
             const active = currentView === meta.id;
@@ -386,19 +375,19 @@ export function BowerNextShell({
                 title={`${meta.title} (${isMac ? "⌘" : "Ctrl"}+${meta.shortcut})`}
                 onClick={() => changeView(meta.id)}
                 className={cn(
-                  "relative flex size-[52px] cursor-pointer flex-col items-center justify-center gap-1 rounded-[11px] outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]",
+                  "relative flex size-[52px] cursor-pointer flex-col items-center justify-center gap-1 rounded-[11px] outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]",
                   active
-                    ? "bg-[var(--bn-box)] text-[var(--bn-ink)]"
+                    ? "bg-[var(--bn-rail-active-bg)] text-[var(--bn-rail-active-ink)] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]"
                     : "text-[var(--bn-dim)] hover:bg-[var(--bn-hi)] hover:text-[var(--bn-ink)]",
                 )}
               >
                 {active ? (
                   <span
                     aria-hidden="true"
-                    className="absolute left-0 top-1/2 h-5 w-[2px] -translate-y-1/2 rounded-r-full bg-[var(--bn-gold)]"
+                    className="absolute left-0 top-1/2 h-5 w-[2px] -translate-y-1/2 rounded-r-full bg-[var(--bn-rail-active-bar)]"
                   />
                 ) : null}
-                <ViewIcon className={cn("size-4", active && "text-[var(--bn-gold)]")} />
+                <ViewIcon className={cn("size-4", active && "text-[var(--bn-rail-active-ink)]")} />
                 <span className="text-[9.5px] font-medium leading-none">{meta.label}</span>
               </button>
             );
@@ -408,7 +397,7 @@ export function BowerNextShell({
         <main
           id="bower-next-stage"
           aria-label="Bower Next 工作舞台"
-          className="relative m-3.5 ml-0 min-h-0 min-w-0 flex-1 overflow-hidden rounded-[14px] border border-[var(--bn-line)] bg-[var(--bn-bg)] text-[var(--bn-ink)]"
+          className="relative m-3.5 ml-0 min-h-0 min-w-0 flex-1 overflow-hidden rounded-[14px] border border-[var(--bn-line)] bg-[var(--bn-bg)] text-[var(--bn-ink)] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
         >
           {children}
         </main>

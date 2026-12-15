@@ -328,7 +328,6 @@ export function EffectLabView({
         0,
         Math.min(100, ((numeric - control.min) / (control.max - control.min)) * 100),
       );
-      const thumbColor = synced && accent ? accent : BN_TOKENS.gold;
       return (
         <div
           key={control.id}
@@ -362,15 +361,8 @@ export function EffectLabView({
             step={control.step}
             value={numeric}
             onChange={(event) => updateParam(control, Number.parseFloat(event.target.value))}
-            className="mt-3 block w-full cursor-pointer"
-            style={{
-              appearance: "none",
-              WebkitAppearance: "none",
-              height: 4,
-              borderRadius: 5,
-              background: `linear-gradient(to right, ${thumbColor} ${percent}%, ${BN_TOKENS.hi} ${percent}%)`,
-              accentColor: thumbColor,
-            }}
+            className="bn-range mt-2.5 block w-full"
+            style={{ "--bn-range-percent": `${percent}%` } as React.CSSProperties}
           />
         </div>
       );
@@ -395,14 +387,20 @@ export function EffectLabView({
             onClick={() => updateParam(control, !checked)}
             className="inline-flex h-5 w-[34px] shrink-0 cursor-pointer items-center rounded-full border-0 p-[3px]"
             style={{
-              background: checked ? (synced && accent ? accent : BN_TOKENS.gold) : BN_TOKENS.hi,
+              background: checked ? (synced && accent ? accent : BN_TOKENS.accent) : BN_TOKENS.hi,
+              boxShadow: checked
+                ? "inset 0 1px 0 rgba(255,255,255,0.25), 0 0 0 3px rgba(148,185,255,0.14)"
+                : "inset 0 1px 2px rgba(0,0,0,0.35)",
               justifyContent: checked ? "flex-end" : "flex-start",
               transition: "background-color 140ms ease",
             }}
           >
             <span
               className="block size-3.5 rounded-full"
-              style={{ background: checked ? BN_TOKENS.bg : BN_TOKENS.ink }}
+              style={{
+                background: checked ? BN_TOKENS.ctaInk : BN_TOKENS.ink,
+                boxShadow: "0 1px 2px rgba(0,0,0,0.35)",
+              }}
             />
           </button>
         </div>
@@ -502,7 +500,7 @@ export function EffectLabView({
     <div
       className={cn("flex h-full min-h-0 flex-1 flex-col overflow-hidden", className)}
       style={{
-        background: BN_TOKENS.bar,
+        background: BN_TOKENS.bg,
         color: BN_TOKENS.ink,
         fontFamily: BN_FONT,
       }}
@@ -585,7 +583,7 @@ export function EffectLabView({
           <div
             className="flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden p-6"
             style={{
-              background: paper ? "#E9E4DB" : BN_TOKENS.bg,
+              background: paper ? "#ECECEF" : BN_TOKENS.bg,
               containerType: "size",
             }}
           >
@@ -598,8 +596,8 @@ export function EffectLabView({
                 aspectRatio: ratioNumber ?? undefined,
                 borderRadius: 10,
                 border: `1px solid ${BN_TOKENS.line}`,
-                background: paper ? "#EDE9E2" : "#151517",
-                color: paper ? "#242320" : "#E8E6E2",
+                background: paper ? "#F7F7F8" : "#111115",
+                color: paper ? "#111114" : "#ECECEF",
                 boxShadow: "inset 0 0 0 1px rgba(0,0,0,0.06)",
               }}
             >
@@ -629,7 +627,7 @@ export function EffectLabView({
                 className="pointer-events-none absolute left-5 top-4 z-10 text-[10px] uppercase tracking-[0.12em]"
                 style={{
                   fontFamily: BN_MONO,
-                  color: paper ? "#676561" : BN_TOKENS.dim,
+                  color: paper ? "#62626d" : BN_TOKENS.dim,
                   opacity: 0.9,
                 }}
               >
@@ -704,9 +702,10 @@ export function EffectLabView({
             onClick={() => handleCopy("prompt")}
             className="inline-flex h-[42px] cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-[8px] px-4 text-[13px] font-medium"
             style={{
-              background: BN_TOKENS.bar,
+              background: BN_TOKENS.box,
               color: BN_TOKENS.ink,
               border: `1px solid ${BN_TOKENS.line}`,
+              boxShadow: "inset 0 1px 0 rgba(255,255,255,0.05)",
             }}
           >
             <Copy className="size-3.5" aria-hidden="true" />
@@ -717,8 +716,7 @@ export function EffectLabView({
             data-copy="React"
             data-testid="copy-react-button"
             onClick={() => handleCopy("react")}
-            className="inline-flex h-[42px] cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-[8px] border-0 px-5 text-[13px] font-semibold"
-            style={{ background: BN_TOKENS.ctaBg, color: BN_TOKENS.ctaInk }}
+            className="bn-cta inline-flex h-[42px] cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-[8px] border-0 px-5 text-[13px] font-semibold"
           >
             <Copy className="size-3.5" aria-hidden="true" />
             复制带参 React

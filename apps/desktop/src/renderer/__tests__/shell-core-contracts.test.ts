@@ -405,15 +405,77 @@ describe("Stage 2A Bower Next shell and command palette", () => {
     );
     expect(offlineHtml).toContain("离线免登录");
 
+    expect(html).toContain("bn-cta");
+    expect(html).toContain("text-zinc-400 bg-white/[0.05] border border-white/[0.08]");
+    expect(html).not.toContain(">Vault</button>");
+    expect(html).toContain("bg-[var(--bn-rail-active-bg)]");
+    expect(html).toContain("bg-[var(--bn-rail-active-bar)]");
+
     const css = fs
       .readFileSync(path.join(RENDERER_ROOT, "styles/globals.css"), "utf8")
       .toLowerCase();
-    expect(css).toContain("--bn-bg: #09090b;");
-    expect(css).toContain("--bn-gold: #ffca79;");
-    expect(css).toContain("--bn-cta-bg: #ffcd81;");
-    expect(css).toContain("--bn-bg: #f8f5ef;");
-    expect(css).toContain("--bn-gold: #99510d;");
+    expect(css).toContain("--bn-bg: #0b0b0e;");
+    expect(css).toContain("--bn-accent: #e2e8f0;");
+    expect(css).toContain("--bn-cta-bg: #f4f4f6;");
+    expect(css).toContain("--bn-bg: #f7f7f8;");
+    expect(css).toContain("--bn-cta-bg: #111114;");
+    expect(css).toContain("--surface-shell: #070709;");
+    expect(css).toContain("--surface-canvas: #0b0b0e;");
+    expect(css).toContain("--surface-panel: #101014;");
+    expect(css).toContain("--surface-elevated: #17171d;");
+    expect(css).toContain("--bn-filter-active-bg: rgba(255, 255, 255, 0.1);");
+    expect(css).toContain("--bn-swatch-ring: #ffffff;");
+    expect(css).toContain("input.bn-range");
     expect(css).toContain("--bower-host-canvas");
+
+    const stage4WarmTokens = [
+      [0xff, 0xca, 0x79],
+      [0xff, 0xcd, 0x81],
+      [0xf5, 0xc9, 0x7b],
+      [0xea, 0xb8, 0x66],
+      [0xf8, 0xf5, 0xef],
+      [0xff, 0xfd, 0xf9],
+      [0xed, 0xea, 0xe4],
+      [0xe4, 0xdf, 0xd7],
+      [0x99, 0x51, 0x0d],
+      [0x30, 0x24, 0x15],
+      [0xff, 0xf3, 0xdd],
+      [0x21, 0x16, 0x0a],
+      [0x25, 0x18, 0x05],
+    ].map((bytes) => `#${bytes.map((byte) => byte.toString(16).padStart(2, "0")).join("")}`);
+    const rendererFiles: string[] = [];
+    const collect = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === "__tests__") continue;
+          collect(full);
+        } else if (/\.(tsx?|css|js|html)$/.test(entry.name)) {
+          rendererFiles.push(full);
+        }
+      }
+    };
+    collect(RENDERER_ROOT);
+    for (const file of rendererFiles) {
+      const content = fs.readFileSync(file, "utf8").toLowerCase();
+      for (const token of stage4WarmTokens) {
+        expect(
+          content.includes(token),
+          `${path.relative(RENDERER_ROOT, file)} warm token ${token}`,
+        ).toBe(false);
+      }
+      expect(content).not.toMatch(/\b(?:bg|text|border)-(?:amber|yellow|orange)-\d/);
+    }
+    const forbiddenBrandStrings = [
+      ["Mountain", "ToLogoFinale"].join(""),
+      ["codex", "-", "01"].join(""),
+    ];
+    for (const file of rendererFiles) {
+      const content = fs.readFileSync(file, "utf8");
+      for (const forbidden of forbiddenBrandStrings) {
+        expect(content).not.toContain(forbidden);
+      }
+    }
   });
 
   it("maps global shortcuts with composition, editable-target and modal guards", () => {
@@ -482,6 +544,12 @@ describe("Stage 2A Bower Next shell and command palette", () => {
     expect(paletteHtml).toContain('aria-selected="true"');
     expect(paletteHtml).toContain("Rare Lighthouse");
     expect(paletteHtml).not.toContain("Film Grain");
+    expect(paletteHtml).toContain("bg-black/60 backdrop-blur-md");
+    expect(paletteHtml).toContain("0_24px_80px_rgba(0,0,0,0.75)");
+    expect(paletteHtml).toContain('data-testid="palette-footer"');
+    expect(paletteHtml).toContain("↑↓ 导航 · ↵ 打开 · Esc 关闭");
+    expect(paletteHtml).toContain('data-palette-icon="vault"');
+    expect(paletteHtml).toContain("lucide-image");
 
     const allHtml = renderToStaticMarkup(
       React.createElement(BowerCommandPalette, {

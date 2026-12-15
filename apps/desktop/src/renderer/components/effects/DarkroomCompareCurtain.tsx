@@ -135,7 +135,7 @@ const Sample = memo(function Sample({ day, accent }: { day: boolean; accent?: st
   return (
     <div
       style={{
-        background: day ? "#f8f5ef" : "#09090b",
+        background: day ? "#f7f7f8" : "#09090b",
         color: day ? "#171614" : "#f4f4f5",
         height: "100%",
         boxSizing: "border-box",
@@ -181,7 +181,7 @@ const Sample = memo(function Sample({ day, accent }: { day: boolean; accent?: st
             padding: "1.45cqw .8cqw",
             whiteSpace: "nowrap",
             background: day ? "#171614" : "#f5f2eb",
-            color: day ? "#f8f5ef" : "#141416",
+            color: day ? "#ffffff" : "#141416",
             fontWeight: 600,
             fontSize: "1.55cqw",
             width: "20cqw",

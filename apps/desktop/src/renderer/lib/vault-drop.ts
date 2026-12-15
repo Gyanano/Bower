@@ -58,11 +58,11 @@ export async function htmlFileToTallPngFile(file: File): Promise<File> {
   if (!context) {
     throw new Error("无法创建画布预览");
   }
-  context.fillStyle = "#F8F5EF";
+  context.fillStyle = "#F7F7F8";
   context.fillRect(0, 0, width, height);
-  context.fillStyle = "#242323";
+  context.fillStyle = "#111114";
   context.fillRect(0, 0, width, 72);
-  context.fillStyle = "#FFCD81";
+  context.fillStyle = "#FFFFFF";
   context.font = "600 22px sans-serif";
   context.fillText("BOWER · 长网页收藏", 40, 46);
 

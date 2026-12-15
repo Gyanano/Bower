@@ -47,7 +47,7 @@ export const DEFAULT_PREVIEW_PARAMS: ComponentPreviewParams = {
 const STAGE_BACKGROUND: Record<ComponentPreviewBackground, string> = {
   taste: "var(--bower-host-well)",
   host: "var(--bower-host-surface)",
-  light: "#f8f5ef",
+  light: "#f7f7f8",
   dark: "#09090b",
   checker: "#16161a",
 };
@@ -348,6 +348,54 @@ export interface ComponentStudioProps {
   onOpenPublishDrawer?: (defaultName?: string) => void;
 }
 
+const TSX_TOKEN_PATTERN =
+  /(\/\/[^\n]*)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|\b(import|export|from|default|function|const|let|var|return|if|else|for|while|type|interface|extends|new|true|false|null|undefined|async|await|useState|useEffect)\b|\b(\d+(?:\.\d+)?)\b|(<\/?[A-Za-z][\w.-]*)/g;
+
+function highlightTsxLine(line: string): React.ReactNode[] {
+  const nodes: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let key = 0;
+  TSX_TOKEN_PATTERN.lastIndex = 0;
+  let match = TSX_TOKEN_PATTERN.exec(line);
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(line.slice(lastIndex, match.index));
+    }
+    const text = match[0];
+    const color = match[1]
+      ? "#6b7280"
+      : match[2]
+        ? "#93c5fd"
+        : match[3]
+          ? "#c4b5fd"
+          : match[4]
+            ? "#7dd3fc"
+            : "#e2e8f0";
+    nodes.push(
+      <span key={key++} style={{ color }}>
+        {text}
+      </span>,
+    );
+    lastIndex = match.index + text.length;
+    match = TSX_TOKEN_PATTERN.exec(line);
+  }
+  if (lastIndex < line.length) {
+    nodes.push(line.slice(lastIndex));
+  }
+  return nodes;
+}
+
+function highlightTsx(code: string): React.ReactNode {
+  const lines = code.split("\n");
+  return lines.map((line, index) => (
+    // biome-ignore lint/suspicious/noArrayIndexKey: syntax-highlighted code lines are rendered in fixed order
+    <React.Fragment key={index}>
+      {highlightTsxLine(line)}
+      {index < lines.length - 1 ? "\n" : ""}
+    </React.Fragment>
+  ));
+}
+
 export function ComponentStudio({
   component,
   bridge,
@@ -397,6 +445,10 @@ export function ComponentStudio({
   const [compareReferenceOpen, setCompareReferenceOpen] = React.useState(
     Boolean(initialReferenceInspiration),
   );
+  const [compareSplit, setCompareSplit] = React.useState(50);
+  const workspaceGridRef = React.useRef<HTMLDivElement | null>(null);
+  const codeGutterRef = React.useRef<HTMLDivElement | null>(null);
+  const codeHighlightRef = React.useRef<HTMLPreElement | null>(null);
   const [refVideoPlaying, setRefVideoPlaying] = React.useState(true);
   const [refVideoSpeed, setRefVideoSpeed] = React.useState<0.5 | 1 | 2>(1);
   const [refVideoTime, setRefVideoTime] = React.useState(0);
@@ -862,7 +914,7 @@ export function ComponentStudio({
     return (
       <div
         data-testid="studio-reference-pane"
-        className="flex min-h-[260px] min-w-0 flex-col justify-between gap-2 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] p-2.5"
+        className="flex min-h-[260px] min-w-0 flex-col justify-between gap-2 bg-[var(--bower-host-well)] p-3"
       >
         <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--bower-host-ink-2)]">
           <span className="truncate font-medium">
@@ -1403,41 +1455,83 @@ export function ComponentStudio({
   );
   const stageContainerStyle = getStageContainerStyle(previewParams.background, hostTheme);
 
+  const codeLineCount = Math.max(draftCode.split("\n").length, 1);
+  const syncCodeScroll = (event: React.UIEvent<HTMLTextAreaElement>) => {
+    const nextScrollTop = event.currentTarget.scrollTop;
+    const nextScrollLeft = event.currentTarget.scrollLeft;
+    if (codeGutterRef.current) {
+      codeGutterRef.current.scrollTop = nextScrollTop;
+    }
+    if (codeHighlightRef.current) {
+      codeHighlightRef.current.scrollTop = nextScrollTop;
+      codeHighlightRef.current.scrollLeft = nextScrollLeft;
+    }
+  };
+
   const editorPane = (
-    <label
+    <div
       data-testid="studio-editor-pane"
       className={cn(
-        "flex min-w-0 flex-col gap-2 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] p-2.5 text-[11px] text-[var(--bower-host-ink-2)]",
-        compareActive ? "h-[170px] shrink-0" : "min-h-[280px]",
+        "flex min-w-0 flex-col bg-[var(--bower-host-surface)] text-[11px] text-[var(--bower-host-ink-2)]",
+        compareActive ? "h-[176px] shrink-0" : "min-h-[280px]",
       )}
     >
-      <span className="flex items-center gap-1.5 font-medium">
+      <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-3 font-medium">
         <Code2 className="size-3.5" aria-hidden="true" />
         代码编辑器
         <span className="ml-auto font-mono text-[10px] text-[var(--bower-host-ink-3)]">
           Component.tsx
         </span>
-      </span>
-      <textarea
-        aria-label="组件 TSX 源码编辑器"
-        data-testid="component-code-editor"
-        value={draftCode}
-        spellCheck={false}
-        onChange={(event) => updateDraftCode(event.target.value)}
-        className="min-h-0 w-full flex-1 resize-none rounded-[7px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] p-3 font-mono text-[11px] leading-relaxed text-[var(--bower-host-ink-2)] outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
-      />
-    </label>
+      </div>
+      <div className="relative flex min-h-0 flex-1 bg-[var(--bower-host-well)]">
+        <div
+          ref={codeGutterRef}
+          data-testid="studio-code-gutter"
+          aria-hidden="true"
+          className="w-8 shrink-0 overflow-hidden border-r border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] py-2.5 pr-1.5 text-right font-mono text-[10px] leading-[18px] tabular-nums text-[var(--bower-host-ink-3)] select-none"
+        >
+          {Array.from({ length: codeLineCount }, (_, index) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: line numbers follow the code line order
+            <div key={index} className="h-[18px] leading-[18px]">
+              {index + 1}
+            </div>
+          ))}
+        </div>
+        <div className="relative min-w-0 flex-1">
+          <pre
+            ref={codeHighlightRef}
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 m-0 overflow-hidden whitespace-pre px-3 py-2.5 font-mono text-[11px] leading-[18px] text-[var(--bower-host-ink-2)]"
+          >
+            {highlightTsx(draftCode)}
+          </pre>
+          <textarea
+            aria-label="组件 TSX 源码编辑器"
+            data-testid="component-code-editor"
+            value={draftCode}
+            spellCheck={false}
+            wrap="off"
+            onChange={(event) => updateDraftCode(event.target.value)}
+            onScroll={syncCodeScroll}
+            className="relative block h-full min-h-0 w-full resize-none overflow-auto whitespace-pre bg-transparent px-3 py-2.5 font-mono text-[11px] leading-[18px] text-transparent caret-[var(--bower-host-accent)] outline-none selection:bg-[var(--bower-host-accent-soft)] selection:text-transparent focus-visible:ring-[3px] focus-visible:ring-inset focus-visible:ring-[var(--bower-host-ring)]"
+          />
+        </div>
+      </div>
+    </div>
   );
 
   const previewPane = (
     <div
       data-testid="studio-preview-pane"
       className={cn(
-        "flex min-w-0 flex-col gap-1.5 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] p-2.5",
+        "flex min-w-0 flex-col bg-[var(--bower-host-well)]",
         compareActive ? "min-h-[300px] flex-1" : "min-h-[280px]",
       )}
     >
-      <div className="flex items-center gap-2">
+      <div
+        data-testid="studio-preview-toolbar"
+        className="flex h-9 shrink-0 items-center gap-2 border-b border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-3"
+      >
         <span className="shrink-0 text-[11px] font-medium text-[var(--bower-host-ink-2)]">
           实时预览
         </span>
@@ -1456,7 +1550,7 @@ export function ComponentStudio({
         ref={attachPreviewStage}
         data-preview-scale={effectiveScale}
         data-preview-fit={compareActive && compareFitEnabled ? "true" : "false"}
-        className="min-h-0 flex-1 overflow-auto rounded-[7px] border border-[var(--bower-host-border)] p-3"
+        className="min-h-0 flex-1 overflow-auto p-3"
         style={stageContainerStyle}
       >
         <div className="mx-auto" style={{ width: scaledWidth, height: scaledHeight }}>
@@ -1523,7 +1617,7 @@ export function ComponentStudio({
           </div>
         </div>
       </div>
-      <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--bower-host-ink-3)]">
+      <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-3 text-[11px] text-[var(--bower-host-ink-3)]">
         <span>
           {proposalVisible
             ? aiProposalPreview
@@ -1549,6 +1643,44 @@ export function ComponentStudio({
           </span>
         ) : null}
       </div>
+    </div>
+  );
+
+  const handleCompareDividerPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!compareActive) return;
+    const host = workspaceGridRef.current;
+    if (!host) return;
+    event.preventDefault();
+    const rect = host.getBoundingClientRect();
+    const handleMove = (moveEvent: PointerEvent) => {
+      const percent = ((moveEvent.clientX - rect.left) / rect.width) * 100;
+      setCompareSplit(Math.min(68, Math.max(32, Number(percent.toFixed(1)))));
+    };
+    const handleUp = () => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleUp);
+    };
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleUp);
+  };
+
+  const workspaceDivider = (
+    // biome-ignore lint/a11y/useSemanticElements: custom draggable split divider carries a visual grip inside
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="拖拽调整分栏"
+      data-testid="studio-divider"
+      onPointerDown={handleCompareDividerPointerDown}
+      className={cn(
+        "group relative flex min-h-0 select-none items-center justify-center bg-[var(--bower-host-bg)]",
+        compareActive ? "cursor-col-resize" : "cursor-default",
+      )}
+    >
+      <span className="h-full w-px bg-[var(--bower-host-border)] transition-colors duration-150 group-hover:bg-[var(--bower-host-ink-3)]" />
+      {compareActive ? (
+        <span className="pointer-events-none absolute left-1/2 top-1/2 h-9 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--bower-host-border-strong)] opacity-70 transition-[opacity,background-color] duration-150 group-hover:bg-[var(--bower-host-ink-3)] group-hover:opacity-100" />
+      ) : null}
     </div>
   );
 
@@ -1641,7 +1773,7 @@ export function ComponentStudio({
             onClick={() => {
               void handleSave();
             }}
-            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-transparent bg-[var(--bower-host-accent)] px-2.5 text-[12px] font-medium text-[var(--bower-host-accent-fg)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-accent-hover)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
+            className="bn-cta inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-transparent px-2.5 text-[12px] font-medium outline-none disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
           >
             <Save className="size-3.5" />
             {saving ? "保存中…" : "保存组件"}
@@ -1670,14 +1802,21 @@ export function ComponentStudio({
       )}
 
       <div
+        ref={workspaceGridRef}
         data-testid="studio-workspace"
         data-compare={compareActive ? "fifty-fifty" : "full"}
-        className="grid gap-3 lg:grid-cols-2"
+        className="grid min-w-0 overflow-hidden rounded-[10px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]"
+        style={{
+          gridTemplateColumns: compareActive
+            ? `${compareSplit}% 9px minmax(0, 1fr)`
+            : "minmax(0, 1fr) 9px minmax(0, 1fr)",
+        }}
       >
         {compareActive ? (
           <>
             {renderReferencePanel()}
-            <div className="flex min-w-0 flex-col gap-3">
+            {workspaceDivider}
+            <div className="flex min-w-0 flex-col divide-y divide-[var(--bower-host-border)]">
               {editorPane}
               {previewPane}
             </div>
@@ -1685,6 +1824,7 @@ export function ComponentStudio({
         ) : (
           <>
             {editorPane}
+            {workspaceDivider}
             {previewPane}
           </>
         )}

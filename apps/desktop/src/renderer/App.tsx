@@ -3389,8 +3389,8 @@ export function App() {
 
       {/* Global Drag & Drop Halo (P1-3: opaque soft wash without background blur) */}
       {globalDragOver && (
-        <div className="pointer-events-none fixed inset-3 z-50 flex items-center justify-center rounded-[18px] border-2 border-dashed border-[var(--bn-gold)] bg-[var(--bn-bar)]/90">
-          <div className="rounded-[14px] border border-[var(--bn-line)] bg-[var(--bn-bar)] px-6 py-4 text-center shadow-[0_18px_44px_rgba(0,0,0,0.22)]">
+        <div className="pointer-events-none fixed inset-3 z-50 flex items-center justify-center rounded-[18px] border-2 border-dashed border-[var(--bn-accent)] bg-[var(--bn-bar)]/90 shadow-[0_0_0_4px_var(--bn-glow)]">
+          <div className="bn-elevated rounded-[14px] border border-[var(--bn-line)] bg-[var(--surface-elevated)] px-6 py-4 text-center">
             <div className="text-[16px] font-semibold tracking-[-0.015em] text-[var(--bn-ink)]">
               松开以收集到本机
             </div>
@@ -3418,7 +3418,7 @@ export function App() {
             aria-modal="true"
             aria-label="账号与配额"
             data-testid="account-quota-popover"
-            className="w-[300px] rounded-[12px] border border-[var(--bn-line)] bg-[var(--bn-bar)] p-3.5 text-[var(--bn-ink)] shadow-[0_24px_70px_rgba(0,0,0,0.32)]"
+            className="w-[300px] rounded-[12px] border border-[var(--bn-line)] bg-[var(--surface-elevated)] p-3.5 text-[var(--bn-ink)] shadow-[0_24px_80px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.06)]"
           >
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-[13px] font-semibold">账号与配额</h3>
@@ -3449,7 +3449,7 @@ export function App() {
                     `当前剩余 ${nextState.quota} 次复制额度，暗房功能完整可用`,
                   );
                 }}
-                className="h-8 cursor-pointer rounded-[7px] bg-[var(--bn-cta-bg)] px-2 text-[11px] font-semibold text-[var(--bn-cta-ink)]"
+                className="bn-cta h-8 cursor-pointer rounded-[7px] px-2 text-[11px] font-semibold"
               >
                 本地登录 · Free
               </button>

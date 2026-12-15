@@ -172,6 +172,11 @@ describe("Vault three-column shell", () => {
     expect(vaultViewSource).toContain("!snapshot.rightCollapsed");
     expect(vaultViewSource).toContain("55KB 浏览器扩展");
     expect(vaultViewSource).toContain("松开以收集到本机");
+    expect(vaultViewSource).toContain('data-testid="vault-toolbar"');
+    expect(vaultViewSource).toContain('data-testid="vault-filter-bar"');
+    expect(vaultViewSource).toContain("bg-black/55");
+    expect(vaultViewSource).toContain("backdrop-blur-md");
+    expect(vaultViewSource).toContain("bn-cta");
   });
 
   it("builds multi-level folder trees, collapses children, and promotes children on parent delete", () => {
@@ -661,6 +666,10 @@ describe("Vault three-column shell", () => {
     expect(html).toContain("同步暗房主色至 Effect Lab");
     expect(html).toContain("AI Taste 提议");
     expect(html).toContain('data-testid="vault-taste-dna-panel"');
+    expect(html).toContain("scrollbar-gutter:stable");
+    expect(html).toContain('data-testid="taste-palette-grid"');
+    expect(html).toContain("grid-cols-6");
+    expect(html).toContain("bn-cta");
 
     const panelSource = fs.readFileSync(
       path.join(RENDERER_ROOT, "components/vault/TasteDnaPanel.tsx"),

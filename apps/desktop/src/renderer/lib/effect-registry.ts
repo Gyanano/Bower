@@ -68,7 +68,7 @@ export const SEED_EFFECTS: readonly [EffectRegistryEntry, ...EffectRegistryEntry
     componentName: "StudioLightBeam",
     category: "光影",
     author: "Sora",
-    accentHex: "#FFCA79",
+    accentHex: "#E2E8F0",
     usageCount: 847,
     featuredOrder: 1,
     tagline: "Shape a volume of light with a single gesture.",
@@ -184,7 +184,7 @@ export const SEED_EFFECTS: readonly [EffectRegistryEntry, ...EffectRegistryEntry
     componentName: "OpticalPrismCard",
     category: "纹理",
     author: "Mika",
-    accentHex: "#FFBD73",
+    accentHex: "#A8C7FA",
     usageCount: 1980,
     featuredOrder: 3,
     tagline: "Obsidian glass surface with Fresnel edge arc and AI prism aura.",
@@ -747,7 +747,7 @@ function normalizeCloudEffect(raw: unknown, index: number): EffectRegistryEntry 
     accentHex:
       typeof raw.accentHex === "string" && /^#[0-9a-f]{3,8}$/i.test(raw.accentHex.trim())
         ? raw.accentHex.trim()
-        : "#FFCA79",
+        : "#E2E8F0",
     usageCount:
       typeof raw.usageCount === "number" && Number.isFinite(raw.usageCount)
         ? Math.max(0, Math.round(raw.usageCount))

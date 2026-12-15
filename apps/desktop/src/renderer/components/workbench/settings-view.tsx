@@ -394,9 +394,9 @@ export function SettingsView({
             {openaiKeyGuard.blockedReason && (
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-[8px] border border-amber-500/45 bg-amber-500/10 px-2.5 py-2 text-[11.5px] text-amber-800 dark:text-amber-300"
+                className="flex items-start gap-2 rounded-[8px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-warning-soft)] px-2.5 py-2 text-[11.5px] text-[var(--bower-host-ink)]"
               >
-                <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-[var(--bower-host-ink-2)]" />
                 <span>{openaiKeyGuard.blockedReason}</span>
               </div>
             )}

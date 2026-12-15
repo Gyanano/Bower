@@ -108,7 +108,7 @@ export function setBowerTheme(nextTheme: "light" | "dark"): "light" | "dark" {
     document.documentElement.classList.toggle("dark", nextTheme === "dark");
     document.documentElement.dataset.theme = nextTheme;
     document.documentElement.style.colorScheme = nextTheme;
-    document.documentElement.style.backgroundColor = nextTheme === "dark" ? "#09090B" : "#F8F5EF";
+    document.documentElement.style.backgroundColor = nextTheme === "dark" ? "#070709" : "#F7F7F8";
   }
   if (typeof window !== "undefined") {
     try {
@@ -253,7 +253,7 @@ export function CommandPalette({
       keywords: "theme dark light appearance mode 主题 深色 浅色 外观",
       icon:
         resolvedTheme === "dark" ? (
-          <Sun className="size-4 text-amber-400" />
+          <Sun className="size-4 text-zinc-300" />
         ) : (
           <Moon className="size-4 text-[var(--bower-host-accent)]" />
         ),

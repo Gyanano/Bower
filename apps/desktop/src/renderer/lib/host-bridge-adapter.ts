@@ -795,7 +795,7 @@ export async function syncHostTheme(
     document.documentElement.classList.toggle("dark", domTheme === "dark");
     document.documentElement.dataset.theme = domTheme;
     document.documentElement.style.colorScheme = domTheme;
-    document.documentElement.style.backgroundColor = domTheme === "dark" ? "#09090B" : "#F8F5EF";
+    document.documentElement.style.backgroundColor = domTheme === "dark" ? "#070709" : "#F7F7F8";
   }
   if (typeof window !== "undefined") {
     try {
