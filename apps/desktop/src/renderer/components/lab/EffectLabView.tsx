@@ -21,6 +21,8 @@ import {
   createQuotaMachine,
   getQuotaBalanceCopy,
   getQuotaCostCopy,
+  type QuotaMachine,
+  type QuotaState,
 } from "@/lib/quota-state";
 import { cn } from "@/lib/utils";
 
@@ -41,6 +43,10 @@ export interface EffectLabViewProps {
   tasteSummary?: string | null;
   accountMode?: AccountMode;
   onAccountModeChange?: (mode: AccountMode) => void;
+  /** Shared quota machine owned by App so the topbar capsule and lab dock stay in lockstep. */
+  quotaMachine?: QuotaMachine;
+  /** Controlled quota state snapshot paired with quotaMachine. */
+  quotaState?: QuotaState;
   onBack: () => void;
   onOpenPublish?: (defaultName?: string) => void;
   onToast?: (tone: "success" | "error" | "info", title: string, subtitle?: string) => void;
@@ -86,6 +92,8 @@ export function EffectLabView({
   tasteSummary,
   accountMode,
   onAccountModeChange,
+  quotaMachine: sharedQuotaMachine,
+  quotaState: sharedQuotaState,
   onBack,
   onOpenPublish,
   onToast,
@@ -110,15 +118,23 @@ export function EffectLabView({
   } | null>(null);
   const toastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const [machine] = React.useState(() =>
+  const [fallbackMachine] = React.useState(() =>
     createQuotaMachine({
       storage: typeof window !== "undefined" ? window.localStorage : null,
       initialMode: accountMode ?? "Guest",
     }),
   );
-  const [quotaState, setQuotaState] = React.useState(() => machine.getState());
+  const machine = sharedQuotaMachine ?? fallbackMachine;
+  const [localQuotaState, setLocalQuotaState] = React.useState(() => machine.getState());
+  const quotaState = sharedQuotaState ?? localQuotaState;
 
-  React.useEffect(() => machine.subscribe(setQuotaState), [machine]);
+  React.useEffect(() => {
+    if (sharedQuotaState) {
+      return;
+    }
+    setLocalQuotaState(machine.getState());
+    return machine.subscribe(setLocalQuotaState);
+  }, [machine, sharedQuotaState]);
 
   React.useEffect(() => {
     if (accountMode && machine.getState().mode !== accountMode) {
@@ -260,7 +276,7 @@ export function EffectLabView({
     }
     const restored = completion.restored;
     if (!restored) {
-      showToast("Free · 剩余 2 次", "success");
+      showToast(`Free · 剩余 ${completion.state.quota} 次`, "success");
       return;
     }
     const restoredParams = mergeEffectParams(effect.id, restored.params);

@@ -53,20 +53,23 @@ function RowButton({
   onClick,
   children,
   testId,
+  title,
 }: {
   active: boolean;
   onClick: () => void;
   children: React.ReactNode;
   testId?: string;
+  title?: string;
 }) {
   return (
     <button
       type="button"
       data-testid={testId}
+      title={title}
       aria-current={active ? "true" : undefined}
       onClick={onClick}
       className={cn(
-        "flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-left text-[11.5px] outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]",
+        "flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-[7px] px-1.5 text-left text-[11.5px] outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]",
         active
           ? "bg-[var(--bn-hi)] font-medium text-[var(--bn-ink)]"
           : "text-[var(--bn-dim)] hover:bg-[var(--bn-box)] hover:text-[var(--bn-ink)]",
@@ -362,6 +365,7 @@ export function VaultSidebar({
                         <RowButton
                           active={active}
                           testId={`vault-folder-${board.slug}`}
+                          title={board.isDemo ? `${board.name} · 示范` : board.name}
                           onClick={() => onSelect({ kind: "folder", slug: board.slug })}
                         >
                           {active ? (

@@ -347,6 +347,15 @@ export function BowerCommandPalette(props: BowerCommandPaletteProps): React.Reac
     setActiveIndex(0);
   }, [query, open]);
 
+  // Reset the internal query whenever the palette opens or closes so a previous
+  // empty-result search never lingers behind the next Ctrl+K.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: initialQuery is only re-applied on visibility toggles
+  React.useEffect(() => {
+    if (props.query === undefined) {
+      setUncontrolledQuery(initialQuery);
+    }
+  }, [open, initialQuery]);
+
   React.useEffect(() => {
     if (filteredItems.length > 0 && activeIndex >= filteredItems.length) {
       setActiveIndex(filteredItems.length - 1);

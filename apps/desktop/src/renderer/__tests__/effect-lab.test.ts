@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { DarkroomCompareCurtain } from "@/components/effects/DarkroomCompareCurtain";
 import { EffectLabView } from "@/components/lab/EffectLabView";
+import { BowerNextShell } from "@/components/shell";
 import {
   buildAiPrompt,
   buildReactSnippet,
@@ -355,6 +356,103 @@ describe("Stage 2B quota state machine", () => {
     expect(reloaded.getState().quota).toBe(0);
     expect(notifications).toEqual([0]);
     unsubscribe();
+  });
+
+  it("never resets consumed Free quota across logout and local re-login, while reset() restores a fresh balance", () => {
+    const storage = createMemoryStorage();
+    const machine = createQuotaMachine({ storage, initialMode: "Guest" });
+
+    // Guest -> local login claims the initial 2 copies, then consumes one (2 -> 1).
+    const firstGate = machine.requestAction({
+      effectId: "darkroom-compare-curtain",
+      params: { scrollProgress: 0.63 },
+      action: "prompt",
+    });
+    expect(firstGate.kind).toBe("login-required");
+    machine.completeLogin();
+    expect(machine.getState().mode).toBe("Free");
+    expect(machine.getState().quota).toBe(2);
+    const firstCopy = machine.requestAction({
+      effectId: "darkroom-compare-curtain",
+      params: { scrollProgress: 0.63 },
+      action: "prompt",
+    });
+    expect(firstCopy.kind).toBe("allowed");
+    expect(machine.getState().quota).toBe(1);
+
+    // Logout -> local login must restore quota 1 rather than granting 2 again.
+    machine.setAccountMode("Guest");
+    expect(machine.getState().mode).toBe("Guest");
+    const relogin = machine.completeLogin();
+    expect(relogin.state.mode).toBe("Free");
+    expect(relogin.state.quota).toBe(1);
+
+    const secondCopy = machine.requestAction({
+      effectId: "darkroom-compare-curtain",
+      params: {},
+      action: "react",
+    });
+    expect(secondCopy.kind).toBe("allowed");
+    expect(machine.getState().quota).toBe(0);
+
+    // Logout + re-login at 0 stays at 0, even after a fresh machine reload.
+    machine.setAccountMode("Guest");
+    machine.completeLogin();
+    expect(machine.getState().quota).toBe(0);
+    machine.setAccountMode("Guest");
+    const reloaded = createQuotaMachine({ storage });
+    expect(reloaded.getState().mode).toBe("Guest");
+    reloaded.completeLogin();
+    expect(reloaded.getState().mode).toBe("Free");
+    expect(reloaded.getState().quota).toBe(0);
+
+    // Explicit test reset helper still grants a clean Free balance.
+    reloaded.reset("Free");
+    expect(reloaded.getState().quota).toBe(FREE_INITIAL_QUOTA);
+  });
+
+  it("shares one quota state between the shell capsule and Effect Lab dock", () => {
+    const machine = createQuotaMachine({ storage: null, initialMode: "Guest" });
+    machine.completeLogin();
+    machine.requestAction({
+      effectId: "darkroom-compare-curtain",
+      params: { scrollProgress: 0.5 },
+      action: "react",
+    });
+    const state = machine.getState();
+    expect(state.mode).toBe("Free");
+    expect(state.quota).toBe(1);
+
+    const shellHtml = renderToStaticMarkup(
+      React.createElement(BowerNextShell, {
+        view: "lab",
+        account: {
+          authenticated: true,
+          planLabel: "Free",
+          quotaUsed: 1,
+          quotaLimit: 2,
+          quotaRemaining: state.quota,
+        },
+      }),
+    );
+    expect(shellHtml).toContain("Free · 1 次");
+
+    const labHtml = renderToStaticMarkup(
+      React.createElement(EffectLabView, {
+        effectId: "darkroom-compare-curtain",
+        onBack: () => undefined,
+        accountMode: state.mode,
+        quotaMachine: machine,
+        quotaState: state,
+      }),
+    );
+    expect(labHtml).toContain("Free · 1 次");
+    expect(labHtml).not.toContain("剩余 2 次");
+
+    const appSrc = fs.readFileSync(path.join(RENDERER_ROOT, "App.tsx"), "utf8");
+    expect(appSrc).toContain("quotaMachine={quotaMachine}");
+    expect(appSrc).toContain("quotaState={quotaState}");
+    expect(appSrc).toContain("quotaRemaining: quotaState.quota");
   });
 
   it("renders the Effect Lab shell with sticky dock copy actions and quota copy", () => {

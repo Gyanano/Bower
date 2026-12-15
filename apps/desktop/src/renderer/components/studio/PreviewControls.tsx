@@ -49,7 +49,7 @@ export interface PreviewControlsProps {
 export function PreviewControls({ params, onChange, className }: PreviewControlsProps) {
   const viewportChoice = findViewportPresetId(params.viewport);
   const scaleChoice =
-    SCALE_OPTIONS.find((option) => Math.abs(option.scale - params.scale) < 0.001)?.value ?? "1";
+    SCALE_OPTIONS.find((option) => Math.abs(option.scale - params.scale) < 0.001)?.value ?? "";
 
   return (
     <div className={cn("flex flex-wrap items-center justify-between gap-2", className)}>

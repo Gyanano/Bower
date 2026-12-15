@@ -171,17 +171,19 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={creatingDraft}
-            onClick={() =>
-              void handleCreateManualDraft(prefillSourceId ? [prefillSourceId] : undefined)
-            }
-            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-transparent bg-[var(--bower-host-accent)] px-3 text-[12px] font-medium text-[var(--bower-host-accent-fg)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-accent-hover)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
-          >
-            <Plus className="size-3.5" />
-            <span>{creatingDraft ? "创建中…" : "新建组件"}</span>
-          </button>
+          {components.length > 0 && (
+            <button
+              type="button"
+              disabled={creatingDraft}
+              onClick={() =>
+                void handleCreateManualDraft(prefillSourceId ? [prefillSourceId] : undefined)
+              }
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-transparent bg-[var(--bower-host-accent)] px-3 text-[12px] font-medium text-[var(--bower-host-accent-fg)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-accent-hover)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
+            >
+              <Plus className="size-3.5" />
+              <span>{creatingDraft ? "创建中…" : "新建组件"}</span>
+            </button>
+          )}
 
           {activeTaste && (
             <CopyPromptButton

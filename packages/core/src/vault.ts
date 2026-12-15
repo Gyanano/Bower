@@ -4757,7 +4757,7 @@ export class VaultManager {
           slug: input.slug,
         });
       }
-      const parentId = rawParentProvided ? input.parentId : (existing.parentId ?? null);
+      const parentId = rawParentProvided ? (input.parentId ?? null) : (existing.parentId ?? null);
       await this.assertValidBoardParent(ctx, input.slug, parentId);
       this.setContextDirtyState(ctx, true);
       const board = BoardEntitySchema.parse({

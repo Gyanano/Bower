@@ -783,6 +783,30 @@ export function ComponentStudio({
       }`
     : "";
 
+  const [previewStageWidth, setPreviewStageWidth] = React.useState<number | null>(null);
+  const [compareFitEnabled, setCompareFitEnabled] = React.useState(true);
+  const previewStageCleanupRef = React.useRef<(() => void) | null>(null);
+  const attachPreviewStage = React.useCallback((node: HTMLDivElement | null) => {
+    previewStageCleanupRef.current?.();
+    previewStageCleanupRef.current = null;
+    if (!node) {
+      return;
+    }
+    const measure = () => setPreviewStageWidth(node.clientWidth);
+    measure();
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(measure);
+      observer.observe(node);
+      previewStageCleanupRef.current = () => observer.disconnect();
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (compareReferenceOpen && linkedReferenceItem) {
+      setCompareFitEnabled(true);
+    }
+  }, [compareReferenceOpen, linkedReferenceItem]);
+
   React.useEffect(() => {
     if (!compareReferenceOpen || !linkedReferenceItem) {
       return;
@@ -1229,11 +1253,20 @@ export function ComponentStudio({
     }
   };
 
-  const scaledWidth = Math.max(160, Math.round(previewParams.viewport.width * previewParams.scale));
-  const scaledHeight = Math.max(
-    120,
-    Math.round(previewParams.viewport.height * previewParams.scale),
+  const compareActive = compareReferenceOpen && Boolean(linkedReferenceItem);
+  const stageInnerWidth = previewStageWidth !== null ? Math.max(120, previewStageWidth - 24) : null;
+  const autoFitScale =
+    stageInnerWidth !== null ? Math.min(1, stageInnerWidth / previewParams.viewport.width) : 0.75;
+  const effectiveScale = Math.max(
+    0.25,
+    compareActive && compareFitEnabled ? Math.floor(autoFitScale * 100) / 100 : previewParams.scale,
   );
+  const effectivePreviewParams: ComponentPreviewParams = {
+    ...previewParams,
+    scale: effectiveScale,
+  };
+  const scaledWidth = Math.max(160, Math.round(previewParams.viewport.width * effectiveScale));
+  const scaledHeight = Math.max(120, Math.round(previewParams.viewport.height * effectiveScale));
   const aiProposal = getStudioProposal(aiState);
   const aiProposalPreview = getStudioProposalPreview(aiState);
   const proposalVisible = Boolean(aiProposal && aiState.proposalJob);
@@ -1369,7 +1402,6 @@ export function ComponentStudio({
     activeTaste,
   );
   const stageContainerStyle = getStageContainerStyle(previewParams.background, hostTheme);
-  const compareActive = compareReferenceOpen && Boolean(linkedReferenceItem);
 
   const editorPane = (
     <label
@@ -1402,12 +1434,20 @@ export function ComponentStudio({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[11px] font-medium text-[var(--bower-host-ink-2)]">实时预览</span>
         <PreviewControls
-          params={previewParams}
-          onChange={updateDraftPreviewParams}
+          params={effectivePreviewParams}
+          onChange={(next) => {
+            if (compareActive && next.scale !== effectiveScale) {
+              setCompareFitEnabled(false);
+            }
+            updateDraftPreviewParams(next);
+          }}
           className="min-w-0 flex-1"
         />
       </div>
       <div
+        ref={attachPreviewStage}
+        data-preview-scale={effectiveScale}
+        data-preview-fit={compareActive && compareFitEnabled ? "true" : "false"}
         className="min-h-0 flex-1 overflow-auto rounded-[7px] border border-[var(--bower-host-border)] p-3"
         style={stageContainerStyle}
       >
@@ -1416,7 +1456,7 @@ export function ComponentStudio({
             style={{
               width: previewParams.viewport.width,
               height: previewParams.viewport.height,
-              transform: `scale(${previewParams.scale})`,
+              transform: `scale(${effectiveScale})`,
               transformOrigin: "top left",
             }}
           >

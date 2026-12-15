@@ -2756,6 +2756,7 @@ export function App() {
         planLabel: "Free",
         quotaUsed: Math.max(0, FREE_INITIAL_QUOTA - quotaState.quota),
         quotaLimit: FREE_INITIAL_QUOTA,
+        quotaRemaining: quotaState.quota,
       };
     }
     return {
@@ -3322,6 +3323,8 @@ export function App() {
               tasteSummary={labTasteSummaryOverride ?? vaultTasteSummary}
               accountMode={quotaState.mode}
               onAccountModeChange={handleAccountModeChange}
+              quotaMachine={quotaMachine}
+              quotaState={quotaState}
               onBack={() => setActiveView("explore")}
               onOpenPublish={(defaultName) =>
                 openPublishDrawer({
@@ -3438,12 +3441,12 @@ export function App() {
               <button
                 type="button"
                 onClick={() => {
-                  quotaMachine.setAccountMode("Free");
+                  const nextState = quotaMachine.setAccountMode("Free");
                   setAccountPopoverOpen(false);
                   pushStatusToast(
                     "success",
                     "已本地登录 Free",
-                    "赠送 2 次复制额度，暗房功能完整可用",
+                    `当前剩余 ${nextState.quota} 次复制额度，暗房功能完整可用`,
                   );
                 }}
                 className="h-8 cursor-pointer rounded-[7px] bg-[var(--bn-cta-bg)] px-2 text-[11px] font-semibold text-[var(--bn-cta-ink)]"

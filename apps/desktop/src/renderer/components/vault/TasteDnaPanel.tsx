@@ -292,7 +292,7 @@ export function TasteDnaPanel({
             DESIGN.md 预览 · {designMd.length} 字符
           </summary>
           <pre className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap break-words font-mono text-[9.5px] leading-4 text-[var(--bn-dim)]">
-            {designMd.slice(0, 1200)}
+            {designMd}
           </pre>
         </details>
       </div>

@@ -166,7 +166,7 @@ export const UpdateBoardInputSchema = z.strictObject({
   slug: SafeSlugSchema,
   name: z.string().trim().min(1).max(120).optional(),
   description: z.string().max(1000).optional(),
-  parentId: z.string().min(1).nullable().optional().default(null),
+  parentId: z.string().min(1).nullable().optional(),
   isDemo: z.boolean().optional(),
 });
 export type UpdateBoardInput = z.input<typeof UpdateBoardInputSchema>;

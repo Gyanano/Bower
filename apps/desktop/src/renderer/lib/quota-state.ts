@@ -21,6 +21,8 @@ export interface EffectStashInput {
 export interface QuotaState {
   mode: AccountMode;
   quota: number;
+  /** Remaining Free allowance persisted across Guest/Pro/Offline mode switches. */
+  freeQuota: number;
   pending: PendingEffectStash | null;
 }
 
@@ -134,6 +136,7 @@ export function createInitialQuotaState(mode: AccountMode = "Guest"): QuotaState
   return {
     mode,
     quota: mode === "Free" ? FREE_INITIAL_QUOTA : 0,
+    freeQuota: FREE_INITIAL_QUOTA,
     pending: null,
   };
 }
@@ -159,16 +162,17 @@ function actionLabel(action: QuotaActionKind): string {
 
 export function setAccountMode(state: QuotaState, mode: AccountMode): QuotaState {
   if (state.mode === mode) return state;
+  const freeQuota = state.freeQuota;
   if (mode === "Free") {
-    return { mode: "Free", quota: FREE_INITIAL_QUOTA, pending: null };
+    return { mode: "Free", quota: freeQuota, freeQuota, pending: null };
   }
   if (mode === "Guest") {
-    return { mode: "Guest", quota: 0, pending: null };
+    return { mode: "Guest", quota: 0, freeQuota, pending: null };
   }
   if (mode === "Offline") {
-    return { mode: "Offline", quota: state.quota, pending: null };
+    return { mode: "Offline", quota: state.quota, freeQuota, pending: null };
   }
-  return { mode: "Pro", quota: state.quota, pending: null };
+  return { mode: "Pro", quota: state.quota, freeQuota, pending: null };
 }
 
 export function requestAction(state: QuotaState, input: EffectStashInput): QuotaActionResult {
@@ -226,7 +230,12 @@ export function requestAction(state: QuotaState, input: EffectStashInput): Quota
   }
 
   const quotaAfter = state.quota - 1;
-  const nextState: QuotaState = { ...state, quota: quotaAfter, pending: null };
+  const nextState: QuotaState = {
+    ...state,
+    quota: quotaAfter,
+    freeQuota: state.mode === "Free" ? quotaAfter : state.freeQuota,
+    pending: null,
+  };
   const label = actionLabel(stash.action);
   return {
     kind: "allowed",
@@ -242,7 +251,12 @@ export function completeLogin(state: QuotaState): LoginCompletionResult {
   const restored = state.pending;
   if (state.mode === "Guest") {
     return {
-      state: { mode: "Free", quota: FREE_INITIAL_QUOTA, pending: null },
+      state: {
+        mode: "Free",
+        quota: state.freeQuota,
+        freeQuota: state.freeQuota,
+        pending: null,
+      },
       restored,
     };
   }
@@ -256,7 +270,7 @@ export function getQuotaBalanceCopy(mode: AccountMode, quota: number): string {
   if (mode === "Guest") return `登录后可用 ${FREE_INITIAL_QUOTA} 次`;
   if (mode === "Pro") return "Pro · 不限次数";
   if (mode === "Offline") return "离线 · 仅本地可用";
-  return `剩余 ${quota} 次`;
+  return `Free · ${quota} 次`;
 }
 
 export function getQuotaCostCopy(mode: AccountMode): string {
@@ -309,9 +323,16 @@ export function parseQuotaSnapshot(raw: string | null | undefined): QuotaState |
         : record.mode === "Free"
           ? FREE_INITIAL_QUOTA
           : 0;
+    const freeQuota =
+      typeof record.freeQuota === "number" && Number.isFinite(record.freeQuota)
+        ? Math.max(0, Math.floor(record.freeQuota))
+        : record.mode === "Free"
+          ? quota
+          : FREE_INITIAL_QUOTA;
     return {
       mode: record.mode,
       quota,
+      freeQuota,
       pending: parsePendingStash(record.pending),
     };
   } catch {

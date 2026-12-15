@@ -130,7 +130,7 @@ describe("Stage 2A nested folders", () => {
       }).parentId,
     ).toBeNull();
     expect(CreateBoardInputSchema.parse({ slug: "a", name: "A" }).parentId).toBeNull();
-    expect(UpdateBoardInputSchema.parse({ slug: "a" }).parentId).toBeNull();
+    expect(UpdateBoardInputSchema.parse({ slug: "a" }).parentId).toBeUndefined();
 
     const root = await createTempRoot("bower-stage2a-migrate-");
     const vaultDir = path.join(root, "vault");

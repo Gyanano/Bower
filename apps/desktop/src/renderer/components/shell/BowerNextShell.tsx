@@ -56,6 +56,7 @@ export interface BowerNextAccountState {
   limit?: number | null;
   quotaUsed?: number;
   quotaLimit?: number | null;
+  quotaRemaining?: number;
 }
 
 export interface BowerNextShellProps {
@@ -211,11 +212,14 @@ export function BowerNextShell({
   const planLabel = account?.planLabel ?? account?.plan ?? "账号";
   const used = account?.quotaUsed ?? account?.used ?? 0;
   const limit = account?.quotaLimit !== undefined ? account.quotaLimit : account?.limit;
+  const remaining = account?.quotaRemaining;
   const onlineAccount = account?.authenticated === true && account?.offline !== true;
   const accountLabel = onlineAccount
-    ? limit !== null && limit !== undefined
-      ? `${planLabel} · ${used}/${limit}`
-      : `${planLabel}${displayName ? ` · ${displayName}` : ""}`
+    ? remaining !== undefined
+      ? `${planLabel} · ${remaining} 次`
+      : limit !== null && limit !== undefined
+        ? `${planLabel} · ${used}/${limit}`
+        : `${planLabel}${displayName ? ` · ${displayName}` : ""}`
     : "离线免登录";
 
   const paletteProps: BowerCommandPaletteProps = {
