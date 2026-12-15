@@ -188,7 +188,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
           {activeTaste && (
             <CopyPromptButton
               variant="prompt"
-              tone="primary"
+              tone="outline"
               label="复制完整规范"
               copiedLabel="已复制"
               data={{

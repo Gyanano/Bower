@@ -681,7 +681,7 @@ export function VaultView({
                     }));
                   }}
                   className={cn(
-                    "size-4 cursor-pointer rounded-full border border-[var(--bn-line)] outline-none transition-transform duration-150 hover:scale-110 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]",
+                    "size-4 cursor-pointer rounded-full border border-black/20 outline-none transition-transform duration-150 hover:scale-110 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]",
                     snapshot.colorFilter?.oklch === swatch.oklch &&
                       "ring-2 ring-[var(--bn-gold)] ring-offset-1 ring-offset-[var(--bn-bar)]",
                   )}
@@ -815,7 +815,7 @@ export function VaultView({
                           <span
                             data-vault-primary-dot=""
                             aria-hidden="true"
-                            className="size-[8px] shrink-0 rounded-full border border-[var(--bn-line)]"
+                            className="size-[8px] shrink-0 rounded-full border border-[var(--bn-line)] ring-1 ring-black/15"
                             style={{ background: dotColor }}
                           />
                           <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--bn-ink)]">

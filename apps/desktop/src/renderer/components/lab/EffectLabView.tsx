@@ -160,11 +160,15 @@ export function EffectLabView({
 
   const showToast = React.useCallback(
     (message: string, tone: "success" | "error" | "info" = "info") => {
+      if (onToast) {
+        onToast(tone, message);
+        return;
+      }
       setToast({ message, tone });
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       toastTimerRef.current = setTimeout(() => setToast(null), 2600);
     },
-    [],
+    [onToast],
   );
 
   const activeAccent = synced ? accent : null;
@@ -198,8 +202,11 @@ export function EffectLabView({
       action: "publish",
     });
     if (result.kind === "blocked-offline" || result.kind === "quota-exhausted") {
-      showToast(result.message, "info");
-      onToast?.("info", "发布暂不可用", result.message);
+      if (onToast) {
+        onToast("info", "发布暂不可用", result.message);
+      } else {
+        showToast(result.message, "info");
+      }
       return;
     }
     if (result.kind === "login-required") {
@@ -218,8 +225,11 @@ export function EffectLabView({
         action: kind,
       });
       if (result.kind === "blocked-offline") {
-        showToast(result.message, "info");
-        onToast?.("info", "离线模式", result.message);
+        if (onToast) {
+          onToast("info", "离线模式", result.message);
+        } else {
+          showToast(result.message, "info");
+        }
         return;
       }
       if (result.kind === "login-required") {
@@ -240,11 +250,15 @@ export function EffectLabView({
               });
         void writeClipboardText(text).then((ok) => {
           if (ok) {
-            showToast(result.message, "success");
-            onToast?.("success", "已写入剪贴板", result.message);
+            if (onToast) {
+              onToast("success", "已写入剪贴板", result.message);
+            } else {
+              showToast(result.message, "success");
+            }
+          } else if (onToast) {
+            onToast("info", "已生成参数片段", result.message);
           } else {
             showToast(result.message, "success");
-            onToast?.("info", "已生成参数片段", result.message);
           }
         });
       }
@@ -633,13 +647,6 @@ export function EffectLabView({
                   暗房主色 {accent.toUpperCase()}
                 </span>
               )}
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-[8%] z-10"
-                style={{
-                  border: `1px solid ${paper ? "rgba(36,35,32,0.16)" : "rgba(153,153,153,0.22)"}`,
-                }}
-              />
             </div>
           </div>
         </div>
@@ -754,13 +761,16 @@ export function EffectLabView({
           accountMode={quotaState.mode}
           onClose={() => setSelfPublishOpen(false)}
           onToast={(tone, title, subtitle) => {
-            showToast(subtitle ? `${title} · ${subtitle}` : title, tone);
-            onToast?.(tone, title, subtitle);
+            if (onToast) {
+              onToast(tone, title, subtitle);
+            } else {
+              showToast(subtitle ? `${title} · ${subtitle}` : title, tone);
+            }
           }}
         />
       )}
 
-      {toast && (
+      {!onToast && toast && (
         <div
           role="status"
           className="pointer-events-none fixed bottom-[88px] left-1/2 z-[60] -translate-x-1/2 rounded-[10px] px-5 py-3 text-[13px]"

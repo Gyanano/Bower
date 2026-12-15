@@ -1406,7 +1406,10 @@ export function ComponentStudio({
   const editorPane = (
     <label
       data-testid="studio-editor-pane"
-      className="flex min-h-[280px] min-w-0 flex-col gap-2 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] p-2.5 text-[11px] text-[var(--bower-host-ink-2)]"
+      className={cn(
+        "flex min-w-0 flex-col gap-2 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] p-2.5 text-[11px] text-[var(--bower-host-ink-2)]",
+        compareActive ? "h-[170px] shrink-0" : "min-h-[280px]",
+      )}
     >
       <span className="flex items-center gap-1.5 font-medium">
         <Code2 className="size-3.5" aria-hidden="true" />
@@ -1429,10 +1432,15 @@ export function ComponentStudio({
   const previewPane = (
     <div
       data-testid="studio-preview-pane"
-      className="flex min-h-[280px] min-w-0 flex-col gap-2 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] p-2.5"
+      className={cn(
+        "flex min-w-0 flex-col gap-1.5 rounded-[9px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] p-2.5",
+        compareActive ? "min-h-[300px] flex-1" : "min-h-[280px]",
+      )}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[11px] font-medium text-[var(--bower-host-ink-2)]">实时预览</span>
+      <div className="flex items-center gap-2">
+        <span className="shrink-0 text-[11px] font-medium text-[var(--bower-host-ink-2)]">
+          实时预览
+        </span>
         <PreviewControls
           params={effectivePreviewParams}
           onChange={(next) => {

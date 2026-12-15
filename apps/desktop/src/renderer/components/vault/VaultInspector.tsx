@@ -334,7 +334,7 @@ export function VaultInspector({
               <div className="flex items-center justify-between gap-2 text-[10.5px] text-[var(--bn-dim)]">
                 <span className="inline-flex items-center gap-1.5">
                   <span
-                    className="size-2 rounded-full border border-[var(--bn-line)]"
+                    className="size-2 rounded-full border border-[var(--bn-line)] ring-1 ring-black/15"
                     style={{ background: primaryDotHex }}
                     aria-hidden="true"
                   />
@@ -357,7 +357,7 @@ export function VaultInspector({
                   className="inline-flex h-7 w-full cursor-pointer items-center justify-center gap-1.5 rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2 text-[11px] font-medium text-[var(--bn-ink)] outline-none transition-colors duration-150 hover:border-[var(--bn-gold)] focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)]"
                 >
                   <span
-                    className="size-2 rounded-full border border-[var(--bn-line)]"
+                    className="size-2 rounded-full border border-[var(--bn-line)] ring-1 ring-black/15"
                     style={{ background: primaryDotHex }}
                     aria-hidden="true"
                   />

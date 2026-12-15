@@ -194,11 +194,38 @@ export function EffectInstance({
   if (effectId === "chromatic-reveal-text") {
     const text = readString(merged, "text", "收集微光，雕琢直觉。");
     const replayKey = JSON.stringify(merged);
+    if (preview) {
+      return (
+        <div
+          className={cn(
+            "flex h-full w-full items-center justify-center overflow-hidden bg-[#09090B] p-3",
+            className,
+          )}
+          style={style}
+          data-effect-instance="chromatic-reveal-text"
+        >
+          <span
+            className="font-semibold"
+            style={{
+              color: accentHex ?? "#F4F9FF",
+              fontSize: "clamp(15px, 1.8vw, 22px)",
+              lineHeight: 1.25,
+              letterSpacing: "0.02em",
+              textAlign: "center",
+              maxWidth: "92%",
+              textShadow: "none",
+              filter: "none",
+            }}
+          >
+            {text}
+          </span>
+        </div>
+      );
+    }
     return (
       <div
         className={cn(
-          "flex h-full w-full items-center justify-center overflow-hidden bg-[#09090B]",
-          preview ? "p-4" : "p-8",
+          "flex h-full w-full items-center justify-center overflow-hidden bg-[#09090B] p-8",
           className,
         )}
         style={style}
@@ -227,11 +254,11 @@ export function EffectInstance({
           sheenAngle={readNumber(merged, "sheenAngle", 45)}
           sheenIntensity={readNumber(merged, "sheenIntensity", 0.9)}
           opticalKerning={readBoolean(merged, "opticalKerning", true)}
-          trigger={preview ? "viewport" : "mount"}
+          trigger="mount"
           replayKey={replayKey}
           accentHex={accentHex}
           style={{
-            fontSize: preview ? "clamp(16px, 2vw, 24px)" : "clamp(30px, 3.8vw, 58px)",
+            fontSize: "clamp(30px, 3.8vw, 58px)",
             lineHeight: 1.25,
             textAlign: "center",
             maxWidth: "92%",

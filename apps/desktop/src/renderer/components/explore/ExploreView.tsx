@@ -111,7 +111,7 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
               onOpenEffect(activeHero.id);
             }
           }}
-          className="relative isolate grid min-h-[clamp(212px,27vh,300px)] cursor-pointer items-center overflow-hidden rounded-[16px]"
+          className="relative isolate grid min-h-[clamp(236px,30vh,320px)] cursor-pointer items-center overflow-hidden rounded-[16px]"
           style={{
             boxShadow: `inset 0 0 0 1px ${BN_TOKENS.line}`,
             background: "#151517",
@@ -154,7 +154,7 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
             />
           </div>
 
-          <div className="relative z-10 max-w-[56%] py-6">
+          <div className="relative z-10 max-w-[56%] pb-8 pt-7">
             <div className="flex items-center gap-2 text-[13px]" style={{ color: BN_TOKENS.gold }}>
               <Sparkles className="size-4" aria-hidden="true" />
               <span>编辑精选</span>

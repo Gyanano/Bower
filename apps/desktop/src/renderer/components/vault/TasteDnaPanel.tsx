@@ -1,11 +1,10 @@
-import {
-  type DesignTokensDtcg,
-  type ElevationScale,
-  type NeutralWarmth,
-  RADIUS_TABLE,
-  type RadiusScale,
-  type SpacingScale,
-  type TasteDetail,
+import type {
+  DesignTokensDtcg,
+  ElevationScale,
+  NeutralWarmth,
+  RadiusScale,
+  SpacingScale,
+  TasteDetail,
 } from "@bower/shared";
 import { Check, Copy, Palette, Sparkles } from "lucide-react";
 import * as React from "react";
@@ -27,10 +26,10 @@ const SPACING_OPTIONS: ReadonlyArray<{ value: SpacingScale; label: string }> = [
 ];
 
 const RADIUS_OPTIONS: ReadonlyArray<{ value: RadiusScale; label: string }> = [
-  { value: "sharp", label: `锐利 ${RADIUS_TABLE.sharp.md}` },
-  { value: "restrained", label: `克制 ${RADIUS_TABLE.restrained.md}` },
-  { value: "soft", label: `柔和 ${RADIUS_TABLE.soft.md}` },
-  { value: "rounded", label: `圆润 ${RADIUS_TABLE.rounded.md}` },
+  { value: "sharp", label: "锐利" },
+  { value: "restrained", label: "克制" },
+  { value: "soft", label: "柔和" },
+  { value: "rounded", label: "圆润" },
 ];
 
 const ELEVATION_OPTIONS: ReadonlyArray<{ value: ElevationScale; label: string }> = [
@@ -122,7 +121,7 @@ export function TasteDnaPanel({
             </p>
           </div>
           <span
-            className="size-4 shrink-0 rounded-full border border-[var(--bn-line)]"
+            className="size-4 shrink-0 rounded-full border border-[var(--bn-line)] ring-1 ring-black/15"
             style={{ background: accentHex }}
             aria-hidden="true"
           />
@@ -189,7 +188,7 @@ export function TasteDnaPanel({
                   aria-pressed={active}
                   onClick={() => onSelectPrimary(colorValue)}
                   className={cn(
-                    "size-5 cursor-pointer rounded-full border border-[var(--bn-line)] outline-none transition-transform duration-150 hover:scale-110 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)] disabled:cursor-not-allowed disabled:opacity-40",
+                    "size-5 cursor-pointer rounded-full border border-black/20 outline-none transition-transform duration-150 hover:scale-110 focus-visible:ring-2 focus-visible:ring-[var(--bn-gold)] disabled:cursor-not-allowed disabled:opacity-40",
                     active &&
                       "ring-2 ring-[var(--bn-gold)] ring-offset-1 ring-offset-[var(--bn-bar)]",
                   )}

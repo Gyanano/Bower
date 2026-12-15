@@ -52,9 +52,10 @@ export function PreviewControls({ params, onChange, className }: PreviewControls
     SCALE_OPTIONS.find((option) => Math.abs(option.scale - params.scale) < 0.001)?.value ?? "";
 
   return (
-    <div className={cn("flex flex-wrap items-center justify-between gap-2", className)}>
-      <div className="flex flex-wrap items-center gap-1.5">
+    <div className={cn("flex min-w-0 flex-col gap-1", className)}>
+      <div className="flex flex-wrap items-center gap-1">
         <SegmentedControl
+          size="xs"
           ariaLabel="预览视口"
           options={PREVIEW_VIEWPORT_PRESETS.map((preset) => ({
             value: preset.id,
@@ -69,17 +70,7 @@ export function PreviewControls({ params, onChange, className }: PreviewControls
           }}
         />
         <SegmentedControl
-          ariaLabel="预览背景"
-          options={BACKGROUND_OPTIONS.map((option) => ({
-            value: option.value,
-            label: option.label,
-          }))}
-          value={params.background}
-          onValueChange={(value) => {
-            onChange({ ...params, background: value });
-          }}
-        />
-        <SegmentedControl
+          size="xs"
           ariaLabel="预览缩放"
           options={SCALE_OPTIONS.map((option) => ({
             value: option.value,
@@ -94,8 +85,22 @@ export function PreviewControls({ params, onChange, className }: PreviewControls
           }}
         />
       </div>
-      <div className="font-mono text-[11px] tabular-nums text-[var(--bower-host-ink-3)]">
-        {params.viewport.width} × {params.viewport.height} · {Math.round(params.scale * 100)}%
+      <div className="flex flex-wrap items-center gap-1">
+        <SegmentedControl
+          size="xs"
+          ariaLabel="预览背景"
+          options={BACKGROUND_OPTIONS.map((option) => ({
+            value: option.value,
+            label: option.label,
+          }))}
+          value={params.background}
+          onValueChange={(value) => {
+            onChange({ ...params, background: value });
+          }}
+        />
+        <div className="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-[var(--bower-host-ink-3)]">
+          {params.viewport.width} × {params.viewport.height} · {Math.round(params.scale * 100)}%
+        </div>
       </div>
     </div>
   );

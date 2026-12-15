@@ -15,7 +15,7 @@ export interface SegmentedControlProps<T extends string = string> {
   options: ReadonlyArray<SegmentedControlOption<T>>;
   value: T;
   onValueChange: (value: T) => void;
-  size?: "sm" | "md";
+  size?: "xs" | "sm" | "md";
   fullWidth?: boolean;
   ariaLabel?: string;
   className?: string;
@@ -42,7 +42,7 @@ export function SegmentedControl<T extends string = string>({
       style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
       className={cn(
         "grid items-center gap-0.5 rounded-[var(--bower-host-track-radius)] bg-[var(--bower-host-recess)] p-[3px] shadow-[inset_0_1px_2px_rgba(26,28,27,0.08)] select-none",
-        size === "sm" ? "h-8" : "h-9",
+        size === "xs" ? "h-6" : size === "sm" ? "h-8" : "h-9",
         fullWidth ? "w-full" : "inline-grid",
         className,
       )}
@@ -63,11 +63,16 @@ export function SegmentedControl<T extends string = string>({
               }
             }}
             className={cn(
-              "inline-flex min-w-0 cursor-pointer items-center justify-center gap-1.5 rounded-[calc(var(--bower-host-track-radius)-3px)] px-2 font-medium whitespace-nowrap outline-none",
+              "inline-flex min-w-0 cursor-pointer items-center justify-center gap-1.5 rounded-[calc(var(--bower-host-track-radius)-3px)] font-medium whitespace-nowrap outline-none",
+              size === "xs" ? "px-1.5" : "px-2",
               "transition-[background-color,color,box-shadow,transform] duration-150",
               "active:scale-[0.97] focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]",
               "disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-40",
-              size === "sm" ? "h-[26px] text-[12px]" : "h-[30px] text-[12.5px]",
+              size === "xs"
+                ? "h-[18px] text-[11px]"
+                : size === "sm"
+                  ? "h-[26px] text-[12px]"
+                  : "h-[30px] text-[12.5px]",
               isSelected
                 ? "bg-[var(--bower-host-surface)] text-[var(--bower-host-selected-ink)] shadow-[var(--bower-host-pill-shadow)] dark:bg-[#2A2A30] dark:text-white"
                 : "bg-transparent text-[var(--bower-host-ink-2)] hover:text-[var(--bower-host-ink)]",
