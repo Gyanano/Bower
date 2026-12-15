@@ -424,6 +424,26 @@
   margin: 0 auto;
 }
 
+.bower-shot-trigger {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 12px;
+  text-align: left;
+  cursor: zoom-in;
+}
+
+.vp-doc .bower-shot-trigger {
+  margin: 18px 0;
+}
+
+.bower-shot-trigger:focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 4px;
+}
+
 .bower-hero-showcase img {
   margin: 0;
 }
@@ -445,6 +465,10 @@
 
 .vp-doc img:not(.no-lightbox) {
   margin: 18px 0;
+}
+
+.vp-doc .bower-shot-trigger img {
+  margin: 0;
 }
 
 .bower-hero-showcase img:hover,
@@ -586,6 +610,15 @@
 .bower-lightbox-close:hover {
   background: #f4f4f5;
   color: #09090b;
+}
+
+.bower-lightbox-close:focus-visible {
+  outline: 2px solid #f4f4f5;
+  outline-offset: 2px;
+}
+
+.bower-lightbox-backdrop:focus {
+  outline: none;
 }
 
 .bower-lightbox-img {

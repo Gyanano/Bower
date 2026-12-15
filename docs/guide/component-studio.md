@@ -51,6 +51,6 @@ Bower 的组件工坊完全不以 AI 密钥为前提——断网、零配置即�
   - **「复制源码」**：仅复制干净的单文件 `Component.tsx`；
   - **「复制源码与依赖说明」**：生成包含依赖清单与使用说明的 Markdown 片段，方便粘贴给队友或 AI 编程工具；
   - **「复制 `meta.json`」**：复制组件元信息、标签与预览参数。
-- **离线静态预览包导出**：点击右上角 **「导出静态预览包」** 并选择一个导出目录，Bower 会生成包含 `index.html`、`bundle.js`、`tokens.css`、`preview-base.css`、`meta.json` 5 个文件的独立文件夹。它 **零外网请求、不包含任何本机绝对路径或隐私信息**，发给同事或客户后，直接用浏览器双击 `index.html` 就能交互验收！
+- **离线静态预览包导出**：点击右上角 **「导出静态预览包」** 并选择一个导出目录，Bower 会生成包含 `index.html`、`bundle.js`、`tokens.css`、`preview-base.css`、`meta.json` 5 个文件的独立文件夹。它 **零外网请求，且导出校验会自动阻断本机绝对路径与常见 API 密钥凭证**；同时 `meta.json` 会按白名单原样写入 `schemaVersion`、`slug`、`name`、`category`、`summary`、`tags`、`framework`、`version`、`runtimeDeps`、`previewParams`、`publication`、`files`、`exportedAt` 字段，分享前请检查组件名称、摘要、标签与默认预览参数中是否包含客户或个人敏感信息。确认无误后，发给同事或客户直接双击 `index.html` 就能交互验收！
 
 ![离线静态预览包导出目录与浏览器双击 file:// 打开实机效果](/screenshots/studio-offline-export.png)
