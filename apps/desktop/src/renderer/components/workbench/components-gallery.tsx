@@ -175,7 +175,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
             className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-transparent bg-[var(--bower-host-accent)] px-3 text-[12px] font-medium text-[var(--bower-host-accent-fg)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-accent-hover)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
           >
             <Plus className="size-3.5" />
-            <span>{creatingDraft ? "创建中…" : "+ 新建组件"}</span>
+            <span>{creatingDraft ? "创建中…" : "新建组件"}</span>
           </button>
 
           {activeTaste && (
@@ -202,8 +202,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
               <div className="flex min-w-0 items-center gap-2">
                 <Sparkles className="size-4 shrink-0 text-[var(--bower-host-accent)]" />
                 <span>
-                  当前还没有已保存的组件；可直接点「+ 新建组件」开始手工编码，或选参考素材用 AI
-                  复刻。
+                  当前还没有已保存的组件；可直接点「新建组件」开始手工编码，或选参考素材用 AI 复刻。
                 </span>
               </div>
               <button
@@ -215,7 +214,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
                 className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] border border-transparent bg-[var(--bower-host-accent)] px-3 text-[12px] font-medium text-[var(--bower-host-accent-fg)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-accent-hover)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
               >
                 <Plus className="size-3.5" />
-                <span>+ 新建组件</span>
+                <span>新建组件</span>
               </button>
             </div>
             <ComponentStudio
