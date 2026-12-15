@@ -1,95 +1,48 @@
-# Bower v3
+# Bower
 
-Bower 是一个**免登录、单机优先**的视觉灵感与设计品味工作台。
+**免登录、本地优先的视觉灵感与微交互组件工作台。**
 
-它把日常收集的视觉灵感沉淀为可检索的个人资产，再从这些灵感中提炼出稳定的审美偏好（Taste），最终把偏好固化为可复用、可复刻、可微调的 React + Tailwind 组件库。整个过程不需要账号、不依赖云端，所有数据都在你自己的磁盘上。
+把散落在硬盘和浏览器里的视觉参考，沉淀为个人审美基因（Taste DNA），再转化为可实时预览、可一键复制、可离线导出的 React + Tailwind 组件库。
 
-> 当前实现已包含：图片 / GIF / MP4 / WebM 多格式收集与播放、个人审美提炼、封闭沙盒组件预览、AI 复刻与二次微调、摄影棚默认暗色 Eagle 左右分栏工作台、组件静态预览包离线导出与 Windows 打包。
+<p align="center">
+  <a href="docs/guide/quick-start.md"><strong>阅读完整文档（快速开始与使用指南）→</strong></a>
+  ·
+  <a href="https://github.com/Gyanano/Bower/releases">下载桌面端（Windows / macOS）</a>
+  ·
+  <a href="docs/guide/browser-extension.md">浏览器扩展</a>
+</p>
 
-## 核心能力
+![Bower 摄影棚暗色工作台](docs/public/screenshots/hero-gallery-dark.png#gh-dark-mode-only)
+![Bower 浅色画廊工作台](docs/public/screenshots/hero-gallery-light.png#gh-light-mode-only)
 
-1. **收集与播放**：截图、粘贴、拖入或浏览器扩展导入图片与 GIF，桌面端支持 MP4 / WebM（魔数校验、时长/尺寸上限、海报四档缩略图与 `Range 206` 流式播放），按画板（Board）与标签组织，支持全文检索与颜色筛选。
-2. **沉淀审美**：把多张灵感归纳为一个 Taste（DTCG 设计令牌 + `DESIGN.md` 设计说明 + 版本历史快照），带有可量化对比度护栏与 AI 视觉解析 / 风格蒸馏审批。
-3. **组件闭环**：组件以 `Component.tsx` + `meta.json` 为唯一源码事实源；主进程用 `esbuild` 预编译并在 `bower-sandbox://` 封闭 iframe 中活体预览，支持三层级复制代码、用灵感发起 AI 复刻、二次微调提案、编辑本地发布契约，以及导出离线可打开的静态预览包（`index.html` + `bundle.js` + `tokens.css` + `preview-base.css` + `meta.json`）。
-4. **桌面体验**：默认摄影棚暗色（`#09090B` 哑光黑曜石基底、外部柔光反射层、1px 渐变发丝光边、AI 运行态 90–120° 七彩棱镜弧光），一键切换回 Direction A 暖纸浅色画廊；Eagle 式可折叠左右分栏主舞台集成素材画廊、组件工作台与审美基因视图。
+## 为什么是 Bower
 
-## 架构底座与三层物理分离（`[P-008]` / `[P-009]`）
+- **多格式顺滑收集**：支持图片、GIF 悬停动效、MP4/WebM 微交互录屏（`Space` 播停）与超长网页全页丝滑纵滚；搭配免登录加密浏览器扩展，断网也能先存队列后同步。
+- **1 张图提炼「审美基因」**：在更贴近人眼感知的 OKLab 色彩空间自动去重提取主色锚点，四组离散风格旋钮联动活体标本，一键复制 `DESIGN.md` / `tokens.json` 给 Cursor、Claude Code 或 Codex。
+- **零密钥组件工坊**：不配 AI Key 也能手工新建、50/50「对照参考」分屏调校、在离线 Tailwind 沙盒中实时预览，并导出双击 `index.html` 即可演示的静态预览包；按需配置 Gemini / OpenAI 兼容模型（含本机 Ollama）即可开启 AI 复刻与微调。
+- **数据主权完全归你**：明文文件夹（Vault 本地灵感库目录）存储，适合 iCloud / OneDrive / Git 同步；缓存与索引自动隔离在系统缓存目录，API Key 仅加密保存在系统钥匙串。
 
-- **`[P-008]` 桌面与渲染解耦**：采用 **Electron-TS 单进程 + Vite + React 19 + TypeScript + Tailwind v4** 架构，渲染层通过类型化 **`BowerHostBridge`**（`window.bowerBridge`）与主进程通信，无任何 `electron` / `node:*` 直接依赖。
-- **`[P-009]` 三层物理分离**：将 **明文 SSOT Vault**、**OS 外置缓存（`index.sqlite` / 缩略图 / 组件预览编译缓存）** 与 **Electron `safeStorage` 加密凭据** 彻底物理隔离，**互不污染**：
+## 3 步快速开始
 
-| 层                   | 位置                                                                                                | 内容                                                                            | 是否可重建                              |
-| -------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | --------------------------------------- |
-| **L1 Vault（SSOT）** | 用户自选目录                                                                                        | `vault.json`、明文 JSON 实体、CAS 媒体 blob、Taste 令牌与 `DESIGN.md`、组件源码 | 否，唯一事实源，可直接用 Git / 网盘同步 |
-| **L2 OS Cache**      | `%LOCALAPPDATA%\Bower\cache\<vault-id>`（Windows）<br/>`~/Library/Caches/Bower/<vault-id>`（macOS） | `index.sqlite`（WAL + FTS5）、四档 WebP 缩略图、组件预览编译产物、探测缓存      | 是，删掉即可全量重建                    |
-| **L3 凭据**          | 系统用户数据目录（Electron `userData/credentials`）                                                 | 经 OS `safeStorage`（Windows DPAPI / macOS Keychain）加密的 AI API Key          | 否，但**永不写入 Vault**                |
+1. 前往 [Releases](https://github.com/Gyanano/Bower/releases) 下载并安装 Windows / macOS 桌面端（免登录、打开即自动建库）。
+2. 拖入你的第一批灵感图、MP4 动效或按 `Ctrl/⌘ + V` 粘贴截图，30 秒点亮顶部「我的审美名片」。
+3. 进入左侧「我的组件库」，直接点击 **「+ 新建组件」** 或选素材 **「对照参考」** 编写并导出离线预览包。
 
-硬性约束（由 `@bower/core` 在运行时强制校验）：
+查看图文并茂的 **[3 分钟快速开始](docs/guide/quick-start.md)**、**[浏览器扩展配对](docs/guide/browser-extension.md)** 与 **[云同步最佳实践](docs/guide/vault-and-sync.md)**。
 
-- 缓存与凭据目录不得位于 Vault 内（`CACHE_INSIDE_VAULT`）。
-- 所有文件路径必须落在 Vault 根目录内（`PATH_TRAVERSAL`），且文件名只能是安全 slug / id / 64 位小写 hex。
-- 媒体按内容寻址（`sha256`）存储，天然去重；引用计数归零后才由 GC 回收 blob 与缩略图。
-- API Key 明文不会出现在任何 Vault 明文文件里（有专门的泄漏巡检测试）。
-- 静态导出产物不包含本机绝对路径、密钥或 Vault 私有信息，且不发起任何外网请求。
+## 本地开发（贡献者）
 
-详细设计见 [docs/architecture-v3.md](docs/architecture-v3.md)。
+前置条件：Node.js `>= 22.14`，启用 Corepack（统一使用 `corepack pnpm`）。
 
-## 仓库结构
-
-```
-bower/
-├── apps/
-│   └── desktop/           # Electron 主进程 / preload / Vite + React 19 + Tailwind v4 渲染层
-├── browser-extension/     # 去遥测纯净版 Chrome MV3 扩展骨架（深链采集入口）
-├── packages/
-│   ├── shared/            # 纯类型 + Zod schema + IPC 契约（无 Node/Electron 依赖）
-│   └── core/              # 三层存储引擎：atomic-fs / CAS / SQLite / thumbnails / vault
-├── docs/
-│   └── architecture-v3.md
-└── .github/workflows/ci.yml
-```
-
-## 本地开发
-
-前置条件：Node.js `>= 22.14`（CI 使用 24），并启用 Corepack。仓库使用 `pnpm@10.17.1`，**裸 `pnpm` 不在 PATH 中，请统一使用 `corepack pnpm`**。
-
-```powershell
-# 安装依赖
+```bash
 corepack pnpm install
-
-# 启动桌面端（先构建 shared/core，再起 vite + electron）
-corepack pnpm dev
+corepack pnpm dev        # 启动桌面端开发环境
+corepack pnpm test       # 运行单元测试
+corepack pnpm build      # 全量构建
 ```
 
-> Windows + PowerShell 5.1 下不要使用 bash 风格的 `&&`；需要串联命令时请分开执行，或使用 `corepack pnpm run <script>`。
+深入架构设计（桌面与渲染解耦、三层物理存储边界、本地加密桥接与离线沙盒协议）请参阅 [docs/architecture-v3.md](docs/architecture-v3.md)。
 
-### 质量门禁
-
-```powershell
-corepack pnpm typecheck   # tsc 全量类型检查（shared + core + desktop）
-corepack pnpm lint        # Biome：格式 + lint + import 排序
-corepack pnpm test        # Vitest 单元测试（存储引擎 / schema / 协议 / 渲染器验收）
-corepack pnpm build       # 构建 shared + core + renderer + Electron main
-```
-
-### 打包
-
-```powershell
-# 生成未签名的 unpacked 目录，用于本地验证（CI 也跑这一条）
-$env:CSC_IDENTITY_AUTO_DISCOVERY="false"; corepack pnpm build:desktop:dir
-
-# 生成安装包（本地发布用）
-corepack pnpm build:desktop
-```
-
-产物位于 `release/win-unpacked/Bower.exe`（Windows），`dist/renderer` 不包含 `.map` 文件，`esbuild` 与 `sharp` 原生依赖通过 `asarUnpack` 解包。CI（`.github/workflows/ci.yml`）在 **Windows + macOS** 双平台矩阵上依次执行 `typecheck → lint → test → build → build:desktop:dir`。
-
-## 版本与分支
-
-- `main`：稳定主线。
-- `feat/**`：阶段性功能分支（当前摄影棚与多格式组件库演进位于 `feat/v3-studio-eagle`）。
-- `archive/v2-wip-20261116`：v2 WIP 归档分支，只作为历史参考，**不再合并回主线**。
-
-## 许可
+## License
 
 [MIT](LICENSE)

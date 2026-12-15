@@ -1,0 +1,6 @@
+{
+  "installCommand": "corepack pnpm install --frozen-lockfile",
+  "buildCommand": "corepack pnpm --filter @bower/docs build",
+  "outputDirectory": "docs/.vitepress/dist",
+  "cleanUrls": true
+}
