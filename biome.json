@@ -14,7 +14,10 @@
       "!**/release",
       "!**/coverage",
       "!browser-extension",
-      "!pnpm-lock.yaml"
+      "!pnpm-lock.yaml",
+      "!docs/.vitepress/dist",
+      "!docs/.vitepress/cache",
+      "!docs/index.md"
     ]
   },
   "formatter": {

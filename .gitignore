@@ -14,3 +14,5 @@ apps/desktop/resources/sandbox-runtime/
 Thumbs.db
 desktop.ini
 *.log
+docs/.vitepress/dist/
+docs/.vitepress/cache/
