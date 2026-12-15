@@ -20,6 +20,7 @@ import {
   CancelAiJobInputSchema,
   ClearDemoBoardInputSchema,
   CompileComponentPreviewInputSchema,
+  CreateBoardInputSchema,
   DeleteAiApiKeyInputSchema,
   DeleteBoardInputSchema,
   DeleteComponentInputSchema,
@@ -56,7 +57,9 @@ import {
   StartComponentReplicationInputSchema,
   StartImageAnalysisInputSchema,
   StartTasteDistillationInputSchema,
+  TrashInspirationInputSchema,
   UpdateAiSettingsInputSchema,
+  UpdateBoardInputSchema,
   UpdateInspirationInputSchema,
   UpsertBoardInputSchema,
   UpsertComponentInputSchema,
@@ -489,6 +492,23 @@ export function registerIpcHandlers(deps: {
     return vaultManager.deleteInspiration(input);
   });
 
+  registerTrackedIpc(IPC_CHANNELS.inspirations.trash, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const { id } = TrashInspirationInputSchema.parse(rawInput);
+    return vaultManager.trashInspiration(id);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.inspirations.restore, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const { id } = TrashInspirationInputSchema.parse(rawInput);
+    return vaultManager.restoreInspiration(id);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.inspirations.emptyTrash, async () => {
+    await ensureBootstrapped();
+    return vaultManager.emptyTrash();
+  });
+
   registerTrackedIpc(IPC_CHANNELS.inspirations.search, async (_event, rawInput) => {
     await ensureBootstrapped();
     const input = SearchInspirationsInputSchema.parse(rawInput);
@@ -510,6 +530,18 @@ export function registerIpcHandlers(deps: {
   registerTrackedIpc(IPC_CHANNELS.boards.list, async () => {
     await ensureBootstrapped();
     return vaultManager.listBoards();
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.boards.create, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input = CreateBoardInputSchema.parse(rawInput);
+    return vaultManager.createBoard(input);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.boards.update, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input = UpdateBoardInputSchema.parse(rawInput);
+    return vaultManager.updateBoard(input);
   });
 
   registerTrackedIpc(IPC_CHANNELS.boards.upsert, async (_event, rawInput) => {

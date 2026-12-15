@@ -199,6 +199,7 @@ export function getStarterDemoBoardSeed(timestamp: string): BoardEntity {
     name: "Starter Demo",
     description:
       "Curated visual starter collection — clear anytime without touching your personal inspirations.",
+    parentId: null,
     isDemo: true,
     createdAt: timestamp,
     updatedAt: timestamp,

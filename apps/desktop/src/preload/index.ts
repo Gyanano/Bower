@@ -71,9 +71,14 @@ const bowerBridge: BowerHostBridge = {
     filterByColor: (input) => invokeIpc(IPC_CHANNELS.inspirations.filterByColor, input),
     batchUpdateDimensions: (input) =>
       invokeIpc(IPC_CHANNELS.inspirations.batchUpdateDimensions, input),
+    trash: (id) => invokeIpc(IPC_CHANNELS.inspirations.trash, { id }),
+    restore: (id) => invokeIpc(IPC_CHANNELS.inspirations.restore, { id }),
+    emptyTrash: () => invokeIpc(IPC_CHANNELS.inspirations.emptyTrash),
   },
   boards: {
     list: () => invokeIpc(IPC_CHANNELS.boards.list),
+    create: (input) => invokeIpc(IPC_CHANNELS.boards.create, input),
+    update: (input) => invokeIpc(IPC_CHANNELS.boards.update, input),
     upsert: (input) => invokeIpc(IPC_CHANNELS.boards.upsert, input),
     delete: (slug) => invokeIpc(IPC_CHANNELS.boards.delete, { slug }),
   },

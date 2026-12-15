@@ -21,6 +21,7 @@ import type {
   ComponentMeta,
   DeleteInspirationInput,
   DeleteInspirationResult,
+  EmptyTrashResult,
   ExportComponentBundleInput,
   ExportComponentBundleResult,
   ExtensionBridgePairingCode,
@@ -57,7 +58,7 @@ import type {
   VaultStartupState,
   VaultStatus,
 } from "./ipc-schemas.js";
-import type { AiProviderId, BowerDeepLink } from "./schemas.js";
+import type { AiProviderId, BowerDeepLink, CreateBoardInput, UpdateBoardInput } from "./schemas.js";
 
 /**
  * Typed desktop host bridge exposed to the renderer on `window.bowerBridge`.
@@ -99,9 +100,14 @@ export interface BowerHostBridge {
     batchUpdateDimensions(
       input: BatchUpdateInspirationDimensionsInput,
     ): Promise<BatchUpdateInspirationDimensionsResult>;
+    trash(id: string): Promise<InspirationMeta>;
+    restore(id: string): Promise<InspirationMeta>;
+    emptyTrash(): Promise<EmptyTrashResult>;
   };
   boards: {
     list(): Promise<BoardEntity[]>;
+    create(input: CreateBoardInput): Promise<BoardEntity>;
+    update(input: UpdateBoardInput): Promise<BoardEntity>;
     upsert(input: UpsertBoardInput): Promise<BoardEntity>;
     delete(slug: string): Promise<{ deletedSlug: string }>;
   };

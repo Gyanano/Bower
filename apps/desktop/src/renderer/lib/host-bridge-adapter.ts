@@ -42,6 +42,8 @@ export interface ListInspirationsPageInput {
   dimension?: DimensionTag;
   mediaKind?: MediaKind;
   excludedFromTaste?: boolean;
+  onlyTrashed?: boolean;
+  includeTrashed?: boolean;
   includeDemo?: boolean;
   limit?: number;
   offset?: number;
@@ -146,6 +148,7 @@ function isSameInspirationPayload(prev: InspirationViewItem, next: InspirationMe
     prev.title === next.title &&
     prev.notes === next.notes &&
     prev.status === next.status &&
+    prev.trashedAt === next.trashedAt &&
     prev.excludedFromTaste === next.excludedFromTaste &&
     prev.isDemo === next.isDemo &&
     prev.mediaKind === next.mediaKind &&
@@ -355,6 +358,8 @@ export async function listInspirationsPage(
       ...(input.unassignedOnly !== undefined ? { unassignedOnly: input.unassignedOnly } : {}),
       ...(input.dimension !== undefined ? { dimension: input.dimension } : {}),
       ...(input.mediaKind !== undefined ? { mediaKind: input.mediaKind } : {}),
+      ...(input.onlyTrashed !== undefined ? { onlyTrashed: input.onlyTrashed } : {}),
+      ...(input.includeTrashed !== undefined ? { includeTrashed: input.includeTrashed } : {}),
       includeDemo: input.includeDemo ?? true,
       offset,
       limit,
@@ -378,6 +383,8 @@ export async function listInspirationsPage(
     dimension: input.dimension,
     mediaKind: input.mediaKind,
     excludedFromTaste: input.excludedFromTaste,
+    onlyTrashed: input.onlyTrashed,
+    includeTrashed: input.includeTrashed,
     includeDemo: input.includeDemo ?? true,
     limit,
     offset,

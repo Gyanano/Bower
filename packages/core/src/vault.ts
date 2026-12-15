@@ -33,6 +33,8 @@ import {
   type ComponentMeta,
   ComponentMetaSchema,
   type ComponentRuntimeDep,
+  type CreateBoardInput,
+  CreateBoardInputSchema,
   DEFAULT_THUMB_SIZE,
   DESIGN_MD_DERIVED_END,
   DESIGN_MD_DERIVED_START,
@@ -70,6 +72,8 @@ import {
   TasteManifestSchema,
   type ThumbSize,
   toInspirationListItem,
+  type UpdateBoardInput,
+  UpdateBoardInputSchema,
   type UpdateInspirationInput,
   UpdateInspirationInputSchema,
   type UpsertBoardInput,
@@ -830,10 +834,11 @@ function formatTokenGroup(
   tokens: Record<string, { $value: string | number; $description?: string }>,
 ): string[] {
   const entries = Object.entries(tokens).sort(([a], [b]) => a.localeCompare(b));
-  if (entries.length === 0) {
-    return [];
-  }
   const lines = [`### ${heading}`, ""];
+  if (entries.length === 0) {
+    lines.push("- _No tokens defined_", "");
+    return lines;
+  }
   for (const [key, leaf] of entries) {
     const cleanKey = sanitizeDerivedText(key);
     const cleanVal = sanitizeDerivedText(String(leaf.$value));
@@ -870,13 +875,20 @@ export function renderTasteDesignMd(
     `- **Elevation Scale**: \`${tokens.elevationScale}\``,
     `- **Neutral Warmth**: \`${tokens.neutralWarmth}\``,
     `- **Min Contrast Ratio**: \`${tokens.minContrastRatio}:1\``,
+    "- **Dimensions**: Color · Surface · Border · Typography · Radius · Spacing · Elevation · Motion",
     "",
-    ...formatTokenGroup("Color Tokens", tokens.color),
-    ...formatTokenGroup("Typography Tokens", tokens.typography),
-    ...formatTokenGroup("Spacing Tokens", tokens.spacing),
-    ...formatTokenGroup("Radius Tokens", tokens.radius),
-    ...formatTokenGroup("Elevation Tokens", tokens.elevation),
-    ...formatTokenGroup("Motion Tokens", tokens.motion),
+    ...formatTokenGroup("1. Color Tokens", tokens.color),
+    ...formatTokenGroup("2. Surface Tokens", tokens.surface),
+    ...formatTokenGroup("3. Border Tokens", tokens.border),
+    ...formatTokenGroup("4. Typography Tokens", tokens.typography),
+    ...formatTokenGroup("5. Radius Tokens", tokens.radius),
+    ...formatTokenGroup("6. Spacing Tokens", tokens.spacing),
+    ...formatTokenGroup("7. Elevation Tokens", tokens.elevation),
+    ...formatTokenGroup("8. Motion Tokens", tokens.motion),
+    "",
+    "### Reduced Motion Guidance",
+    "",
+    "- Respect `@media (prefers-reduced-motion: reduce)`: replace springs and transforms with instant state changes (<=1ms) and opacity-only feedback.",
     DESIGN_MD_DERIVED_END,
   ].filter((line, index, arr) => !(line === "" && arr[index - 1] === ""));
 
@@ -1689,7 +1701,8 @@ export class VaultManager {
         continue;
       }
       const absPath = assertSafeDirectChildEntry(vaultDir, "boards", entry.name);
-      const parsed = BoardEntitySchema.parse(await readJsonFile(absPath));
+      const rawBoard = BoardEntitySchema.parse(await readJsonFile(absPath));
+      const parsed = { ...rawBoard, parentId: rawBoard.parentId ?? null };
       const expectedSlug = entry.name.slice(0, -".json".length);
       if (parsed.slug !== expectedSlug) {
         throw new BowerError(
@@ -1847,6 +1860,7 @@ export class VaultManager {
         paletteOklch: thumb.paletteOklch,
         isDemo: true,
         status: "active",
+        trashedAt: null,
         createdAt: now,
         updatedAt: now,
       });
@@ -3168,7 +3182,8 @@ export class VaultManager {
       return null;
     }
     const raw = await readJsonFile(metaPath);
-    return InspirationMetaSchema.parse(raw);
+    const parsed = InspirationMetaSchema.parse(raw);
+    return { ...parsed, trashedAt: parsed.trashedAt ?? null };
   }
 
   async getInspiration(id: string): Promise<InspirationMeta | null> {
@@ -3527,6 +3542,7 @@ export class VaultManager {
           paletteOklch,
           isDemo: input.isDemo,
           status: "active",
+          trashedAt: null,
           createdAt: now,
           updatedAt: now,
         });
@@ -3795,6 +3811,7 @@ export class VaultManager {
           paletteOklch: thumbResult.paletteOklch,
           isDemo: input.isDemo,
           status: "active",
+          trashedAt: null,
           createdAt: now,
           updatedAt: now,
         });
@@ -4083,6 +4100,7 @@ export class VaultManager {
           paletteOklch: thumbResult.paletteOklch,
           isDemo: false,
           status: "active",
+          trashedAt: null,
           createdAt: now,
           updatedAt: now,
         });
@@ -4477,6 +4495,158 @@ export class VaultManager {
     });
   }
 
+  async trashInspiration(id: string): Promise<InspirationMeta> {
+    const safeId = assertSafeId(id, "inspirationId");
+    return this.runWriteWithContextLock(async (ctx) => {
+      const existing = await this.getInspirationOnContext(ctx, safeId);
+      if (!existing) {
+        throw new BowerError("INSPIRATION_NOT_FOUND", `Inspiration not found: ${safeId}`, {
+          id: safeId,
+        });
+      }
+      const now = new Date().toISOString();
+      const next = InspirationMetaSchema.parse({
+        ...existing,
+        trashedAt: existing.trashedAt ?? now,
+        updatedAt: now,
+      });
+      this.setContextDirtyState(ctx, true);
+      const metaPath = assertSafeDirectChildEntry(
+        ctx.vaultDir,
+        ["inspirations", "meta"],
+        `${next.id}.json`,
+      );
+      await writeJsonAtomic(metaPath, next, { rootDir: ctx.vaultDir });
+      await ctx.indexManager.syncInspirationFile(next, metaPath);
+      this.setContextDirtyState(ctx, false);
+
+      this.emitVaultEvent(ctx, {
+        type: "inspiration:updated",
+        ...this.createEventBase(ctx),
+        entity: "inspiration",
+        action: "updated",
+        id: next.id,
+        inspiration: toInspirationListItem(next, false),
+        counts: ctx.indexManager.getCounts(),
+        scopeCounts: ctx.indexManager.getScopeCounts(),
+        requiresFullRefresh: false,
+      });
+      return next;
+    });
+  }
+
+  async restoreInspiration(id: string): Promise<InspirationMeta> {
+    const safeId = assertSafeId(id, "inspirationId");
+    return this.runWriteWithContextLock(async (ctx) => {
+      const existing = await this.getInspirationOnContext(ctx, safeId);
+      if (!existing) {
+        throw new BowerError("INSPIRATION_NOT_FOUND", `Inspiration not found: ${safeId}`, {
+          id: safeId,
+        });
+      }
+      const now = new Date().toISOString();
+      const next = InspirationMetaSchema.parse({
+        ...existing,
+        trashedAt: null,
+        updatedAt: now,
+      });
+      this.setContextDirtyState(ctx, true);
+      const metaPath = assertSafeDirectChildEntry(
+        ctx.vaultDir,
+        ["inspirations", "meta"],
+        `${next.id}.json`,
+      );
+      await writeJsonAtomic(metaPath, next, { rootDir: ctx.vaultDir });
+      await ctx.indexManager.syncInspirationFile(next, metaPath);
+      this.setContextDirtyState(ctx, false);
+
+      this.emitVaultEvent(ctx, {
+        type: "inspiration:updated",
+        ...this.createEventBase(ctx),
+        entity: "inspiration",
+        action: "updated",
+        id: next.id,
+        inspiration: toInspirationListItem(next, false),
+        counts: ctx.indexManager.getCounts(),
+        scopeCounts: ctx.indexManager.getScopeCounts(),
+        requiresFullRefresh: false,
+      });
+      return next;
+    });
+  }
+
+  async trash(id: string): Promise<InspirationMeta> {
+    return this.trashInspiration(id);
+  }
+
+  async restore(id: string): Promise<InspirationMeta> {
+    return this.restoreInspiration(id);
+  }
+
+  async emptyTrash(): Promise<{
+    removedIds: string[];
+    clearedCount: number;
+    removedBlobCount: number;
+  }> {
+    return this.runWriteWithContextLock(async (ctx) => {
+      const trashed = ctx.indexManager.listTrashedInspirations();
+      if (trashed.length === 0) {
+        return { removedIds: [], clearedCount: 0, removedBlobCount: 0 };
+      }
+      this.setContextDirtyState(ctx, true);
+      const removedIds: string[] = [];
+      const removedShas = new Set<string>();
+      for (const item of trashed) {
+        const metaPath = assertSafeDirectChildEntry(
+          ctx.vaultDir,
+          ["inspirations", "meta"],
+          `${item.id}.json`,
+        );
+        await removeFileIfExists(metaPath);
+        ctx.indexManager.removeInspiration(item.id);
+        removedIds.push(item.id);
+        removedShas.add(item.blobSha256);
+      }
+
+      for (const sha of removedShas) {
+        if (!ctx.indexManager.hasInspirationWithBlobSha256(sha)) {
+          ctx.ownedBlobShas.delete(sha);
+          this.invalidateMediaCachesForSha(ctx.vaultInstanceKey, sha, ctx.vaultEpoch);
+        }
+      }
+
+      const gc = await ctx.casStore.collectGarbage({ cacheDir: ctx.cacheDir });
+      for (const sha of gc.removedBlobs) {
+        ctx.ownedBlobShas.delete(sha);
+        this.invalidateMediaCachesForSha(ctx.vaultInstanceKey, sha, ctx.vaultEpoch);
+      }
+      this.refreshOwnedBlobShas(ctx);
+      this.setContextDirtyState(ctx, false);
+
+      const counts = ctx.indexManager.getCounts();
+      const scopeCounts = ctx.indexManager.getScopeCounts();
+      const base = this.createEventBase(ctx);
+      for (const id of removedIds) {
+        this.emitVaultEvent(ctx, {
+          type: "inspiration:deleted",
+          ...base,
+          entity: "inspiration",
+          action: "deleted",
+          id,
+          counts,
+          scopeCounts,
+          requiresFullRefresh: false,
+        });
+      }
+
+      return {
+        removedIds,
+        clearedCount: removedIds.length,
+        removedBlobCount: gc.removedBlobCount,
+      };
+    });
+  }
+
   listBoards(): BoardEntity[] {
     const ctx = this.requireActiveContext();
     return ctx.indexManager.listBoards();
@@ -4488,7 +4658,8 @@ export class VaultManager {
     if (!fs.existsSync(boardPath)) {
       return null;
     }
-    return BoardEntitySchema.parse(await readJsonFile(boardPath));
+    const parsed = BoardEntitySchema.parse(await readJsonFile(boardPath));
+    return { ...parsed, parentId: parsed.parentId ?? null };
   }
 
   async getBoard(slug: string): Promise<BoardEntity | null> {
@@ -4496,17 +4667,140 @@ export class VaultManager {
     return this.getBoardOnContext(ctx, slug);
   }
 
+  private async assertValidBoardParent(
+    ctx: VaultContext,
+    slug: string,
+    parentId: string | null,
+  ): Promise<void> {
+    if (parentId === null) {
+      return;
+    }
+    if (parentId === slug) {
+      throw new BowerError("VALIDATION_ERROR", "Board cannot be its own parent", {
+        slug,
+        parentId,
+      });
+    }
+    const visited = new Set<string>([slug]);
+    let cursor: string | null = parentId;
+    while (cursor) {
+      if (visited.has(cursor)) {
+        throw new BowerError("VALIDATION_ERROR", "Board parent cycle detected", {
+          slug,
+          parentId,
+        });
+      }
+      visited.add(cursor);
+      const parent = await this.getBoardOnContext(ctx, cursor);
+      if (!parent) {
+        throw new BowerError("BOARD_NOT_FOUND", `Parent board not found: ${cursor}`, {
+          slug,
+          parentId: cursor,
+        });
+      }
+      cursor = parent.parentId ?? null;
+    }
+  }
+
+  async createBoard(rawInput: CreateBoardInput): Promise<BoardEntity> {
+    const input = CreateBoardInputSchema.parse(rawInput);
+    return this.runWriteWithContextLock(async (ctx) => {
+      const existing = await this.getBoardOnContext(ctx, input.slug);
+      if (existing) {
+        throw new BowerError("VERSION_CONFLICT", `Board already exists: ${input.slug}`, {
+          slug: input.slug,
+        });
+      }
+      const parentId = input.parentId ?? null;
+      await this.assertValidBoardParent(ctx, input.slug, parentId);
+      this.setContextDirtyState(ctx, true);
+      const now = new Date().toISOString();
+      const board = BoardEntitySchema.parse({
+        slug: input.slug,
+        name: input.name,
+        description: input.description,
+        parentId,
+        isDemo: input.isDemo,
+        createdAt: now,
+        updatedAt: now,
+      });
+      const boardPath = assertSafeDirectChildEntry(ctx.vaultDir, "boards", `${board.slug}.json`);
+      await writeJsonAtomic(boardPath, board, { rootDir: ctx.vaultDir });
+      await ctx.indexManager.syncBoardFile(board, boardPath);
+      this.setContextDirtyState(ctx, false);
+      this.emitVaultEvent(ctx, {
+        type: "board:upserted",
+        ...this.createEventBase(ctx),
+        entity: "board",
+        action: "created",
+        slug: board.slug,
+        board,
+        counts: ctx.indexManager.getCounts(),
+        scopeCounts: ctx.indexManager.getScopeCounts(),
+        requiresFullRefresh: false,
+      });
+      return board;
+    });
+  }
+
+  async updateBoard(rawInput: UpdateBoardInput): Promise<BoardEntity> {
+    const input = UpdateBoardInputSchema.parse(rawInput);
+    const rawParentProvided =
+      typeof rawInput === "object" &&
+      rawInput !== null &&
+      "parentId" in rawInput &&
+      (rawInput as { parentId?: unknown }).parentId !== undefined;
+    return this.runWriteWithContextLock(async (ctx) => {
+      const existing = await this.getBoardOnContext(ctx, input.slug);
+      if (!existing) {
+        throw new BowerError("BOARD_NOT_FOUND", `Board not found: ${input.slug}`, {
+          slug: input.slug,
+        });
+      }
+      const parentId = rawParentProvided ? input.parentId : (existing.parentId ?? null);
+      await this.assertValidBoardParent(ctx, input.slug, parentId);
+      this.setContextDirtyState(ctx, true);
+      const board = BoardEntitySchema.parse({
+        ...existing,
+        name: input.name ?? existing.name,
+        description: input.description ?? existing.description,
+        parentId,
+        isDemo: input.isDemo ?? existing.isDemo,
+        updatedAt: new Date().toISOString(),
+      });
+      const boardPath = assertSafeDirectChildEntry(ctx.vaultDir, "boards", `${board.slug}.json`);
+      await writeJsonAtomic(boardPath, board, { rootDir: ctx.vaultDir });
+      await ctx.indexManager.syncBoardFile(board, boardPath);
+      this.setContextDirtyState(ctx, false);
+      this.emitVaultEvent(ctx, {
+        type: "board:upserted",
+        ...this.createEventBase(ctx),
+        entity: "board",
+        action: "updated",
+        slug: board.slug,
+        board,
+        counts: ctx.indexManager.getCounts(),
+        scopeCounts: ctx.indexManager.getScopeCounts(),
+        requiresFullRefresh: false,
+      });
+      return board;
+    });
+  }
+
   async upsertBoard(rawInput: UpsertBoardInput): Promise<BoardEntity> {
     const input = UpsertBoardInputSchema.parse(rawInput);
     return this.runWriteWithContextLock(async (ctx) => {
-      this.setContextDirtyState(ctx, true);
       const existing = await this.getBoardOnContext(ctx, input.slug);
+      const parentId = input.parentId !== undefined ? input.parentId : (existing?.parentId ?? null);
+      await this.assertValidBoardParent(ctx, input.slug, parentId);
+      this.setContextDirtyState(ctx, true);
       const now = new Date().toISOString();
 
       const board = BoardEntitySchema.parse({
         slug: input.slug,
         name: input.name,
         description: input.description ?? existing?.description,
+        parentId,
         isDemo: input.isDemo ?? existing?.isDemo,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
@@ -4546,9 +4840,28 @@ export class VaultManager {
         });
       }
 
-      await this.readAllBoardsFromSsot(ctx.vaultDir);
+      const allBoards = await this.readAllBoardsFromSsot(ctx.vaultDir);
+      const deletedBoard = allBoards.find((board) => board.slug === safeSlug) ?? null;
+      const directChildren = allBoards.filter((board) => board.parentId === safeSlug);
       const allInspirations = await this.readAllInspirationsFromSsot(ctx.vaultDir);
       this.setContextDirtyState(ctx, true);
+
+      const reparentedBoards: Array<ReturnType<typeof BoardEntitySchema.parse>> = [];
+      for (const child of directChildren) {
+        const nextChild = BoardEntitySchema.parse({
+          ...child,
+          parentId: deletedBoard?.parentId ?? null,
+          updatedAt: new Date().toISOString(),
+        });
+        const childPath = assertSafeDirectChildEntry(
+          ctx.vaultDir,
+          "boards",
+          `${nextChild.slug}.json`,
+        );
+        await writeJsonAtomic(childPath, nextChild, { rootDir: ctx.vaultDir });
+        await ctx.indexManager.syncBoardFile(nextChild, childPath);
+        reparentedBoards.push(nextChild);
+      }
 
       let refIndex = 0;
       for (const insp of allInspirations) {
@@ -4594,6 +4907,7 @@ export class VaultManager {
         ctx.indexManager.listInspirations({
           boardSlug: safeSlug,
           includeDemo: true,
+          includeTrashed: true,
           limit: 1,
         }).length > 0
       ) {
@@ -4605,15 +4919,29 @@ export class VaultManager {
       ctx.indexManager.removeBoard(safeSlug);
       this.setContextDirtyState(ctx, false);
 
+      const eventBase = this.createEventBase(ctx);
+      for (const reparented of reparentedBoards) {
+        this.emitVaultEvent(ctx, {
+          type: "board:upserted",
+          ...eventBase,
+          entity: "board",
+          action: "updated",
+          slug: reparented.slug,
+          board: reparented,
+          counts: ctx.indexManager.getCounts(),
+          scopeCounts: ctx.indexManager.getScopeCounts(),
+          requiresFullRefresh: false,
+        });
+      }
       this.emitVaultEvent(ctx, {
         type: "board:deleted",
-        ...this.createEventBase(ctx),
+        ...eventBase,
         entity: "board",
         action: "deleted",
         slug: safeSlug,
         counts: ctx.indexManager.getCounts(),
         scopeCounts: ctx.indexManager.getScopeCounts(),
-        requiresFullRefresh: refIndex > 0,
+        requiresFullRefresh: refIndex > 0 || reparentedBoards.length > 0,
       });
 
       return { deletedSlug: safeSlug };

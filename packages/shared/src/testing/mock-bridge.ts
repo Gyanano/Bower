@@ -87,8 +87,10 @@ import {
   type BoardEntity,
   type BowerDeepLink,
   ComponentMetaSchema,
+  type CreateBoardInput,
   type DesignTokensDtcg,
   SafeSlugSchema,
+  type UpdateBoardInput,
   type VaultManifest,
 } from "../schemas.js";
 import { deriveTasteTokens } from "../taste-engine.js";
@@ -155,6 +157,20 @@ function makeMockDesignMd(manifest: TasteManifest, tokens: DesignTokensDtcg): st
     `- **Radius Scale**: \`${tokens.radiusScale}\``,
     `- **Elevation Scale**: \`${tokens.elevationScale}\``,
     `- **Neutral Warmth**: \`${tokens.neutralWarmth}\``,
+    "- **Dimensions**: Color · Surface · Border · Typography · Radius · Spacing · Elevation · Motion",
+    "",
+    "### 1. Color Tokens",
+    "### 2. Surface Tokens",
+    "### 3. Border Tokens",
+    "### 4. Typography Tokens",
+    "### 5. Radius Tokens",
+    "### 6. Spacing Tokens",
+    "### 7. Elevation Tokens",
+    "### 8. Motion Tokens",
+    "",
+    "### Reduced Motion Guidance",
+    "",
+    "- Respect `@media (prefers-reduced-motion: reduce)`: replace springs and transforms with instant state changes (<=1ms).",
     DESIGN_MD_DERIVED_END,
     "",
     "## Personal Do",
@@ -183,6 +199,7 @@ export function createStarterSeedFixtures(): StarterSeedFixtures {
       slug: "starter-demo",
       name: "Starter Demo",
       description: "Curated starter board for exploring Bower v3",
+      parentId: null,
       isDemo: true,
       createdAt: FIXED_SEED_TIME,
       updatedAt: FIXED_SEED_TIME,
@@ -341,7 +358,12 @@ export function createMockBowerHostBridge(options?: {
     let personalTotal = 0;
     let personalEvidence = 0;
     const byBoard: Record<string, number> = {};
+    let activeTotal = 0;
     for (const item of inspirations.values()) {
+      if (item.trashedAt) {
+        continue;
+      }
+      activeTotal += 1;
       if (item.isDemo !== true) {
         personalTotal += 1;
         if (item.boardSlugs.length === 0) {
@@ -356,7 +378,7 @@ export function createMockBowerHostBridge(options?: {
       }
     }
     return {
-      all: inspirations.size,
+      all: activeTotal,
       inbox,
       personalTotal,
       personalEvidence,
@@ -371,7 +393,7 @@ export function createMockBowerHostBridge(options?: {
     indexDbPath: vaultOpen ? "/mock/bower-cache/index.sqlite" : null,
     manifest: vaultOpen ? manifest : null,
     counts: {
-      inspirations: inspirations.size,
+      inspirations: [...inspirations.values()].filter((item) => !item.trashedAt).length,
       boards: boards.size,
       tastes: tastes.size,
       components: components.size,
@@ -624,6 +646,11 @@ export function createMockBowerHostBridge(options?: {
     inspirations: {
       list: async (query?: ListInspirationsQuery) => {
         const items = [...inspirations.values()].filter((item) => {
+          if (query?.onlyTrashed) {
+            if (!item.trashedAt) return false;
+          } else if (!query?.includeTrashed && item.trashedAt) {
+            return false;
+          }
           if (query?.includeDemo === false && item.isDemo) return false;
           if (query?.boardSlug && !item.boardSlugs.includes(query.boardSlug)) return false;
           if (query?.unassignedOnly && item.boardSlugs.length > 0) return false;
@@ -646,6 +673,11 @@ export function createMockBowerHostBridge(options?: {
       listPage: async (rawInput?: InspirationListPageInput) => {
         const query = InspirationListPageInputSchema.parse(rawInput ?? {});
         const filtered = [...inspirations.values()].filter((item) => {
+          if (query.onlyTrashed) {
+            if (!item.trashedAt) return false;
+          } else if (!query.includeTrashed && item.trashedAt) {
+            return false;
+          }
           if (!query.includeDemo && item.isDemo) return false;
           if (query.boardSlug && !item.boardSlugs.includes(query.boardSlug)) return false;
           if (query.unassignedOnly && item.boardSlugs.length > 0) return false;
@@ -706,6 +738,7 @@ export function createMockBowerHostBridge(options?: {
             : ["oklch(0.55 0.2 255)"],
           isDemo: input.isDemo,
           status: "active",
+          trashedAt: null,
           createdAt: now,
           updatedAt: now,
         };
@@ -777,6 +810,7 @@ export function createMockBowerHostBridge(options?: {
           paletteOklch: ["oklch(0.55 0.2 255)"],
           isDemo: input.isDemo,
           status: "active",
+          trashedAt: null,
           createdAt: now,
           updatedAt: now,
         };
@@ -809,10 +843,88 @@ export function createMockBowerHostBridge(options?: {
         }
         return { deletedId: id, removedBlobCount: 1 };
       },
+      trash: async (id: string) => {
+        const existing = inspirations.get(id);
+        if (!existing) {
+          throw new BowerError("INSPIRATION_NOT_FOUND", `Inspiration not found: ${id}`);
+        }
+        const now = nowIso();
+        const next: InspirationMeta = { ...existing, trashedAt: now, updatedAt: now };
+        inspirations.set(id, next);
+        const status = buildStatus();
+        emitVaultEvent({
+          type: "inspiration:updated",
+          vaultInstanceKey: status.vaultInstanceKey,
+          vaultEpoch: status.vaultEpoch,
+          ts: now,
+          entity: "inspiration",
+          action: "updated",
+          id: next.id,
+          inspiration: toInspirationListItem(next, false),
+          counts: status.counts,
+          scopeCounts: status.scopeCounts,
+          requiresFullRefresh: false,
+        });
+        return next;
+      },
+      restore: async (id: string) => {
+        const existing = inspirations.get(id);
+        if (!existing) {
+          throw new BowerError("INSPIRATION_NOT_FOUND", `Inspiration not found: ${id}`);
+        }
+        const now = nowIso();
+        const next: InspirationMeta = { ...existing, trashedAt: null, updatedAt: now };
+        inspirations.set(id, next);
+        const status = buildStatus();
+        emitVaultEvent({
+          type: "inspiration:updated",
+          vaultInstanceKey: status.vaultInstanceKey,
+          vaultEpoch: status.vaultEpoch,
+          ts: now,
+          entity: "inspiration",
+          action: "updated",
+          id: next.id,
+          inspiration: toInspirationListItem(next, false),
+          counts: status.counts,
+          scopeCounts: status.scopeCounts,
+          requiresFullRefresh: false,
+        });
+        return next;
+      },
+      emptyTrash: async () => {
+        const removedIds: string[] = [];
+        for (const [id, item] of inspirations.entries()) {
+          if (item.trashedAt) {
+            inspirations.delete(id);
+            removedIds.push(id);
+          }
+        }
+        const status = buildStatus();
+        for (const id of removedIds) {
+          emitVaultEvent({
+            type: "inspiration:deleted",
+            vaultInstanceKey: status.vaultInstanceKey,
+            vaultEpoch: status.vaultEpoch,
+            ts: nowIso(),
+            entity: "inspiration",
+            action: "deleted",
+            id,
+            counts: status.counts,
+            scopeCounts: status.scopeCounts,
+            requiresFullRefresh: false,
+          });
+        }
+        return { removedIds, clearedCount: removedIds.length, removedBlobCount: removedIds.length };
+      },
       search: async (input: SearchInspirationsInput) => {
         const q = input.query.trim().toLowerCase();
         return [...inspirations.values()]
           .filter((item) => {
+            if (input.onlyTrashed) {
+              if (!item.trashedAt) return false;
+            } else if (!input.includeTrashed && item.trashedAt) {
+              return false;
+            }
             if (!q) return true;
             return (
               item.title.toLowerCase().includes(q) ||
@@ -829,6 +941,11 @@ export function createMockBowerHostBridge(options?: {
         const maxDistance = input.maxDistance ?? 0.16;
         const results: ColorFilteredInspirationItem[] = [];
         for (const item of inspirations.values()) {
+          if (input.onlyTrashed) {
+            if (!item.trashedAt) continue;
+          } else if (!input.includeTrashed && item.trashedAt) {
+            continue;
+          }
           if (input.includeDemo === false && item.isDemo) continue;
           if (input.boardSlug && !item.boardSlugs.includes(input.boardSlug)) continue;
           if (input.status && item.status !== input.status) continue;
@@ -885,14 +1002,61 @@ export function createMockBowerHostBridge(options?: {
       },
     },
     boards: {
-      list: async () => [...boards.values()],
+      list: async () =>
+        [...boards.values()].map((board) => ({ ...board, parentId: board.parentId ?? null })),
+      create: async (input: CreateBoardInput) => {
+        if (boards.has(input.slug)) {
+          throw new BowerError("VERSION_CONFLICT", `Board already exists: ${input.slug}`);
+        }
+        return await bridge.boards.upsert({
+          slug: input.slug,
+          name: input.name,
+          description: input.description,
+          parentId: input.parentId ?? null,
+          isDemo: input.isDemo,
+        });
+      },
+      update: async (input: UpdateBoardInput) => {
+        const existing = boards.get(input.slug);
+        if (!existing) {
+          throw new BowerError("BOARD_NOT_FOUND", `Board not found: ${input.slug}`);
+        }
+        return await bridge.boards.upsert({
+          slug: input.slug,
+          name: input.name ?? existing.name,
+          description: input.description ?? existing.description,
+          parentId: input.parentId !== undefined ? input.parentId : (existing.parentId ?? null),
+          isDemo: input.isDemo ?? existing.isDemo,
+        });
+      },
       upsert: async (input: UpsertBoardInput) => {
         const existing = boards.get(input.slug);
+        const parentId =
+          input.parentId !== undefined ? input.parentId : (existing?.parentId ?? null);
+        if (parentId === input.slug) {
+          throw new BowerError("VALIDATION_ERROR", "Board cannot be its own parent");
+        }
+        if (parentId !== null) {
+          const visited = new Set<string>();
+          let cursor: string | null | undefined = parentId;
+          while (cursor) {
+            if (cursor === input.slug || visited.has(cursor)) {
+              throw new BowerError("VALIDATION_ERROR", "Board parent cycle detected");
+            }
+            visited.add(cursor);
+            const parent = boards.get(cursor);
+            if (!parent) {
+              throw new BowerError("BOARD_NOT_FOUND", `Parent board not found: ${cursor}`);
+            }
+            cursor = parent.parentId ?? null;
+          }
+        }
         const now = nowIso();
         const next: BoardEntity = {
           slug: input.slug,
           name: input.name,
           description: input.description ?? existing?.description,
+          parentId,
           isDemo: input.isDemo ?? existing?.isDemo,
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
@@ -901,9 +1065,20 @@ export function createMockBowerHostBridge(options?: {
         return next;
       },
       delete: async (slug) => {
-        if (!boards.delete(slug)) {
+        const existing = boards.get(slug);
+        if (!existing) {
           throw new BowerError("BOARD_NOT_FOUND", `Board not found: ${slug}`);
         }
+        for (const child of boards.values()) {
+          if (child.parentId === slug) {
+            boards.set(child.slug, {
+              ...child,
+              parentId: existing.parentId ?? null,
+              updatedAt: nowIso(),
+            });
+          }
+        }
+        boards.delete(slug);
         return { deletedSlug: slug };
       },
     },
@@ -1004,6 +1179,8 @@ export function createMockBowerHostBridge(options?: {
         const nextTokens: DesignTokensDtcg = {
           minContrastRatio: input.patch.tokens.minContrastRatio ?? 4.5,
           color: input.patch.tokens.color ?? {},
+          surface: input.patch.tokens.surface ?? {},
+          border: input.patch.tokens.border ?? {},
           typography: input.patch.tokens.typography ?? {},
           spacing: input.patch.tokens.spacing ?? {},
           radius: input.patch.tokens.radius ?? {},

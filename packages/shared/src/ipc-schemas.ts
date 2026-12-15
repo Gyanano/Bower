@@ -273,6 +273,8 @@ export const ListInspirationsQuerySchema = z.strictObject({
   dimension: DimensionTagSchema.optional(),
   excludedFromTaste: z.boolean().optional(),
   mediaKind: MediaKindSchema.optional(),
+  onlyTrashed: z.boolean().optional(),
+  includeTrashed: z.boolean().optional(),
   includeDemo: z.boolean().default(true),
   limit: z.number().int().min(1).max(500).default(200),
   offset: z.number().int().min(0).default(0),
@@ -282,6 +284,7 @@ export type ListInspirationsQuery = z.input<typeof ListInspirationsQuerySchema>;
 export const INSPIRATION_COMPACT_NOTES_MAX_CHARS = 200;
 
 export const InspirationListItemSchema = InspirationMetaSchema.extend({
+  trashedAt: IsoDateTimeSchema.nullable().optional(),
   paletteHex: z.array(z.string()).optional(),
 });
 export type InspirationListItem = z.infer<typeof InspirationListItemSchema>;
@@ -313,6 +316,8 @@ export const InspirationListPageInputSchema = z.strictObject({
   dimension: DimensionTagSchema.optional(),
   excludedFromTaste: z.boolean().optional(),
   mediaKind: MediaKindSchema.optional(),
+  onlyTrashed: z.boolean().optional(),
+  includeTrashed: z.boolean().optional(),
   includeDemo: z.boolean().default(true),
   offset: z.number().int().min(0).default(0),
   limit: z.number().int().min(1).max(500).default(60),
@@ -435,10 +440,23 @@ export interface DeleteInspirationResult {
   removedBlobCount: number;
 }
 
+export const TrashInspirationInputSchema = z.strictObject({
+  id: SafeIdSchema,
+});
+export type TrashInspirationInput = z.input<typeof TrashInspirationInputSchema>;
+
+export interface EmptyTrashResult {
+  removedIds: string[];
+  clearedCount: number;
+  removedBlobCount: number;
+}
+
 export const SearchInspirationsInputSchema = z.strictObject({
   query: z.string().max(200),
   boardSlug: SafeSlugSchema.optional(),
   status: InspirationStatusSchema.optional(),
+  onlyTrashed: z.boolean().optional(),
+  includeTrashed: z.boolean().optional(),
   limit: z.number().int().min(1).max(200).default(100),
 });
 export type SearchInspirationsInput = z.input<typeof SearchInspirationsInputSchema>;
@@ -449,6 +467,8 @@ export const FilterInspirationsByColorInputSchema = z.strictObject({
   boardSlug: SafeSlugSchema.optional(),
   status: InspirationStatusSchema.optional(),
   dimension: DimensionTagSchema.optional(),
+  onlyTrashed: z.boolean().optional(),
+  includeTrashed: z.boolean().optional(),
   includeDemo: z.boolean().default(true),
   limit: z.number().int().min(1).max(500).default(200),
 });
@@ -482,6 +502,7 @@ export const UpsertBoardInputSchema = z.strictObject({
   slug: SafeSlugSchema,
   name: z.string().trim().min(1).max(120),
   description: z.string().max(1000).optional(),
+  parentId: z.string().min(1).nullable().optional(),
   isDemo: z.boolean().optional(),
 });
 export type UpsertBoardInput = z.input<typeof UpsertBoardInputSchema>;
