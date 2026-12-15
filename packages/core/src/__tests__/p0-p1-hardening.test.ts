@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { tryParseColorToOklch } from "@bower/shared";
 import sharp from "sharp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildDemoComponentMeta,
   extractPaletteFromMultiFrameRgba,
@@ -671,7 +671,11 @@ describe("Step 4C Codex R1 core regressions (B1, B3, B4)", () => {
     indexer.close();
 
     const vault = new VaultManager({ cacheRootOverride: cacheRoot });
+    const componentDir = path.dirname(metaPath);
     fsSync.chmodSync(metaPath, 0o444);
+    if (process.platform !== "win32") {
+      fsSync.chmodSync(componentDir, 0o555);
+    }
     try {
       await vault.open(vaultDir, { createIfMissing: false });
       expect(vault.isReconcileNeeded()).toBe(false);
@@ -726,6 +730,9 @@ describe("Step 4C Codex R1 core regressions (B1, B3, B4)", () => {
       expect(vault.isReconcileNeeded()).toBe(false);
 
       // Restore write permission -> reopening heals UID cleanly ONCE and persists identically
+      if (process.platform !== "win32") {
+        fsSync.chmodSync(componentDir, 0o755);
+      }
       fsSync.chmodSync(metaPath, 0o666);
       vault.close();
       await vault.open(vaultDir, { createIfMissing: false });
@@ -749,11 +756,137 @@ describe("Step 4C Codex R1 core regressions (B1, B3, B4)", () => {
         healedUid,
       );
     } finally {
+      if (process.platform !== "win32") {
+        try {
+          fsSync.chmodSync(componentDir, 0o755);
+        } catch {
+          // Ignore cleanup permission restore errors.
+        }
+      }
       try {
         fsSync.chmodSync(metaPath, 0o666);
       } catch {
         // Ignore cleanup permission restore errors.
       }
+      vault.close();
+    }
+  });
+
+  it("[P-013] reconcile propagates post-commit syncComponentFile EACCES with needsReconcile=true and heals cleanly on next write", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "bower-p013-reconcile-eacces-"));
+    tempDirs.push(root);
+    const vaultDir = path.join(root, "vault");
+    const cacheRoot = path.join(root, "cache");
+
+    const seedVault = new VaultManager({ cacheRootOverride: cacheRoot });
+    await seedVault.open(vaultDir, { name: "P-013 EACCES Vault", createIfMissing: true });
+    await seedVault.upsertComponent({
+      slug: "reconcile-eacces-legacy",
+      name: "Reconcile EACCES Legacy",
+      category: "surfaces",
+      code: "export default function ReconcileEaccesLegacy() { return <div>Legacy</div>; }\n",
+      createOnly: true,
+      session: seedVault.getSessionRef(),
+    });
+    seedVault.close();
+
+    const metaPath = path.join(vaultDir, "components", "reconcile-eacces-legacy", "meta.json");
+    const vault = new VaultManager({ cacheRootOverride: cacheRoot });
+    const reconciledEvents: number[] = [];
+    vault.onVaultEvent((event) => {
+      if (event.type === "vault:reconciled") {
+        reconciledEvents.push(event.vaultEpoch);
+      }
+    });
+
+    await vault.open(vaultDir, { createIfMissing: false });
+    expect(vault.isReconcileNeeded()).toBe(false);
+
+    // Strip instanceUid on disk so reconcile must backfill this legacy component
+    const strippedMeta = JSON.parse(await fs.readFile(metaPath, "utf8")) as Record<string, unknown>;
+    delete strippedMeta.instanceUid;
+    await fs.writeFile(metaPath, `${JSON.stringify(strippedMeta, null, 2)}\n`, "utf8");
+
+    const origSync = SqliteIndexManager.prototype.syncComponentFile;
+    let failDirtyTrigger = true;
+    let failLegacyWithEacces = false;
+    let backfilledUid: string | undefined;
+    let diskUidDuringFault: unknown;
+
+    const syncSpy = vi
+      .spyOn(SqliteIndexManager.prototype, "syncComponentFile")
+      .mockImplementation(async function (this: SqliteIndexManager, component, absPath) {
+        if (failDirtyTrigger && component.slug === "dirty-trigger") {
+          failDirtyTrigger = false;
+          throw new Error("Simulated dirty-state trigger failure");
+        }
+        if (failLegacyWithEacces && component.slug === "reconcile-eacces-legacy") {
+          failLegacyWithEacces = false;
+          backfilledUid = component.instanceUid;
+          const diskDuring = JSON.parse(fsSync.readFileSync(metaPath, "utf8")) as Record<
+            string,
+            unknown
+          >;
+          diskUidDuringFault = diskDuring.instanceUid;
+          throw Object.assign(new Error("EACCES: permission denied, sqlite component sync"), {
+            code: "EACCES",
+          });
+        }
+        return origSync.call(this, component, absPath);
+      });
+
+    try {
+      // Put vault into dirty state (needsReconcile = true) before triggering reconcile
+      await expect(
+        vault.upsertComponent({
+          slug: "dirty-trigger",
+          name: "Dirty Trigger",
+          category: "surfaces",
+          code: "export default function DirtyTrigger() { return <div>Dirty</div>; }\n",
+          createOnly: true,
+          session: vault.getSessionRef(),
+        }),
+      ).rejects.toThrow("Simulated dirty-state trigger failure");
+      expect(vault.isReconcileNeeded()).toBe(true);
+
+      failLegacyWithEacces = true;
+      await expect(vault.rebuildIndex()).rejects.toMatchObject({
+        code: "VAULT_RECOVERY_REQUIRED",
+        message: expect.stringContaining("EACCES"),
+      });
+
+      expect(reconciledEvents).toHaveLength(0);
+      expect(backfilledUid).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+      expect(diskUidDuringFault).toBe(backfilledUid);
+      const diskAfterFault = JSON.parse(await fs.readFile(metaPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      expect(diskAfterFault.instanceUid).toBe(backfilledUid);
+      expect(vault.isReconcileNeeded()).toBe(true);
+      expect(
+        vault.listComponents().find((c) => c.slug === "reconcile-eacces-legacy")?.instanceUid,
+      ).toBeUndefined();
+
+      syncSpy.mockRestore();
+
+      await vault.upsertBoard({
+        slug: "post-eacces-recovery",
+        name: "Post EACCES Recovery",
+      });
+      expect(reconciledEvents).toHaveLength(1);
+      expect(vault.isReconcileNeeded()).toBe(false);
+
+      const listed = vault.listComponents().find((c) => c.slug === "reconcile-eacces-legacy");
+      const loaded = await vault.getComponent("reconcile-eacces-legacy");
+      const diskFinal = JSON.parse(await fs.readFile(metaPath, "utf8")) as Record<string, unknown>;
+      expect(listed?.instanceUid).toBe(backfilledUid);
+      expect(loaded?.meta.instanceUid).toBe(backfilledUid);
+      expect(diskFinal.instanceUid).toBe(backfilledUid);
+    } finally {
+      syncSpy.mockRestore();
       vault.close();
     }
   });

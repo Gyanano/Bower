@@ -1515,17 +1515,11 @@ export class VaultManager {
       for (const item of missingComponents) {
         const existingComponent = await this.getComponentOnContext(ctx, item.slug);
         if (existingComponent) {
-          try {
-            await this.backfillComponentInstanceUidLocked(ctx, existingComponent, item.slug, {
-              emitEvent: false,
-              manageDirtyState: false,
-            });
-          } catch (backfillErr) {
-            if (isReadOnlyWriteError(backfillErr)) {
-              continue;
-            }
-            throw backfillErr;
-          }
+          await this.backfillComponentInstanceUidLocked(ctx, existingComponent, item.slug, {
+            emitEvent: false,
+            manageDirtyState: false,
+            skipOnReadOnlyDiskWrite: true,
+          });
         }
       }
       this.refreshOwnedBlobShas(ctx);
@@ -3186,7 +3180,11 @@ export class VaultManager {
     ctx: VaultContext,
     existing: ComponentDetail,
     requestedSlug: string,
-    options?: { emitEvent?: boolean; manageDirtyState?: boolean },
+    options?: {
+      emitEvent?: boolean;
+      manageDirtyState?: boolean;
+      skipOnReadOnlyDiskWrite?: boolean;
+    },
   ): Promise<{ entity: ComponentDetail; backfilled: boolean }> {
     const safeSlug = assertSafeSlug(requestedSlug, "componentSlug");
     if (existing.meta.slug !== safeSlug) {
@@ -3210,7 +3208,14 @@ export class VaultManager {
     });
     const componentDir = assertSafeDirectChildEntry(ctx.vaultDir, "components", safeSlug);
     const metaPath = assertNoSymlinkAlongSegments(componentDir, ["meta.json"]);
-    await writeJsonAtomic(metaPath, nextMeta, { rootDir: ctx.vaultDir });
+    try {
+      await writeJsonAtomic(metaPath, nextMeta, { rootDir: ctx.vaultDir });
+    } catch (writeErr) {
+      if (options?.skipOnReadOnlyDiskWrite && isReadOnlyWriteError(writeErr)) {
+        return { entity: existing, backfilled: false };
+      }
+      throw writeErr;
+    }
     if (options?.manageDirtyState !== false) {
       this.setContextDirtyState(ctx, true);
     }

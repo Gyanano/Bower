@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { BowerHostBridge, InspirationMeta, VaultSessionRef } from "@bower/shared";
+import type { BowerHostBridge, InspirationMeta, VaultEvent, VaultSessionRef } from "@bower/shared";
 import * as React from "react";
 import { describe, expect, it, vi } from "vitest";
 import { shouldIgnoreSpaceVideoShortcut } from "@/components/studio/ComponentStudio";
@@ -16,8 +16,10 @@ import {
 } from "@/components/workbench/toast-center";
 import { extractDroppedMediaFiles } from "@/lib/capture-routing";
 import {
+  advancePaginationOffset,
   createImportBatchTracker,
-  createSessionPaginationCursorGuard,
+  hydrateInspiration,
+  removeLoadedInspiration,
   runSessionBoundImageImportBatch,
 } from "@/lib/host-bridge-adapter";
 import {
@@ -25,7 +27,13 @@ import {
   computeTallPageRenderWidth,
   isTallFullPageDimensions,
 } from "@/lib/media-layout";
-import { aggregateCorpusPalette, deduplicateCorpusSwatches } from "@/lib/taste-helpers";
+import {
+  aggregateCorpusPalette,
+  createWorkspaceRefreshTracker,
+  deduplicateCorpusSwatches,
+  isSameVaultSession,
+} from "@/lib/taste-helpers";
+import { classifyVaultEvent } from "@/lib/vault-events";
 import { createMiniDispatchEvent, findMiniElements, setupMiniDom } from "./mini-dom-harness";
 
 describe("P0-2 tall-page classification & reader geometry", () => {
@@ -327,91 +335,127 @@ describe("P1-1 toast queue dedup & bulk import progress callbacks", () => {
     expect(importedToVaultB).toEqual([]);
   });
 
-  it("resets list and motion pagination cursors on vault switch and ignores late Vault A page/import callbacks", async () => {
+  it("resets list and motion pagination cursors on vault switch and ignores late Vault A page/import callbacks", () => {
     const sessionA: VaultSessionRef = { vaultInstanceKey: "a".repeat(64), vaultEpoch: 1 };
     const sessionB: VaultSessionRef = { vaultInstanceKey: "b".repeat(64), vaultEpoch: 2 };
-    const cursor = createSessionPaginationCursorGuard();
-    let currentSession: VaultSessionRef = sessionA;
 
-    expect(
-      cursor.applyPage(sessionA, currentSession, { nextOffset: 60, hasMore: true, itemCount: 60 }),
-    ).toBe(true);
-    expect(
-      cursor.initMotion(
-        sessionA,
-        currentSession,
-        { nextOffset: 12, hasMore: true, itemCount: 12 },
-        { nextOffset: 8, hasMore: true, itemCount: 8 },
-      ),
-    ).toBe(true);
-    expect(cursor.getState()).toEqual({
-      offset: 60,
-      hasMore: true,
-      motion: {
-        sessionKey: `${"a".repeat(64)}:1`,
-        initialized: true,
-        video: { offset: 12, hasMore: true },
-        gif: { offset: 8, hasMore: true },
-      },
+    // 1. WorkspaceRefreshTracker clears readiness immediately on vault transition and rejects late Vault A commits
+    const refreshTracker = createWorkspaceRefreshTracker();
+    const batchA = refreshTracker.beginBatch();
+    expect(refreshTracker.commitBatch(batchA, sessionA, sessionA)).toBe(true);
+    expect(refreshTracker.isReadyFor(sessionA)).toBe(true);
+
+    refreshTracker.beginTransition();
+    expect(refreshTracker.isReadyFor(sessionA)).toBe(false);
+    expect(refreshTracker.commitBatch(batchA, sessionA, sessionB)).toBe(false);
+    expect(isSameVaultSession(sessionA, sessionB)).toBe(false);
+
+    const batchB = refreshTracker.beginBatch();
+    expect(refreshTracker.commitBatch(batchB, sessionB, sessionB)).toBe(true);
+    expect(refreshTracker.isReadyFor(sessionB)).toBe(true);
+
+    // 2. Production pagination offset helpers preserve reset (null) and track loaded vs unloaded mutations
+    expect(advancePaginationOffset(null, 1)).toBeNull();
+    expect(advancePaginationOffset(60, 1)).toBe(61);
+
+    const sampleMeta: InspirationMeta = {
+      id: "insp_loaded_1",
+      blobSha256: "c".repeat(64),
+      mimeType: "image/png",
+      ext: "png",
+      sizeBytes: 512,
+      title: "Loaded One",
+      notes: "",
+      boardSlugs: [],
+      tags: [],
+      dimensions: [],
+      captureSource: "drop",
+      paletteOklch: [],
+      status: "active",
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    };
+    const loaded = [hydrateInspiration(sampleMeta)];
+    expect(removeLoadedInspiration(loaded, 61, "insp_unloaded_99")).toEqual({
+      removed: false,
+      nextInspirations: loaded,
+      nextOffset: 61,
+    });
+    expect(removeLoadedInspiration(loaded, 61, "insp_loaded_1")).toEqual({
+      removed: true,
+      nextInspirations: [],
+      nextOffset: 60,
     });
 
-    // Switch Vault A -> B mid-import / mid-read -> cursor resets completely
-    currentSession = sessionB;
-    cursor.resetForVaultTransition();
-    expect(cursor.getState()).toEqual({
-      offset: null,
-      hasMore: false,
-      motion: {
-        sessionKey: "",
-        initialized: false,
-        video: { offset: 0, hasMore: false },
-        gif: { offset: 0, hasMore: false },
-      },
+    // 3. Vault event classifier drops late Vault A clip/mutation events after switching to Vault B
+    const switchToB: VaultEvent = {
+      type: "vault:switched",
+      vaultInstanceKey: sessionB.vaultInstanceKey,
+      vaultEpoch: sessionB.vaultEpoch,
+      ts: "2026-12-15T00:00:00.000Z",
+      vaultDir: "/vault-b",
+      vaultId: "550e8400-e29b-41d4-a716-446655440001",
+      demoClearGeneration: 0,
+    };
+    expect(classifyVaultEvent(switchToB, sessionA)).toMatchObject({
+      accept: true,
+      category: "vault-switched",
     });
 
-    // Vault B establishes its own page cursor
-    expect(
-      cursor.applyPage(sessionB, currentSession, { nextOffset: 12, hasMore: false, itemCount: 12 }),
-    ).toBe(true);
-
-    // Late Vault A listPage / import / motion callbacks MUST be ignored and never leak into Vault B
-    expect(
-      cursor.applyPage(
-        sessionA,
-        currentSession,
-        { nextOffset: 120, hasMore: true, itemCount: 60 },
-        60,
-      ),
-    ).toBe(false);
-    expect(cursor.advanceForImport(sessionA, currentSession, 5)).toBe(false);
-    expect(
-      cursor.initMotion(
-        sessionA,
-        currentSession,
-        { nextOffset: 24, hasMore: true, itemCount: 12 },
-        { nextOffset: 16, hasMore: true, itemCount: 8 },
-      ),
-    ).toBe(false);
-    expect(cursor.getState()).toEqual({
-      offset: 12,
-      hasMore: false,
-      motion: {
-        sessionKey: "",
-        initialized: false,
-        video: { offset: 0, hasMore: false },
-        gif: { offset: 0, hasMore: false },
-      },
+    const lateVaultAClip: VaultEvent = {
+      type: "extension:activity",
+      vaultInstanceKey: sessionA.vaultInstanceKey,
+      vaultEpoch: sessionA.vaultEpoch,
+      ts: "2026-12-15T00:00:01.000Z",
+      kind: "clip:created",
+      inspirationId: "insp_late_a",
+    };
+    const lateVaultACreated: VaultEvent = {
+      type: "inspiration:created",
+      vaultInstanceKey: sessionA.vaultInstanceKey,
+      vaultEpoch: sessionA.vaultEpoch,
+      ts: "2026-12-15T00:00:01.000Z",
+      entity: "inspiration",
+      action: "created",
+      id: "insp_late_a",
+      inspiration: { ...sampleMeta, id: "insp_late_a" },
+      counts: { inspirations: 1, boards: 0, tastes: 0, components: 0 },
+      requiresFullRefresh: false,
+    };
+    expect(classifyVaultEvent(lateVaultAClip, sessionB)).toEqual({
+      accept: false,
+      reason: "stale-epoch",
+    });
+    expect(classifyVaultEvent(lateVaultACreated, sessionB)).toEqual({
+      accept: false,
+      reason: "stale-epoch",
     });
 
-    // Also verify App.tsx wires resetWorkspaceForTransition and session checks across all pagination/clip paths
+    // 4. Verify App.tsx wires resetWorkspaceForTransition and session checks across all pagination/clip paths
     const appSrc = fs.readFileSync(path.resolve(import.meta.dirname, "../App.tsx"), "utf8");
     const resetStart = appSrc.indexOf("const resetWorkspaceForTransition = useCallback");
     const resetEnd = appSrc.indexOf("const refreshWorkspaceData = useCallback");
     const resetBlock = appSrc.slice(resetStart, resetEnd);
+    expect(resetBlock).toContain("refreshTrackerRef.current.beginTransition();");
+    expect(resetBlock).toContain("importBatchTrackerRef.current.resetForVaultTransition();");
     expect(resetBlock).toContain("nextPageOffsetRef.current = null;");
     expect(resetBlock).toContain("hasMoreInspirationsRef.current = false;");
     expect(resetBlock).toContain("needsLoadedPageRecalibrationRef.current = false;");
     expect(resetBlock).toContain("motionCursorRef.current = createEmptyMotionCursor();");
+    expect(resetBlock).toContain("motionHasMoreRef.current = false;");
+    expect(resetBlock).toContain("motionLoadPromiseRef.current = null;");
+
+    const loadMoreStart = appSrc.indexOf("const loadMoreInspirations = useCallback");
+    const loadMoreEnd = appSrc.indexOf("const ensureMotionFirstPage = useCallback");
+    const loadMoreBlock = appSrc.slice(loadMoreStart, loadMoreEnd);
+    expect(loadMoreBlock).toContain("isSameVaultSession(sessionRef.current, requestSession)");
+    expect(loadMoreBlock).toContain("galleryRevisionRef.current !== requestRevision");
+
+    const motionStart = appSrc.indexOf("const ensureMotionFirstPage = useCallback");
+    const motionEnd = appSrc.indexOf("const loadVaultSnapshot = useCallback");
+    const motionBlock = appSrc.slice(motionStart, motionEnd);
+    expect(motionBlock).toContain("isSameVaultSession(sessionRef.current, requestSession)");
+    expect(motionBlock).toContain("cursor.sessionKey !== motionSessionKey(requestSession)");
 
     const extClipStart = appSrc.indexOf('classified.category === "extension-clip"');
     const extClipEnd = appSrc.indexOf('classified.category === "extension-status"');

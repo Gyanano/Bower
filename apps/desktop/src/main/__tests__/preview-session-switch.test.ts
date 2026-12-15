@@ -425,7 +425,11 @@ describe("Step 4C Codex R1 IPC component backfill & slug validation (B1, B5)", (
     await fsp.writeFile(metaPath, `${JSON.stringify(stripped, null, 2)}\n`, "utf8");
 
     h.vaultManager.close();
+    const componentDir = path.dirname(metaPath);
     fsSync.chmodSync(metaPath, 0o444);
+    if (process.platform !== "win32") {
+      fsSync.chmodSync(componentDir, 0o555);
+    }
     try {
       await h.vaultManager.open(vaultDir, { name: "Vault A", createIfMissing: false });
       expect(h.vaultManager.isReconcileNeeded()).toBe(false);
@@ -455,6 +459,9 @@ describe("Step 4C Codex R1 IPC component backfill & slug validation (B1, B5)", (
       expect(upsertRes.ok).toBe(true);
       expect(h.vaultManager.isReconcileNeeded()).toBe(false);
 
+      if (process.platform !== "win32") {
+        fsSync.chmodSync(componentDir, 0o755);
+      }
       fsSync.chmodSync(metaPath, 0o666);
       const healedGet = await h.invoke<ComponentDetail | null>(IPC_CHANNELS.components.get, {
         slug: "ro-ipc-legacy",
@@ -473,6 +480,13 @@ describe("Step 4C Codex R1 IPC component backfill & slug validation (B1, B5)", (
         expect(stableGet.data?.meta.instanceUid).toBe(healedUid);
       }
     } finally {
+      if (process.platform !== "win32") {
+        try {
+          fsSync.chmodSync(componentDir, 0o755);
+        } catch {
+          // Ignore cleanup permission restore errors.
+        }
+      }
       try {
         fsSync.chmodSync(metaPath, 0o666);
       } catch {
