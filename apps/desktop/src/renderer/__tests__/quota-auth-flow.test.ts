@@ -2,11 +2,13 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import { PublishComponentDrawer } from "@/components/lab/PublishComponentDrawer";
 import { AuthDialog, ZeroQuotaDialog } from "@/components/lab/QuotaDialogs";
 import {
   fetchAccountProfile,
   sendEmailOtp,
   signInWithGitHub,
+  signOutAccount,
   signUpWithPassword,
   verifyEmailOtp,
 } from "@/lib/auth-service";
@@ -17,6 +19,7 @@ import {
   executeQuotaCopy,
   gateCopyRequest,
   getQuotaBalanceCopy,
+  OFFLINE_BLOCKED_MESSAGE,
   type PendingCopyAction,
   quotaStateFromProfile,
   SUPABASE_MIGRATION_MESSAGE,
@@ -444,6 +447,86 @@ describe("Stage 5A real auth & atomic quota flow", () => {
         "supabase/migrations/20261216_001_bower_auth_and_quota.sql",
       );
     }
+  });
+
+  it("falls back to local signOut and clears storage when global signOut returns an error", async () => {
+    const signOut = vi.fn(async (options?: { scope?: string }) => {
+      if (options?.scope === "local") {
+        return { error: null };
+      }
+      return { error: new Error("offline") };
+    });
+    const client = { auth: { signOut } } as unknown as SupabaseClient;
+    const storageClear = vi.fn(async () => undefined);
+    await signOutAccount(client, storageClear);
+    expect(signOut).toHaveBeenNthCalledWith(1);
+    expect(signOut).toHaveBeenNthCalledWith(2, { scope: "local" });
+    expect(storageClear).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to local signOut and clears storage when global signOut throws", async () => {
+    const signOut = vi.fn(async (options?: { scope?: string }) => {
+      if (options?.scope === "local") {
+        return { error: null };
+      }
+      throw new TypeError("Failed to fetch");
+    });
+    const client = { auth: { signOut } } as unknown as SupabaseClient;
+    const storageClear = vi.fn(async () => undefined);
+    await signOutAccount(client, storageClear);
+    expect(signOut).toHaveBeenNthCalledWith(1);
+    expect(signOut).toHaveBeenNthCalledWith(2, { scope: "local" });
+    expect(storageClear).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports honest clipboard write failure after cloud quota consumption and still updates remaining quota", async () => {
+    const state = makeProfileState({ pending: SAMPLE_PENDING });
+    const rpc = vi.fn(async () => ({
+      data: {
+        allowed: true,
+        remaining: 1,
+        free_remaining: 1,
+        bonus_remaining: 0,
+        tier: "free",
+        reason: "consumed",
+      },
+      error: null,
+    }));
+    const failedWrite = await executeQuotaCopy(state, SAMPLE_PENDING, {
+      client: makeClient(rpc),
+      writeClipboard: vi.fn(async () => false),
+    });
+    expect(failedWrite.outcome).toBe("allowed");
+    expect(failedWrite.wroteClipboard).toBe(false);
+    expect(failedWrite.state.quota).toBe(1);
+    expect(failedWrite.message).toBe("云端额度已扣减，但写入剪贴板失败，请检查剪贴板权限后重试");
+    expect(failedWrite.message).not.toContain("已复制带参");
+
+    const thrownWrite = await executeQuotaCopy(state, SAMPLE_PENDING, {
+      client: makeClient(rpc),
+      writeClipboard: vi.fn(async () => {
+        throw new Error("clipboard denied");
+      }),
+    });
+    expect(thrownWrite.outcome).toBe("allowed");
+    expect(thrownWrite.wroteClipboard).toBe(false);
+    expect(thrownWrite.message).toBe("云端额度已扣减，但写入剪贴板失败，请检查剪贴板权限后重试");
+    expect(rpc).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders PublishComponentDrawer offline banner and disabled submit from explicit offline state", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(PublishComponentDrawer, {
+        open: true,
+        defaultName: "Optical Prism Card",
+        accountMode: "Free",
+        offline: true,
+        onClose: () => undefined,
+      }),
+    );
+    expect(html).toContain(OFFLINE_BLOCKED_MESSAGE);
+    expect(html).toContain('data-testid="publish-component-drawer"');
+    expect(html).toMatch(/data-testid="publish-next-button"[^>]*disabled/);
   });
 
   it("renders AuthDialog with pending copy summary, unconfigured and memory-only warnings", () => {

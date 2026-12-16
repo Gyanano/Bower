@@ -49,6 +49,7 @@ export interface PublishComponentDrawerProps {
   params?: Readonly<Record<string, EffectParamValue>>;
   accentHex?: string | null;
   accountMode?: AccountMode;
+  offline?: boolean;
   onClose: () => void;
   onPublish?: (payload: PublishComponentPayload) => Promise<void> | void;
   onToast?: (tone: PublishToastTone, title: string, subtitle?: string) => void;
@@ -68,6 +69,7 @@ export function PublishComponentDrawer({
   params,
   accentHex = null,
   accountMode = "Free",
+  offline: offlineProp = false,
   onClose,
   onPublish,
   onToast,
@@ -102,7 +104,7 @@ export function PublishComponentDrawer({
 
   if (!open) return null;
 
-  const offline = accountMode === "Offline";
+  const offline = offlineProp || accountMode === "Offline";
   const unauthenticated = accountMode === "Guest";
   const trimmedName = name.trim();
 

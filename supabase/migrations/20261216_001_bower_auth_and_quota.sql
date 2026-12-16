@@ -311,7 +311,10 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  IF NEW.author_user_id IS DISTINCT FROM OLD.author_user_id
+  IF NEW.id IS DISTINCT FROM OLD.id
+     OR NEW.slug IS DISTINCT FROM OLD.slug
+     OR NEW.created_at IS DISTINCT FROM OLD.created_at
+     OR NEW.author_user_id IS DISTINCT FROM OLD.author_user_id
      OR NEW.editors_pick IS DISTINCT FROM OLD.editors_pick
      OR NEW.qualified_use_count IS DISTINCT FROM OLD.qualified_use_count
      OR NEW.rewarded_credits IS DISTINCT FROM OLD.rewarded_credits

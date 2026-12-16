@@ -162,6 +162,19 @@ describe("Stage 5A OAuth loopback & protocol helpers", () => {
     expect(parseProtocolCallbackUrl("bower://evil/callback?code=x")).toBeNull();
     expect(parseProtocolCallbackUrl("bower://auth/other?code=x")).toBeNull();
     expect(parseProtocolCallbackUrl("bower://user@auth/callback?code=x")).toBeNull();
+    expect(parseProtocolCallbackUrl("bower://auth:9999/callback?code=x")).toBeNull();
+    expect(
+      parseProtocolCallbackUrl('  "bower://auth/callback?nonce=n1&code=quoted_code"  '),
+    ).toEqual({
+      hasNonce: true,
+      nonce: "n1",
+      code: "quoted_code",
+      error: null,
+      errorDescription: null,
+    });
+    expect(
+      parseProtocolCallbackUrl("  'bower://auth/callback?code=single_quoted'  "),
+    ).toMatchObject({ code: "single_quoted" });
 
     const manager = createManager();
     expect(manager.handleProtocolCallbackUrl("bower://auth/callback?code=no_flow")).toBe(false);
@@ -187,6 +200,28 @@ describe("Stage 5A OAuth loopback & protocol helpers", () => {
       true,
     );
     expect(await fallbackPending).toEqual({ code: "fallback_code" });
+  });
+
+  it("consumes completed fallback callbacks once so authorization codes and rejections cannot replay", async () => {
+    const manager = createManager();
+    const { redirectUrl } = await manager.startOAuthFlow();
+    const nonce = new URL(redirectUrl).searchParams.get("nonce") ?? "";
+    expect(
+      manager.handleProtocolCallbackUrl(`bower://auth/callback?nonce=${nonce}&code=one_shot_code`),
+    ).toBe(true);
+    await expect(manager.waitForCallback()).resolves.toEqual({ code: "one_shot_code" });
+    await expect(manager.waitForCallback()).rejects.toMatchObject({
+      code: "oauth_no_active_flow",
+    });
+
+    const cancelled = await manager.startOAuthFlow();
+    const pending = manager.waitForCallback();
+    manager.cancelOAuth();
+    await expect(pending).rejects.toMatchObject({ code: "oauth_cancelled" });
+    await expect(manager.waitForCallback()).rejects.toMatchObject({
+      code: "oauth_no_active_flow",
+    });
+    expect(cancelled.redirectUrl).toContain("nonce=");
   });
 
   it("uses constant-time text equality and loopback address checks", () => {

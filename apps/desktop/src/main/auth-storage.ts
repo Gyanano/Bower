@@ -54,6 +54,7 @@ function readPersistedEntries(filePath: string): Record<string, unknown> | null 
       !parsed ||
       typeof parsed !== "object" ||
       Array.isArray(parsed) ||
+      (parsed as { version?: unknown }).version !== 1 ||
       !("entries" in parsed) ||
       !(parsed as { entries?: unknown }).entries ||
       typeof (parsed as { entries?: unknown }).entries !== "object" ||

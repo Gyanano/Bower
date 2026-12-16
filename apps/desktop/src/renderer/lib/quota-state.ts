@@ -531,8 +531,12 @@ export async function executeQuotaCopy(
       wroteClipboard = false;
     }
     const label = actionLabel(pending.copyKind);
-    const message =
-      data.tier === "pro" || nextState.mode === "Pro"
+    const isPro = data.tier === "pro" || nextState.mode === "Pro";
+    const message = !wroteClipboard
+      ? isPro
+        ? "云端额度已确认（Pro 不扣次），但写入剪贴板失败，请检查剪贴板权限后重试"
+        : "云端额度已扣减，但写入剪贴板失败，请检查剪贴板权限后重试"
+      : isPro
         ? `已复制带参 ${label} · Pro 不扣次`
         : `已复制带参 ${label} · 扣 1 次，剩余 ${nextState.quota} 次`;
     return {

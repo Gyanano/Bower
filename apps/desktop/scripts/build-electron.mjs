@@ -134,7 +134,11 @@ function loadSupabaseUrlForMain() {
   if (process.env.VITE_SUPABASE_URL?.trim()) {
     return process.env.VITE_SUPABASE_URL.trim();
   }
-  for (const fileName of [".env.local", ".env"]) {
+  const mode = (process.env.NODE_ENV?.trim() || "production").toLowerCase();
+  const envFileNames = Array.from(
+    new Set([`.env.${mode}.local`, `.env.${mode}`, ".env.local", ".env"]),
+  );
+  for (const fileName of envFileNames) {
     const envPath = path.join(desktopDir, fileName);
     try {
       if (!fs.existsSync(envPath)) continue;

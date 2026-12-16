@@ -65,12 +65,22 @@ export interface ParsedProtocolCallback {
  * Any other scheme/host/path is rejected.
  */
 export function parseProtocolCallbackUrl(rawUrl: string): ParsedProtocolCallback | null {
-  if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
+  if (typeof rawUrl !== "string") {
+    return null;
+  }
+  let normalized = rawUrl.trim();
+  if (normalized.length >= 2) {
+    const quote = normalized[0];
+    if ((quote === '"' || quote === "'") && normalized.endsWith(quote)) {
+      normalized = normalized.slice(1, -1).trim();
+    }
+  }
+  if (normalized.length === 0) {
     return null;
   }
   let parsed: URL;
   try {
-    parsed = new URL(rawUrl);
+    parsed = new URL(normalized);
   } catch {
     return null;
   }
@@ -78,6 +88,9 @@ export function parseProtocolCallbackUrl(rawUrl: string): ParsedProtocolCallback
     return null;
   }
   if (parsed.username || parsed.password) {
+    return null;
+  }
+  if (parsed.port.length > 0) {
     return null;
   }
   if (parsed.hostname.toLowerCase() !== "auth" || parsed.pathname !== "/callback") {
@@ -243,6 +256,7 @@ interface ActiveFlow {
   server: http.Server;
   timeout: NodeJS.Timeout | null;
   settled: boolean;
+  waiterAttached: boolean;
   resolve: (value: AuthOAuthCallbackResult) => void;
   reject: (reason: OAuthFlowError) => void;
   promise: Promise<AuthOAuthCallbackResult>;
@@ -300,6 +314,7 @@ export class OAuthLoopbackManager {
       server,
       timeout: null,
       settled: false,
+      waiterAttached: false,
       resolve: resolveFlow,
       reject: rejectFlow,
       promise,
@@ -363,13 +378,21 @@ export class OAuthLoopbackManager {
   }
 
   waitForCallback(): Promise<AuthOAuthCallbackResult> {
-    const flow = this.activeFlow ?? this.lastCompletedFlow;
-    if (!flow) {
+    const active = this.activeFlow;
+    if (active) {
+      active.waiterAttached = true;
+      return active.promise;
+    }
+    const completed = this.lastCompletedFlow;
+    if (!completed) {
       return Promise.reject(
         new OAuthFlowError("oauth_no_active_flow", "No active OAuth flow is in progress"),
       );
     }
-    return flow.promise;
+    // Consume the settled fallback exactly once so a completed code/rejection
+    // cannot be replayed through repeated IPC calls.
+    this.lastCompletedFlow = null;
+    return completed.promise;
   }
 
   cancelOAuth(): void {
@@ -520,7 +543,7 @@ export class OAuthLoopbackManager {
     if (this.activeFlow === flow) {
       this.activeFlow = null;
     }
-    this.lastCompletedFlow = flow;
+    this.lastCompletedFlow = flow.waiterAttached ? null : flow;
     try {
       flow.server.closeAllConnections?.();
     } catch {

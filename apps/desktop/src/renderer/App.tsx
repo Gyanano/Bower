@@ -309,6 +309,8 @@ export function App() {
   const [authDialogOpen, setAuthDialogOpen] = useState(false);
   const [zeroQuotaOpen, setZeroQuotaOpen] = useState(false);
   const copyGuardRef = useRef(createSingleFlightRunner());
+  const quotaVersionRef = useRef(0);
+  const syncRequestSeqRef = useRef(0);
   const [replicateSeedSourceId, setReplicateSeedSourceId] = useState<string | null>(null);
 
   // Drawers & Modals
@@ -534,19 +536,25 @@ export function App() {
   // ---------------------------------------------------------------------------
   // Real Supabase Auth + atomic consume_copy_quota orchestration
   // ---------------------------------------------------------------------------
-  const commitQuotaState = useCallback((updater: (prev: QuotaState) => QuotaState) => {
-    const next = updater(quotaStateRef.current);
-    quotaStateRef.current = next;
-    setQuotaState(next);
-  }, []);
+  const commitQuotaState = useCallback(
+    (updater: (prev: QuotaState) => QuotaState, options?: { bumpVersion?: boolean }) => {
+      if (options?.bumpVersion !== false) {
+        quotaVersionRef.current += 1;
+      }
+      const next = updater(quotaStateRef.current);
+      quotaStateRef.current = next;
+      setQuotaState(next);
+    },
+    [],
+  );
 
   const applyCopyResult = useCallback(
     (result: QuotaCopyExecutionResult, requestPending?: PendingCopyAction) => {
       if (result.outcome === "allowed") {
         commitQuotaState(() => result.state);
         pushStatusToast(
-          "success",
-          result.wroteClipboard ? "已写入剪贴板" : "复制内容已生成",
+          result.wroteClipboard ? "success" : "error",
+          result.wroteClipboard ? "已写入剪贴板" : "剪贴板写入失败",
           result.message,
         );
         setAuthDialogOpen(false);
@@ -605,6 +613,7 @@ export function App() {
 
   const syncAuthSession = useCallback(
     async (session: Session | null) => {
+      const requestSeq = ++syncRequestSeqRef.current;
       const user = session?.user ?? null;
       if (!user) {
         setAuthStatus("unauthenticated");
@@ -629,7 +638,12 @@ export function App() {
         pushStatusToast("error", "账号服务未配置", SUPABASE_UNCONFIGURED_MESSAGE);
         return;
       }
+      const versionAtStart = quotaVersionRef.current;
       const profileResult = await fetchAccountProfile(client, user.id);
+      if (syncRequestSeqRef.current !== requestSeq || quotaVersionRef.current !== versionAtStart) {
+        // A newer sync or a local consume/sign-out mutation superseded this profile fetch.
+        return;
+      }
       if (!profileResult.ok) {
         pushStatusToast("error", "读取账号资料失败", profileResult.error.message);
         commitQuotaState((prev) => ({
@@ -786,7 +800,9 @@ export function App() {
         return;
       }
       const offline = navigator.onLine === false;
-      commitQuotaState((prev) => (prev.offline === offline ? prev : { ...prev, offline }));
+      commitQuotaState((prev) => (prev.offline === offline ? prev : { ...prev, offline }), {
+        bumpVersion: false,
+      });
     };
     window.addEventListener("online", updateOnlineState);
     window.addEventListener("offline", updateOnlineState);
@@ -805,7 +821,9 @@ export function App() {
         try {
           const status = await getHostBridge().auth.storageStatus();
           if (!disposed) {
-            commitQuotaState((prev) => ({ ...prev, storageMode: status.mode }));
+            commitQuotaState((prev) => ({ ...prev, storageMode: status.mode }), {
+              bumpVersion: false,
+            });
           }
         } catch {
           // Keep default status; storage adapter degrades gracefully.
@@ -846,6 +864,13 @@ export function App() {
           return;
         }
         if (session?.user) {
+          if (
+            event === "TOKEN_REFRESHED" &&
+            quotaStateRef.current.authenticated &&
+            quotaStateRef.current.userId === session.user.id
+          ) {
+            return;
+          }
           void syncAuthSession(session);
         }
       });
@@ -4190,6 +4215,7 @@ export function App() {
               effectId={publishDefaults.effectId}
               accentHex={publishDefaults.accentHex ?? vaultAccentHex}
               accountMode={quotaState.mode}
+              offline={quotaState.offline}
               onClose={() => setPublishDrawerOpen(false)}
               onToast={pushStatusToast}
               onPublish={async (payload) => {

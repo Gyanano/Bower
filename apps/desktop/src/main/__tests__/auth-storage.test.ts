@@ -114,6 +114,29 @@ describe("Stage 5A Electron safeStorage auth session store", () => {
     expect(rewritten.entries["good-key"]).toBeDefined();
   });
 
+  it("rejects unsupported storage schema versions and recovers with a clean store", async () => {
+    const dir = await createTempDir();
+    const filePath = path.join(dir, AUTH_STORAGE_FILENAME);
+    const safe = createMockSafeStorage();
+    await fsp.writeFile(
+      filePath,
+      JSON.stringify({
+        version: 2,
+        entries: {
+          "old-key": safe.encryptString("old-secret").toString("base64"),
+        },
+      }),
+      "utf8",
+    );
+    const recovered = createStorage(dir, createMockSafeStorage());
+    expect(recovered.getItem("old-key")).toBeNull();
+    expect(fs.existsSync(filePath)).toBe(false);
+    recovered.setItem("fresh-key", "fresh-value");
+    expect(recovered.getItem("fresh-key")).toBe("fresh-value");
+    const rewritten = JSON.parse(fs.readFileSync(filePath, "utf8")) as { version: number };
+    expect(rewritten.version).toBe(1);
+  });
+
   it("keeps keys strictly in memory when safeStorage encryption is unavailable and never writes plaintext", async () => {
     const dir = await createTempDir();
     const storage = createStorage(dir, createMockSafeStorage({ available: false }));

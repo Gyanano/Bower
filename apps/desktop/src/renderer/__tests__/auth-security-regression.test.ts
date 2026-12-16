@@ -134,6 +134,9 @@ describe("Stage 5A auth security regression", () => {
     expect(sql).toContain("CREATE POLICY community_effects_update_own");
     expect(sql).toContain("CREATE POLICY community_effects_delete_own");
     expect(sql).toContain("CREATE POLICY qualified_uses_select_involved");
+    expect(sql).toContain("NEW.id IS DISTINCT FROM OLD.id");
+    expect(sql).toContain("NEW.slug IS DISTINCT FROM OLD.slug");
+    expect(sql).toContain("NEW.created_at IS DISTINCT FROM OLD.created_at");
     expect(sql).not.toContain("USING (true)");
   });
 

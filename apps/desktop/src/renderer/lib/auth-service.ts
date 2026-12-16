@@ -289,10 +289,22 @@ export async function signOutAccount(
   clearStorage: (() => Promise<void>) | null,
 ): Promise<void> {
   if (client) {
+    let needsLocalFallback = false;
     try {
-      await client.auth.signOut();
+      const { error } = await client.auth.signOut();
+      needsLocalFallback = Boolean(error);
     } catch {
-      // Local auth state must still be cleared when the network is unavailable.
+      needsLocalFallback = true;
+    }
+    if (needsLocalFallback) {
+      // Global signOut leaves the in-memory session and auto-refresh timer alive
+      // when offline or when /logout returns 5xx; always fall back to local-only
+      // signOut so GoTrueClient clears currentSession and stops refreshing.
+      try {
+        await client.auth.signOut({ scope: "local" });
+      } catch {
+        // Local auth state must still be cleared when the network is unavailable.
+      }
     }
   }
   if (clearStorage) {
