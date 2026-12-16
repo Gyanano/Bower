@@ -122,7 +122,8 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
           <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-0">
             <EffectInstance
               effectId={activeHero.id}
-              accentHex={activeHero.accentHex}
+              mode="gallery"
+              ambient
               className="h-full w-full"
             />
           </div>
@@ -291,73 +292,75 @@ export function ExploreView({ onOpenEffect, effects, className }: ExploreViewPro
       </div>
 
       <div className="grid grid-cols-2 gap-x-5 gap-y-7 lg:grid-cols-3 xl:grid-cols-4">
-        {visibleEffects.map((effect) => (
-          <button
-            key={effect.id}
-            type="button"
-            onClick={() => onOpenEffect(effect.id)}
-            className="group block cursor-pointer border-0 bg-transparent p-0 text-left"
-            style={{ color: BN_TOKENS.ink }}
-            aria-label={`进入调参：${effect.title}`}
-            data-effect-card={effect.id}
-          >
-            <div
-              className="relative isolate grid aspect-[1.82] place-items-center overflow-hidden rounded-[11px]"
-              style={{
-                background:
-                  "radial-gradient(ellipse 72% 58% at 50% 0%, rgba(186,210,255,0.09), transparent 72%), #14141B",
-                border: "1px solid rgba(255,255,255,0.09)",
-                boxShadow: "inset 0 1px 0 rgba(255,255,255,0.06)",
-              }}
+        {visibleEffects.map((effect) => {
+          const stageKind = effect.id === "studio-light-beam" ? "ambient" : "component";
+          const stageBackground = stageKind === "ambient" ? "#09090b" : "#0e0e11";
+          return (
+            <button
+              key={effect.id}
+              type="button"
+              onClick={() => onOpenEffect(effect.id)}
+              className="group block cursor-pointer border-0 bg-transparent p-0 text-left"
+              style={{ color: BN_TOKENS.ink }}
+              aria-label={`进入调参：${effect.title}`}
+              data-effect-card={effect.id}
+              data-stage-kind={stageKind}
             >
-              <EffectInstance
-                effectId={effect.id}
-                accentHex={effect.accentHex}
-                preview
-                className="absolute inset-0"
-              />
-              <span
-                className="pointer-events-none absolute bottom-2.5 right-2.5 inline-flex translate-y-1 items-center gap-1 rounded-[7px] px-3 py-1.5 text-[12px] font-semibold opacity-0 transition-[opacity,transform] duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-focus-visible:translate-y-0 group-focus-visible:opacity-100"
+              <div
+                className="relative isolate aspect-[1.82] overflow-hidden rounded-[11px]"
+                data-stage-kind={stageKind}
+                data-testid={`explore-card-stage-${effect.id}`}
+                data-full-bleed={stageKind === "ambient" ? "true" : undefined}
                 style={{
-                  background: BN_TOKENS.ctaBg,
-                  color: BN_TOKENS.ctaInk,
-                  boxShadow: "inset 0 1px 0 rgba(255,255,255,0.9)",
+                  background: stageBackground,
+                  border: "1px solid rgba(255,255,255,0.09)",
+                  boxShadow: "inset 0 1px 0 rgba(255,255,255,0.06)",
                 }}
               >
-                进入调参
-                <ArrowUpRight className="size-3.5" aria-hidden="true" />
-              </span>
-            </div>
+                <EffectInstance effectId={effect.id} mode="gallery" className="absolute inset-0" />
+                <span
+                  className="pointer-events-none absolute bottom-2.5 right-2.5 inline-flex translate-y-1 items-center gap-1 rounded-[7px] px-3 py-1.5 text-[12px] font-semibold opacity-0 transition-[opacity,transform] duration-150 group-hover:translate-y-0 group-hover:opacity-100 group-focus-visible:translate-y-0 group-focus-visible:opacity-100"
+                  style={{
+                    background: BN_TOKENS.ctaBg,
+                    color: BN_TOKENS.ctaInk,
+                    boxShadow: "inset 0 1px 0 rgba(255,255,255,0.9)",
+                  }}
+                >
+                  进入调参
+                  <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                </span>
+              </div>
 
-            <h3 className="m-0 mt-3 flex items-center gap-2 text-[15px] font-semibold">
-              <span className="truncate">{effect.title}</span>
-              <small
-                className="ml-auto shrink-0 text-[12px] font-normal"
-                style={{ color: BN_TOKENS.dim, fontFamily: BN_MONO }}
-              >
-                {effect.category} · {effect.controls.length} 参数
-              </small>
-            </h3>
+              <h3 className="m-0 mt-3 flex items-center gap-2 text-[15px] font-semibold">
+                <span className="truncate">{effect.title}</span>
+                <small
+                  className="ml-auto shrink-0 text-[12px] font-normal"
+                  style={{ color: BN_TOKENS.dim, fontFamily: BN_MONO }}
+                >
+                  {effect.category} · {effect.controls.length} 参数
+                </small>
+              </h3>
 
-            <div
-              className="mt-2 flex items-center gap-2 text-[12px]"
-              style={{ color: BN_TOKENS.dim }}
-            >
-              <span
-                className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-full text-[10px] font-semibold"
-                style={{ background: effect.accentHex, color: "#101010" }}
-                aria-hidden="true"
+              <div
+                className="mt-2 flex items-center gap-2 text-[12px]"
+                style={{ color: BN_TOKENS.dim }}
               >
-                {effect.author.slice(0, 1)}
-              </span>
-              <span className="truncate">{effect.author}</span>
-              <span className="ml-auto inline-flex shrink-0 items-center gap-1">
-                <Layers className="size-3.5" aria-hidden="true" />
-                {effect.usageCount.toLocaleString("en-US")} 次使用
-              </span>
-            </div>
-          </button>
-        ))}
+                <span
+                  className="inline-flex size-[18px] shrink-0 items-center justify-center rounded-full text-[10px] font-semibold"
+                  style={{ background: effect.accentHex, color: "#101010" }}
+                  aria-hidden="true"
+                >
+                  {effect.author.slice(0, 1)}
+                </span>
+                <span className="truncate">{effect.author}</span>
+                <span className="ml-auto inline-flex shrink-0 items-center gap-1">
+                  <Layers className="size-3.5" aria-hidden="true" />
+                  {effect.usageCount.toLocaleString("en-US")} 次使用
+                </span>
+              </div>
+            </button>
+          );
+        })}
       </div>
 
       {visibleEffects.length === 0 && (

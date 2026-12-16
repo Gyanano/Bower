@@ -1,10 +1,13 @@
+"use client";
+
 import type * as React from "react";
 import { ChromaticRevealText } from "@/components/effects/ChromaticRevealText";
 import { DarkroomCompareCurtain } from "@/components/effects/DarkroomCompareCurtain";
+import { resolveEffectMode } from "@/components/effects/effect-mode";
 import { MagneticDockPill } from "@/components/effects/MagneticDockPill";
 import { OpticalPrismCard } from "@/components/effects/OpticalPrismCard";
-import { StudioLightBeam } from "@/components/effects/StudioLightBeam";
-import { type EffectParams, mergeEffectParams } from "@/lib/effect-registry";
+import { BeamPrint, StudioLightBeam } from "@/components/effects/StudioLightBeam";
+import { type EffectParams, type EffectParamValue, mergeEffectParams } from "@/lib/effect-registry";
 import { cn } from "@/lib/utils";
 
 export interface EffectInstanceProps {
@@ -13,7 +16,14 @@ export interface EffectInstanceProps {
   accentHex?: string | null;
   className?: string;
   style?: React.CSSProperties;
+  /** Gallery auto-demos with zero listeners; interactive unlocks pointer/keyboard controls. */
+  mode?: "gallery" | "interactive";
+  /** Retained for backwards compatibility: gallery sizing is now container-driven. */
   preview?: boolean;
+  /** Hero ambient usage renders the bare StudioLightBeam without the centered orb subject. */
+  ambient?: boolean;
+  /** Interactive parameter sync (for example curtain drag updates scrollProgress). */
+  onParamChange?: (id: string, value: EffectParamValue) => void;
 }
 
 function readNumber(params: Readonly<EffectParams>, key: string, fallback: number): number {
@@ -47,33 +57,50 @@ export function EffectInstance({
   accentHex = null,
   className,
   style,
-  preview = false,
+  mode: modeProp,
+  ambient = false,
+  onParamChange,
 }: EffectInstanceProps) {
+  const mode = resolveEffectMode(modeProp);
+  const interactive = mode === "interactive";
   const merged = mergeEffectParams(effectId, params);
-  const wrapperClass = cn("relative h-full w-full overflow-hidden", className);
+  const gallery = mode === "gallery";
+  const wrapperClass = cn(
+    "relative h-full w-full overflow-hidden",
+    gallery && "pointer-events-none",
+    className,
+  );
+  const wrapperStyle: React.CSSProperties = gallery
+    ? { ...style, pointerEvents: "none" }
+    : (style ?? {});
 
   if (effectId === "studio-light-beam") {
+    const beamProps = {
+      intensity: readNumber(merged, "intensity", 1),
+      beamWidth: readNumber(merged, "beamWidth", 0.55),
+      dispersion: readNumber(merged, "dispersion", 0.45),
+      dustDensity: readNumber(merged, "dustDensity", 0.35),
+      beamAngle: readNumber(merged, "beamAngle", 0),
+      tint: readEnum(merged, "tint", ["alabaster", "tungsten", "daylight"] as const, "alabaster"),
+      scrollProgress: readNumber(merged, "scrollProgress", 0),
+      interactive: interactive && readBoolean(merged, "interactive", true),
+      paused: readBoolean(merged, "paused", false),
+      forceReducedMotion: readBoolean(merged, "forceReducedMotion", false),
+      accentHex,
+      mode,
+    };
     return (
-      <div className={wrapperClass} style={style} data-effect-instance="studio-light-beam">
-        <StudioLightBeam
-          className="h-full w-full"
-          intensity={readNumber(merged, "intensity", 1)}
-          beamWidth={readNumber(merged, "beamWidth", 0.55)}
-          dispersion={readNumber(merged, "dispersion", 0.45)}
-          dustDensity={readNumber(merged, "dustDensity", 0.35)}
-          beamAngle={readNumber(merged, "beamAngle", 12)}
-          tint={readEnum(
-            merged,
-            "tint",
-            ["alabaster", "tungsten", "daylight"] as const,
-            "alabaster",
-          )}
-          scrollProgress={readNumber(merged, "scrollProgress", 0)}
-          interactive={readBoolean(merged, "interactive", true)}
-          paused={readBoolean(merged, "paused", false)}
-          forceReducedMotion={readBoolean(merged, "forceReducedMotion", false)}
-          accentHex={accentHex}
-        />
+      <div
+        className={wrapperClass}
+        style={wrapperStyle}
+        data-effect-instance="studio-light-beam"
+        data-effect-mode={mode}
+      >
+        {ambient ? (
+          <StudioLightBeam {...beamProps} className="h-full w-full" />
+        ) : (
+          <BeamPrint {...beamProps} />
+        )}
       </div>
     );
   }
@@ -81,17 +108,26 @@ export function EffectInstance({
   if (effectId === "darkroom-compare-curtain") {
     return (
       <div
-        className={cn("flex h-full w-full items-center justify-center", className)}
-        style={style}
+        className={wrapperClass}
+        style={wrapperStyle}
         data-effect-instance="darkroom-compare-curtain"
+        data-effect-mode={mode}
       >
         <DarkroomCompareCurtain
-          className="w-full"
+          className="h-full w-full"
+          mode={mode}
           scrollProgress={readNumber(merged, "scrollProgress", 0.5)}
           handleStyle={readEnum(merged, "handleStyle", ["minimal", "lens"] as const, "minimal")}
           magneticCenter={readBoolean(merged, "magneticCenter", true)}
           forceReducedMotion={readBoolean(merged, "forceReducedMotion", false)}
+          darkContent={readString(merged, "darkContent", "Landscape")}
+          lightContent={readString(merged, "lightContent", "Landscape")}
           accentHex={accentHex}
+          onProgress={
+            interactive && onParamChange
+              ? (value) => onParamChange("scrollProgress", Math.round(value * 100) / 100)
+              : undefined
+          }
         />
       </div>
     );
@@ -100,16 +136,15 @@ export function EffectInstance({
   if (effectId === "optical-prism-card") {
     return (
       <div
-        className={cn(
-          "flex h-full w-full items-center justify-center overflow-hidden bg-transparent p-5",
-          className,
-        )}
-        style={style}
+        className={wrapperClass}
+        style={wrapperStyle}
         data-effect-instance="optical-prism-card"
+        data-effect-mode={mode}
       >
         <OpticalPrismCard
-          className={preview ? "w-[72%] max-w-[280px]" : "w-[min(420px,82%)]"}
-          aiActive={readBoolean(merged, "aiActive", false)}
+          className="h-full w-full"
+          mode={mode}
+          aiActive={readBoolean(merged, "aiActive", true)}
           prismSpeedSec={readNumber(merged, "prismSpeedSec", 7)}
           prismIntensity={readNumber(merged, "prismIntensity", 1)}
           prismArcDeg={readNumber(merged, "prismArcDeg", 105)}
@@ -123,36 +158,10 @@ export function EffectInstance({
           surfaceGlareEnabled={readBoolean(merged, "surfaceGlareEnabled", true)}
           glareOpacity={readNumber(merged, "glareOpacity", 0.085)}
           grainOpacity={readNumber(merged, "grainOpacity", 0.035)}
-          radius={readNumber(merged, "radius", 20)}
+          radius={readNumber(merged, "radius", 15)}
+          forceReducedMotion={readBoolean(merged, "forceReducedMotion", false)}
           accentHex={accentHex}
-        >
-          <div className={preview ? "px-4 py-4" : "px-7 py-6"}>
-            <p
-              className={cn(
-                "m-0 font-mono uppercase tracking-[0.18em] text-[#9CD3FF]",
-                preview ? "text-[9px]" : "text-[11px]",
-              )}
-            >
-              Optical Prism
-            </p>
-            <h3
-              className={cn(
-                "m-0 mt-2 font-medium text-[#F4F9FF]",
-                preview ? "text-[13px]" : "text-[19px]",
-              )}
-            >
-              光学棱镜卡片
-            </h3>
-            <p
-              className={cn(
-                "m-0 mt-2 text-[#B8C2D2]",
-                preview ? "text-[10px] leading-relaxed" : "text-[13px] leading-relaxed",
-              )}
-            >
-              暗房黑曜石质感 · 跟随高光弧与棱镜焦散
-            </p>
-          </div>
-        </OpticalPrismCard>
+        />
       </div>
     );
   }
@@ -160,16 +169,17 @@ export function EffectInstance({
   if (effectId === "magnetic-dock-pill") {
     return (
       <div
-        className={cn(
-          "flex h-full w-full items-center justify-center bg-transparent p-4",
-          className,
-        )}
-        style={style}
+        className={wrapperClass}
+        style={wrapperStyle}
         data-effect-instance="magnetic-dock-pill"
+        data-effect-mode={mode}
       >
         <MagneticDockPill
-          variant={readEnum(merged, "variant", ["obsidian", "glass", "pearl"] as const, "obsidian")}
-          size={preview ? "md" : readEnum(merged, "size", ["sm", "md", "lg"] as const, "md")}
+          className="h-full w-full"
+          mode={mode}
+          label="进入暗房"
+          variant={readEnum(merged, "variant", ["obsidian", "glass", "pearl"] as const, "pearl")}
+          size={readEnum(merged, "size", ["sm", "md", "lg"] as const, "md")}
           filamentMode={readEnum(
             merged,
             "filamentMode",
@@ -187,67 +197,35 @@ export function EffectInstance({
           disabled={readBoolean(merged, "disabled", false)}
           accentHex={accentHex}
           ringGapColor="#14141B"
-        >
-          进入暗房
-        </MagneticDockPill>
+        />
       </div>
     );
   }
 
   if (effectId === "chromatic-reveal-text") {
     const text = readString(merged, "text", "收集微光，雕琢直觉。");
-    const replayKey = JSON.stringify(merged);
-    if (preview) {
-      return (
-        <div
-          className={cn(
-            "flex h-full w-full items-center justify-center overflow-hidden bg-transparent p-3",
-            className,
-          )}
-          style={style}
-          data-effect-instance="chromatic-reveal-text"
-        >
-          <span
-            className="font-semibold"
-            style={{
-              color: accentHex ?? "#F4F9FF",
-              fontSize: "clamp(15px, 1.8vw, 22px)",
-              lineHeight: 1.25,
-              letterSpacing: "0.02em",
-              textAlign: "center",
-              maxWidth: "92%",
-              textShadow: "none",
-              filter: "none",
-            }}
-          >
-            {text}
-          </span>
-        </div>
-      );
-    }
     return (
       <div
-        className={cn(
-          "flex h-full w-full items-center justify-center overflow-hidden bg-transparent p-8",
-          className,
-        )}
-        style={style}
+        className={wrapperClass}
+        style={wrapperStyle}
         data-effect-instance="chromatic-reveal-text"
+        data-effect-mode={mode}
       >
         <ChromaticRevealText
           text={text}
           as="div"
-          locale="zh-CN"
+          className="h-full w-full"
+          mode={mode}
           splitBy={readEnum(merged, "splitBy", ["chars", "words", "lines"] as const, "chars")}
-          direction={readEnum(merged, "direction", ["up", "down"] as const, "up")}
+          direction={readEnum(merged, "direction", ["up", "down", "left", "right"] as const, "up")}
           staggerFrom={readEnum(
             merged,
             "staggerFrom",
-            ["start", "center", "end"] as const,
+            ["start", "center", "end", "edges", "random"] as const,
             "start",
           )}
           staggerMs={readNumber(merged, "staggerMs", 28)}
-          dispersion={readNumber(merged, "dispersion", 0.6)}
+          dispersion={readNumber(merged, "dispersion", 0.75)}
           blur={readNumber(merged, "blur", 10)}
           tilt={readNumber(merged, "tilt", 16)}
           travel={readNumber(merged, "travel", 112)}
@@ -257,15 +235,9 @@ export function EffectInstance({
           sheenAngle={readNumber(merged, "sheenAngle", 45)}
           sheenIntensity={readNumber(merged, "sheenIntensity", 0.9)}
           opticalKerning={readBoolean(merged, "opticalKerning", true)}
-          trigger="mount"
-          replayKey={replayKey}
+          forceReducedMotion={readBoolean(merged, "forceReducedMotion", false)}
+          replayKey={JSON.stringify(merged)}
           accentHex={accentHex}
-          style={{
-            fontSize: "clamp(30px, 3.8vw, 58px)",
-            lineHeight: 1.25,
-            textAlign: "center",
-            maxWidth: "92%",
-          }}
         />
       </div>
     );
@@ -277,9 +249,11 @@ export function EffectInstance({
         "flex h-full w-full items-center justify-center bg-transparent text-[12px] text-[#A3A3A9]",
         className,
       )}
-      style={style}
+      style={wrapperStyle}
     >
       未知特效
     </div>
   );
 }
+
+export default EffectInstance;

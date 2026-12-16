@@ -13,13 +13,17 @@ export {
   DarkroomCompareCurtain,
   type DarkroomCompareCurtainProps,
   type DarkroomCurtainHandleStyle,
-  OpticalStudy,
-  studyPrompt,
+  type DarkroomCurtainSubject,
 } from "@/components/effects/DarkroomCompareCurtain";
 export {
   EffectInstance,
   type EffectInstanceProps,
 } from "@/components/effects/EffectInstance";
+export {
+  type EffectMotionGate,
+  type EffectRenderMode,
+  resolveEffectMode,
+} from "@/components/effects/effect-mode";
 export {
   MagneticDockPill,
   type MagneticDockPillAnchorNativeProps,
@@ -37,4 +41,8 @@ export {
   OpticalPrismCard,
   type OpticalPrismCardProps,
 } from "@/components/effects/OpticalPrismCard";
-export { StudioLightBeam, type StudioLightBeamProps } from "@/components/effects/StudioLightBeam";
+export {
+  BeamPrint,
+  StudioLightBeam,
+  type StudioLightBeamProps,
+} from "@/components/effects/StudioLightBeam";

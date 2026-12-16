@@ -73,7 +73,7 @@ export const SEED_EFFECTS: readonly [EffectRegistryEntry, ...EffectRegistryEntry
     featuredOrder: 1,
     tagline: "Shape a volume of light with a single gesture.",
     description:
-      "WebGL2 体积光束与微尘散射场，随指针倾角与滚动衰减呼吸；暗房黑背景下呈现摄影棚顶光的空气感。",
+      "居中影棚体积光：WebGL2 体积光束与微尘散射场在 #09090b 暗房基底上随指针倾角与滚动衰减呼吸，呈现摄影棚顶光的空气感。",
     controls: [
       {
         id: "intensity",
@@ -119,7 +119,7 @@ export const SEED_EFFECTS: readonly [EffectRegistryEntry, ...EffectRegistryEntry
         min: -45,
         max: 45,
         step: 1,
-        default: 12,
+        default: 0,
         unit: "°",
       },
       {
@@ -155,7 +155,7 @@ export const SEED_EFFECTS: readonly [EffectRegistryEntry, ...EffectRegistryEntry
     featuredOrder: 2,
     tagline: "One collection, two lighting conditions.",
     description:
-      "半隐式欧拉弹簧驱动的双相光幕，在暗房黑与暖纸白昼间物理裁切对比；默认使用克制的极简光学细柄。",
+      "日蚀山海等高线对比帘：半隐式欧拉弹簧驱动的双相光幕，在暗房黑与暖纸白昼间物理裁切对比，57 条山海等高线在日蚀与建筑/雕塑主题间切换。",
     controls: [
       {
         id: "scrollProgress",
@@ -175,6 +175,30 @@ export const SEED_EFFECTS: readonly [EffectRegistryEntry, ...EffectRegistryEntry
         default: "minimal",
       },
       { id: "magneticCenter", label: "中心磁吸校准", type: "boolean", default: true },
+      {
+        id: "darkContent",
+        label: "暗房侧样本",
+        type: "select",
+        options: ["Landscape", "Sculpture", "Architecture"],
+        optionLabels: {
+          Landscape: "山海等高线",
+          Sculpture: "雕塑层叠",
+          Architecture: "建筑拱门",
+        },
+        default: "Landscape",
+      },
+      {
+        id: "lightContent",
+        label: "白昼侧样本",
+        type: "select",
+        options: ["Landscape", "Sculpture", "Architecture"],
+        optionLabels: {
+          Landscape: "山海等高线",
+          Sculpture: "雕塑层叠",
+          Architecture: "建筑拱门",
+        },
+        default: "Landscape",
+      },
       { id: "forceReducedMotion", label: "强制减动效", type: "boolean", default: false },
     ],
   },
@@ -189,9 +213,9 @@ export const SEED_EFFECTS: readonly [EffectRegistryEntry, ...EffectRegistryEntry
     featuredOrder: 3,
     tagline: "Obsidian glass surface with Fresnel edge arc and AI prism aura.",
     description:
-      "暗房黑曜石质感卡片，兼具 1px 跟随高光弧、3D 阻尼微倾角与 AI 珍珠棱镜焦散，捕捉暗房中的细微光线。",
+      "黑曜石棱镜卡：暗房黑曜石质感卡片，兼具 1px 跟随高光弧、3D 阻尼微倾角与 AI 珍珠棱镜焦散，捕捉暗房中的细微光线。",
     controls: [
-      { id: "aiActive", label: "AI 棱镜激活态", type: "boolean", default: false },
+      { id: "aiActive", label: "AI 棱镜激活态", type: "boolean", default: true },
       {
         id: "prismSpeedSec",
         label: "棱镜扫掠周期",
@@ -287,7 +311,7 @@ export const SEED_EFFECTS: readonly [EffectRegistryEntry, ...EffectRegistryEntry
         min: 0,
         max: 36,
         step: 1,
-        default: 20,
+        default: 15,
         unit: "px",
       },
     ],
@@ -302,7 +326,8 @@ export const SEED_EFFECTS: readonly [EffectRegistryEntry, ...EffectRegistryEntry
     usageCount: 1455,
     featuredOrder: 4,
     tagline: "Spring-coupled magnetic capsule with perimeter light filament.",
-    description: "耦合磁吸外场、壳体与标签视差弹簧、周长游走光丝与快门按压反馈的交互胶囊按钮。",
+    description:
+      "珍珠磁吸胶囊：耦合磁吸外场、壳体与标签视差弹簧、周长游走光丝与快门按压反馈的交互胶囊按钮。",
     controls: [
       {
         id: "variant",
@@ -310,7 +335,7 @@ export const SEED_EFFECTS: readonly [EffectRegistryEntry, ...EffectRegistryEntry
         type: "select",
         options: ["obsidian", "glass", "pearl"],
         optionLabels: { obsidian: "黑曜石", glass: "烟熏玻璃", pearl: "珍珠白" },
-        default: "obsidian",
+        default: "pearl",
       },
       {
         id: "size",
@@ -409,13 +434,13 @@ export const SEED_EFFECTS: readonly [EffectRegistryEntry, ...EffectRegistryEntry
     featuredOrder: 5,
     tagline: "Velocity-coupled optical slit reveal with chromatic split and studio sheen.",
     description:
-      "文字自光学狭缝升起，速度实时驱动微米级 RGB 色散、失焦景深与 45° 银光扫掠，适合标题与品牌宣言。",
+      "双色字缘显影：文字自光学狭缝升起，速度实时驱动微米级 RGB 色散、失焦景深与 45° 银光扫掠，适合标题与品牌宣言。",
     controls: [
       {
         id: "text",
         label: "显影文本",
         type: "select",
-        options: ["收集微光，雕琢直觉。", "光在暗房里显影。", "Bower NEXT"],
+        options: ["收集微光，雕琢直觉。", "光在暗房里显影。", "Bower NEXT", "Lumière"],
         default: "收集微光，雕琢直觉。",
       },
       {
@@ -459,7 +484,7 @@ export const SEED_EFFECTS: readonly [EffectRegistryEntry, ...EffectRegistryEntry
         min: 0,
         max: 2,
         step: 0.05,
-        default: 0.6,
+        default: 0.75,
         unit: "px",
       },
       {
@@ -616,6 +641,44 @@ function escapeHtmlAttribute(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
 }
 
+const EFFECT_STAGE_BACKGROUND: Readonly<Record<string, string>> = {
+  "studio-light-beam": "#09090b",
+};
+
+const EFFECT_WYSIWYG_STYLE: Readonly<Record<string, string>> = {
+  "studio-light-beam":
+    "WebGL2 片元着色器体积光束 + 居中暗色球体 .fx-orb；基底 #09090b；trilinear 尘粒、Fresnel 边缘色散与 alabaster/tungsten/daylight 色温。",
+  "darkroom-compare-curtain":
+    "57 条山海等高线矢量叠加层 .fx-curtain-print；暗房 #1f252b 与暖纸 #d8ceba 双面裁切；minimal 细柄 / lens 光学拨盘；弹簧阻尼拖拽与中心磁吸。",
+  "optical-prism-card":
+    "黑曜石棱镜 .fx-prism-print 1.62 画幅卡片；conic-gradient 高光弧、3D 微倾角、spotlight 内聚光、斜向反光面与微粒噪点。",
+  "magnetic-dock-pill":
+    "珍珠磁吸胶囊 .fx-dock-print / .fx-pill；conic-gradient 周长光丝、磁吸弹簧位移、文字视差与快门按压缩放。",
+  "chromatic-reveal-text":
+    "双色字缘显影 .fx-type-print；Baskerville 斜体衬线、逐字弹簧升起、珊瑚红 #f07c5e 与青绿 #6dcaba 色散、银光扫掠与 ResizeObserver 自适应缩放。",
+};
+
+const EFFECT_WYSIWYG_MOTION: Readonly<Record<string, string>> = {
+  "studio-light-beam":
+    "gallery 模式不绑定 pointermove/pointerleave 监听并由 IntersectionObserver、document.hidden 与 prefers-reduced-motion 暂停 RAF；interactive 模式启用指针视差与全部滑块实时 uniform 更新；WebGL2 不可用时回退多层 CSS 径向渐变光束。",
+  "darkroom-compare-curtain":
+    "gallery 模式由 IntersectionObserver 门控 7s 循环扫掠且 pointer-events: none；interactive 模式启用 pointer capture 拖拽、方向键/Home/End 与 scrollProgress 滑块 1:1 同步；prefers-reduced-motion 立即定格。",
+  "optical-prism-card":
+    "gallery 模式在视口内自动 6.5s 倾斜循环且不绑定指针监听；interactive 模式 pointermove 实时更新 --fx-prism-x/--fx-prism-y 与高光弧；prefers-reduced-motion 停用倾斜/缩放/反光并保留内容。",
+  "magnetic-dock-pill":
+    "gallery 模式自动播放磁吸拉近循环且仅用 CSS transform 动画、零指针监听；interactive 模式绑定 pointermove 弹簧磁吸、视差与按压反馈；prefers-reduced-motion 关闭磁吸位移。",
+  "chromatic-reveal-text":
+    "gallery 模式由 IntersectionObserver 门控循环显影（transform/opacity/blur，不使用非合成关键帧）；interactive 模式 pointermove 擦除显影进度、点击重播并由 replayKey 响应滑块；prefers-reduced-motion 直接显示清晰终态。",
+};
+
+const EFFECT_CLASS_REF: Readonly<Record<string, string>> = {
+  "studio-light-beam": ".fx-beam / .fx-orb",
+  "darkroom-compare-curtain": ".fx-curtain-mat / .fx-curtain-print",
+  "optical-prism-card": ".fx-prism-print / .fx-prism-object / .fx-prism-face",
+  "magnetic-dock-pill": ".fx-dock-print / .fx-pill",
+  "chromatic-reveal-text": ".fx-type-print / .fx-type-line / .fx-type-unit",
+};
+
 export function buildReactSnippet(
   effectId: string,
   params?: Readonly<EffectParams> | null,
@@ -625,32 +688,47 @@ export function buildReactSnippet(
   if (!effect) return "";
   const merged = mergeEffectParams(effectId, params);
   const accent = options?.vaultAccentHex?.trim() || null;
-  const propLines = effect.controls.map((control) => {
+  const propLines = ['      mode="interactive"'];
+  for (const control of effect.controls) {
     const value = merged[control.id] ?? control.default;
-    return `      ${control.id}=${jsxPropValue(value)}`;
-  });
+    propLines.push(`      ${control.id}=${jsxPropValue(value)}`);
+  }
   if (accent) {
     propLines.push(`      accentHex="${escapeHtmlAttribute(accent)}"`);
   }
+  if (effectId === "magnetic-dock-pill") {
+    propLines.push('      label="进入暗房"');
+  }
   const props = propLines.join("\n");
   const tagName = effect.componentName;
-  let element: string;
-  if (effectId === "magnetic-dock-pill") {
-    element = `<${tagName}\n${props}\n    >\n      进入暗房\n    </${tagName}>`;
-  } else if (effectId === "optical-prism-card") {
-    element = `<${tagName}\n${props}\n    >\n      <div className="px-6 py-5 text-sm text-[#E6EBF2]">光学棱镜卡片</div>\n    </${tagName}>`;
-  } else {
-    element = `<${tagName}\n${props}\n    />`;
+  const isBeam = effectId === "studio-light-beam";
+  let element = `<${tagName}\n${props}\n    />`;
+  if (isBeam) {
+    element = `<${tagName}\n${props}\n    >\n      <span className="fx-orb" aria-hidden="true" />\n    </${tagName}>`;
   }
-  const wrapperClass =
-    effectId === "chromatic-reveal-text"
-      ? "flex min-h-[320px] w-full items-center justify-center overflow-hidden rounded-[16px] bg-[#09090B] p-8"
-      : "relative min-h-[320px] w-full overflow-hidden rounded-[16px]";
-  return `import { ${tagName} } from "@/components/effects/${tagName}";
+  const stageBackground = EFFECT_STAGE_BACKGROUND[effectId] ?? "#0e0e11";
+  const styleRef = EFFECT_WYSIWYG_STYLE[effectId] ?? "";
+  const motionRef = EFFECT_WYSIWYG_MOTION[effectId] ?? "";
+  const classRef = EFFECT_CLASS_REF[effectId] ?? "";
+  return `'use client';
 
-export function BowerEffectDemo() {
+import { ${tagName} } from "@/components/effects/${tagName}";
+
+// ${effect.title} · ${effect.tagline ?? effect.description}
+// WYSIWYG stage: ${stageBackground}; shared tokens/classes: ${classRef}.
+// ${styleRef}
+// ${motionRef}
+export default function BowerEffectDemo() {
   return (
-    <div className="${wrapperClass}">
+    <div
+      style={{
+        width: "100%",
+        aspectRatio: "400 / 210",
+        overflow: "hidden",
+        isolation: "isolate",
+        background: "${stageBackground}",
+      }}
+    >
     ${element.replaceAll("\n", "\n    ")}
     </div>
   );
@@ -666,9 +744,13 @@ export function buildAiPrompt(
   const effect = getEffectById(effectId);
   if (!effect) return "";
   const merged = mergeEffectParams(effectId, params);
+  const stageBackground = EFFECT_STAGE_BACKGROUND[effectId] ?? "#0e0e11";
   const lines: string[] = [
-    `请在 React + TypeScript + Tailwind CSS 项目中复刻 Bower 旗舰特效「${effect.title}」（${effect.componentName}）。`,
+    `请在 React + TypeScript + Tailwind CSS 项目中复刻 Bower 旗舰特效「${effect.title}」（${effect.componentName}），严格保持 1:1 WYSIWYG 视觉与动效。`,
     `视觉目标：${effect.description}`,
+    `舞台与样式：舞台基底 ${stageBackground}，共享样式类 ${EFFECT_CLASS_REF[effectId] ?? ""}（与 apps/desktop/src/renderer/styles/globals.css 中的 .fx-* 定义一致）。`,
+    `视觉实现：${EFFECT_WYSIWYG_STYLE[effectId] ?? ""}`,
+    `动效与分层：${EFFECT_WYSIWYG_MOTION[effectId] ?? ""}`,
     "参数要求：",
   ];
   for (const control of effect.controls) {
@@ -684,7 +766,7 @@ export function buildAiPrompt(
     lines.push(`个人风格摘要：${tasteSummary}`);
   }
   lines.push(
-    "工程要求：组件可直接运行、所有参数实时响应、支持 prefers-reduced-motion，并保持 Bower 光学暗房的暗黑与白昼双主题质感。",
+    "工程要求：组件可直接运行、所有参数实时响应、支持 prefers-reduced-motion，并保持 Bower 光学暗房的暗黑与白昼双主题质感；Gallery 模式由 IntersectionObserver 控制循环演示并保持 pointer-events: none，Interactive 模式提供完整指针/键盘交互与滑块 1:1 绑定。",
   );
   return lines.join("\n");
 }

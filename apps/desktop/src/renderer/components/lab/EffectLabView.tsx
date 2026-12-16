@@ -150,8 +150,12 @@ export function EffectLabView({
     showToast("已重置为默认参数", "info");
   };
 
+  const updateParamById = React.useCallback((id: string, value: EffectParamValue) => {
+    setParams((current) => ({ ...current, [id]: value }));
+  }, []);
+
   const updateParam = (control: EffectControl, value: EffectParamValue) => {
-    setParams((current) => ({ ...current, [control.id]: value }));
+    updateParamById(control.id, value);
   };
 
   const renderControl = (control: EffectControl) => {
@@ -324,6 +328,7 @@ export function EffectLabView({
 
   const ratioNumber = ratio === "auto" ? null : RATIO_VALUES[ratio];
   const paper = surface === "paper";
+  const stageKind = effect.id === "studio-light-beam" ? "ambient" : "component";
   const balanceCopy = getQuotaBalanceCopy(quotaState.mode, quotaState.quota);
   const costCopy = getQuotaCostCopy(quotaState.mode);
 
@@ -421,49 +426,29 @@ export function EffectLabView({
             <div
               className="relative isolate grid place-items-center overflow-hidden"
               data-testid="effect-lab-monitor"
+              data-stage-kind={stageKind}
+              data-effect-id={effect.id}
               style={{
                 width: ratioNumber ? `min(100%, calc((100cqh - 48px) * ${ratioNumber}))` : "100%",
                 height: ratioNumber ? "auto" : "100%",
                 aspectRatio: ratioNumber ?? undefined,
                 borderRadius: 10,
                 border: `1px solid ${BN_TOKENS.line}`,
-                background: paper ? "#F7F7F8" : "#111115",
+                background: paper ? "#F7F7F8" : stageKind === "ambient" ? "#09090b" : "#0e0e11",
                 color: paper ? "#111114" : "#ECECEF",
                 boxShadow: "inset 0 0 0 1px rgba(0,0,0,0.06)",
               }}
             >
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 -z-10"
-                style={{
-                  background: `radial-gradient(ellipse at 53% 50%, ${activeAccent ?? effect.accentHex}, transparent 78%)`,
-                  opacity: 0.12,
-                }}
-              />
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 -z-10"
-                style={{
-                  backgroundImage:
-                    "radial-gradient(rgba(238,238,255,0.22) 0.7px, transparent 0.9px)",
-                  backgroundSize: "17px 17px",
-                  opacity: paper ? 0.2 : 0.55,
-                }}
-              />
               <div className="absolute inset-0">
-                <EffectInstance effectId={effect.id} params={params} accentHex={activeAccent} />
+                <EffectInstance
+                  effectId={effect.id}
+                  params={params}
+                  accentHex={activeAccent}
+                  mode="interactive"
+                  onParamChange={updateParamById}
+                />
               </div>
 
-              <span
-                className="pointer-events-none absolute left-5 top-4 z-10 text-[10px] uppercase tracking-[0.12em]"
-                style={{
-                  fontFamily: BN_MONO,
-                  color: paper ? "#62626d" : BN_TOKENS.dim,
-                  opacity: 0.9,
-                }}
-              >
-                实时预览 · {ratio === "auto" ? "自适应" : ratio}
-              </span>
               {synced && accent && (
                 <span
                   className="pointer-events-none absolute right-5 top-4 z-10 inline-flex items-center gap-1.5 text-[10px] uppercase tracking-[0.08em]"

@@ -732,3 +732,499 @@ input.bn-range::-moz-range-thumb {
     will-change: auto;
   }
 }
+
+/* ============================================================================
+   Stage 6 — WYSIWYG effect components aligned with bower-web @ 7790000.
+   Strictly namespaced under .fx-*; desktop --bower-host-* / --bn-* tokens and
+   the cool porcelain / optical-silver stage ladder stay untouched.
+   Gallery stages use a uniform #0e0e11 ground; the ambient beam keeps #09090b.
+   ============================================================================ */
+
+/* Card 1 — Darkroom Compare Curtain (.fx-curtain-*) */
+.fx-curtain-mat {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  container-type: size;
+}
+
+.fx-curtain-print {
+  position: relative;
+  width: min(79cqw, 152cqh);
+  aspect-ratio: 400 / 210;
+  overflow: hidden;
+  border-radius: clamp(8px, 2.6cqw, 18px);
+  box-shadow: var(--fx-curtain-shadow, 0 8px 32px #0004);
+  touch-action: pan-y;
+  user-select: none;
+  cursor: ew-resize;
+  container-type: size;
+}
+
+.fx-curtain-print[data-mode="gallery"] {
+  cursor: default;
+}
+
+.fx-curtain-print svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: #1f252b;
+  color: #c7bfb1;
+}
+
+.fx-curtain-print svg[data-light] {
+  background: #d8ceba;
+  color: #4a4039;
+  clip-path: inset(0 0 0 var(--fx-split));
+}
+
+.fx-curtain-print > span {
+  background: white;
+  position: absolute;
+  height: 100%;
+  width: 1px;
+  left: var(--fx-split);
+  box-shadow: 0 0 9px #0004;
+  pointer-events: none;
+}
+
+.fx-curtain-print > span::after {
+  content: "‹  ›";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  display: grid;
+  place-items: center;
+  width: clamp(28px, 7.3cqw, 48px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: #f4f1ec;
+  color: #27262a;
+  box-shadow: 0 2px 12px #0004;
+  font:
+    clamp(17px, 4.4cqw, 26px) / 1 Arial,
+    sans-serif;
+}
+
+.fx-curtain-print[data-handle="lens"] > span::after {
+  background:
+    radial-gradient(circle, #262833 51%, transparent 53%),
+    repeating-conic-gradient(#a7a498 0 2deg, #45464b 2deg 6deg);
+  color: #fff;
+  border: 1px solid #ddd;
+}
+
+.fx-curtain-print:focus-visible {
+  outline: 2px solid #cfdcef;
+  outline-offset: -3px;
+}
+
+.fx-curtain-print:focus-visible > span::after {
+  box-shadow:
+    0 0 0 2px #21242c,
+    0 0 0 4px #fff;
+}
+
+.fx-curtain-print[data-ease="true"] svg,
+.fx-curtain-print[data-ease="true"] > span {
+  transition:
+    clip-path 0.34s ease-out,
+    left 0.34s ease-out;
+}
+
+/* Card 2 — Specular Prism Card (.fx-prism-*) */
+.fx-prism-print {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  container-type: size;
+  --fx-prism-x: 0;
+  --fx-prism-y: 0;
+  --lit: 0;
+}
+
+.fx-prism-print[data-motion="false"] {
+  --lit: 0 !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fx-prism-print {
+    --lit: 0 !important;
+  }
+}
+
+.fx-prism-object {
+  width: min(49cqw, 110cqh);
+  box-sizing: border-box;
+  position: relative;
+  border-radius: var(--radius);
+  padding: max(1px, 0.39cqw);
+  transform: perspective(135cqw) rotateY(-21deg) rotateX(13deg) rotateZ(-9deg);
+  box-shadow:
+    0.5cqw 5.2cqw 7.3cqw #0009,
+    2cqw 3.9cqw 7.8cqw rgb(102 82 202 / calc(0.21 * var(--glow))),
+    -2.6cqw -3.4cqw 8.3cqw rgb(119 157 206 / calc(0.15 * var(--glow)));
+  background: linear-gradient(150deg, #74747e, #202028 56%, #66656b);
+}
+
+.fx-prism-object::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  opacity: var(--strength);
+  background: conic-gradient(
+    from 17deg,
+    #ffffff20,
+    #ffffff65,
+    #b2d2fc,
+    #fdca84,
+    #ffada2,
+    #cb93ff,
+    #6271cc 36%,
+    #343337 46%,
+    #ddd,
+    #91cbe5,
+    #746687,
+    #323039,
+    #ffffff20
+  );
+  filter: brightness(max(1, var(--strength)));
+}
+
+.fx-prism-object::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1px var(--fx-accent, transparent);
+}
+
+.fx-prism-rim {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: var(--strength);
+}
+
+.fx-prism-rim::before {
+  content: "";
+  position: absolute;
+  left: -50%;
+  top: -50%;
+  width: 200%;
+  height: 200%;
+  background: conic-gradient(from 0deg, transparent, #fff9 var(--arc-half), transparent var(--arc));
+}
+
+.fx-prism-face {
+  display: grid;
+  place-items: center;
+  position: relative;
+  overflow: hidden;
+  aspect-ratio: 1.62;
+  font:
+    400 min(6.8cqw, 15cqh) / 1 "Times New Roman",
+    serif;
+  letter-spacing: -0.06em;
+  color: #f3f0e9;
+  border-radius: max(0px, var(--radius) - 0.3cqw);
+  background:
+    radial-gradient(
+      ellipse at calc((1 + var(--fx-prism-x)) * 50%) calc((1 + var(--fx-prism-y)) * 50%),
+      rgb(255 255 255 / calc(var(--spot) * var(--lit))),
+      transparent 65%
+    ),
+    linear-gradient(121deg, transparent 13%, #f6ebff19 32%, #0000 34%, #0001 60%, #deafff12),
+    radial-gradient(ellipse at 95% 105%, #75658f, transparent 45%),
+    linear-gradient(147deg, #536071, #272730 31%, #15141b 70%, #363047);
+  box-shadow: inset 0 0 2cqw #fff1;
+}
+
+.fx-prism-face::before,
+.fx-prism-face::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.fx-prism-face::before {
+  background: url("data:image/svg+xml,%3Csvg viewBox='0 0 100 100' xmlns='http://www.w3.org/2000/svg' width='100' height='100'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.84' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath fill='%23fff' filter='url(%23n)' d='M0 0h100v100H0z'/%3E%3C/svg%3E");
+  opacity: var(--grain);
+  mix-blend-mode: screen;
+}
+
+.fx-prism-face::after {
+  background: linear-gradient(112deg, transparent 30%, white, transparent 70%);
+  transform: translateX(calc(var(--fx-prism-x) * 55%));
+  opacity: calc(var(--glare) * var(--lit));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .fx-prism-print[data-motion="true"] .fx-prism-object {
+    transform: perspective(135cqw) rotateY(calc(-21deg + var(--fx-prism-x) * var(--tilt)))
+      rotateX(calc(13deg - var(--fx-prism-y) * var(--tilt))) rotateZ(-9deg)
+      scale(calc(1 + (var(--scale) - 1) * var(--lit)));
+    transition: transform 0.22s cubic-bezier(0.2, 0.75, 0.25, 1);
+  }
+
+  .fx-prism-print[data-motion="true"][data-active="true"] .fx-prism-rim::before {
+    animation: fx-prism-orbit var(--period) linear infinite;
+  }
+}
+
+@keyframes fx-prism-orbit {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Card 3 — Magnetic Pill Dock (.fx-dock-print / .fx-pill) */
+.fx-dock-print {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  container-type: size;
+}
+
+.fx-dock-print .fx-pill {
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 99em;
+  padding: 0.84em 1.38em 0.84em 1.62em;
+  border: none;
+  font:
+    500 calc(clamp(12px, 3.4cqw, 26px) * var(--size)) / 1.55 "PingFang SC",
+    "Helvetica Neue",
+    Arial,
+    sans-serif;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  color: #1f2023;
+  background: linear-gradient(#fffefa, #deddd9);
+  box-shadow:
+    0 1px 1px white inset,
+    0 0.76em 2.3em #050510,
+    0 0 1.85em #ffffee33;
+}
+
+.fx-dock-print[data-mode="gallery"] .fx-pill,
+.fx-dock-print[data-demo="true"] .fx-pill {
+  cursor: default;
+}
+
+.fx-dock-print .fx-pill[data-material="obsidian"] {
+  color: #f8f6f4;
+  background: linear-gradient(#36363e, #15151b);
+  box-shadow:
+    inset 0 0 0 1px #ffffff24,
+    0 0.8em 2.4em #0007;
+}
+
+.fx-dock-print .fx-pill[data-material="glass"] {
+  background: linear-gradient(150deg, #ffffff26, #ffffff07);
+  color: #f9f7ef;
+  box-shadow:
+    inset 0 0 0 1px #ffffff42,
+    inset 0 0 1em #ffffff19,
+    0 0.7em 2em #0006;
+}
+
+.fx-pill:focus-visible {
+  outline: 2px solid #cfdcef;
+  outline-offset: 5px;
+}
+
+.fx-pill:disabled {
+  cursor: default;
+  opacity: 0.58;
+}
+
+.fx-pill span {
+  display: inline-flex;
+  align-items: center;
+  gap: 1.08em;
+}
+
+.fx-pill svg {
+  width: 1.23em;
+  height: 1.23em;
+  flex: none;
+}
+
+.fx-pill::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1.5px;
+  background: conic-gradient(
+    from var(--fx-thread, 0deg),
+    transparent 68%,
+    var(--fx-filament-accent, #d6ccff),
+    white 88%,
+    #ffe2bf 92%,
+    transparent
+  );
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+  pointer-events: none;
+  opacity: 0;
+}
+
+.fx-pill:not(:disabled):is(
+  [data-filament-mode="always"],
+  [data-filament-mode="hover"]:hover,
+  [data-filament-mode="hover"]:focus-visible
+)::after,
+.fx-dock-print[data-demo="true"] .fx-pill[data-filament-mode="hover"]:not(:disabled)::after {
+  opacity: 0.96;
+}
+
+@keyframes fx-dock-pull {
+  0%,
+  65%,
+  100% {
+    transform: none;
+  }
+  32% {
+    transform: translate(var(--pull), calc(-0.4 * var(--pull)));
+  }
+  49% {
+    transform: translate(calc(-0.18 * var(--pull)), calc(0.08 * var(--pull)));
+  }
+}
+
+@keyframes fx-wait {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .fx-dock-print[data-live="true"] .fx-pill:active:not(:disabled) {
+    scale: var(--press);
+  }
+
+  .fx-dock-print[data-live="true"][data-demo="true"] .fx-pill:not(:disabled) {
+    animation: fx-dock-pull 4.2s ease-in-out infinite;
+  }
+
+  .fx-dock-print[data-live="true"] .fx-pill[aria-busy="true"] svg {
+    animation: fx-wait 1s linear infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fx-dock-print .fx-pill,
+  .fx-dock-print .fx-pill span {
+    transform: none !important;
+  }
+}
+
+/* Card 4 — Chromatic Type Reveal (.fx-type-*) */
+.fx-type-print {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  position: relative;
+  overflow: hidden;
+  container-type: size;
+  color: #f9f3ea;
+}
+
+.fx-type-line {
+  position: absolute;
+  width: max-content;
+  text-align: center;
+  font:
+    italic 16cqw / 1.2 Baskerville,
+    "Times New Roman",
+    serif;
+  text-shadow:
+    calc(-1 * var(--fringe)) 0 var(--fx-type-accent, #f07c5e),
+    var(--fringe) 0 #6dcaba;
+  white-space: pre;
+}
+
+.fx-type-unit {
+  position: relative;
+  display: inline-block;
+}
+
+.fx-type-unit::after {
+  content: attr(data-text);
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  text-shadow: none;
+  color: transparent;
+  background-clip: text;
+  -webkit-background-clip: text;
+  background-image: linear-gradient(var(--angle), transparent 40%, #fff, transparent 60%);
+  background-size: 400% 400%;
+  background-position: var(--fx-sheen-x, 100%) var(--fx-sheen-y, 100%);
+  opacity: var(--fx-sheen-opacity, 0);
+}
+
+/* Card 5 — Centered Studio Light Beam (.fx-beam / .fx-orb) */
+.fx-beam {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  container-type: size;
+}
+
+.fx-orb {
+  width: 30cqmin;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background:
+    radial-gradient(ellipse 53% 38% at 50% 2%, #fffeed, #fffbec77 30%, transparent 80%),
+    radial-gradient(
+      ellipse 80% 63% at 50% 0%,
+      #f6efe5,
+      #ada698 35%,
+      #55504b 55%,
+      #1c191b 80%,
+      #09090b
+    );
+  box-shadow:
+    inset 0 -1px 1px #fff8da57,
+    inset 0 -3px 12px #fff8cd1f,
+    0 -4px 16px #fff6da16;
+  mix-blend-mode: luminosity;
+  transform: translateY(-8%);
+}
+
+.fx-orb::after {
+  content: "";
+  position: absolute;
+  top: 110%;
+  left: -50%;
+  width: 200%;
+  height: 19%;
+  background: radial-gradient(ellipse, #0008, transparent 68%);
+}

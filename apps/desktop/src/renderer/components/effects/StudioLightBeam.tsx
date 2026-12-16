@@ -1,4 +1,7 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+"use client";
+
+import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
+import { type EffectRenderMode, resolveEffectMode } from "@/components/effects/effect-mode";
 
 export interface StudioLightBeamProps {
   intensity?: number;
@@ -9,10 +12,14 @@ export interface StudioLightBeamProps {
   tint?: "alabaster" | "tungsten" | "daylight";
   scrollProgress?: number;
   interactive?: boolean;
+  /** Optional input surface when the light sits behind non-interactive layers. */
+  pointerTarget?: RefObject<HTMLElement | null>;
   paused?: boolean;
   forceReducedMotion?: boolean;
   /** Optional Bower vault accent hex applied over the light source tint. */
   accentHex?: string | null;
+  /** `gallery` keeps pointer tracking off; `interactive` enables pointer-driven beam angle. */
+  mode?: EffectRenderMode;
   className?: string;
   children?: ReactNode;
 }
@@ -52,10 +59,10 @@ void main(){
   vec2 p=vec2(gl_FragCoord.x,resolution.y-gl_FragCoord.y)/resolution;
   float aspect=resolution.x/resolution.y;
   float y=p.y;
-  float slope=tan(radians(angle)+.17*pointer.x-.25*progress);
-  float x=(p.x-.5)*aspect-(y-.19)*slope;
+  float slope=tan(radians(angle)+.09*pointer.x);
+  float x=(p.x-.5)*aspect-y*slope;
   float depth=max(.0,y-.015);
-  float focus=.67-.29*progress+.055*pointer.y;
+  float focus=.67-.29*progress+.044*pointer.y;
   float aperture=width*min(aspect,1.6)*.24;
   float halfWidth=aperture+depth*width*(1.06-.43*progress);
   float a=x/halfWidth;
@@ -64,7 +71,7 @@ void main(){
   float falloff=exp(-depth*(2.95+progress*.6));
   float shaft=exp(-sq(a)*1.65)*.38+.26*(1.-smoothstep(-sigma*1.35,sigma,edge));
   // Fine striations in the diffuser project from a common vanishing point.
-  float streaks=.925+.032*cos(13.*a)+.016*sin(38.*a+.3*sin(time*.2))+.014*cos(53.*a);
+  float streaks=.925+.032*cos(13.*a)+.016*sin(38.*abs(a)+.3*sin(time*.2))+.014*cos(53.*a);
   float air=falloff*shaft*streaks;
   float box=abs(x)-aperture;
   float strip=exp(-y*63.)*(1.-smoothstep(-.02,.03,box));
@@ -75,7 +82,7 @@ void main(){
   // Schlick Fresnel at the grazing planes. Sample RGB less than a pixel apart.
   float cosI=clamp(abs(edge)*2.4,0.,1.);
   float fresnel=.04+.96*pow(1.-cosI,5.);
-  vec3 offset=vec3(-.86,.06,.88)*dispersion*sign(x)/resolution.y;
+  vec3 offset=vec3(-.86,.06,.88)*dispersion/resolution.y;
   vec3 rim=exp(-abs(edge+offset)*(.95/(.0018+.016*y)));
   vec3 fold=exp(-abs(sqrt(pool)-1.+offset*14.)*21.);
   vec3 fringe=(rim*falloff*.073*fresnel+fold*.015)*vec3(1.,.95,1.);
@@ -89,11 +96,13 @@ void main(){
   rgb+=(noise(gl_FragCoord.xy)-noise(gl_FragCoord.yx+13.7))/255.;
   color=vec4(rgb,1.);
 }`;
+
 const colors = {
   alabaster: [245, 242, 235],
   tungsten: [255, 207, 152],
   daylight: [211, 231, 255],
 } satisfies Record<"alabaster" | "tungsten" | "daylight", readonly [number, number, number]>;
+
 type Renderer = "webgl2" | "fallback-static" | "fallback-reduced-motion";
 const query = "(prefers-reduced-motion: reduce)";
 
@@ -114,16 +123,20 @@ export function StudioLightBeam({
   beamWidth = 0.55,
   dispersion = 0.45,
   dustDensity = 0.35,
-  beamAngle = 12,
+  beamAngle = 0,
   tint = "alabaster",
   scrollProgress = 0,
   interactive = true,
+  pointerTarget,
   paused = false,
   forceReducedMotion = false,
   accentHex = null,
+  mode: modeProp,
   className,
   children,
 }: StudioLightBeamProps) {
+  const mode = resolveEffectMode(modeProp);
+  const pointerEnabled = mode === "interactive" && interactive;
   const root = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const [reduce, setReduce] = useState(false);
@@ -136,45 +149,52 @@ export function StudioLightBeam({
     beamAngle,
     tint,
     scrollProgress,
-    interactive,
+    interactive: pointerEnabled,
     paused,
     accentHex,
   };
   const params = useRef(settings);
   const sync = useRef<(() => void) | null>(null);
   const quiet = reduce || forceReducedMotion;
+
   useEffect(() => {
     params.current = settings;
     sync.current?.();
   });
+
   useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
     const media = window.matchMedia(query);
     const update = () => setReduce(media.matches);
     update();
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", update);
+      return () => media.removeEventListener("change", update);
+    }
+    media.addListener?.(update);
+    return () => media.removeListener?.(update);
   }, []);
 
   useEffect(() => {
     const rootNode = root.current;
-    const canvasNode = canvas.current;
-    if (!rootNode || !canvasNode) return;
-    const el = rootNode;
-    const surface = canvasNode;
+    const surfaceNode = canvas.current;
+    if (!rootNode || !surfaceNode) return;
+    const el: HTMLDivElement = rootNode;
+    const surface: HTMLCanvasElement = surfaceNode;
     el.dataset.active = "false";
-    let dpr = 1,
-      resize = () => {};
+    let dpr = 1;
+    let resize = () => {};
     const measure = () => {
       dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       el.dataset.dpr = String(dpr);
       resize();
     };
     measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+    observer?.observe(el);
     window.addEventListener("resize", measure);
     const detach = () => {
-      observer.disconnect();
+      observer?.disconnect();
       window.removeEventListener("resize", measure);
     };
     if (quiet || window.matchMedia(query).matches) {
@@ -192,41 +212,43 @@ export function StudioLightBeam({
       return detach;
     }
 
-    let program: WebGLProgram | null = null,
-      buffer: WebGLBuffer | null = null,
-      vao: WebGLVertexArrayObject | null = null;
+    let program: WebGLProgram | null = null;
+    let buffer: WebGLBuffer | null = null;
+    let vao: WebGLVertexArrayObject | null = null;
     const shaders: WebGLShader[] = [];
-    let visible = false,
-      ready = false,
-      frame = 0,
-      last = 0,
-      clock = 0,
-      count = Number(el.dataset.frameCount);
-    let tx = 0,
-      ty = 0,
-      x = 0,
-      y = 0;
+    let visible = false;
+    let ready = false;
+    let frame = 0;
+    let last = 0;
+    let clock = 0;
+    let count = Number(el.dataset.frameCount ?? 0);
+    let tx = 0;
+    let ty = 0;
+    let x = 0;
+    let y = 0;
     const uniforms = new Map<string, WebGLUniformLocation | null>();
     const loc = (name: string) => uniforms.get(name) ?? null;
+
     function stop() {
       cancelAnimationFrame(frame);
-      frame = last = 0;
+      frame = 0;
+      last = 0;
       el.dataset.active = "false";
     }
     const dispose = () => {
       stop();
       ready = false;
-      // biome-ignore lint/correctness/useHookAtTopLevel: WebGLRenderingContext.useProgram is not a React hook
+      // biome-ignore lint/correctness/useHookAtTopLevel: WebGL2RenderingContext.useProgram is not a React hook
       gl.useProgram(null);
       gl.bindVertexArray(null);
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
       gl.deleteVertexArray(vao);
       gl.deleteBuffer(buffer);
       gl.deleteProgram(program);
-      for (const shader of shaders.splice(0)) {
-        gl.deleteShader(shader);
-      }
-      vao = buffer = program = null;
+      for (const shader of shaders.splice(0)) gl.deleteShader(shader);
+      vao = null;
+      buffer = null;
+      program = null;
       uniforms.clear();
     };
     const draw = (now: number) => {
@@ -251,20 +273,20 @@ export function StudioLightBeam({
       gl.uniform3f(loc("tint"), r / 255, g / 255, b / 255);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       el.dataset.frameCount = String(++count);
-      frame = requestAnimationFrame(draw);
+      if (!s.paused) frame = requestAnimationFrame(draw);
     };
     const run = () => {
-      if (!ready || document.hidden || !visible || params.current.paused) {
+      if (!ready || document.hidden || !visible) {
         stop();
         return;
       }
       if (!frame) frame = requestAnimationFrame(draw);
-      el.dataset.active = "true";
+      el.dataset.active = String(!params.current.paused);
     };
     sync.current = run;
     resize = () => {
-      const w = Math.max(1, Math.round(el.clientWidth * dpr)),
-        h = Math.max(1, Math.round(el.clientHeight * dpr));
+      const w = Math.max(1, Math.round(el.clientWidth * dpr));
+      const h = Math.max(1, Math.round(el.clientHeight * dpr));
       if (surface.width !== w || surface.height !== h) {
         surface.width = w;
         surface.height = h;
@@ -286,14 +308,16 @@ export function StudioLightBeam({
           shaders.push(shader);
           gl.shaderSource(shader, source);
           gl.compileShader(shader);
-          if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS))
+          if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
             throw Error(gl.getShaderInfoLog(shader) ?? "");
+          }
           gl.attachShader(program, shader);
         }
         gl.linkProgram(program);
-        if (!gl.getProgramParameter(program, gl.LINK_STATUS))
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
           throw Error(gl.getProgramInfoLog(program) ?? "");
-        // biome-ignore lint/correctness/useHookAtTopLevel: WebGLRenderingContext.useProgram is not a React hook
+        }
+        // biome-ignore lint/correctness/useHookAtTopLevel: WebGL2RenderingContext.useProgram is not a React hook
         gl.useProgram(program);
         gl.bindVertexArray(vao);
         gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
@@ -316,44 +340,76 @@ export function StudioLightBeam({
         console.warn("Studio light unavailable", error);
       }
     };
-    const lost = (e: Event) => {
-      e.preventDefault();
+    const lost = (event: Event) => {
+      event.preventDefault();
       dispose();
       setRenderer("fallback-static");
     };
-    const move = (e: PointerEvent) => {
+    const input = pointerEnabled ? (pointerTarget?.current ?? el) : null;
+    const fine =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(hover: hover) and (pointer: fine)")
+        : null;
+    const move = (event: PointerEvent) => {
+      if (!input || !fine?.matches || event.pointerType !== "mouse") return;
+      if (!params.current.interactive) return;
       const rect = el.getBoundingClientRect();
-      tx = (e.clientX - rect.left) / rect.width - 0.5;
-      ty = (e.clientY - rect.top) / rect.height - 0.5;
+      if (!rect.width || !rect.height) return;
+      tx = (event.clientX - rect.left) / rect.width - 0.5;
+      ty = (event.clientY - rect.top) / rect.height - 0.5;
     };
     const leave = () => {
-      tx = ty = 0;
+      tx = 0;
+      ty = 0;
     };
-    const intersection = new IntersectionObserver(([entry]) => {
-      visible = entry?.isIntersecting ?? false;
-      run();
-    });
-    intersection.observe(el);
+    let intersection: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver === "function") {
+      intersection = new IntersectionObserver(([entry]) => {
+        visible = entry?.isIntersecting ?? false;
+        run();
+      });
+      intersection.observe(el);
+    } else {
+      visible = true;
+    }
     surface.addEventListener("webglcontextlost", lost);
     surface.addEventListener("webglcontextrestored", init);
-    el.addEventListener("pointermove", move);
-    el.addEventListener("pointerleave", leave);
+    if (input) {
+      input.addEventListener("pointermove", move, { passive: true });
+      input.addEventListener("pointerleave", leave);
+      input.addEventListener("pointercancel", leave);
+    }
+    window.addEventListener("blur", leave);
+    fine?.addEventListener("change", leave);
     document.addEventListener("visibilitychange", run);
     init();
     return () => {
       sync.current = null;
       detach();
-      intersection.disconnect();
+      intersection?.disconnect();
       surface.removeEventListener("webglcontextlost", lost);
       surface.removeEventListener("webglcontextrestored", init);
-      el.removeEventListener("pointermove", move);
-      el.removeEventListener("pointerleave", leave);
+      if (input) {
+        input.removeEventListener("pointermove", move);
+        input.removeEventListener("pointerleave", leave);
+        input.removeEventListener("pointercancel", leave);
+      }
+      window.removeEventListener("blur", leave);
+      fine?.removeEventListener("change", leave);
       document.removeEventListener("visibilitychange", run);
       dispose();
     };
-  }, [quiet]);
+  }, [pointerEnabled, pointerTarget, quiet]);
 
   const rgb = (parseHexRgb(accentHex) ?? colors[tint]).join(" ");
+  const rootStyle = {
+    position: "relative" as const,
+    isolation: "isolate" as const,
+    overflow: "hidden" as const,
+    background: "#09090b",
+    pointerEvents: mode === "gallery" ? ("none" as const) : undefined,
+  };
+
   return (
     <div
       ref={root}
@@ -362,16 +418,13 @@ export function StudioLightBeam({
       data-active="false"
       data-frame-count="0"
       data-dpr="1"
+      data-mode={mode}
+      data-demo={mode === "gallery"}
       data-accent={accentHex ?? undefined}
-      style={{
-        position: "relative",
-        isolation: "isolate",
-        overflow: "hidden",
-        background: "#09090b",
-      }}
+      style={rootStyle}
     >
       <div
-        aria-hidden
+        aria-hidden="true"
         style={{
           position: "absolute",
           inset: "0 -40%",
@@ -384,20 +437,38 @@ export function StudioLightBeam({
         conic-gradient(from 155deg at 50% 0%, transparent, rgb(${rgb}/.18) 25deg, transparent 50deg)`,
         }}
       />
-      <canvas
-        ref={canvas}
-        aria-hidden
+      <div
+        aria-hidden="true"
         style={{
           position: "absolute",
           inset: 0,
           zIndex: -1,
-          width: "100%",
-          height: "100%",
-          opacity: renderer === "webgl2" ? 1 : 0,
         }}
-      />
+      >
+        <canvas
+          ref={canvas}
+          style={{
+            display: "block",
+            width: "100%",
+            height: "100%",
+            opacity: renderer === "webgl2" ? 1 : 0,
+          }}
+        />
+      </div>
       {children}
     </div>
   );
 }
+
+export function BeamPrint(props: StudioLightBeamProps) {
+  const beamProps = props.className
+    ? { ...props, className: `fx-beam ${props.className}` }
+    : { ...props, className: "fx-beam" };
+  return (
+    <StudioLightBeam {...beamProps}>
+      <span className="fx-orb" aria-hidden="true" />
+    </StudioLightBeam>
+  );
+}
+
 export default StudioLightBeam;
