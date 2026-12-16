@@ -1,0 +1,148 @@
+/* Fable 5.2 integration layer: only rules needed to host the scoped prototype styles in Electron. */
+
+.fable {
+  height: 100%;
+  background: var(--body);
+  color: var(--ink);
+  font: var(--text-body);
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.fable .stagearea {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.fable-legacy {
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+  background: var(--body);
+  color: var(--ink);
+}
+
+.fable-legacy--clean {
+  padding: 16px 20px;
+}
+
+.file-hidden {
+  display: none !important;
+}
+
+/* Portaled popovers need their own stack level once detached from #layer. */
+.pop {
+  z-index: 95;
+}
+
+.fable .veil {
+  z-index: 85;
+}
+
+.frame:has(.split[data-resizing]) {
+  transition: none;
+}
+
+.split[data-resizing]::after {
+  opacity: 1;
+  background: var(--mark);
+}
+
+.source__head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.source__taginput {
+  padding: 0 8px 6px;
+}
+
+.source__taginput input {
+  width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--r-control);
+  background: var(--ctl);
+  font: var(--text-body);
+}
+
+.source__empty {
+  padding: 2px 8px 6px;
+  color: var(--ink-3);
+  font: var(--text-meta);
+}
+
+.source__foot .source__vault {
+  margin-top: 4px;
+}
+
+.dims__note {
+  margin-top: 8px;
+  color: var(--ink-3);
+  font: var(--text-meta);
+  line-height: 16px;
+  white-space: normal;
+}
+
+.wall__more {
+  display: flex;
+  justify-content: center;
+  padding: 16px 0 8px;
+}
+
+/* Scroll containers in Fable panes stay calm and hide native grabber bars. */
+.source__scroll,
+.take__scroll,
+.wall,
+.strip,
+.cmdk__list {
+  scrollbar-width: thin;
+}
+
+/* Viewer compare scroll fallback */
+.viewer > .compare {
+  min-height: 0;
+}
+
+.pane__box {
+  overflow: hidden;
+}
+
+.pane .viewer__media > img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.pane__reads {
+  margin-top: 6px;
+}
+
+/* Legacy modules embedded in the shared Fable shell keep their own layout. */
+.fable .fable-legacy .studio-shell,
+.fable .fable-legacy > div {
+  min-height: 0;
+}
+
+/* Light theme: keep focus rings and scrollbars legible on warm paper. */
+:root[data-theme="light"] .fable .tip {
+  background: var(--ink);
+  color: var(--pop);
+}
+
+/* Reduced motion: disable all non-essential movement inside Fable. */
+@media (prefers-reduced-motion: reduce) {
+  .fable *,
+  .fable *::before,
+  .fable *::after,
+  .pop,
+  .pop * {
+    animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
+    transition-duration: 1ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+}

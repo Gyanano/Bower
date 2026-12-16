@@ -31,6 +31,9 @@ import { AlertTriangle, FolderOpen, RefreshCw } from "lucide-react";
 import * as React from "react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExploreView } from "@/components/explore/ExploreView";
+import { FableDesktopShell, type FablePage } from "@/components/fable/FableShell";
+import { FableVault } from "@/components/fable/FableVault";
+import { readFableView, writeFableView } from "@/components/fable/fable-persistence";
 import { EffectLabView } from "@/components/lab/EffectLabView";
 import { AuthDialog, ZeroQuotaDialog } from "@/components/lab/QuotaDialogs";
 import { BowerNextShell, type BowerNextView } from "@/components/shell";
@@ -267,6 +270,12 @@ export function App() {
   const [scope, setScope] = useState<CaptureScope>({ kind: "all" });
   const [theme, setTheme] = useState<HostTheme>(readInitialTheme);
   const [activeView, setActiveView] = useState<BowerNextView>("vault");
+  const [fableView, setFableView] = useState<FablePage>(() => readFableView() ?? "vault");
+  const [legacyShell] = useState(
+    () => typeof window !== "undefined" && new URLSearchParams(window.location.search).has("legacy"),
+  );
+  const [fableDropLabel, setFableDropLabel] = useState("未分类");
+  const prevActiveViewRef = useRef<BowerNextView>("vault");
   const [activeEffectId, setActiveEffectId] = useState<string>(
     () => SEED_EFFECTS[0]?.id ?? "studio-light-beam",
   );
@@ -436,6 +445,7 @@ export function App() {
   const inspectorIdRef = useRef<string | null>(null);
   const inspectorRequestKeyRef = useRef<string | null>(null);
   const supplementalItemsByIdRef = useRef<ReadonlyMap<string, InspirationViewItem>>(new Map());
+  const fableImportFolderRef = useRef<string | null | undefined>(undefined);
 
   inspirationsRef.current = allInspirations;
   boardsRef.current = boards;
@@ -469,6 +479,22 @@ export function App() {
   useEffect(() => {
     activeTasteSlugRef.current = activeTasteSlug;
   }, [activeTasteSlug]);
+
+  // Keep the Fable workspace in step when legacy flows move activeView.
+  useEffect(() => {
+    if (prevActiveViewRef.current === activeView) return;
+    prevActiveViewRef.current = activeView;
+    if (activeView === "vault") {
+      setFableView("vault");
+      writeFableView("vault");
+    } else if (activeView === "studio") {
+      setFableView("studio");
+      writeFableView("studio");
+    } else if (activeView === "explore" || activeView === "lab") {
+      setFableView("effects");
+      writeFableView("effects");
+    }
+  }, [activeView]);
 
   useEffect(() => {
     return () => {
@@ -2264,7 +2290,14 @@ export function App() {
       }
       const bridge = getHostBridge();
       const activeBoards = boardsRef.current;
-      const target = resolveImportTarget(sanitizeScopeForBoards(scope, activeBoards), activeBoards);
+      const fableTarget = fableImportFolderRef.current;
+      const target =
+        fableTarget !== undefined
+          ? resolveImportTarget(
+              fableTarget ? { kind: "board", slug: fableTarget } : { kind: "all" },
+              activeBoards,
+            )
+          : resolveImportTarget(sanitizeScopeForBoards(scope, activeBoards), activeBoards);
       const isBulkBatch = files.length > 1;
       const trackedBatch = isBulkBatch
         ? importBatchTrackerRef.current.beginBatch(originSession, files.length, files[0]?.name)
@@ -3135,10 +3168,34 @@ export function App() {
   // ---------------------------------------------------------------------------
   const handleViewChange = useCallback((nextView: BowerNextView) => {
     setActiveView(nextView);
+    if (nextView === "vault") {
+      setFableView("vault");
+      writeFableView("vault");
+    } else if (nextView === "studio") {
+      setFableView("studio");
+      writeFableView("studio");
+    } else {
+      setFableView("effects");
+      writeFableView("effects");
+    }
+  }, []);
+
+  const handleFableNavigate = useCallback((next: FablePage) => {
+    setFableView(next);
+    writeFableView(next);
+    if (next === "vault") {
+      setActiveView("vault");
+    } else if (next === "effects") {
+      setActiveView("explore");
+    } else if (next === "studio") {
+      setActiveView("studio");
+    }
   }, []);
 
   const handleOpenEffect = useCallback((effectId: string) => {
     setActiveEffectId(effectId);
+    setFableView("effects");
+    writeFableView("effects");
     setActiveView("lab");
   }, []);
 
@@ -3505,6 +3562,129 @@ export function App() {
     [importFiles],
   );
 
+  const handleFableImportFiles = useCallback(
+    (files: File[], folder?: string | null) => {
+      if (folder !== undefined) {
+        fableImportFolderRef.current = folder;
+      } else if (fableImportFolderRef.current === undefined) {
+        fableImportFolderRef.current = null;
+      }
+      return importFiles(files, "manual");
+    },
+    [importFiles],
+  );
+
+  const handleFableImportTargetChange = useCallback((folderId: string | null) => {
+    fableImportFolderRef.current = folderId;
+    setFableDropLabel(
+      folderId
+        ? (boardsRef.current.find((board) => board.slug === folderId)?.name ?? "未分类")
+        : "未分类",
+    );
+  }, []);
+
+  const handleFableDeletePermanently = useCallback(
+    async (ids: string[]) => {
+      if (!hasHostBridge() || ids.length === 0) return;
+      const removed = new Set<string>();
+      for (const id of ids) {
+        try {
+          await getHostBridge().inspirations.delete({ id, collectGarbage: true });
+          removed.add(id);
+        } catch (error) {
+          pushStatusToast("error", "彻底删除失败", describeError(error));
+        }
+      }
+      if (removed.size === 0) return;
+      galleryRevisionRef.current += 1;
+      setTrashedItems((prev) => prev.filter((item) => !removed.has(item.id)));
+      setAllInspirations((prev) => {
+        const next = prev.filter((item) => !removed.has(item.id));
+        inspirationsRef.current = next;
+        return next;
+      });
+      setMotionItems((prev) => {
+        const next = prev.filter((item) => !removed.has(item.id));
+        motionItemsRef.current = next;
+        return next;
+      });
+      setSupplementalItemsById((prev) => {
+        if (prev.size === 0) return prev;
+        let changed = false;
+        const next = new Map(prev);
+        for (const id of removed) {
+          if (next.delete(id)) changed = true;
+        }
+        return changed ? next : prev;
+      });
+      pushStatusToast(
+        "success",
+        removed.size > 1 ? `已彻底删除 ${removed.size} 张素材` : "已彻底删除素材",
+      );
+    },
+    [pushStatusToast],
+  );
+
+  const handleFableExtractTaste = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      handleFableNavigate("dna");
+      if (activeTasteDetail && !activeTasteDetail.manifest.isDemo) {
+        void handleTriggerTasteDistillation(activeTasteDetail, ids);
+        return;
+      }
+      const selected = allInspirations.filter((item) => ids.includes(item.id));
+      const paletteOklch = selected.flatMap((item) => item.paletteOklch ?? []);
+      if (!hasHostBridge() || !currentSession || !workspaceReady || paletteOklch.length === 0) {
+        pushStatusToast(
+          "info",
+          `已带 ${ids.length} 张素材到 Taste DNA`,
+          "连接本地库后可保存提炼结果",
+        );
+        return;
+      }
+      const existingPersonal = tastes.find((taste) => taste.slug === DEFAULT_PERSONAL_TASTE_SLUG);
+      let derived: ReturnType<typeof deriveTasteTokensCached>;
+      try {
+        derived = deriveTasteTokensCached({ paletteOklch });
+      } catch (error) {
+        pushStatusToast("error", "提炼 Taste DNA 失败", describeError(error));
+        return;
+      }
+      void handleSaveTaste({
+        session: currentSession,
+        slug: DEFAULT_PERSONAL_TASTE_SLUG,
+        name: existingPersonal?.name ?? DEFAULT_PERSONAL_TASTE_NAME,
+        summary: "从选中的素材提炼的个人风格。",
+        sourceInspirationIds: ids,
+        tags: [],
+        isDemo: false,
+        swatchOverrides: existingPersonal?.swatchOverrides,
+        tokens: derived.tokens,
+        expectedInstanceUid: existingPersonal?.instanceUid,
+        expectedVersion: existingPersonal?.version,
+      })
+        .then(() => {
+          setActiveTasteSlug(DEFAULT_PERSONAL_TASTE_SLUG);
+          pushStatusToast("success", `已从 ${ids.length} 张素材提炼 Taste DNA`);
+        })
+        .catch((error) => {
+          pushStatusToast("error", "提炼 Taste DNA 失败", describeError(error));
+        });
+    },
+    [
+      activeTasteDetail,
+      allInspirations,
+      currentSession,
+      handleFableNavigate,
+      handleSaveTaste,
+      handleTriggerTasteDistillation,
+      pushStatusToast,
+      tastes,
+      workspaceReady,
+    ],
+  );
+
   // Palette data: computed only while open, with view/folder/tag jumps wired to Vault
   const shellPaletteEffects = useMemo(
     () =>
@@ -3527,6 +3707,7 @@ export function App() {
             boardSlugs: item.boardSlugs,
             onSelect: () => {
               setInspectorId(item.id);
+              setFableView("vault");
               setActiveView("vault");
             },
           }))
@@ -3546,6 +3727,7 @@ export function App() {
                 selection: { kind: "folder", slug: board.slug },
                 nonce: Date.now(),
               });
+              setFableView("vault");
               setActiveView("vault");
             },
           }))
@@ -3564,6 +3746,7 @@ export function App() {
           selection: { kind: "tag", tag: name },
           nonce: Date.now(),
         });
+        setFableView("vault");
         setActiveView("vault");
       },
     }));
@@ -3578,6 +3761,7 @@ export function App() {
             category: component.category,
             onSelect: () => {
               handleSelectComponentSlug(component.slug);
+              setFableView("studio");
               setActiveView("studio");
             },
           }))
@@ -4109,6 +4293,7 @@ export function App() {
               language="zh-CN"
               onOpenInspector={(item) => {
                 setInspectorId(item.id);
+                setFableView("vault");
                 setActiveView("vault");
               }}
               onColorCopied={(hex) => pushStatusToast("success", `已复制色值 ${hex.toUpperCase()}`)}
