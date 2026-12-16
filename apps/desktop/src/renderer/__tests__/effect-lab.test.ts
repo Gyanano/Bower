@@ -15,14 +15,14 @@ import {
   SEED_EFFECTS,
 } from "@/lib/effect-registry";
 import {
-  completeLogin,
   createInitialQuotaState,
-  createQuotaMachine,
+  createSingleFlightRunner,
+  executeQuotaCopy,
   FREE_INITIAL_QUOTA,
-  OFFLINE_BLOCKED_MESSAGE,
-  type QuotaStorageLike,
-  requestAction,
-  setAccountMode,
+  gateCopyRequest,
+  getQuotaBalanceCopy,
+  quotaStateFromProfile,
+  SUPABASE_OFFLINE_MESSAGE,
 } from "@/lib/quota-state";
 
 const RENDERER_ROOT = path.resolve(import.meta.dirname, "..");
@@ -48,20 +48,6 @@ function collectFiles(dir: string): string[] {
     }
   }
   return out;
-}
-
-function createMemoryStorage(): QuotaStorageLike & { data: Map<string, string> } {
-  const data = new Map<string, string>();
-  return {
-    data,
-    getItem: (key) => data.get(key) ?? null,
-    setItem: (key, value) => {
-      data.set(key, value);
-    },
-    removeItem: (key) => {
-      data.delete(key);
-    },
-  };
 }
 
 describe("Stage 2B effect registry", () => {
@@ -220,206 +206,169 @@ describe("Stage 2B effect registry", () => {
   });
 });
 
-describe("Stage 2B quota state machine", () => {
-  it("stashes Guest copies, restores params losslessly after login and deducts 2 -> 1 -> 0", () => {
-    let state = createInitialQuotaState("Guest");
-    expect(state.mode).toBe("Guest");
+describe("Stage 5A real Supabase auth + atomic quota state", () => {
+  it("stashes Guest copies losslessly and resumes them only after real login", () => {
+    const state = createInitialQuotaState();
     const params = { handleStyle: "lens", scrollProgress: 0.63 };
-
-    const blocked = requestAction(state, {
-      effectId: "darkroom-compare-curtain",
-      params,
-      vaultAccentHex: "#71cfb7",
-      action: "react",
+    const gated = gateCopyRequest(state, {
+      effectSlug: "darkroom-compare-curtain",
+      copyKind: "react",
+      content: "/** copied react snippet */",
+      paramsSnapshot: params,
     });
-    expect(blocked.kind).toBe("login-required");
-    if (blocked.kind !== "login-required") throw new Error("expected login gate");
-    expect(blocked.stash).toEqual({
-      effectId: "darkroom-compare-curtain",
-      params,
-      vaultAccentHex: "#71cfb7",
-      action: "react",
+    expect(gated.kind).toBe("login-required");
+    if (gated.kind !== "login-required") throw new Error("expected login gate");
+    expect(gated.pending).toEqual({
+      effectSlug: "darkroom-compare-curtain",
+      copyKind: "react",
+      sourceApp: "desktop",
+      content: "/** copied react snippet */",
+      paramsSnapshot: params,
     });
-    expect(blocked.state.pending?.params).toEqual(params);
+    expect(gated.state.pending).toEqual(gated.pending);
     params.handleStyle = "minimal";
-    expect(blocked.state.pending?.params.handleStyle).toBe("lens");
+    expect(gated.pending.paramsSnapshot.handleStyle).toBe("lens");
 
-    const login = completeLogin(blocked.state);
-    expect(login.state.mode).toBe("Free");
-    expect(login.state.quota).toBe(FREE_INITIAL_QUOTA);
-    expect(login.restored).toMatchObject({
-      effectId: "darkroom-compare-curtain",
-      params: { handleStyle: "lens", scrollProgress: 0.63 },
-      vaultAccentHex: "#71cfb7",
-      action: "react",
-    });
-
-    state = login.state;
-    const first = requestAction(state, login.restored ?? { effectId: "", params: {} });
-    expect(first.kind).toBe("allowed");
-    if (first.kind !== "allowed") throw new Error("expected first copy allowed");
-    expect(first.deducted).toBe(true);
-    expect(first.quotaAfter).toBe(1);
-    expect(first.state.quota).toBe(1);
-    state = first.state;
-
-    // The same component repeated still deducts each real copy click.
-    const second = requestAction(state, {
-      effectId: "darkroom-compare-curtain",
-      params: login.restored?.params ?? {},
-      vaultAccentHex: "#71cfb7",
-      action: "react",
-    });
-    expect(second.kind).toBe("allowed");
-    if (second.kind !== "allowed") throw new Error("expected second copy allowed");
-    expect(second.quotaAfter).toBe(0);
-    expect(second.message).toContain("剩余 0 次");
-    state = second.state;
-
-    const exhausted = requestAction(state, {
-      effectId: "darkroom-compare-curtain",
-      params: { handleStyle: "lens" },
-      vaultAccentHex: null,
-      action: "prompt",
-    });
-    expect(exhausted.kind).toBe("quota-exhausted");
-    if (exhausted.kind !== "quota-exhausted") throw new Error("expected quota exhausted");
-    expect(exhausted.state.quota).toBe(0);
-    expect(exhausted.state.mode).toBe("Free");
+    const authed = quotaStateFromProfile(
+      {
+        id: "user-1",
+        email: "maker@example.com",
+        displayName: "Maker",
+        tier: "free",
+        freeCopyQuota: FREE_INITIAL_QUOTA,
+        bonusQuota: 0,
+      },
+      { pending: gated.state.pending },
+    );
+    expect(authed.authenticated).toBe(true);
+    expect(authed.mode).toBe("Free");
+    expect(authed.quota).toBe(FREE_INITIAL_QUOTA);
+    expect(authed.pending).toEqual(gated.pending);
   });
 
-  it("lets Pro copy without deducting and allows publish without copy deduction", () => {
-    let state = createInitialQuotaState("Pro");
-    for (let i = 0; i < 5; i += 1) {
-      const result = requestAction(state, {
-        effectId: "magnetic-dock-pill",
-        params: { variant: "pearl" },
-        action: i % 2 === 0 ? "react" : "prompt",
-      });
-      expect(result.kind).toBe("allowed");
-      if (result.kind !== "allowed") throw new Error("expected pro allowed");
-      expect(result.deducted).toBe(false);
-      expect(result.message).toContain("Pro");
-      state = result.state;
-    }
-    expect(state.quota).toBe(0);
-
-    const freePublish = requestAction(createInitialQuotaState("Free"), {
-      effectId: "optical-prism-card",
-      params: {},
-      action: "publish",
+  it("executes consume_copy_quota once through a single-flight guard and updates remaining quota", async () => {
+    const state = quotaStateFromProfile({
+      id: "user-1",
+      email: "maker@example.com",
+      displayName: "Maker",
+      tier: "free",
+      freeCopyQuota: 2,
+      bonusQuota: 0,
     });
-    expect(freePublish.kind).toBe("allowed");
-    if (freePublish.kind !== "allowed") throw new Error("expected publish allowed");
-    expect(freePublish.deducted).toBe(false);
-    expect(freePublish.state.quota).toBe(FREE_INITIAL_QUOTA);
+    const pending = {
+      effectSlug: "darkroom-compare-curtain",
+      copyKind: "prompt" as const,
+      sourceApp: "desktop" as const,
+      content: "AI prompt content",
+      paramsSnapshot: { scrollProgress: 0.7 },
+    };
+    const rpc = vi.fn(async () => ({
+      data: {
+        allowed: true,
+        remaining: 1,
+        free_remaining: 1,
+        bonus_remaining: 0,
+        tier: "free",
+        reason: "consumed",
+      },
+      error: null,
+    }));
+    const writeClipboard = vi.fn(async () => true);
+    const guard = createSingleFlightRunner();
+    const [first, second] = await Promise.all([
+      guard.run("resume", () =>
+        executeQuotaCopy(state, pending, { client: { rpc }, writeClipboard }),
+      ),
+      guard.run("resume", () =>
+        executeQuotaCopy(state, pending, { client: { rpc }, writeClipboard }),
+      ),
+    ]);
+    expect([first.ran, second.ran].filter(Boolean)).toHaveLength(1);
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(rpc).toHaveBeenCalledWith("consume_copy_quota", {
+      p_effect_slug: "darkroom-compare-curtain",
+      p_copy_kind: "prompt",
+      p_source_app: "desktop",
+    });
+    expect(writeClipboard).toHaveBeenCalledWith("AI prompt content");
+    const result = first.ran ? first.value : second.ran ? second.value : null;
+    expect(result?.outcome).toBe("allowed");
+    expect(result?.state.quota).toBe(1);
+    expect(result?.state.pending).toBeNull();
+    expect(result?.wroteClipboard).toBe(true);
   });
 
-  it("blocks cloud actions while Offline with the exact user-facing notice", () => {
-    const offline = setAccountMode(createInitialQuotaState("Free"), "Offline");
-    const result = requestAction(offline, {
-      effectId: "chromatic-reveal-text",
-      params: { text: "Bower NEXT" },
-      action: "react",
+  it("lets Pro copy without deducting through the RPC response", async () => {
+    const state = quotaStateFromProfile({
+      id: "user-pro",
+      email: "pro@example.com",
+      displayName: "Pro Maker",
+      tier: "pro",
+      freeCopyQuota: 0,
+      bonusQuota: 0,
     });
-    expect(result.kind).toBe("blocked-offline");
-    if (result.kind !== "blocked-offline") throw new Error("expected offline block");
-    expect(result.message).toBe(OFFLINE_BLOCKED_MESSAGE);
-    expect(result.message).toBe("离线中 · 云端操作暂停，暗房仍可使用");
-    expect(result.state).toBe(offline);
+    const rpc = vi.fn(async () => ({
+      data: {
+        allowed: true,
+        remaining: -1,
+        free_remaining: 0,
+        bonus_remaining: 0,
+        tier: "pro",
+        reason: "pro_unlimited",
+      },
+      error: null,
+    }));
+    const result = await executeQuotaCopy(
+      state,
+      {
+        effectSlug: "magnetic-dock-pill",
+        copyKind: "react",
+        sourceApp: "desktop",
+        content: "pro react snippet",
+        paramsSnapshot: { variant: "pearl" },
+      },
+      { client: { rpc }, writeClipboard: async () => true },
+    );
+    expect(result.outcome).toBe("allowed");
+    expect(result.state.mode).toBe("Pro");
+    expect(result.state.tier).toBe("pro");
+    expect(result.wroteClipboard).toBe(true);
+    expect(getQuotaBalanceCopy(result.state.mode, result.state.quota)).toBe("Pro · 不限次数");
   });
 
-  it("persists state through injected storage and restores quota on a fresh machine", () => {
-    const storage = createMemoryStorage();
-    const machine = createQuotaMachine({ storage, initialMode: "Free" });
-    expect(machine.getState().quota).toBe(2);
-    const first = machine.requestAction({
-      effectId: "studio-light-beam",
-      params: { intensity: 1.2 },
-      action: "react",
-    });
-    expect(first.kind).toBe("allowed");
-    expect(machine.getState().quota).toBe(1);
-    expect(storage.data.size).toBe(1);
-
-    const reloaded = createQuotaMachine({ storage });
-    expect(reloaded.getState().mode).toBe("Free");
-    expect(reloaded.getState().quota).toBe(1);
-
-    const notifications: number[] = [];
-    const unsubscribe = reloaded.subscribe((next) => notifications.push(next.quota));
-    reloaded.requestAction({
-      effectId: "studio-light-beam",
-      params: { intensity: 1.5 },
-      action: "prompt",
-    });
-    expect(reloaded.getState().quota).toBe(0);
-    expect(notifications).toEqual([0]);
-    unsubscribe();
+  it("blocks cloud copy while offline without calling the RPC or clipboard", async () => {
+    const state = createInitialQuotaState({ mode: "Offline", offline: true });
+    const rpc = vi.fn(async () => ({ data: null, error: null }));
+    const writeClipboard = vi.fn(async () => true);
+    const result = await executeQuotaCopy(
+      state,
+      {
+        effectSlug: "chromatic-reveal-text",
+        copyKind: "react",
+        sourceApp: "desktop",
+        content: "text",
+        paramsSnapshot: { text: "Bower NEXT" },
+      },
+      { client: { rpc }, writeClipboard, isOnline: () => false },
+    );
+    expect(result.outcome).toBe("error");
+    expect(result.error?.kind).toBe("offline");
+    expect(result.message).toBe(SUPABASE_OFFLINE_MESSAGE);
+    expect(result.message).toBe("当前离线或无法连接账号服务，请联网后重试");
+    expect(rpc).not.toHaveBeenCalled();
+    expect(writeClipboard).not.toHaveBeenCalled();
+    expect(result.state.quota).toBe(state.quota);
   });
 
-  it("never resets consumed Free quota across logout and local re-login, while reset() restores a fresh balance", () => {
-    const storage = createMemoryStorage();
-    const machine = createQuotaMachine({ storage, initialMode: "Guest" });
-
-    // Guest -> local login claims the initial 2 copies, then consumes one (2 -> 1).
-    const firstGate = machine.requestAction({
-      effectId: "darkroom-compare-curtain",
-      params: { scrollProgress: 0.63 },
-      action: "prompt",
+  it("shares one real quota state between the shell capsule and Effect Lab dock", () => {
+    const state = quotaStateFromProfile({
+      id: "user-1",
+      email: "maker@example.com",
+      displayName: null,
+      tier: "free",
+      freeCopyQuota: 1,
+      bonusQuota: 0,
     });
-    expect(firstGate.kind).toBe("login-required");
-    machine.completeLogin();
-    expect(machine.getState().mode).toBe("Free");
-    expect(machine.getState().quota).toBe(2);
-    const firstCopy = machine.requestAction({
-      effectId: "darkroom-compare-curtain",
-      params: { scrollProgress: 0.63 },
-      action: "prompt",
-    });
-    expect(firstCopy.kind).toBe("allowed");
-    expect(machine.getState().quota).toBe(1);
-
-    // Logout -> local login must restore quota 1 rather than granting 2 again.
-    machine.setAccountMode("Guest");
-    expect(machine.getState().mode).toBe("Guest");
-    const relogin = machine.completeLogin();
-    expect(relogin.state.mode).toBe("Free");
-    expect(relogin.state.quota).toBe(1);
-
-    const secondCopy = machine.requestAction({
-      effectId: "darkroom-compare-curtain",
-      params: {},
-      action: "react",
-    });
-    expect(secondCopy.kind).toBe("allowed");
-    expect(machine.getState().quota).toBe(0);
-
-    // Logout + re-login at 0 stays at 0, even after a fresh machine reload.
-    machine.setAccountMode("Guest");
-    machine.completeLogin();
-    expect(machine.getState().quota).toBe(0);
-    machine.setAccountMode("Guest");
-    const reloaded = createQuotaMachine({ storage });
-    expect(reloaded.getState().mode).toBe("Guest");
-    reloaded.completeLogin();
-    expect(reloaded.getState().mode).toBe("Free");
-    expect(reloaded.getState().quota).toBe(0);
-
-    // Explicit test reset helper still grants a clean Free balance.
-    reloaded.reset("Free");
-    expect(reloaded.getState().quota).toBe(FREE_INITIAL_QUOTA);
-  });
-
-  it("shares one quota state between the shell capsule and Effect Lab dock", () => {
-    const machine = createQuotaMachine({ storage: null, initialMode: "Guest" });
-    machine.completeLogin();
-    machine.requestAction({
-      effectId: "darkroom-compare-curtain",
-      params: { scrollProgress: 0.5 },
-      action: "react",
-    });
-    const state = machine.getState();
     expect(state.mode).toBe("Free");
     expect(state.quota).toBe(1);
 
@@ -429,8 +378,6 @@ describe("Stage 2B quota state machine", () => {
         account: {
           authenticated: true,
           planLabel: "Free",
-          quotaUsed: 1,
-          quotaLimit: 2,
           quotaRemaining: state.quota,
         },
       }),
@@ -441,8 +388,6 @@ describe("Stage 2B quota state machine", () => {
       React.createElement(EffectLabView, {
         effectId: "darkroom-compare-curtain",
         onBack: () => undefined,
-        accountMode: state.mode,
-        quotaMachine: machine,
         quotaState: state,
       }),
     );
@@ -450,12 +395,14 @@ describe("Stage 2B quota state machine", () => {
     expect(labHtml).not.toContain("剩余 2 次");
 
     const appSrc = fs.readFileSync(path.join(RENDERER_ROOT, "App.tsx"), "utf8");
-    expect(appSrc).toContain("quotaMachine={quotaMachine}");
     expect(appSrc).toContain("quotaState={quotaState}");
+    expect(appSrc).toContain("onRequestCopy={handleCopyRequest}");
     expect(appSrc).toContain("quotaRemaining: quotaState.quota");
+    expect(appSrc).not.toContain("createQuotaMachine");
+    expect(appSrc).not.toContain("window.localStorage");
   });
 
-  it("renders the Effect Lab shell with sticky dock copy actions and quota copy", () => {
+  it("renders the Effect Lab shell with sticky dock copy actions and real guest quota copy", () => {
     const html = renderToStaticMarkup(
       React.createElement(EffectLabView, {
         effectId: "darkroom-compare-curtain",

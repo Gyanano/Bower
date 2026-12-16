@@ -1042,6 +1042,50 @@ export function isEntityMutationEvent(event: VaultEvent): event is EntityMutatio
   );
 }
 
+export interface AuthStorageStatus {
+  available: boolean;
+  mode: "encrypted" | "memory-only";
+}
+
+export const AuthStorageStatusSchema = z.strictObject({
+  available: z.boolean(),
+  mode: z.enum(["encrypted", "memory-only"]),
+});
+
+export const AuthStorageKeySchema = z.string().min(1).max(200);
+export const AuthStorageValueSchema = z.string().max(64 * 1024);
+
+export const AuthStorageGetInputSchema = z.strictObject({
+  key: AuthStorageKeySchema,
+});
+export type AuthStorageGetInput = z.infer<typeof AuthStorageGetInputSchema>;
+
+export const AuthStorageSetInputSchema = z.strictObject({
+  key: AuthStorageKeySchema,
+  value: AuthStorageValueSchema,
+});
+export type AuthStorageSetInput = z.infer<typeof AuthStorageSetInputSchema>;
+
+export const AuthStorageRemoveInputSchema = z.strictObject({
+  key: AuthStorageKeySchema,
+});
+export type AuthStorageRemoveInput = z.infer<typeof AuthStorageRemoveInputSchema>;
+
+export const AuthStartOAuthResultSchema = z.strictObject({
+  redirectUrl: z.string().min(1),
+});
+export type AuthStartOAuthResult = z.infer<typeof AuthStartOAuthResultSchema>;
+
+export const AuthOAuthCallbackResultSchema = z.strictObject({
+  code: z.string().min(1),
+});
+export type AuthOAuthCallbackResult = z.infer<typeof AuthOAuthCallbackResultSchema>;
+
+export const AuthOpenExternalInputSchema = z.strictObject({
+  url: z.string().min(1),
+});
+export type AuthOpenExternalInput = z.infer<typeof AuthOpenExternalInputSchema>;
+
 export type {
   BoardEntity,
   BoardMeta,

@@ -403,7 +403,7 @@ describe("Stage 2A Bower Next shell and command palette", () => {
     const offlineHtml = renderToStaticMarkup(
       React.createElement(BowerNextShell, { view: "explore" }),
     );
-    expect(offlineHtml).toContain("离线免登录");
+    expect(offlineHtml).toContain("登录 / 注册");
 
     expect(html).toContain("bn-cta");
     expect(html).toContain("text-zinc-400 bg-white/[0.05] border border-white/[0.08]");

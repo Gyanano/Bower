@@ -28,6 +28,9 @@ import {
   type ApplyComponentAiProposalResult,
   type ApplyTasteAiProposalInput,
   type AppThemePreference,
+  type AuthOAuthCallbackResult,
+  type AuthStartOAuthResult,
+  type AuthStorageStatus,
   type BatchUpdateInspirationDimensionsInput,
   type ClearDemoBoardInput,
   ClearDemoBoardInputSchema,
@@ -328,6 +331,7 @@ export function createMockBowerHostBridge(options?: {
 
   const deepLinkListeners = new Set<(link: BowerDeepLink) => void>();
   const vaultEventListeners = new Set<(event: VaultEvent) => void>();
+  const mockAuthStorage = new Map<string, string>();
   const keyStatusMap = new Map<AiProviderId, AiKeyStatus>([
     ["gemini", { provider: "gemini", configured: false, updatedAt: null, keyHint: null }],
     [
@@ -1691,6 +1695,30 @@ export function createMockBowerHostBridge(options?: {
           rotatedAt,
         };
       },
+    },
+    auth: {
+      storageGetItem: async (key: string) => mockAuthStorage.get(key) ?? null,
+      storageSetItem: async (key: string, value: string) => {
+        mockAuthStorage.set(key, value);
+      },
+      storageRemoveItem: async (key: string) => {
+        mockAuthStorage.delete(key);
+      },
+      storageClear: async () => {
+        mockAuthStorage.clear();
+      },
+      storageStatus: async (): Promise<AuthStorageStatus> => ({
+        available: true,
+        mode: "encrypted",
+      }),
+      startOAuth: async (): Promise<AuthStartOAuthResult> => ({
+        redirectUrl: "http://127.0.0.1:0/auth/callback?nonce=mock-bridge-nonce",
+      }),
+      waitOAuthCallback: async (): Promise<AuthOAuthCallbackResult> => {
+        throw new BowerError("NOT_IMPLEMENTED", "Mock bridge does not implement OAuth callbacks");
+      },
+      cancelOAuth: async () => undefined,
+      openExternalUrl: async () => undefined,
     },
     media: {
       getBlobUrl: (sha256, sessionKey) => buildBlobUrl(sha256, sessionKey),

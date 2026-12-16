@@ -52,6 +52,7 @@ export interface BowerNextAccountState {
   planLabel?: string;
   name?: string;
   displayName?: string;
+  email?: string;
   used?: number;
   limit?: number | null;
   quotaUsed?: number;
@@ -207,19 +208,32 @@ export function BowerNextShell({
 
   const isMac = isMacPlatform();
   const shortcutLabel = isMac ? "⌘K" : "Ctrl+K";
-  const displayName = account?.displayName ?? account?.name ?? null;
+  const identity = account?.displayName ?? account?.name ?? account?.email ?? null;
   const planLabel = account?.planLabel ?? account?.plan ?? "账号";
   const used = account?.quotaUsed ?? account?.used ?? 0;
   const limit = account?.quotaLimit !== undefined ? account.quotaLimit : account?.limit;
   const remaining = account?.quotaRemaining;
-  const onlineAccount = account?.authenticated === true && account?.offline !== true;
+  const onlineAccount = account?.authenticated === true;
+  const offline = account?.offline === true;
   const accountLabel = onlineAccount
-    ? remaining !== undefined
-      ? `${planLabel} · ${remaining} 次`
-      : limit !== null && limit !== undefined
-        ? `${planLabel} · ${used}/${limit}`
-        : `${planLabel}${displayName ? ` · ${displayName}` : ""}`
-    : "离线免登录";
+    ? planLabel === "Pro"
+      ? identity
+        ? `${planLabel} · ${identity}`
+        : remaining !== undefined
+          ? `${planLabel} · 不限次数`
+          : limit !== null && limit !== undefined
+            ? `${planLabel} · ${used}/${limit}`
+            : planLabel
+      : remaining !== undefined
+        ? identity
+          ? `${identity} · 剩余 ${remaining} 次`
+          : `${planLabel} · ${remaining} 次`
+        : limit !== null && limit !== undefined
+          ? `${planLabel} · ${used}/${limit}`
+          : `${identity ?? planLabel}`
+    : offline
+      ? "离线 · 登录 / 注册"
+      : "登录 / 注册";
 
   const paletteProps: BowerCommandPaletteProps = {
     open: paletteVisible,
@@ -294,17 +308,28 @@ export function BowerNextShell({
           {onAccountClick ? (
             <button
               type="button"
-              data-bn-account-state={onlineAccount ? "authenticated" : "offline"}
+              data-bn-account-state={
+                onlineAccount ? "authenticated" : offline ? "offline" : "guest"
+              }
               onClick={() => onAccountClick()}
               className="inline-flex h-7 max-w-[170px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--bn-line)] bg-[var(--bn-box)] px-2.5 text-[11px] text-[var(--bn-dim)] shadow-[var(--bn-highlight)] outline-none transition-colors duration-150 hover:border-[var(--bn-accent)] hover:text-[var(--bn-ink)] focus-visible:ring-2 focus-visible:ring-[var(--bn-accent)]"
               title={
                 onlineAccount
-                  ? `${planLabel}${displayName ? ` · ${displayName}` : ""} · 点击查看剩余次数或切换账号`
-                  : "离线免登录，本地功能完整可用 · 点击登录或切换"
+                  ? `${planLabel}${identity ? ` · ${identity}` : ""} · 点击查看剩余次数或退出登录`
+                  : offline
+                    ? "当前离线，联网后可登录使用云端配额"
+                    : "登录 / 注册 Supabase 账号，云端复制配额与发布"
               }
             >
-              {onlineAccount ? (
-                <User className="size-3.5 shrink-0 text-[var(--bn-accent)]" aria-hidden="true" />
+              {onlineAccount || !offline ? (
+                <User
+                  className={
+                    onlineAccount
+                      ? "size-3.5 shrink-0 text-[var(--bn-accent)]"
+                      : "size-3.5 shrink-0"
+                  }
+                  aria-hidden="true"
+                />
               ) : (
                 <WifiOff className="size-3.5 shrink-0" aria-hidden="true" />
               )}
@@ -312,16 +337,27 @@ export function BowerNextShell({
             </button>
           ) : (
             <span
-              data-bn-account-state={onlineAccount ? "authenticated" : "offline"}
+              data-bn-account-state={
+                onlineAccount ? "authenticated" : offline ? "offline" : "guest"
+              }
               className="inline-flex h-7 max-w-[170px] shrink-0 items-center gap-1.5 rounded-full border border-[var(--bn-line)] bg-[var(--bn-box)] px-2.5 text-[11px] text-[var(--bn-dim)]"
               title={
                 onlineAccount
-                  ? `${planLabel}${displayName ? ` · ${displayName}` : ""}`
-                  : "离线免登录，本地功能完整可用"
+                  ? `${planLabel}${identity ? ` · ${identity}` : ""}`
+                  : offline
+                    ? "当前离线，联网后可登录使用云端配额"
+                    : "登录 / 注册 Supabase 账号"
               }
             >
-              {onlineAccount ? (
-                <User className="size-3.5 shrink-0 text-[var(--bn-accent)]" aria-hidden="true" />
+              {onlineAccount || !offline ? (
+                <User
+                  className={
+                    onlineAccount
+                      ? "size-3.5 shrink-0 text-[var(--bn-accent)]"
+                      : "size-3.5 shrink-0"
+                  }
+                  aria-hidden="true"
+                />
               ) : (
                 <WifiOff className="size-3.5 shrink-0" aria-hidden="true" />
               )}

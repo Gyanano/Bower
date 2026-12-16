@@ -157,6 +157,17 @@ export const IPC_CHANNELS = {
     setPort: "bower:extensionBridge:setPort",
     rotatePairingToken: "bower:extensionBridge:rotatePairingToken",
   },
+  auth: {
+    storageGetItem: "bower:auth:storageGetItem",
+    storageSetItem: "bower:auth:storageSetItem",
+    storageRemoveItem: "bower:auth:storageRemoveItem",
+    storageClear: "bower:auth:storageClear",
+    storageStatus: "bower:auth:storageStatus",
+    startOAuth: "bower:auth:startOAuth",
+    waitOAuthCallback: "bower:auth:waitOAuthCallback",
+    cancelOAuth: "bower:auth:cancelOAuth",
+    openExternalUrl: "bower:auth:openExternalUrl",
+  },
 } as const;
 
 const MEDIA_SESSION_KEY_REGEX = /^[1-9][0-9]*-[0-9a-f]{12}$/;

@@ -5,11 +5,21 @@ import type { EffectParamValue } from "@/lib/effect-registry";
 import { type AccountMode, OFFLINE_BLOCKED_MESSAGE, PUBLISH_QUOTA_RULES } from "@/lib/quota-state";
 
 export const BOWER_PUBLISH_CONTRACT = {
-  provider: "bower-web",
-  method: "POST",
-  path: "/v1/components/publish",
-  fields: ["name", "summary", "tags", "effectId", "params", "accentHex"],
-  responseFields: ["componentId", "status", "quotaReward"],
+  provider: "supabase",
+  table: "public.community_effects",
+  method: "INSERT",
+  path: "public.community_effects",
+  fields: [
+    "slug",
+    "author_user_id",
+    "title",
+    "category",
+    "summary",
+    "code_tsx",
+    "prompt_template",
+    "status",
+  ],
+  responseFields: ["id", "slug", "status"],
 } as const;
 
 export const PUBLISH_HEALTH_CHECKS = [
@@ -93,6 +103,7 @@ export function PublishComponentDrawer({
   if (!open) return null;
 
   const offline = accountMode === "Offline";
+  const unauthenticated = accountMode === "Guest";
   const trimmedName = name.trim();
 
   const buildPayload = (): PublishComponentPayload => ({
@@ -127,6 +138,12 @@ export function PublishComponentDrawer({
       setError(OFFLINE_BLOCKED_MESSAGE);
       return;
     }
+    if (unauthenticated) {
+      const message = "请先登录账号后再提交发布；发布通过审核后按 Qualified Use 规则结算换次。";
+      setError(message);
+      onToast?.("info", "发布需要先登录", message);
+      return;
+    }
     if (submitting) return;
     setSubmitting(true);
     setError(null);
@@ -136,7 +153,11 @@ export function PublishComponentDrawer({
         await onPublish(payload);
       }
       setSubmitted(true);
-      onToast?.("success", "模拟发布完成", "组件已通过 3 步体检，等待云端审核与换次结算");
+      onToast?.(
+        "success",
+        "已提交审核",
+        "组件已通过 3 步体检并提交云端审核，通过后按 Qualified Use 结算",
+      );
     } catch (publishError) {
       const message = publishError instanceof Error ? publishError.message : String(publishError);
       setError(message);
@@ -331,7 +352,8 @@ export function PublishComponentDrawer({
                   className="rounded-[8px] px-3 py-2 text-[12px]"
                   style={{ background: "rgba(226,232,240,0.12)", color: BN_TOKENS.accent }}
                 >
-                  模拟发布完成 · 组件未上传。正式环境将按 bower-web 发布契约提交体检结果并等待审核。
+                  已提交审核 · 组件已写入 community_effects（pending），等待云端审核与 Qualified Use
+                  结算。
                 </div>
               )}
             </div>
@@ -357,8 +379,19 @@ export function PublishComponentDrawer({
             </div>
           )}
 
+          {unauthenticated && (
+            <div
+              role="alert"
+              data-testid="publish-login-required"
+              className="mt-4 rounded-[8px] px-3 py-2 text-[12px]"
+              style={{ background: "rgba(226,232,240,0.08)", color: BN_TOKENS.dim }}
+            >
+              请先登录账号后再提交发布；发布通过审核后按 Qualified Use 规则结算换次。
+            </div>
+          )}
+
           <p className="m-0 mt-4 text-[11px]" style={{ color: BN_TOKENS.dim }}>
-            模拟发布流程 · 不会上传任何文件
+            发布流程 · 提交至 Supabase community_effects 审核，不会在客户端伪造配额或奖励。
           </p>
         </div>
 
@@ -394,8 +427,8 @@ export function PublishComponentDrawer({
               : step === 1
                 ? "下一步 · 确认"
                 : submitting
-                  ? "发布中…"
-                  : "模拟发布"}
+                  ? "提交中…"
+                  : "提交审核"}
           </button>
         </div>
       </aside>

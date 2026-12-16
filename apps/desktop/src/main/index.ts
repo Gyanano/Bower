@@ -11,8 +11,15 @@ import {
   type VaultEvent,
   type VaultSessionRef,
 } from "@bower/shared";
-import { app, BrowserWindow, nativeTheme, session } from "electron";
+import { app, BrowserWindow, nativeTheme, safeStorage, session } from "electron";
 import { AiJobManager } from "./ai-job-manager.js";
+import {
+  extractAuthCallbackUrlsFromArgv,
+  OAuthLoopbackManager,
+  parseProtocolCallbackUrl,
+  resolveConfiguredSupabaseOrigin,
+} from "./auth-oauth.js";
+import { createAuthStorage } from "./auth-storage.js";
 import { bootstrapDesktopVault, DesktopStartupState } from "./bootstrap.js";
 import { createElectronBridgeCredentialsStore } from "./bridge-credentials.js";
 import { ExtensionBridgeServer } from "./extension-bridge.js";
@@ -39,6 +46,7 @@ import { AppSettingsStore } from "./settings-store.js";
 import { loadStarterDemoImages } from "./starter-demo-loader.js";
 
 registerDesktopSchemePrivileges();
+registerDeepLinkProtocol(app);
 
 const perfTracker = new MainPerfTracker();
 const USER_DATA_DIR_OVERRIDE = process.env.BOWER_USER_DATA_DIR?.trim();
@@ -84,8 +92,18 @@ function resolveDefaultVaultDir(): string {
 }
 
 function buildContentSecurityPolicy(allowedEntry: AllowedRendererEntry): string {
-  const connectSources = ["'self'"];
+  const connectSources = ["'self'", "https://*.supabase.co", "wss://*.supabase.co"];
   const scriptSources = ["'self'"];
+  const configuredSupabaseOrigin = resolveConfiguredSupabaseOrigin(process.env.VITE_SUPABASE_URL);
+  if (configuredSupabaseOrigin) {
+    connectSources.push(configuredSupabaseOrigin);
+    try {
+      const parsed = new URL(configuredSupabaseOrigin);
+      connectSources.push(`wss://${parsed.host}`);
+    } catch {
+      // Ignore malformed configured origin.
+    }
+  }
   if (allowedEntry.kind === "dev") {
     try {
       const parsed = new URL(allowedEntry.origin);
@@ -96,6 +114,7 @@ function buildContentSecurityPolicy(allowedEntry: AllowedRendererEntry): string 
       // Ignore malformed dev server URL.
     }
   }
+  const uniqueConnectSources = [...new Set(connectSources)];
 
   return [
     "default-src 'self'",
@@ -104,7 +123,7 @@ function buildContentSecurityPolicy(allowedEntry: AllowedRendererEntry): string 
     `img-src 'self' ${BOWER_MEDIA_SCHEME}: data: blob:`,
     `media-src 'self' ${BOWER_MEDIA_SCHEME}: blob:`,
     "font-src 'self' data:",
-    `connect-src ${connectSources.join(" ")}`,
+    `connect-src ${uniqueConnectSources.join(" ")}`,
     `frame-src 'self' ${BOWER_SANDBOX_SCHEME}:`,
     "object-src 'none'",
     "base-uri 'self'",
@@ -281,11 +300,34 @@ const windowLifecycle = new MainWindowLifecycleCoordinator<BrowserWindow>({
   createWindow: createMainWindow,
 });
 
+const authOAuthManager = new OAuthLoopbackManager({
+  onFocusWindow: () => {
+    const activeWin = windowLifecycle.getMainWindow();
+    if (!activeWin || activeWin.isDestroyed()) {
+      return;
+    }
+    if (activeWin.isMinimized()) {
+      activeWin.restore();
+    }
+    activeWin.focus();
+  },
+});
+app.on("before-quit", () => {
+  authOAuthManager.dispose();
+});
+for (const initialAuthCallbackUrl of extractAuthCallbackUrlsFromArgv(process.argv)) {
+  authOAuthManager.handleProtocolCallbackUrl(initialAuthCallbackUrl);
+}
+
 const singleInstanceLock = app.requestSingleInstanceLock();
 
 app.on("open-url", (event, url) => {
   event.preventDefault();
   if (!singleInstanceLock) {
+    return;
+  }
+  if (parseProtocolCallbackUrl(url)) {
+    authOAuthManager.handleProtocolCallbackUrl(url);
     return;
   }
   windowLifecycle.handleOpenUrl(url);
@@ -295,6 +337,9 @@ if (!singleInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", (_event, argv) => {
+    for (const callbackUrl of extractAuthCallbackUrlsFromArgv(argv)) {
+      authOAuthManager.handleProtocolCallbackUrl(callbackUrl);
+    }
     windowLifecycle.handleSecondInstance(argv);
   });
 
@@ -362,6 +407,8 @@ if (!singleInstanceLock) {
     installSecurityPolicies(ALLOWED_ENTRY);
 
     const userDataDir = app.getPath("userData");
+    const authStorage = createAuthStorage({ userDataDir, safeStorage });
+    const configuredSupabaseOrigin = resolveConfiguredSupabaseOrigin(process.env.VITE_SUPABASE_URL);
     const defaultVaultDir = resolveDefaultVaultDir();
     const createStores = (guardVaultDir: string | undefined) => ({
       settingsStore: new AppSettingsStore(userDataDir, guardVaultDir),
@@ -534,6 +581,9 @@ if (!singleInstanceLock) {
       waitForBootstrap: () => bootstrapPromise,
       waitForExtensionBridge: () => extensionBridgeStartPromise,
       perfTracker,
+      authStorage,
+      oauthManager: authOAuthManager,
+      configuredSupabaseOrigin,
       onThemeUpdated: (nextState) => {
         currentThemePreference = nextState.theme;
         currentThemeState = nextState;

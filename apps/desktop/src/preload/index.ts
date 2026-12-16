@@ -123,6 +123,17 @@ const bowerBridge: BowerHostBridge = {
     setPort: (port) => invokeIpc(IPC_CHANNELS.extensionBridge.setPort, { port }),
     rotatePairingToken: () => invokeIpc(IPC_CHANNELS.extensionBridge.rotatePairingToken),
   },
+  auth: {
+    storageGetItem: (key) => invokeIpc(IPC_CHANNELS.auth.storageGetItem, { key }),
+    storageSetItem: (key, value) => invokeIpc(IPC_CHANNELS.auth.storageSetItem, { key, value }),
+    storageRemoveItem: (key) => invokeIpc(IPC_CHANNELS.auth.storageRemoveItem, { key }),
+    storageClear: () => invokeIpc(IPC_CHANNELS.auth.storageClear),
+    storageStatus: () => invokeIpc(IPC_CHANNELS.auth.storageStatus),
+    startOAuth: () => invokeIpc(IPC_CHANNELS.auth.startOAuth),
+    waitOAuthCallback: () => invokeIpc(IPC_CHANNELS.auth.waitOAuthCallback),
+    cancelOAuth: () => invokeIpc(IPC_CHANNELS.auth.cancelOAuth),
+    openExternalUrl: (url) => invokeIpc(IPC_CHANNELS.auth.openExternalUrl, { url }),
+  },
   media: {
     getBlobUrl: (sha256: string, sessionKey?: string) => buildMediaBlobUrl(sha256, sessionKey),
     getThumbUrl: (sha256: string, size?: ThumbSize, sessionKey?: string) =>

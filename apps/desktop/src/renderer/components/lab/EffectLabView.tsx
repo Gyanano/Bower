@@ -2,8 +2,6 @@ import { ArrowLeft, Copy, Moon, Palette, RotateCcw, Sun } from "lucide-react";
 import * as React from "react";
 import { EffectInstance } from "@/components/effects/EffectInstance";
 import { BN_FONT, BN_MONO, BN_TOKENS } from "@/components/effects/tokens";
-import { PublishComponentDrawer } from "@/components/lab/PublishComponentDrawer";
-import { LoginDialog, ZeroQuotaDialog } from "@/components/lab/QuotaDialogs";
 import {
   buildAiPrompt,
   buildReactSnippet,
@@ -14,14 +12,12 @@ import {
   getEffectById,
   mergeEffectParams,
   SEED_EFFECTS,
-  summarizeEffectParams,
 } from "@/lib/effect-registry";
 import {
-  type AccountMode,
-  createQuotaMachine,
+  type CopyRequestInput,
+  createInitialQuotaState,
   getQuotaBalanceCopy,
   getQuotaCostCopy,
-  type QuotaMachine,
   type QuotaState,
 } from "@/lib/quota-state";
 import { cn } from "@/lib/utils";
@@ -41,44 +37,13 @@ export interface EffectLabViewProps {
   initialParams?: Readonly<EffectParams> | null;
   vaultAccentHex?: string | null;
   tasteSummary?: string | null;
-  accountMode?: AccountMode;
-  onAccountModeChange?: (mode: AccountMode) => void;
-  /** Shared quota machine owned by App so the topbar capsule and lab dock stay in lockstep. */
-  quotaMachine?: QuotaMachine;
-  /** Controlled quota state snapshot paired with quotaMachine. */
+  /** Real Supabase account/quota state owned by App and shared with the shell. */
   quotaState?: QuotaState;
+  /** Real copy request handler: stashes pending copy when logged out or runs consume_copy_quota RPC. */
+  onRequestCopy?: (input: CopyRequestInput) => void | Promise<void>;
   onBack: () => void;
-  onOpenPublish?: (defaultName?: string) => void;
   onToast?: (tone: "success" | "error" | "info", title: string, subtitle?: string) => void;
   className?: string;
-}
-
-async function writeClipboardText(text: string): Promise<boolean> {
-  try {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall through to the legacy DOM copy path.
-  }
-  try {
-    if (typeof document === "undefined" || typeof document.execCommand !== "function") {
-      return false;
-    }
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.left = "-9999px";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return ok;
-  } catch {
-    return false;
-  }
 }
 
 function resolveEffect(effectId: string) {
@@ -90,12 +55,9 @@ export function EffectLabView({
   initialParams,
   vaultAccentHex,
   tasteSummary,
-  accountMode,
-  onAccountModeChange,
-  quotaMachine: sharedQuotaMachine,
-  quotaState: sharedQuotaState,
+  quotaState: propQuotaState,
+  onRequestCopy,
   onBack,
-  onOpenPublish,
   onToast,
   className,
 }: EffectLabViewProps) {
@@ -109,46 +71,19 @@ export function EffectLabView({
   const [surface, setSurface] = React.useState<StageSurface>("darkroom");
   const [synced, setSynced] = React.useState(false);
   const [accent, setAccent] = React.useState<string | null>(null);
-  const [loginOpen, setLoginOpen] = React.useState(false);
-  const [zeroOpen, setZeroOpen] = React.useState(false);
-  const [selfPublishOpen, setSelfPublishOpen] = React.useState(false);
   const [toast, setToast] = React.useState<{
     message: string;
     tone: "success" | "error" | "info";
   } | null>(null);
   const toastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const [fallbackMachine] = React.useState(() =>
-    createQuotaMachine({
-      storage: typeof window !== "undefined" ? window.localStorage : null,
-      initialMode: accountMode ?? "Guest",
-    }),
-  );
-  const machine = sharedQuotaMachine ?? fallbackMachine;
-  const [localQuotaState, setLocalQuotaState] = React.useState(() => machine.getState());
-  const quotaState = sharedQuotaState ?? localQuotaState;
-
-  React.useEffect(() => {
-    if (sharedQuotaState) {
-      return;
-    }
-    setLocalQuotaState(machine.getState());
-    return machine.subscribe(setLocalQuotaState);
-  }, [machine, sharedQuotaState]);
-
-  React.useEffect(() => {
-    if (accountMode && machine.getState().mode !== accountMode) {
-      machine.setAccountMode(accountMode);
-    }
-  }, [accountMode, machine]);
+  const [fallbackQuotaState] = React.useState(() => createInitialQuotaState());
+  const quotaState = propQuotaState ?? fallbackQuotaState;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: initialKey intentionally resets params when the incoming preset changes
   React.useEffect(() => {
     setParams(mergeEffectParams(effect.id, initialParams));
     setSynced(false);
     setAccent(null);
-    setLoginOpen(false);
-    setZeroOpen(false);
   }, [effect.id, initialKey]);
 
   React.useEffect(
@@ -172,98 +107,31 @@ export function EffectLabView({
   );
 
   const activeAccent = synced ? accent : null;
-  const pending = quotaState.pending;
-
-  const changeAccountMode = React.useCallback(
-    (mode: AccountMode) => {
-      machine.setAccountMode(mode);
-      onAccountModeChange?.(mode);
-    },
-    [machine, onAccountModeChange],
-  );
-
-  const openPublishFlow = React.useCallback(
-    (accentSnapshot: string | null) => {
-      if (onOpenPublish) {
-        onOpenPublish(effect.title);
-        return;
-      }
-      setSelfPublishOpen(true);
-      void accentSnapshot;
-    },
-    [effect.title, onOpenPublish],
-  );
-
-  const requestPublish = React.useCallback(() => {
-    const result = machine.requestAction({
-      effectId: effect.id,
-      params,
-      vaultAccentHex: activeAccent,
-      action: "publish",
-    });
-    if (result.kind === "blocked-offline" || result.kind === "quota-exhausted") {
-      if (onToast) {
-        onToast("info", "发布暂不可用", result.message);
-      } else {
-        showToast(result.message, "info");
-      }
-      return;
-    }
-    if (result.kind === "login-required") {
-      setLoginOpen(true);
-      return;
-    }
-    openPublishFlow(activeAccent);
-  }, [activeAccent, effect.id, machine, onToast, openPublishFlow, params, showToast]);
 
   const performCopy = React.useCallback(
     (kind: CopyKind, paramSnapshot: EffectParams, accentSnapshot: string | null) => {
-      const result = machine.requestAction({
-        effectId: effect.id,
-        params: paramSnapshot,
-        vaultAccentHex: accentSnapshot,
-        action: kind,
+      const content =
+        kind === "react"
+          ? buildReactSnippet(effect.id, paramSnapshot, { vaultAccentHex: accentSnapshot })
+          : buildAiPrompt(effect.id, paramSnapshot, {
+              vaultAccentHex: accentSnapshot,
+              tasteSummary,
+            });
+      const request: CopyRequestInput = {
+        effectSlug: effect.id,
+        copyKind: kind,
+        content,
+        paramsSnapshot: { ...paramSnapshot },
+      };
+      if (!onRequestCopy) {
+        showToast("请在桌面端登录后复制带参片段", "info");
+        return;
+      }
+      void Promise.resolve(onRequestCopy(request)).catch(() => {
+        showToast("当前离线或无法连接账号服务，请联网后重试", "error");
       });
-      if (result.kind === "blocked-offline") {
-        if (onToast) {
-          onToast("info", "离线模式", result.message);
-        } else {
-          showToast(result.message, "info");
-        }
-        return;
-      }
-      if (result.kind === "login-required") {
-        setLoginOpen(true);
-        return;
-      }
-      if (result.kind === "quota-exhausted") {
-        setZeroOpen(true);
-        return;
-      }
-      if (result.kind === "allowed") {
-        const text =
-          kind === "react"
-            ? buildReactSnippet(effect.id, paramSnapshot, { vaultAccentHex: accentSnapshot })
-            : buildAiPrompt(effect.id, paramSnapshot, {
-                vaultAccentHex: accentSnapshot,
-                tasteSummary,
-              });
-        void writeClipboardText(text).then((ok) => {
-          if (ok) {
-            if (onToast) {
-              onToast("success", "已写入剪贴板", result.message);
-            } else {
-              showToast(result.message, "success");
-            }
-          } else if (onToast) {
-            onToast("info", "已生成参数片段", result.message);
-          } else {
-            showToast(result.message, "success");
-          }
-        });
-      }
     },
-    [effect.id, machine, onToast, showToast, tasteSummary],
+    [effect.id, onRequestCopy, showToast, tasteSummary],
   );
 
   const handleCopy = (kind: CopyKind) => {
@@ -280,39 +148,6 @@ export function EffectLabView({
   const handleReset = () => {
     setParams(mergeEffectParams(effect.id, initialParams));
     showToast("已重置为默认参数", "info");
-  };
-
-  const handleLocalSignIn = () => {
-    setLoginOpen(false);
-    const completion = machine.completeLogin();
-    if (quotaState.mode === "Guest") {
-      onAccountModeChange?.("Free");
-    }
-    const restored = completion.restored;
-    if (!restored) {
-      showToast(`Free · 剩余 ${completion.state.quota} 次`, "success");
-      return;
-    }
-    const restoredParams = mergeEffectParams(effect.id, restored.params);
-    setParams(restoredParams);
-    if (restored.vaultAccentHex) {
-      setAccent(restored.vaultAccentHex);
-      setSynced(true);
-    }
-    if (restored.action === "publish") {
-      showToast("已恢复参数 · 继续发布组件", "success");
-      openPublishFlow(restored.vaultAccentHex);
-      return;
-    }
-    performCopy(
-      restored.action === "prompt" ? "prompt" : "react",
-      restoredParams,
-      restored.vaultAccentHex,
-    );
-  };
-
-  const handleOAuthEntry = () => {
-    showToast("联网 OAuth 契约入口 · 开发环境请使用本地体验登录", "info");
   };
 
   const updateParam = (control: EffectControl, value: EffectParamValue) => {
@@ -491,10 +326,6 @@ export function EffectLabView({
   const paper = surface === "paper";
   const balanceCopy = getQuotaBalanceCopy(quotaState.mode, quotaState.quota);
   const costCopy = getQuotaCostCopy(quotaState.mode);
-  const pendingSummary = summarizeEffectParams(
-    pending?.effectId ?? effect.id,
-    pending?.params ?? params,
-  );
 
   return (
     <div
@@ -723,50 +554,6 @@ export function EffectLabView({
           </button>
         </div>
       </footer>
-
-      <LoginDialog
-        open={loginOpen}
-        effectTitle={pending ? resolveEffect(pending.effectId).title : effect.title}
-        paramSummary={pendingSummary}
-        pending={pending}
-        onClose={() => setLoginOpen(false)}
-        onLocalSignIn={handleLocalSignIn}
-        onOAuthSignIn={handleOAuthEntry}
-      />
-
-      <ZeroQuotaDialog
-        open={zeroOpen}
-        onClose={() => setZeroOpen(false)}
-        onUpgradePro={() => {
-          setZeroOpen(false);
-          changeAccountMode("Pro");
-          showToast("Pro · 复制不限次数", "success");
-        }}
-        onOpenPublish={() => {
-          setZeroOpen(false);
-          requestPublish();
-        }}
-      />
-
-      {selfPublishOpen && (
-        <PublishComponentDrawer
-          open={selfPublishOpen}
-          defaultName={effect.title}
-          defaultSummary={effect.description}
-          effectId={effect.id}
-          params={params}
-          accentHex={activeAccent}
-          accountMode={quotaState.mode}
-          onClose={() => setSelfPublishOpen(false)}
-          onToast={(tone, title, subtitle) => {
-            if (onToast) {
-              onToast(tone, title, subtitle);
-            } else {
-              showToast(subtitle ? `${title} · ${subtitle}` : title, tone);
-            }
-          }}
-        />
-      )}
 
       {!onToast && toast && (
         <div

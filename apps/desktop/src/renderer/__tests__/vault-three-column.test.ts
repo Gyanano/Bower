@@ -16,7 +16,7 @@ import { ComponentStudio } from "@/components/studio/ComponentStudio";
 import { TasteDnaPanel } from "@/components/vault/TasteDnaPanel";
 import { VaultView } from "@/components/vault/VaultView";
 import { hydrateInspiration } from "@/lib/host-bridge-adapter";
-import { createQuotaMachine } from "@/lib/quota-state";
+import { createInitialQuotaState } from "@/lib/quota-state";
 import {
   addVaultTag,
   buildVaultDesignMd,
@@ -616,8 +616,8 @@ describe("Vault three-column shell", () => {
     }
     expect(fallbackMd).toContain("prefers-reduced-motion");
 
-    const quota = createQuotaMachine({ storage: null, initialMode: "Free" });
-    expect(quota.getState().quota).toBe(2);
+    const quota = createInitialQuotaState();
+    const quotaBefore = JSON.stringify(quota);
     let written = "";
     const ok = await copyVaultDesignMd({
       taste,
@@ -630,9 +630,10 @@ describe("Vault three-column shell", () => {
     expect(written).toBe(ok.content);
     expect(written).toContain("# Test Taste DNA");
     expect(written).toContain("Motion Tokens");
-    // Copying DESIGN.md is free and must never touch quota state
-    expect(quota.getState().quota).toBe(2);
-    expect(quota.getState().mode).toBe("Free");
+    // Copying DESIGN.md is free and must never touch auth/quota state
+    expect(JSON.stringify(quota)).toBe(quotaBefore);
+    expect(quota.authenticated).toBe(false);
+    expect(quota.mode).toBe("Guest");
 
     const failed = await copyVaultDesignMd({
       taste,
@@ -676,7 +677,8 @@ describe("Vault three-column shell", () => {
       "utf8",
     );
     expect(panelSource).not.toContain("createQuotaMachine");
-    expect(panelSource).not.toContain("requestAction");
+    expect(panelSource).not.toContain("createRendererSupabaseClient");
+    expect(panelSource).not.toContain("consume_copy_quota");
     expect(panelSource).not.toContain("扣 1 次");
   });
 

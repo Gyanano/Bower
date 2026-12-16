@@ -26,11 +26,13 @@ import {
   type VaultStartupState,
   type VaultStatus,
 } from "@bower/shared";
+import type { Session, SupabaseClient } from "@supabase/supabase-js";
 import { AlertTriangle, FolderOpen, RefreshCw } from "lucide-react";
 import * as React from "react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExploreView } from "@/components/explore/ExploreView";
 import { EffectLabView } from "@/components/lab/EffectLabView";
+import { AuthDialog, ZeroQuotaDialog } from "@/components/lab/QuotaDialogs";
 import { BowerNextShell, type BowerNextView } from "@/components/shell";
 import type { QuickLookItem } from "@/components/smoothui/quick-look-modal";
 import { buildManualComponentDraftInput } from "@/components/studio/manual-draft";
@@ -49,6 +51,17 @@ import {
   ToastCenter,
 } from "@/components/workbench/toast-center";
 import {
+  type AuthActionResult,
+  cancelGitHubSignIn,
+  fetchAccountProfile,
+  sendEmailOtp,
+  signInWithGitHub,
+  signInWithPassword,
+  signOutAccount,
+  signUpWithPassword,
+  verifyEmailOtp,
+} from "@/lib/auth-service";
+import {
   type CaptureScope,
   DEFAULT_PERSONAL_TASTE_NAME,
   DEFAULT_PERSONAL_TASTE_SLUG,
@@ -61,6 +74,7 @@ import {
   shouldIgnoreGlobalPasteEvent,
   shouldResetScopeOnVaultTransition,
 } from "@/lib/capture-routing";
+import { submitCommunityEffect } from "@/lib/community-publish";
 import {
   attachDeepLinkLifecycle,
   requestAndCopyPairingCode,
@@ -90,12 +104,22 @@ import {
 } from "@/lib/host-bridge-adapter";
 import { resolveAnchoredQuickLookIndex } from "@/lib/media-layout";
 import {
-  type AccountMode,
-  createQuotaMachine,
-  FREE_INITIAL_QUOTA,
+  type CopyRequestInput,
+  createInitialQuotaState,
+  createSingleFlightRunner,
+  executeQuotaCopy,
+  gateCopyRequest,
   getQuotaBalanceCopy,
   getQuotaCostCopy,
+  normalizeSupabaseError,
+  type PendingCopyAction,
+  type QuotaCopyExecutionResult,
+  type QuotaState,
+  quotaStateFromProfile,
+  SUPABASE_UNCONFIGURED_MESSAGE,
+  type SupabaseRpcLike,
 } from "@/lib/quota-state";
+import { createRendererSupabaseClient } from "@/lib/supabase-client";
 import {
   aggregateCorpusPalette,
   type BoundAiKeyDraft,
@@ -168,6 +192,34 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+async function writeClipboardText(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to the legacy DOM copy path.
+  }
+  try {
+    if (typeof document === "undefined" || typeof document.execCommand !== "function") {
+      return false;
+    }
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.left = "-9999px";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 type MotionMediaKind = "video" | "gif";
 
 interface MotionCursorState {
@@ -234,14 +286,29 @@ export function App() {
     accentHex?: string | null;
   }>({});
   const [accountPopoverOpen, setAccountPopoverOpen] = useState(false);
-  const [quotaMachine] = useState(() =>
-    createQuotaMachine({
-      storage: typeof window !== "undefined" ? window.localStorage : null,
-      initialMode:
-        typeof navigator !== "undefined" && navigator.onLine === false ? "Offline" : "Guest",
-    }),
+  const [supabase] = useState<SupabaseClient | null>(() => {
+    try {
+      return createRendererSupabaseClient({
+        bridge: typeof window !== "undefined" && hasHostBridge() ? getHostBridge() : null,
+      });
+    } catch {
+      return null;
+    }
+  });
+  const supabaseRef = useRef<SupabaseClient | null>(supabase);
+  supabaseRef.current = supabase;
+  const initialOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+  const [quotaState, setQuotaState] = useState<QuotaState>(() =>
+    createInitialQuotaState({ offline: initialOffline }),
   );
-  const [quotaState, setQuotaState] = useState(() => quotaMachine.getState());
+  const quotaStateRef = useRef(quotaState);
+  quotaStateRef.current = quotaState;
+  const [authStatus, setAuthStatus] = useState<"loading" | "unauthenticated" | "authenticated">(
+    supabase ? "loading" : "unauthenticated",
+  );
+  const [authDialogOpen, setAuthDialogOpen] = useState(false);
+  const [zeroQuotaOpen, setZeroQuotaOpen] = useState(false);
+  const copyGuardRef = useRef(createSingleFlightRunner());
   const [replicateSeedSourceId, setReplicateSeedSourceId] = useState<string | null>(null);
 
   // Drawers & Modals
@@ -398,10 +465,6 @@ export function App() {
   }, [currentSession]);
 
   useEffect(() => {
-    return quotaMachine.subscribe(setQuotaState);
-  }, [quotaMachine]);
-
-  useEffect(() => {
     activeTasteSlugRef.current = activeTasteSlug;
   }, [activeTasteSlug]);
 
@@ -467,6 +530,337 @@ export function App() {
   const dismissStatusToast = useCallback((id: string) => {
     setStatusToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  // ---------------------------------------------------------------------------
+  // Real Supabase Auth + atomic consume_copy_quota orchestration
+  // ---------------------------------------------------------------------------
+  const commitQuotaState = useCallback((updater: (prev: QuotaState) => QuotaState) => {
+    const next = updater(quotaStateRef.current);
+    quotaStateRef.current = next;
+    setQuotaState(next);
+  }, []);
+
+  const applyCopyResult = useCallback(
+    (result: QuotaCopyExecutionResult, requestPending?: PendingCopyAction) => {
+      if (result.outcome === "allowed") {
+        commitQuotaState(() => result.state);
+        pushStatusToast(
+          "success",
+          result.wroteClipboard ? "已写入剪贴板" : "复制内容已生成",
+          result.message,
+        );
+        setAuthDialogOpen(false);
+        return;
+      }
+      if (result.outcome === "quota-exhausted") {
+        commitQuotaState(() => result.state);
+        setAuthDialogOpen(false);
+        setZeroQuotaOpen(true);
+        pushStatusToast("info", "剩余 0 次", result.message);
+        return;
+      }
+      if (result.outcome === "auth-required") {
+        commitQuotaState((prev) => ({
+          ...result.state,
+          authenticated: false,
+          mode: "Guest",
+          pending: requestPending ?? prev.pending,
+        }));
+        setAuthDialogOpen(true);
+        pushStatusToast("info", "请重新登录", result.message);
+        return;
+      }
+      commitQuotaState(() => result.state);
+      const title =
+        result.error?.kind === "migration-missing"
+          ? "Supabase 迁移尚未执行"
+          : result.error?.kind === "offline"
+            ? "当前离线"
+            : result.outcome === "error"
+              ? "无法完成复制"
+              : "无法复制";
+      pushStatusToast(result.outcome === "error" ? "error" : "info", title, result.message);
+    },
+    [commitQuotaState, pushStatusToast],
+  );
+
+  const resumePendingCopy = useCallback(async () => {
+    const current = quotaStateRef.current;
+    const pending = current.pending;
+    if (!pending || !current.authenticated) {
+      return;
+    }
+    await copyGuardRef.current.run(`resume:${pending.effectSlug}:${pending.copyKind}`, async () => {
+      const result = await executeQuotaCopy(quotaStateRef.current, pending, {
+        client: supabaseRef.current as unknown as SupabaseRpcLike | null,
+        writeClipboard: writeClipboardText,
+        isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
+      });
+      applyCopyResult(result, pending);
+      if (result.outcome === "allowed" || result.outcome === "quota-exhausted") {
+        setAuthDialogOpen(false);
+      }
+    });
+  }, [applyCopyResult]);
+
+  const syncAuthSession = useCallback(
+    async (session: Session | null) => {
+      const user = session?.user ?? null;
+      if (!user) {
+        setAuthStatus("unauthenticated");
+        commitQuotaState((prev) =>
+          createInitialQuotaState({
+            offline: prev.offline,
+            storageMode: prev.storageMode,
+            pending: prev.pending,
+          }),
+        );
+        return;
+      }
+      setAuthStatus("authenticated");
+      const client = supabaseRef.current;
+      const metadata = user.user_metadata as Record<string, unknown> | undefined;
+      const metaName =
+        (typeof metadata?.full_name === "string" && metadata.full_name.trim()) ||
+        (typeof metadata?.name === "string" && metadata.name.trim()) ||
+        (typeof metadata?.user_name === "string" && metadata.user_name.trim()) ||
+        null;
+      if (!client) {
+        pushStatusToast("error", "账号服务未配置", SUPABASE_UNCONFIGURED_MESSAGE);
+        return;
+      }
+      const profileResult = await fetchAccountProfile(client, user.id);
+      if (!profileResult.ok) {
+        pushStatusToast("error", "读取账号资料失败", profileResult.error.message);
+        commitQuotaState((prev) => ({
+          ...prev,
+          authenticated: true,
+          userId: user.id,
+          email: user.email ?? prev.email,
+          displayName: prev.displayName ?? metaName,
+          tier: "free",
+          mode: "Free",
+          freeQuota: 0,
+          bonusQuota: 0,
+          quota: 0,
+        }));
+        return;
+      }
+      const profile = profileResult.profile;
+      commitQuotaState((prev) =>
+        quotaStateFromProfile(profile, {
+          pending: prev.pending,
+          offline: prev.offline,
+          storageMode: prev.storageMode,
+        }),
+      );
+      await resumePendingCopy();
+    },
+    [commitQuotaState, pushStatusToast, resumePendingCopy],
+  );
+
+  const handleCopyRequest = useCallback(
+    async (input: CopyRequestInput) => {
+      const gate = gateCopyRequest(quotaStateRef.current, input);
+      if (gate.kind === "login-required") {
+        commitQuotaState(() => gate.state);
+        setAuthDialogOpen(true);
+        pushStatusToast("info", "登录后自动继续复制", gate.message);
+        return;
+      }
+      const pending = gate.pending;
+      await copyGuardRef.current.run(
+        `copy:${pending.effectSlug}:${pending.copyKind}:${pending.content.length}`,
+        async () => {
+          const result = await executeQuotaCopy(quotaStateRef.current, pending, {
+            client: supabaseRef.current as unknown as SupabaseRpcLike | null,
+            writeClipboard: writeClipboardText,
+            isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
+          });
+          applyCopyResult(result, pending);
+        },
+      );
+    },
+    [applyCopyResult, commitQuotaState, pushStatusToast],
+  );
+
+  const handleSendEmailOtp = useCallback(async (email: string): Promise<AuthActionResult> => {
+    const client = supabaseRef.current;
+    if (!client) {
+      return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
+    }
+    return sendEmailOtp(client, email);
+  }, []);
+
+  const handleVerifyEmailOtp = useCallback(
+    async (email: string, token: string): Promise<AuthActionResult> => {
+      const client = supabaseRef.current;
+      if (!client) {
+        return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
+      }
+      const result = await verifyEmailOtp(client, email, token);
+      if (result.ok && result.session) {
+        await syncAuthSession(result.session);
+      }
+      return result;
+    },
+    [syncAuthSession],
+  );
+
+  const handlePasswordSignIn = useCallback(
+    async (email: string, password: string): Promise<AuthActionResult> => {
+      const client = supabaseRef.current;
+      if (!client) {
+        return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
+      }
+      const result = await signInWithPassword(client, email, password);
+      if (result.ok && result.session) {
+        await syncAuthSession(result.session);
+      }
+      return result;
+    },
+    [syncAuthSession],
+  );
+
+  const handlePasswordSignUp = useCallback(
+    async (email: string, password: string): Promise<AuthActionResult> => {
+      const client = supabaseRef.current;
+      if (!client) {
+        return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
+      }
+      const result = await signUpWithPassword(client, email, password);
+      if (result.ok && result.session) {
+        await syncAuthSession(result.session);
+      }
+      return result;
+    },
+    [syncAuthSession],
+  );
+
+  const handleGitHubSignIn = useCallback(async (): Promise<AuthActionResult> => {
+    const client = supabaseRef.current;
+    if (!client) {
+      return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
+    }
+    if (!hasHostBridge()) {
+      return { ok: false, message: "桌面端桥接不可用，无法发起 GitHub 登录" };
+    }
+    const result = await signInWithGitHub(client, getHostBridge().auth);
+    if (result.ok && result.session) {
+      await syncAuthSession(result.session);
+    }
+    return result;
+  }, [syncAuthSession]);
+
+  const handleCancelGitHub = useCallback(async () => {
+    if (!hasHostBridge()) {
+      return;
+    }
+    await cancelGitHubSignIn(getHostBridge().auth);
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    const client = supabaseRef.current;
+    const bridge = hasHostBridge() ? getHostBridge() : null;
+    await signOutAccount(client, bridge ? () => bridge.auth.storageClear() : null);
+    setAuthStatus("unauthenticated");
+    setAccountPopoverOpen(false);
+    setAuthDialogOpen(false);
+    setZeroQuotaOpen(false);
+    commitQuotaState((prev) =>
+      createInitialQuotaState({
+        offline: prev.offline,
+        storageMode: prev.storageMode,
+        pending: null,
+      }),
+    );
+    pushStatusToast("info", "已退出登录", "本地暗房与已有素材不受影响");
+  }, [commitQuotaState, pushStatusToast]);
+
+  useEffect(() => {
+    const client = supabaseRef.current;
+    let disposed = false;
+    let unsubscribe: (() => void) | null = null;
+    const updateOnlineState = () => {
+      if (typeof navigator === "undefined") {
+        return;
+      }
+      const offline = navigator.onLine === false;
+      commitQuotaState((prev) => (prev.offline === offline ? prev : { ...prev, offline }));
+    };
+    window.addEventListener("online", updateOnlineState);
+    window.addEventListener("offline", updateOnlineState);
+
+    if (!client) {
+      setAuthStatus("unauthenticated");
+      return () => {
+        disposed = true;
+        window.removeEventListener("online", updateOnlineState);
+        window.removeEventListener("offline", updateOnlineState);
+      };
+    }
+
+    void (async () => {
+      if (hasHostBridge()) {
+        try {
+          const status = await getHostBridge().auth.storageStatus();
+          if (!disposed) {
+            commitQuotaState((prev) => ({ ...prev, storageMode: status.mode }));
+          }
+        } catch {
+          // Keep default status; storage adapter degrades gracefully.
+        }
+      }
+      try {
+        const { data } = await client.auth.getSession();
+        if (disposed) {
+          return;
+        }
+        if (data.session?.user) {
+          await syncAuthSession(data.session);
+        } else {
+          setAuthStatus("unauthenticated");
+        }
+      } catch (error) {
+        if (!disposed) {
+          setAuthStatus("unauthenticated");
+          pushStatusToast("error", "读取账号会话失败", normalizeSupabaseError(error).message);
+        }
+      }
+      if (disposed) {
+        return;
+      }
+      const { data: subscription } = client.auth.onAuthStateChange((event, session) => {
+        if (disposed) {
+          return;
+        }
+        if (event === "SIGNED_OUT") {
+          setAuthStatus("unauthenticated");
+          commitQuotaState((prev) =>
+            createInitialQuotaState({
+              offline: prev.offline,
+              storageMode: prev.storageMode,
+              pending: null,
+            }),
+          );
+          return;
+        }
+        if (session?.user) {
+          void syncAuthSession(session);
+        }
+      });
+      unsubscribe = () => {
+        subscription.subscription.unsubscribe();
+      };
+    })();
+
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+      window.removeEventListener("online", updateOnlineState);
+      window.removeEventListener("offline", updateOnlineState);
+    };
+  }, [commitQuotaState, pushStatusToast, syncAuthSession]);
 
   // Hydrate authoritative host theme (Electron main settings.json) on mount before writing back
   useEffect(() => {
@@ -2731,41 +3125,54 @@ export function App() {
     [],
   );
 
-  const handleAccountModeChange = useCallback(
-    (mode: AccountMode) => {
-      quotaMachine.setAccountMode(mode);
-    },
-    [quotaMachine],
-  );
-
   const shellAccount = useMemo(() => {
-    const mode = quotaState.mode;
-    if (mode === "Pro") {
+    const identity = quotaState.displayName ?? quotaState.email ?? undefined;
+    if (!quotaState.authenticated) {
+      return {
+        authenticated: false,
+        offline: quotaState.offline,
+        plan: "Guest",
+        planLabel: "登录 / 注册",
+      };
+    }
+    if (quotaState.tier === "pro") {
       return {
         authenticated: true,
+        offline: quotaState.offline,
         plan: "Pro",
         planLabel: "Pro",
+        displayName: identity,
+        email: quotaState.email ?? undefined,
         quotaUsed: 0,
         quotaLimit: null,
       };
     }
-    if (mode === "Free") {
-      return {
-        authenticated: true,
-        plan: "Free",
-        planLabel: "Free",
-        quotaUsed: Math.max(0, FREE_INITIAL_QUOTA - quotaState.quota),
-        quotaLimit: FREE_INITIAL_QUOTA,
-        quotaRemaining: quotaState.quota,
-      };
-    }
     return {
-      authenticated: false,
-      offline: true,
-      plan: mode,
-      planLabel: mode === "Offline" ? "离线" : "免登录",
+      authenticated: true,
+      offline: quotaState.offline,
+      plan: "Free",
+      planLabel: "Free",
+      displayName: identity,
+      email: quotaState.email ?? undefined,
+      quotaUsed: 0,
+      quotaLimit: null,
+      quotaRemaining: quotaState.quota,
     };
   }, [quotaState]);
+
+  const handleOpenProSubscription = useCallback(async () => {
+    setZeroQuotaOpen(false);
+    if (!hasHostBridge()) {
+      pushStatusToast("info", "请前往 Bower 官方订阅页开通 Pro", "桌面端桥接不可用");
+      return;
+    }
+    try {
+      await getHostBridge().app.openExternal("https://bower.app/pricing");
+      pushStatusToast("info", "已打开 Pro 订阅页面", "完成订阅后请退出并重新登录刷新账号权益");
+    } catch (error) {
+      pushStatusToast("error", "打开订阅页面失败", describeError(error));
+    }
+  }, [pushStatusToast]);
 
   const vaultPaletteOklch = useMemo(
     () => ribbonPaletteDots.map((dot) => dot.colorValue),
@@ -2783,6 +3190,18 @@ export function App() {
     () => resolveVaultTasteSummary(activeTasteDetail, vaultPreviewTokens),
     [activeTasteDetail, vaultPreviewTokens],
   );
+
+  const handleZeroOpenPublish = useCallback(() => {
+    setZeroQuotaOpen(false);
+    if (!quotaStateRef.current.authenticated) {
+      setAuthDialogOpen(true);
+      return;
+    }
+    openPublishDrawer({
+      effectId: activeEffectId,
+      accentHex: labAccentOverride ?? vaultAccentHex,
+    });
+  }, [activeEffectId, labAccentOverride, openPublishDrawer, vaultAccentHex]);
 
   const vaultItems = useMemo(() => {
     if (supplementalItemsById.size === 0) return allInspirations;
@@ -3203,8 +3622,20 @@ export function App() {
         theme={theme}
         onToggleTheme={handleToggleTheme}
         account={shellAccount}
-        onAccountClick={() => setAccountPopoverOpen((open) => !open)}
-        onPublishComponent={() => openPublishDrawer({ accentHex: vaultAccentHex })}
+        onAccountClick={() => {
+          if (quotaStateRef.current.authenticated) {
+            setAccountPopoverOpen((open) => !open);
+          } else {
+            setAccountPopoverOpen(false);
+            setAuthDialogOpen(true);
+          }
+        }}
+        onPublishComponent={() =>
+          openPublishDrawer({
+            effectId: activeEffectId,
+            accentHex: labAccentOverride ?? vaultAccentHex,
+          })
+        }
         onOpenVault={() => setSettingsDrawerOpen(true)}
         onOpenSettings={() => setSettingsDrawerOpen(true)}
         paletteOpen={paletteOpen}
@@ -3321,18 +3752,9 @@ export function App() {
               effectId={activeEffectId}
               vaultAccentHex={labAccentOverride ?? vaultAccentHex}
               tasteSummary={labTasteSummaryOverride ?? vaultTasteSummary}
-              accountMode={quotaState.mode}
-              onAccountModeChange={handleAccountModeChange}
-              quotaMachine={quotaMachine}
               quotaState={quotaState}
+              onRequestCopy={handleCopyRequest}
               onBack={() => setActiveView("explore")}
-              onOpenPublish={(defaultName) =>
-                openPublishDrawer({
-                  defaultName,
-                  effectId: activeEffectId,
-                  accentHex: labAccentOverride ?? vaultAccentHex,
-                })
-              }
               onToast={pushStatusToast}
               className="h-full"
             />
@@ -3431,62 +3853,65 @@ export function App() {
                 <span aria-hidden="true">×</span>
               </button>
             </div>
-            <p className="mt-2 text-[12px] font-medium text-[var(--bn-ink)]">
-              {getQuotaBalanceCopy(quotaState.mode, quotaState.quota)}
-            </p>
-            <p className="mt-1 text-[11px] leading-relaxed text-[var(--bn-dim)]">
-              {getQuotaCostCopy(quotaState.mode)}
-            </p>
-            <div className="mt-3 grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  const nextState = quotaMachine.setAccountMode("Free");
-                  setAccountPopoverOpen(false);
-                  pushStatusToast(
-                    "success",
-                    "已本地登录 Free",
-                    `当前剩余 ${nextState.quota} 次复制额度，暗房功能完整可用`,
-                  );
-                }}
-                className="bn-cta h-8 cursor-pointer rounded-[7px] px-2 text-[11px] font-semibold"
-              >
-                本地登录 · Free
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  quotaMachine.setAccountMode("Pro");
-                  setAccountPopoverOpen(false);
-                  pushStatusToast("success", "已切换 Pro 体验", "复制不扣次数");
-                }}
-                className="h-8 cursor-pointer rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2 text-[11px] font-medium text-[var(--bn-ink)]"
-              >
-                切换 Pro
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  quotaMachine.setAccountMode("Offline");
-                  setAccountPopoverOpen(false);
-                  pushStatusToast("info", "已切换离线模式", "云端操作暂停，本地暗房仍可使用");
-                }}
-                className="h-8 cursor-pointer rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2 text-[11px] font-medium text-[var(--bn-ink)]"
-              >
-                离线模式
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  quotaMachine.setAccountMode("Guest");
-                  setAccountPopoverOpen(false);
-                  pushStatusToast("info", "已退出登录", "离线免登录，本地暗房完整可用");
-                }}
-                className="h-8 cursor-pointer rounded-[7px] border border-[var(--bn-line)] bg-transparent px-2 text-[11px] font-medium text-[var(--bn-dim)]"
-              >
-                退出到免登录
-              </button>
-            </div>
+            {authStatus === "loading" && (
+              <p className="mt-2 text-[12px] text-[var(--bn-dim)]">正在读取账号状态…</p>
+            )}
+            {quotaState.authenticated ? (
+              <>
+                <p className="mt-2 truncate text-[12px] font-medium text-[var(--bn-ink)]">
+                  {quotaState.displayName ?? quotaState.email ?? "已登录账号"}
+                </p>
+                {quotaState.email && quotaState.displayName && (
+                  <p className="mt-0.5 truncate text-[11px] text-[var(--bn-dim)]">
+                    {quotaState.email}
+                  </p>
+                )}
+                <p className="mt-2 text-[12px] font-medium text-[var(--bn-ink)]">
+                  {getQuotaBalanceCopy(quotaState.mode, quotaState.quota)}
+                </p>
+                <p className="mt-1 text-[11px] leading-relaxed text-[var(--bn-dim)]">
+                  {getQuotaCostCopy(quotaState.mode)}
+                </p>
+                {quotaState.storageMode === "memory-only" && (
+                  <p
+                    data-testid="account-memory-storage-warning"
+                    className="mt-2 text-[10.5px] leading-relaxed text-[var(--bn-dim)]"
+                  >
+                    系统加密存储不可用，会话仅保存在内存中。
+                  </p>
+                )}
+                <div className="mt-3 flex flex-col gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="account-signout-button"
+                    onClick={() => void handleSignOut()}
+                    className="h-8 cursor-pointer rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2 text-[11.5px] font-medium text-[var(--bn-ink)]"
+                  >
+                    退出登录
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="mt-2 text-[12px] font-medium text-[var(--bn-ink)]">登录 / 注册</p>
+                <p className="mt-1 text-[11px] leading-relaxed text-[var(--bn-dim)]">
+                  {quotaState.offline
+                    ? "当前离线或无法连接账号服务，请联网后重试"
+                    : "使用 Supabase 邮箱验证码、邮箱密码或 GitHub PKCE 登录，云端配额自动同步。"}
+                </p>
+                <button
+                  type="button"
+                  data-testid="account-login-button"
+                  onClick={() => {
+                    setAccountPopoverOpen(false);
+                    setAuthDialogOpen(true);
+                  }}
+                  className="bn-cta mt-3 h-8 w-full cursor-pointer rounded-[7px] px-2 text-[11.5px] font-semibold"
+                >
+                  登录 / 注册
+                </button>
+              </>
+            )}
             <p className="mt-2.5 text-[10.5px] leading-relaxed text-[var(--bn-dim)]">
               DESIGN.md 复制始终免登录、零扣次；离线无网时本地暗房、Taste DNA 与 50/50
               复刻照常可用。
@@ -3768,13 +4193,56 @@ export function App() {
               onClose={() => setPublishDrawerOpen(false)}
               onToast={pushStatusToast}
               onPublish={async (payload) => {
-                pushStatusToast("success", "组件已提交发布", payload.name);
-                setPublishDrawerOpen(false);
+                const current = quotaStateRef.current;
+                if (!current.authenticated || !current.userId) {
+                  throw new Error("请先登录账号后再提交发布");
+                }
+                if (current.offline) {
+                  throw new Error("当前离线或无法连接账号服务，请联网后重试");
+                }
+                const client = supabaseRef.current;
+                if (!client) {
+                  throw new Error(SUPABASE_UNCONFIGURED_MESSAGE);
+                }
+                const result = await submitCommunityEffect(client, {
+                  userId: current.userId,
+                  effectId: publishDefaults.effectId ?? payload.effectId,
+                  name: payload.name,
+                  summary: payload.summary,
+                  tags: payload.tags,
+                  params: payload.params,
+                  accentHex: payload.accentHex,
+                });
+                if (!result.ok) {
+                  throw new Error(result.error.message);
+                }
               }}
             />
           </Suspense>
         </PanelErrorBoundary>
       )}
+
+      <AuthDialog
+        open={authDialogOpen}
+        pending={quotaState.pending}
+        configured={supabase !== null}
+        storageMode={quotaState.storageMode}
+        offline={quotaState.offline}
+        onClose={() => setAuthDialogOpen(false)}
+        onSendEmailOtp={handleSendEmailOtp}
+        onVerifyEmailOtp={handleVerifyEmailOtp}
+        onSignInWithPassword={handlePasswordSignIn}
+        onSignUpWithPassword={handlePasswordSignUp}
+        onSignInWithGitHub={handleGitHubSignIn}
+        onCancelGitHub={handleCancelGitHub}
+      />
+
+      <ZeroQuotaDialog
+        open={zeroQuotaOpen}
+        onClose={() => setZeroQuotaOpen(false)}
+        onUpgradePro={() => void handleOpenProSubscription()}
+        onOpenPublish={handleZeroOpenPublish}
+      />
 
       <ToastCenter
         dimensionToast={dimensionToast}

@@ -9,7 +9,13 @@ coverage/
 apps/desktop/resources/sandbox-runtime/
 *.tsbuildinfo
 .env
+.env.*
+!.env.example
+!.env.*.example
 .env.local
+.env.*.local
+apps/desktop/.env.local
+apps/desktop/.env.*.local
 .DS_Store
 Thumbs.db
 desktop.ini
@@ -17,4 +23,3 @@ desktop.ini
 docs/.vitepress/dist/
 docs/.vitepress/cache/
 .vercel
-.env*

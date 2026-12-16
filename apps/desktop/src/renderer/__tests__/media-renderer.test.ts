@@ -349,13 +349,11 @@ describe("media CSP and preload wiring", () => {
     expect(mainIndexSrc).toContain("media-src 'self'");
     expect(mainIndexSrc).toContain("BOWER_MEDIA_SCHEME}: blob:");
 
-    const exactCspMeta =
-      "script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' bower-media: data: blob:; media-src 'self' bower-media: blob:; font-src 'self' data:; connect-src 'self';";
-    expect(indexHtml).toContain(exactCspMeta);
-    expect(viteConfigSrc).toContain(exactCspMeta);
-    expect(viteConfigSrc).toContain(
-      "media-src 'self' bower-media: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:5173 ws://127.0.0.1:5173;",
-    );
+    const synchronizedCsp =
+      "script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' bower-media: data: blob:; media-src 'self' bower-media: blob:; font-src 'self' data:; connect-src 'self' https://*.supabase.co wss://*.supabase.co;";
+    expect(indexHtml).toContain(synchronizedCsp);
+    expect(viteConfigSrc).toContain("connect-src 'self' https://*.supabase.co wss://*.supabase.co");
+    expect(viteConfigSrc).toContain("http://127.0.0.1:5173 ws://127.0.0.1:5173");
 
     expect(preloadSrc).toContain("webUtils.getPathForFile");
     expect(preloadSrc).toContain("IPC_CHANNELS.inspirations.importMedia");

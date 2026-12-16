@@ -3510,15 +3510,19 @@ describe("Stage 2c Renderer Acceptance", () => {
     expect(appSrc).toContain("onSyncToLab={handleVaultSyncToLab}");
     expect(appSrc).toContain("buildVaultStudioHandoff");
     expect(appSrc).toContain("buildVaultAccentSyncPayload");
-    expect(appSrc).toContain("onAccountClick={() => setAccountPopoverOpen((open) => !open)}");
-    expect(appSrc).toContain("createQuotaMachine");
+    expect(appSrc).toContain("onAccountClick={() => {");
+    expect(appSrc).toContain("createRendererSupabaseClient");
     expect(appSrc).toContain("onOpenExtensionGuide={() => setPairingModalOpen(true)}");
     expect(appSrc).toContain("松开以收集到本机");
 
-    // Quota account pill persists via localStorage-backed quota machine and stays offline-capable
-    expect(appSrc).toContain('storage: typeof window !== "undefined" ? window.localStorage : null');
+    // Real Supabase auth/quota replaces mock localStorage quota counters
     expect(appSrc).toContain("getQuotaBalanceCopy(quotaState.mode, quotaState.quota)");
-    expect(appSrc).toContain("离线免登录，本地暗房完整可用");
+    expect(appSrc).toContain("createRendererSupabaseClient");
+    expect(appSrc).toContain("handleCopyRequest");
+    expect(appSrc).toContain("submitCommunityEffect");
+    expect(appSrc).toContain("AuthDialog");
+    expect(appSrc).not.toContain("createQuotaMachine");
+    expect(appSrc).not.toContain("window.localStorage");
 
     // 1280x800 full-stage composition: all 4 views rendered inside h-full stage with sticky lab dock
     expect(appSrc).toContain('className="h-full"');

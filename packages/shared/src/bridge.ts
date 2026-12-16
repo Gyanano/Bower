@@ -9,6 +9,9 @@ import type {
   ApplyTasteAiProposalInput,
   AppThemePreference,
   AppThemeState,
+  AuthOAuthCallbackResult,
+  AuthStartOAuthResult,
+  AuthStorageStatus,
   BatchUpdateInspirationDimensionsInput,
   BatchUpdateInspirationDimensionsResult,
   BoardEntity,
@@ -151,6 +154,17 @@ export interface BowerHostBridge {
     getPairingCode(): Promise<ExtensionBridgePairingCode>;
     setPort(port: number): Promise<ExtensionBridgeStatus>;
     rotatePairingToken(): Promise<ExtensionBridgePairingCode>;
+  };
+  auth: {
+    storageGetItem(key: string): Promise<string | null>;
+    storageSetItem(key: string, value: string): Promise<void>;
+    storageRemoveItem(key: string): Promise<void>;
+    storageClear(): Promise<void>;
+    storageStatus(): Promise<AuthStorageStatus>;
+    startOAuth(): Promise<AuthStartOAuthResult>;
+    waitOAuthCallback(): Promise<AuthOAuthCallbackResult>;
+    cancelOAuth(): Promise<void>;
+    openExternalUrl(url: string): Promise<void>;
   };
   media: {
     getBlobUrl(sha256: string, sessionKey?: string): string;
