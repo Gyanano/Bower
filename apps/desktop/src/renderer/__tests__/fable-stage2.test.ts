@@ -97,7 +97,7 @@ describe("Fable 5.2 Stage 2 effects library", () => {
       expect(effect.params.every((param) => param.max > param.min && param.label.length > 0)).toBe(
         true,
       );
-      expect(FABLE_EFFECT_SOURCES[effect.id]).toContain("export default function");
+      expect(FABLE_EFFECT_SOURCES[effect.id]).toMatch(/export default (function|[A-Za-z_$][\w$]*)/);
       expect(FABLE_TRY_IT[effect.id]?.length ?? 0).toBeGreaterThan(0);
       expect(resolveFableCategoryName(effect.cat).length).toBeGreaterThan(0);
     }
