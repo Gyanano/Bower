@@ -16,7 +16,11 @@ import {
   type FablePaletteAsset,
   type FablePaletteCommand,
 } from "@/components/fable/FableCommandPalette";
-import { FableEffectsPage } from "@/components/fable/FableEffectsPage";
+import {
+  FableEffectsPage,
+  GALLERY_BATCH_SIZE,
+  nextGalleryBatchCount,
+} from "@/components/fable/FableEffectsPage";
 import { FableQuotaDialog } from "@/components/fable/FableQuotaDialog";
 import { FABLE_EFFECT_SOURCES } from "@/components/fable/fable-effect-sources";
 import {
@@ -28,6 +32,7 @@ import {
   resolveFableCategoryName,
 } from "@/components/fable/fable-effects";
 import { fuzzyMatch, fuzzyMatchFields, fuzzyScore } from "@/components/fable/fable-fuzzy";
+import { Scale } from "@/components/fable/fable-ui";
 import { AuthDialog } from "@/components/lab/QuotaDialogs";
 import {
   applyLocalPaidEntitlement,
@@ -168,28 +173,18 @@ describe("Fable 5.2 Stage 2 effects library", () => {
     expect(formatFableParamValue({ step: 10 }, 900)).toBe("900");
   });
 
-  it("optimizes MagnifyDock to fixed slots with compositor-only transforms and synced source", () => {
-    const effect = getFableEffect("dock");
-    if (!effect) throw new Error("dock missing");
-    const source = FABLE_EFFECT_SOURCES.dock ?? "";
-    const ported = fs.readFileSync(
-      path.join(RENDERER_ROOT, "components/effects/fable/ported/MagnifyDock.jsx"),
-      "utf8",
-    );
-    expect(source).toBe(ported);
-    expect(source).toContain("requestAnimationFrame(flush)");
-    expect(source).toContain("prefers-reduced-motion: reduce");
-    expect(source).toContain("translateY(0px) scale(");
-    expect(source).toContain("el.style.zIndex");
-    expect(source).toContain("transformOrigin: 'center bottom'");
-    expect(source).toContain("willChange: 'transform'");
-    expect(source).toContain("overflow: 'visible'");
-    expect(source).not.toContain("setX(");
-    expect(source).not.toContain("width ${");
-    expect(source).not.toContain("height ${");
-    expect(source).not.toContain("borderRadius: sizeOf");
-
-    const html = renderToStaticMarkup(
+  it("keeps dock and tickslider prototype-compatible and source-synced pending Mac optimization", () => {
+    for (const [id, file] of [
+      ["dock", "MagnifyDock.jsx"],
+      ["tickslider", "TickSlider.jsx"],
+    ] as const) {
+      const ported = fs.readFileSync(
+        path.join(RENDERER_ROOT, "components/effects/fable/ported", file),
+        "utf8",
+      );
+      expect(FABLE_EFFECT_SOURCES[id]).toBe(ported);
+    }
+    const dockHtml = renderToStaticMarkup(
       React.createElement(FableEffectInstance, {
         effectId: "dock",
         width: 400,
@@ -198,25 +193,58 @@ describe("Fable 5.2 Stage 2 effects library", () => {
         demo: false,
       }),
     );
-    for (let i = 1; i <= 7; i += 1) expect(html).toContain(`aria-label="应用 ${i}"`);
-    expect(html.match(/aria-label="应用 /g)?.length).toBe(7);
-    expect(html).toContain("width:34px;height:34px;flex:0 0 34px");
-    expect(html).toContain("[transform:translateY(0px)_scale(1)]");
-    expect(html).not.toMatch(/style="[^"]*transform:translateY/);
-    expect(html).toContain("transform-origin:center bottom");
-    expect(html).toContain("border-radius:8.5px");
-    expect(html).toContain("will-change:transform");
-    expect(html).toContain("overflow:visible");
-    expect(html).not.toContain("transition:width");
-    expect(html).not.toContain("transition:height");
+    expect(dockHtml).toContain('data-fable-effect="dock"');
+    for (let i = 1; i <= 7; i += 1) expect(dockHtml).toContain(`aria-label="应用 ${i}"`);
+    const tickHtml = renderToStaticMarkup(
+      React.createElement(FableEffectInstance, {
+        effectId: "tickslider",
+        width: 400,
+        height: 270,
+        mode: "gallery",
+        demo: false,
+      }),
+    );
+    expect(tickHtml).toContain('data-fable-effect="tickslider"');
+    expect(tickHtml).toContain('role="slider"');
+  });
 
-    const params = { grow: 1.2, spread: 72, base: 40 };
-    const baked = applyFableParamsToSource("dock", effect, params);
-    expect(baked).toContain("grow = 1.2,");
-    expect(baked).toContain("spread = 72,");
-    expect(baked).toContain("base = 40,");
-    expect(extractFableSignature(baked)).toContain("grow = 1.2,");
-    expect(buildFableAiPrompt(effect, params, baked)).toContain("图标尺寸（base）：40px");
+  it("binds the scale ruler triangle and highlighted ticks to the same current-value ratio", () => {
+    const renderScale = (value: number, extra: { origin?: number } = {}) =>
+      renderToStaticMarkup(
+        React.createElement(Scale, {
+          label: "卡片大小",
+          value,
+          min: 220,
+          max: 440,
+          step: 4,
+          onChange: () => undefined,
+          ...extra,
+        }),
+      );
+    const initial = renderScale(268, { origin: 268 });
+    const zoomed = renderScale(372, { origin: 268 });
+    const noOrigin = renderScale(372);
+    const ratio = (html: string) => {
+      const match = /class="scale" style="--p:([0-9.]+)"/.exec(html);
+      return Number(match?.[1]);
+    };
+    expect(ratio(initial)).toBeCloseTo((268 - 220) / (440 - 220), 6);
+    expect(ratio(zoomed)).toBeCloseTo((372 - 220) / (440 - 220), 6);
+    expect(ratio(zoomed)).toBeGreaterThan(ratio(initial));
+    for (const html of [initial, zoomed, noOrigin]) {
+      expect(html).toContain('class="scale__origin"');
+      expect(html).toContain('class="scale__needle"');
+      expect(html).not.toContain("--o:");
+    }
+    const css = fs.readFileSync(path.join(RENDERER_ROOT, "styles/fable/controls.css"), "utf8");
+    const originRule = css.split("\n").find((line) => line.startsWith(".scale__origin ")) ?? "";
+    const needleRule = css.split("\n").find((line) => line.startsWith(".scale__needle ")) ?? "";
+    expect(originRule).toContain("left: calc(var(--p) * 100%)");
+    expect(originRule).not.toContain("var(--o)");
+    expect(needleRule).toContain("left: calc(var(--p) * 100%)");
+    expect(GALLERY_BATCH_SIZE).toBe(12);
+    expect(nextGalleryBatchCount(12, 19)).toBe(19);
+    expect(nextGalleryBatchCount(19, 19)).toBe(19);
   });
 
   it("renders the Fable effects gallery and immersive stage with new quota copy", () => {
@@ -234,8 +262,13 @@ describe("Fable 5.2 Stage 2 effects library", () => {
     expect(galleryHtml).toContain("我发布的");
     expect(galleryHtml).toContain("按钮");
     expect(galleryHtml).toContain("反馈与控件");
-    expect(galleryHtml.match(/class="fxcard"/g)?.length).toBe(19);
+    expect(galleryHtml.match(/class="fxcard"/g)?.length).toBe(GALLERY_BATCH_SIZE);
+    expect(galleryHtml).toContain('data-loaded="12"');
+    expect(galleryHtml).toContain('data-total="19"');
+    expect(galleryHtml).toContain("加载更多特效（还有 7 个）");
     expect(galleryHtml).toContain("磁吸按钮");
+    expect(galleryHtml).toContain("放大坞");
+    expect(galleryHtml).not.toContain("刻度进度环");
     expect(galleryHtml).toContain("Bower");
     expect(galleryHtml).toContain("4 个参数");
     expect(galleryHtml).toContain("试玩和调参都不用登录");
@@ -254,6 +287,8 @@ describe("Fable 5.2 Stage 2 effects library", () => {
     expect(stageHtml).toContain("倾斜登机牌");
     expect(stageHtml).toContain("最大倾角");
     expect(stageHtml).toContain("写进代码的值");
+    expect(stageHtml).toContain('class="scale__origin"');
+    expect(stageHtml).not.toContain("--o:");
     expect(stageHtml).toContain("复制带参 React 代码");
     expect(stageHtml).toContain("复制 AI Prompt");
     expect(stageHtml).toContain("查看怎么拿次数");

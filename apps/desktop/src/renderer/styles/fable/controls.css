@@ -60,7 +60,7 @@
 .scale__needle { position: absolute; left: calc(var(--p) * 100%); top: 3px; width: 2px; height: 18px; margin-left: -1px; background: var(--mark); pointer-events: none; transition: transform var(--t-quick); }
 .scale:hover .scale__needle { transform: scaleY(1.16); }
 .scale:has(input:focus-visible) .scale__needle { outline: 2px solid var(--mark); outline-offset: 2px; }
-.scale__origin { position: absolute; left: calc(var(--o) * 100%); bottom: 0; width: 0; height: 0; margin-left: -3px; border: 3px solid transparent; border-bottom: 4px solid var(--ink-3); border-top: 0; pointer-events: none; }
+.scale__origin { position: absolute; left: calc(var(--p) * 100%); bottom: 0; width: 0; height: 0; margin-left: -3px; border: 3px solid transparent; border-bottom: 4px solid var(--ink-3); border-top: 0; pointer-events: none; }
 .param { display: grid; grid-template-columns: 1fr auto; align-items: baseline; padding: 5px 0 3px; }
 .param__label { color: var(--ink-2); }
 .param__value { font: var(--text-strong); }

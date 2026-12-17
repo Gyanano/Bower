@@ -214,9 +214,7 @@ export function Scale({
       onPointerEnter={() => onHover?.(true)}
       onPointerLeave={() => onHover?.(false)}
     >
-      {origin != null && (
-        <i className="scale__origin" style={{ "--o": at(origin) } as React.CSSProperties} />
-      )}
+      <i className="scale__origin" aria-hidden="true" />
       <input
         type="range"
         aria-label={label}

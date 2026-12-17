@@ -46,6 +46,11 @@ export interface FableEffectsPageProps {
 }
 
 const CATEGORY_LABEL = new Map(FABLE_EFFECT_CATEGORIES);
+export const GALLERY_BATCH_SIZE = 12;
+
+export function nextGalleryBatchCount(current: number, total: number): number {
+  return Math.min(total, current + GALLERY_BATCH_SIZE);
+}
 
 function SourceRow({
   label,
@@ -166,11 +171,31 @@ const EffectCard = React.memo(function EffectCard({
 }): React.ReactElement {
   const stage = React.useRef<HTMLDivElement>(null);
   const { w, h } = useSize(stage);
+  const [visible, setVisible] = React.useState(() => typeof IntersectionObserver === "undefined");
+
+  React.useEffect(() => {
+    const el = stage.current;
+    if (!el) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (entry) setVisible(entry.isIntersecting);
+      },
+      { threshold: 0.01 },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   return (
     // biome-ignore lint/a11y/useSemanticElements: grid uses role=list and cards keep article semantics with role=listitem
-    <article className="fxcard" role="listitem">
+    <article className="fxcard" role="listitem" data-visible={visible ? "true" : "false"}>
       <div className="fxcard__stage" ref={stage}>
-        {w > 0 && h > 0 && (
+        {visible && w > 0 && h > 0 && (
           <FableEffectInstance
             effectId={effect.id}
             params={params}
@@ -233,6 +258,36 @@ function Gallery({
         : category === "all"
           ? "全部特效"
           : (CATEGORY_LABEL.get(category) ?? "全部特效");
+  const galleryRef = React.useRef<HTMLDivElement>(null);
+  const filterKey = `${category}\u0000${query}`;
+  const [lastFilterKey, setLastFilterKey] = React.useState(filterKey);
+  const [visibleCount, setVisibleCount] = React.useState(GALLERY_BATCH_SIZE);
+  if (lastFilterKey !== filterKey) {
+    setLastFilterKey(filterKey);
+    setVisibleCount(GALLERY_BATCH_SIZE);
+  }
+  const shown = list.slice(0, visibleCount);
+  const remaining = Math.max(0, list.length - shown.length);
+
+  const loadMore = React.useCallback(() => {
+    setVisibleCount((current) =>
+      nextGalleryBatchCount(Math.min(current, list.length), list.length),
+    );
+  }, [list.length]);
+
+  React.useEffect(() => {
+    const el = galleryRef.current;
+    if (!el) return;
+    el.scrollTop = 0;
+    el.dataset.filterKey = filterKey;
+  }, [filterKey]);
+
+  const handleGalleryScroll = (event: React.UIEvent<HTMLDivElement>) => {
+    if (remaining <= 0) return;
+    const el = event.currentTarget;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight <= 64) loadMore();
+  };
+
   return (
     <>
       <div className="bar">
@@ -257,23 +312,40 @@ function Gallery({
           />
         </div>
       </div>
-      <div className="gallery">
+      <div
+        className="gallery"
+        ref={galleryRef}
+        onScroll={handleGalleryScroll}
+        data-testid="fable-gallery"
+      >
         {list.length > 0 ? (
-          // biome-ignore lint/a11y/useSemanticElements: grid uses role=list so cards remain role=listitem
-          <div
-            className="gallery__grid"
-            role="list"
-            style={{ "--card": `${cardWidth}px` } as React.CSSProperties}
-          >
-            {list.map((effect) => (
-              <EffectCard
-                key={effect.id}
-                effect={effect}
-                params={paramsByEffect[effect.id]}
-                onOpen={onOpen}
-              />
-            ))}
-          </div>
+          <>
+            {/* biome-ignore lint/a11y/useSemanticElements: grid uses role=list so cards remain role=listitem */}
+            <div
+              className="gallery__grid"
+              role="list"
+              data-testid="fable-gallery-grid"
+              data-total={list.length}
+              data-loaded={shown.length}
+              style={{ "--card": `${cardWidth}px` } as React.CSSProperties}
+            >
+              {shown.map((effect) => (
+                <EffectCard
+                  key={effect.id}
+                  effect={effect}
+                  params={paramsByEffect[effect.id]}
+                  onOpen={onOpen}
+                />
+              ))}
+            </div>
+            {remaining > 0 && (
+              <div className="gallery__more">
+                <Button size="s" data-testid="gallery-load-more" onClick={loadMore}>
+                  加载更多特效（还有 {remaining} 个）
+                </Button>
+              </div>
+            )}
+          </>
         ) : category === "mine" ? (
           <div className="empty">
             <h2>你还没有发布组件</h2>
