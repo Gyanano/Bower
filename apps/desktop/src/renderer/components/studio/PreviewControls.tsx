@@ -3,7 +3,7 @@ import type {
   ComponentPreviewParams,
   ComponentPreviewViewport,
 } from "@bower/shared";
-import { SegmentedControl } from "@/components/ui";
+import { ChevronDown } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 export const PREVIEW_VIEWPORT_PRESETS: ReadonlyArray<{
@@ -46,57 +46,103 @@ export interface PreviewControlsProps {
   className?: string;
 }
 
+const SELECT_CLASS =
+  "h-6 min-w-0 cursor-pointer appearance-none bg-transparent pl-0 pr-2.5 text-[10px] font-medium text-[var(--bower-host-ink)] outline-none";
+
 export function PreviewControls({ params, onChange, className }: PreviewControlsProps) {
   const viewportChoice = findViewportPresetId(params.viewport);
   const scaleChoice =
-    SCALE_OPTIONS.find((option) => Math.abs(option.scale - params.scale) < 0.001)?.value ?? "1";
+    SCALE_OPTIONS.find((option) => Math.abs(option.scale - params.scale) < 0.001)?.value ?? "";
 
   return (
-    <div className={cn("flex flex-wrap items-center justify-between gap-2", className)}>
-      <div className="flex flex-wrap items-center gap-1.5">
-        <SegmentedControl
-          ariaLabel="预览视口"
-          options={PREVIEW_VIEWPORT_PRESETS.map((preset) => ({
-            value: preset.id,
-            label: preset.label,
-          }))}
+    <div
+      data-testid="preview-controls"
+      className={cn(
+        "flex h-9 min-w-0 flex-nowrap items-center gap-0.5 overflow-hidden rounded-[7px] border border-[var(--bower-host-border)] bg-[var(--bower-host-well)] px-1 shadow-[inset_0_1px_2px_rgba(0,0,0,0.18)]",
+        className,
+      )}
+    >
+      <label className="relative inline-flex h-7 shrink-0 items-center gap-0.5 rounded-[5px] px-0.5 text-[10px] text-[var(--bower-host-ink-3)] transition-colors duration-150 hover:bg-[var(--bower-host-surface)]">
+        <span className="shrink-0">视口</span>
+        <select
+          aria-label="预览视口"
           value={viewportChoice}
-          onValueChange={(value) => {
-            const preset = PREVIEW_VIEWPORT_PRESETS.find((item) => item.id === value);
+          onChange={(event) => {
+            const preset = PREVIEW_VIEWPORT_PRESETS.find((item) => item.id === event.target.value);
             if (preset) {
               onChange({ ...params, viewport: { ...preset.viewport } });
             }
           }}
+          className={cn(SELECT_CLASS, "w-[40px]")}
+        >
+          {PREVIEW_VIEWPORT_PRESETS.map((preset) => (
+            <option key={preset.id} value={preset.id}>
+              {preset.label}
+            </option>
+          ))}
+          <option value="custom">自定义</option>
+        </select>
+        <ChevronDown
+          className="pointer-events-none absolute right-1 size-2.5 text-[var(--bower-host-ink-3)]"
+          aria-hidden="true"
         />
-        <SegmentedControl
-          ariaLabel="预览背景"
-          options={BACKGROUND_OPTIONS.map((option) => ({
-            value: option.value,
-            label: option.label,
-          }))}
+      </label>
+
+      <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-[var(--bower-host-border)]" />
+
+      <label className="relative inline-flex h-7 shrink-0 items-center gap-0.5 rounded-[5px] px-0.5 text-[10px] text-[var(--bower-host-ink-3)] transition-colors duration-150 hover:bg-[var(--bower-host-surface)]">
+        <span className="shrink-0">背景</span>
+        <select
+          aria-label="预览背景"
           value={params.background}
-          onValueChange={(value) => {
-            onChange({ ...params, background: value });
+          onChange={(event) => {
+            onChange({ ...params, background: event.target.value as ComponentPreviewBackground });
           }}
+          className={cn(SELECT_CLASS, "w-[40px]")}
+        >
+          {BACKGROUND_OPTIONS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+        <ChevronDown
+          className="pointer-events-none absolute right-1 size-2.5 text-[var(--bower-host-ink-3)]"
+          aria-hidden="true"
         />
-        <SegmentedControl
-          ariaLabel="预览缩放"
-          options={SCALE_OPTIONS.map((option) => ({
-            value: option.value,
-            label: option.label,
-          }))}
+      </label>
+
+      <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-[var(--bower-host-border)]" />
+
+      <label className="relative inline-flex h-7 shrink-0 items-center gap-0.5 rounded-[5px] px-0.5 text-[10px] text-[var(--bower-host-ink-3)] transition-colors duration-150 hover:bg-[var(--bower-host-surface)]">
+        <span className="shrink-0">缩放</span>
+        <select
+          aria-label="预览缩放"
           value={scaleChoice}
-          onValueChange={(value) => {
-            const option = SCALE_OPTIONS.find((item) => item.value === value);
+          onChange={(event) => {
+            const option = SCALE_OPTIONS.find((item) => item.value === event.target.value);
             if (option) {
               onChange({ ...params, scale: option.scale });
             }
           }}
+          className={cn(SELECT_CLASS, "w-[42px]")}
+        >
+          {scaleChoice === "" ? <option value="">自定义</option> : null}
+          {SCALE_OPTIONS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+        <ChevronDown
+          className="pointer-events-none absolute right-1 size-2.5 text-[var(--bower-host-ink-3)]"
+          aria-hidden="true"
         />
-      </div>
-      <div className="font-mono text-[11px] tabular-nums text-[var(--bower-host-ink-3)]">
+      </label>
+
+      <span className="ml-auto shrink-0 whitespace-nowrap font-mono text-[9.5px] tabular-nums text-[var(--bower-host-ink-3)]">
         {params.viewport.width} × {params.viewport.height} · {Math.round(params.scale * 100)}%
-      </div>
+      </span>
     </div>
   );
 }

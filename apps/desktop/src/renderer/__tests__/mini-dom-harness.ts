@@ -170,6 +170,9 @@ export class MiniElement extends MiniNode {
   scrollTop = 0;
   scrollLeft = 0;
   paused = true;
+  selected = false;
+  defaultSelected = false;
+  disabled = false;
 
   pause(): void {
     this.paused = true;
@@ -276,6 +279,22 @@ export class MiniElement extends MiniNode {
       return;
     }
     this.childNodes = value ? [new MiniText(String(value), this.ownerDocument)] : [];
+  }
+
+  get options(): MiniElement[] {
+    const result: MiniElement[] = [];
+    const visit = (node: MiniNode) => {
+      for (const child of node.childNodes) {
+        if (child instanceof MiniElement) {
+          if (child.tagName === "OPTION") {
+            result.push(child);
+          }
+          visit(child);
+        }
+      }
+    };
+    visit(this);
+    return result;
   }
 
   get children(): MiniElement[] {

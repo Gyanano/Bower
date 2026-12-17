@@ -1,0 +1,561 @@
+import { ArrowLeft, Copy, Moon, Palette, RotateCcw, Sun } from "lucide-react";
+import * as React from "react";
+import { EffectInstance } from "@/components/effects/EffectInstance";
+import { BN_FONT, BN_MONO, BN_TOKENS } from "@/components/effects/tokens";
+import {
+  buildAiPrompt,
+  buildReactSnippet,
+  type EffectControl,
+  type EffectParams,
+  type EffectParamValue,
+  formatControlValue,
+  getEffectById,
+  mergeEffectParams,
+  SEED_EFFECTS,
+} from "@/lib/effect-registry";
+import {
+  type CopyRequestInput,
+  createInitialQuotaState,
+  getQuotaBalanceCopy,
+  getQuotaCostCopy,
+  type QuotaState,
+} from "@/lib/quota-state";
+import { cn } from "@/lib/utils";
+
+type CanvasRatio = "auto" | "16:9" | "4:3" | "1:1";
+type StageSurface = "darkroom" | "paper";
+type CopyKind = "react" | "prompt";
+
+const RATIO_VALUES: Record<Exclude<CanvasRatio, "auto">, number> = {
+  "16:9": 16 / 9,
+  "4:3": 4 / 3,
+  "1:1": 1,
+};
+
+export interface EffectLabViewProps {
+  effectId: string;
+  initialParams?: Readonly<EffectParams> | null;
+  vaultAccentHex?: string | null;
+  tasteSummary?: string | null;
+  /** Real Supabase account/quota state owned by App and shared with the shell. */
+  quotaState?: QuotaState;
+  /** Real copy request handler: stashes pending copy when logged out or runs consume_copy_quota RPC. */
+  onRequestCopy?: (input: CopyRequestInput) => void | Promise<void>;
+  onBack: () => void;
+  onToast?: (tone: "success" | "error" | "info", title: string, subtitle?: string) => void;
+  className?: string;
+}
+
+function resolveEffect(effectId: string) {
+  return getEffectById(effectId) ?? SEED_EFFECTS[0];
+}
+
+export function EffectLabView({
+  effectId,
+  initialParams,
+  vaultAccentHex,
+  tasteSummary,
+  quotaState: propQuotaState,
+  onRequestCopy,
+  onBack,
+  onToast,
+  className,
+}: EffectLabViewProps) {
+  const effect = resolveEffect(effectId);
+  const initialKey = JSON.stringify(initialParams ?? null);
+
+  const [params, setParams] = React.useState<EffectParams>(() =>
+    mergeEffectParams(effect.id, initialParams),
+  );
+  const [ratio, setRatio] = React.useState<CanvasRatio>("auto");
+  const [surface, setSurface] = React.useState<StageSurface>("darkroom");
+  const [synced, setSynced] = React.useState(false);
+  const [accent, setAccent] = React.useState<string | null>(null);
+  const [toast, setToast] = React.useState<{
+    message: string;
+    tone: "success" | "error" | "info";
+  } | null>(null);
+  const toastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [fallbackQuotaState] = React.useState(() => createInitialQuotaState());
+  const quotaState = propQuotaState ?? fallbackQuotaState;
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: initialKey intentionally resets params when the incoming preset changes
+  React.useEffect(() => {
+    setParams(mergeEffectParams(effect.id, initialParams));
+    setSynced(false);
+    setAccent(null);
+  }, [effect.id, initialKey]);
+
+  React.useEffect(
+    () => () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    },
+    [],
+  );
+
+  const showToast = React.useCallback(
+    (message: string, tone: "success" | "error" | "info" = "info") => {
+      if (onToast) {
+        onToast(tone, message);
+        return;
+      }
+      setToast({ message, tone });
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = setTimeout(() => setToast(null), 2600);
+    },
+    [onToast],
+  );
+
+  const activeAccent = synced ? accent : null;
+
+  const performCopy = React.useCallback(
+    (kind: CopyKind, paramSnapshot: EffectParams, accentSnapshot: string | null) => {
+      const content =
+        kind === "react"
+          ? buildReactSnippet(effect.id, paramSnapshot, { vaultAccentHex: accentSnapshot })
+          : buildAiPrompt(effect.id, paramSnapshot, {
+              vaultAccentHex: accentSnapshot,
+              tasteSummary,
+            });
+      const request: CopyRequestInput = {
+        effectSlug: effect.id,
+        copyKind: kind,
+        content,
+        paramsSnapshot: { ...paramSnapshot },
+      };
+      if (!onRequestCopy) {
+        showToast("请在桌面端登录后复制带参片段", "info");
+        return;
+      }
+      void Promise.resolve(onRequestCopy(request)).catch(() => {
+        showToast("当前离线或无法连接账号服务，请联网后重试", "error");
+      });
+    },
+    [effect.id, onRequestCopy, showToast, tasteSummary],
+  );
+
+  const handleCopy = (kind: CopyKind) => {
+    performCopy(kind, params, activeAccent);
+  };
+
+  const handleApplyAccent = () => {
+    const nextAccent = vaultAccentHex?.trim() || accent || "#71cfb7";
+    setAccent(nextAccent);
+    setSynced(true);
+    showToast(`已同步暗房主色 · ${nextAccent.toUpperCase()}`, "success");
+  };
+
+  const handleReset = () => {
+    setParams(mergeEffectParams(effect.id, initialParams));
+    showToast("已重置为默认参数", "info");
+  };
+
+  const updateParamById = React.useCallback((id: string, value: EffectParamValue) => {
+    setParams((current) => ({ ...current, [id]: value }));
+  }, []);
+
+  const updateParam = (control: EffectControl, value: EffectParamValue) => {
+    updateParamById(control.id, value);
+  };
+
+  const renderControl = (control: EffectControl) => {
+    const currentValue = params[control.id] ?? control.default;
+
+    if (control.type === "range") {
+      const numeric = typeof currentValue === "number" ? currentValue : control.default;
+      const percent = Math.max(
+        0,
+        Math.min(100, ((numeric - control.min) / (control.max - control.min)) * 100),
+      );
+      return (
+        <div
+          key={control.id}
+          className="my-[22px]"
+          data-control-id={control.id}
+          data-control-type="range"
+        >
+          <div className="flex items-center justify-between gap-2 text-[13px]">
+            <label htmlFor={`lab-control-${control.id}`} style={{ color: BN_TOKENS.ink }}>
+              {control.label}
+            </label>
+            <output
+              htmlFor={`lab-control-${control.id}`}
+              className="inline-flex h-[26px] min-w-[65px] items-center justify-center rounded-[6px] px-2 font-mono text-[12px] tabular-nums"
+              style={{
+                background: BN_TOKENS.box,
+                border: `1px solid ${BN_TOKENS.line}`,
+                color: BN_TOKENS.ink,
+              }}
+            >
+              {formatControlValue(control, numeric)}
+            </output>
+          </div>
+          <input
+            id={`lab-control-${control.id}`}
+            type="range"
+            aria-label={control.label}
+            data-testid={`lab-control-${control.id}`}
+            min={control.min}
+            max={control.max}
+            step={control.step}
+            value={numeric}
+            onChange={(event) => updateParam(control, Number.parseFloat(event.target.value))}
+            className="bn-range mt-2.5 block w-full"
+            style={{ "--bn-range-percent": `${percent}%` } as React.CSSProperties}
+          />
+        </div>
+      );
+    }
+
+    if (control.type === "boolean") {
+      const checked = Boolean(currentValue);
+      return (
+        <div
+          key={control.id}
+          className="my-[18px] flex items-center justify-between gap-2 text-[13px]"
+          data-control-id={control.id}
+          data-control-type="boolean"
+        >
+          <span style={{ color: BN_TOKENS.ink }}>{control.label}</span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={checked}
+            aria-label={control.label}
+            data-testid={`lab-control-${control.id}`}
+            onClick={() => updateParam(control, !checked)}
+            className="inline-flex h-5 w-[34px] shrink-0 cursor-pointer items-center rounded-full border-0 p-[3px]"
+            style={{
+              background: checked ? (synced && accent ? accent : BN_TOKENS.accent) : BN_TOKENS.hi,
+              boxShadow: checked
+                ? "inset 0 1px 0 rgba(255,255,255,0.25), 0 0 0 3px rgba(148,185,255,0.14)"
+                : "inset 0 1px 2px rgba(0,0,0,0.35)",
+              justifyContent: checked ? "flex-end" : "flex-start",
+              transition: "background-color 140ms ease",
+            }}
+          >
+            <span
+              className="block size-3.5 rounded-full"
+              style={{
+                background: checked ? BN_TOKENS.ctaInk : BN_TOKENS.ink,
+                boxShadow: "0 1px 2px rgba(0,0,0,0.35)",
+              }}
+            />
+          </button>
+        </div>
+      );
+    }
+
+    if (control.id === "handleStyle") {
+      const rawValue = typeof currentValue === "string" ? currentValue : control.default;
+      return (
+        <div
+          key={control.id}
+          className="my-[22px]"
+          data-control-id={control.id}
+          data-control-type="select"
+        >
+          <div className="mb-2 text-[12px]" style={{ color: BN_TOKENS.dim }}>
+            {control.label}
+          </div>
+          {/* biome-ignore lint/a11y/useSemanticElements: explicit segmented radio group supports custom dual-option styling */}
+          <div
+            role="group"
+            aria-label={control.label}
+            className="flex gap-1 rounded-[9px] p-1"
+            style={{ background: BN_TOKENS.box, border: `1px solid ${BN_TOKENS.line}` }}
+          >
+            {control.options.map((option) => {
+              const active = rawValue === option;
+              const label = control.optionLabels?.[option] ?? option;
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  aria-pressed={active}
+                  data-handle-style-option={option}
+                  onClick={() => updateParam(control, option)}
+                  className="inline-flex h-[30px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[6px] border-0 text-[12px] font-medium"
+                  style={{
+                    background: active ? BN_TOKENS.hi : "transparent",
+                    color: active ? BN_TOKENS.ink : BN_TOKENS.dim,
+                  }}
+                >
+                  <span>{label}</span>
+                  <span style={{ fontFamily: BN_MONO }}>{option}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      );
+    }
+
+    const selectValue = String(currentValue);
+    return (
+      <label
+        key={control.id}
+        className="my-[18px] flex flex-col gap-2 text-[13px]"
+        data-control-id={control.id}
+        data-control-type="select"
+        style={{ color: BN_TOKENS.ink }}
+      >
+        <span>{control.label}</span>
+        <select
+          aria-label={control.label}
+          data-testid={`lab-control-${control.id}`}
+          value={selectValue}
+          onChange={(event) => updateParam(control, event.target.value)}
+          className="h-[34px] w-full cursor-pointer rounded-[8px] px-2.5 text-[12px] outline-none"
+          style={{
+            background: BN_TOKENS.box,
+            color: BN_TOKENS.ink,
+            border: `1px solid ${BN_TOKENS.line}`,
+          }}
+        >
+          {control.options.map((option) => {
+            const label = control.optionLabels?.[option];
+            return (
+              <option key={option} value={option}>
+                {label ? `${label} (${option})` : option}
+              </option>
+            );
+          })}
+        </select>
+      </label>
+    );
+  };
+
+  const ratioNumber = ratio === "auto" ? null : RATIO_VALUES[ratio];
+  const paper = surface === "paper";
+  const stageKind = effect.id === "studio-light-beam" ? "ambient" : "component";
+  const balanceCopy = getQuotaBalanceCopy(quotaState.mode, quotaState.quota);
+  const costCopy = getQuotaCostCopy(quotaState.mode);
+
+  return (
+    <div
+      className={cn("flex h-full min-h-0 flex-1 flex-col overflow-hidden", className)}
+      style={{
+        background: BN_TOKENS.bg,
+        color: BN_TOKENS.ink,
+        fontFamily: BN_FONT,
+      }}
+      data-testid="effect-lab-view"
+    >
+      <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col" style={{ flex: "3 1 0%" }}>
+          <div
+            className="flex h-[62px] flex-none flex-wrap items-center gap-2.5 px-5"
+            style={{ borderBottom: `1px solid ${BN_TOKENS.line}` }}
+          >
+            <button
+              type="button"
+              aria-label="返回探索"
+              title="返回探索"
+              onClick={onBack}
+              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[8px] border-0 bg-transparent"
+              style={{ color: BN_TOKENS.dim }}
+            >
+              <ArrowLeft className="size-4" aria-hidden="true" />
+            </button>
+            <h3 className="m-0 truncate text-[15px] font-semibold">{effect.title}</h3>
+
+            <button
+              type="button"
+              onClick={handleApplyAccent}
+              data-testid="apply-vault-accent"
+              className="ml-auto inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[8px] px-3 text-[12.5px] font-medium"
+              style={{
+                background: BN_TOKENS.bar,
+                color: BN_TOKENS.ink,
+                border: `1px solid ${BN_TOKENS.line}`,
+              }}
+            >
+              <Palette className="size-3.5" aria-hidden="true" />
+              {synced ? "已套用暗房主色" : "套用暗房主色"}
+            </button>
+
+            <span
+              aria-hidden="true"
+              className="hidden h-3.5 md:inline-block"
+              style={{ borderLeft: `1px solid ${BN_TOKENS.line}` }}
+            />
+
+            <select
+              aria-label="画布比例"
+              data-testid="canvas-ratio-select"
+              value={ratio}
+              onChange={(event) => setRatio(event.target.value as CanvasRatio)}
+              className="h-8 cursor-pointer rounded-[8px] px-2.5 text-[12.5px] outline-none"
+              style={{
+                background: BN_TOKENS.bar,
+                color: BN_TOKENS.ink,
+                border: `1px solid ${BN_TOKENS.line}`,
+              }}
+            >
+              <option value="auto">自适应</option>
+              <option value="16:9">16:9</option>
+              <option value="4:3">4:3</option>
+              <option value="1:1">1:1</option>
+            </select>
+
+            <button
+              type="button"
+              aria-label={paper ? "切换到暗房舞台" : "切换到白昼纸面舞台"}
+              title={paper ? "切换到暗房舞台" : "切换到白昼纸面舞台"}
+              data-testid="stage-surface-toggle"
+              onClick={() => setSurface((current) => (current === "paper" ? "darkroom" : "paper"))}
+              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-[8px] border-0"
+              style={{ background: BN_TOKENS.hi, color: BN_TOKENS.ink }}
+            >
+              {paper ? (
+                <Moon className="size-4" aria-hidden="true" />
+              ) : (
+                <Sun className="size-4" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+
+          <div
+            className="flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden p-6"
+            style={{
+              background: paper ? "#ECECEF" : BN_TOKENS.bg,
+              containerType: "size",
+            }}
+          >
+            <div
+              className="relative isolate grid place-items-center overflow-hidden"
+              data-testid="effect-lab-monitor"
+              data-stage-kind={stageKind}
+              data-effect-id={effect.id}
+              style={{
+                width: ratioNumber ? `min(100%, calc((100cqh - 48px) * ${ratioNumber}))` : "100%",
+                height: ratioNumber ? "auto" : "100%",
+                aspectRatio: ratioNumber ?? undefined,
+                borderRadius: 10,
+                border: `1px solid ${BN_TOKENS.line}`,
+                background: paper ? "#F7F7F8" : stageKind === "ambient" ? "#09090b" : "#0e0e11",
+                color: paper ? "#111114" : "#ECECEF",
+                boxShadow: "inset 0 0 0 1px rgba(0,0,0,0.06)",
+              }}
+            >
+              <div className="absolute inset-0">
+                <EffectInstance
+                  effectId={effect.id}
+                  params={params}
+                  accentHex={activeAccent}
+                  mode="interactive"
+                  onParamChange={updateParamById}
+                />
+              </div>
+
+              {synced && accent && (
+                <span
+                  className="pointer-events-none absolute right-5 top-4 z-10 inline-flex items-center gap-1.5 text-[10px] uppercase tracking-[0.08em]"
+                  style={{ fontFamily: BN_MONO, color: accent }}
+                >
+                  <span
+                    className="inline-block size-1.5 rounded-full"
+                    style={{ background: accent, boxShadow: `0 0 8px ${accent}` }}
+                  />
+                  暗房主色 {accent.toUpperCase()}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <aside
+          className="flex min-h-0 min-w-0 flex-col"
+          aria-label="参数调节"
+          style={{
+            flex: "0 0 clamp(304px, 25%, 400px)",
+            borderLeft: `1px solid ${BN_TOKENS.line}`,
+            background: BN_TOKENS.bar,
+          }}
+        >
+          <div
+            className="flex h-[62px] flex-none items-center gap-2 px-5"
+            style={{ borderBottom: `1px solid ${BN_TOKENS.line}` }}
+          >
+            <h3 className="m-0 text-[15px] font-semibold">参数调节</h3>
+            <button
+              type="button"
+              onClick={handleReset}
+              data-testid="lab-reset-button"
+              className="ml-auto inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[8px] border-0 bg-transparent px-2 text-[12.5px] font-medium"
+              style={{ color: BN_TOKENS.dim }}
+            >
+              <RotateCcw className="size-3.5" aria-hidden="true" />
+              重置
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-5">
+            {effect.controls.map(renderControl)}
+          </div>
+        </aside>
+      </div>
+
+      <footer
+        className="sticky bottom-0 z-10 flex h-[78px] flex-none items-center gap-3 px-6"
+        style={{
+          background: BN_TOKENS.bar,
+          borderTop: `1px solid ${BN_TOKENS.line}`,
+        }}
+        data-testid="effect-lab-dock"
+      >
+        <div className="min-w-0">
+          <h3 className="m-0 truncate text-[15px] font-semibold">{balanceCopy}</h3>
+          <small className="mt-1 block truncate text-[12px]" style={{ color: BN_TOKENS.dim }}>
+            {costCopy}
+          </small>
+        </div>
+        <div className="ml-auto flex shrink-0 items-center gap-2.5">
+          <button
+            type="button"
+            data-copy="AI Prompt"
+            data-testid="copy-prompt-button"
+            onClick={() => handleCopy("prompt")}
+            className="inline-flex h-[42px] cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-[8px] px-4 text-[13px] font-medium"
+            style={{
+              background: BN_TOKENS.box,
+              color: BN_TOKENS.ink,
+              border: `1px solid ${BN_TOKENS.line}`,
+              boxShadow: "inset 0 1px 0 rgba(255,255,255,0.05)",
+            }}
+          >
+            <Copy className="size-3.5" aria-hidden="true" />
+            复制带参 AI Prompt
+          </button>
+          <button
+            type="button"
+            data-copy="React"
+            data-testid="copy-react-button"
+            onClick={() => handleCopy("react")}
+            className="bn-cta inline-flex h-[42px] cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-[8px] border-0 px-5 text-[13px] font-semibold"
+          >
+            <Copy className="size-3.5" aria-hidden="true" />
+            复制带参 React
+          </button>
+        </div>
+      </footer>
+
+      {!onToast && toast && (
+        <div
+          role="status"
+          className="pointer-events-none fixed bottom-[88px] left-1/2 z-[60] -translate-x-1/2 rounded-[10px] px-5 py-3 text-[13px]"
+          style={{
+            background: BN_TOKENS.ink,
+            color: BN_TOKENS.bg,
+            boxShadow: "0 6px 20px rgba(0,0,0,0.24)",
+          }}
+          data-testid="effect-lab-toast"
+        >
+          {toast.message}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default EffectLabView;

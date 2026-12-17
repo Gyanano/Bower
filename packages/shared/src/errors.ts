@@ -50,6 +50,7 @@ export type BowerErrorCode =
   | "SECRET_NOT_FOUND"
   | "INVALID_DEEP_LINK"
   | "EXTERNAL_URL_BLOCKED"
+  | "AUTH_ERROR"
   | "IPC_ERROR"
   | "INTERNAL_ERROR";
 

@@ -452,10 +452,10 @@ export function tokensToTasteSpecimenVars(
 
   const bgByWarmth = isDark
     ? { cool: "#13151A", neutral: "#151517", warm: "#191714" }
-    : { cool: "#F3F5F8", neutral: "#F7F7F8", warm: "#F8F5EF" };
+    : { cool: "#F3F5F8", neutral: "#F7F7F8", warm: "#F6F4F1" };
   const surfaceByWarmth = isDark
     ? { cool: "#1B1E25", neutral: "#1E1E21", warm: "#23201C" }
-    : { cool: "#FFFFFF", neutral: "#FFFFFF", warm: "#FDFCFA" };
+    : { cool: "#FFFFFF", neutral: "#FFFFFF", warm: "#FDFCFB" };
 
   const bg = bgByWarmth[warmth];
   const surface = surfaceByWarmth[warmth];
@@ -464,8 +464,8 @@ export function tokensToTasteSpecimenVars(
   const border = isDark ? "rgba(255, 255, 255, 0.12)" : "rgba(24, 24, 27, 0.12)";
   const borderStrong = isDark ? "rgba(255, 255, 255, 0.22)" : "rgba(24, 24, 27, 0.22)";
 
-  const rawPrimary = String(tokens.color["accent.primary"]?.$value ?? "#002B6B");
-  const primaryHex = toDisplayHex(rawPrimary, "#002B6B");
+  const rawPrimary = String(tokens.color["accent.primary"]?.$value ?? "#111114");
+  const primaryHex = toDisplayHex(rawPrimary, "#111114");
   const primaryOklch = tryParseColorToOklch(rawPrimary) ?? tryParseColorToOklch(primaryHex);
   const darkInkOklch = { L: 0.14, C: 0.005, H: 250 };
   const lightInkOklch = { L: 0.99, C: 0.002, H: 250 };

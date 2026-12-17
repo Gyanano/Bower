@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import * as React from "react";
+import { BowerMark } from "@/components/brand/bower-mark";
 import { ConfirmDialog, Input } from "@/components/ui";
 import { type CaptureScope, isDemoBoard } from "@/lib/capture-routing";
 import { cn } from "@/lib/utils";
@@ -177,9 +178,9 @@ export function StudioSidebar({
       >
         <span
           aria-hidden="true"
-          className="flex size-7 shrink-0 items-center justify-center rounded-[8px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-studio-surface)] text-[13px] font-semibold text-[var(--bower-host-ink)] shadow-[var(--bower-host-inner-highlight)]"
+          className="flex size-7 shrink-0 items-center justify-center rounded-[8px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-studio-surface)] text-[var(--bower-host-ink)] shadow-[var(--bower-host-inner-highlight)]"
         >
-          B
+          <BowerMark title="" className="size-4" />
         </span>
         {!collapsed && (
           <span className="display-voice min-w-0 flex-1 truncate text-[20px] leading-none text-[var(--bower-host-ink)]">

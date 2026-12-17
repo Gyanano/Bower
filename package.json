@@ -7,15 +7,18 @@
     "node": ">=22.14.0"
   },
   "scripts": {
-    "dev": "corepack pnpm --filter @bower/shared build && corepack pnpm --filter @bower/core build && corepack pnpm --filter @bower/desktop dev",
-    "build": "corepack pnpm --filter @bower/shared build && corepack pnpm --filter @bower/core build && corepack pnpm --filter @bower/desktop build",
-    "typecheck": "corepack pnpm --filter @bower/shared build && corepack pnpm --filter @bower/shared typecheck && corepack pnpm --filter @bower/core build && corepack pnpm --filter @bower/core typecheck && corepack pnpm --filter @bower/desktop typecheck",
+    "dev": "pnpm --filter @bower/shared build && pnpm --filter @bower/core build && pnpm --filter @bower/desktop dev",
+    "build": "pnpm --filter @bower/shared build && pnpm --filter @bower/core build && pnpm --filter @bower/desktop build",
+    "typecheck": "pnpm --filter @bower/shared build && pnpm --filter @bower/shared typecheck && pnpm --filter @bower/core build && pnpm --filter @bower/core typecheck && pnpm --filter @bower/desktop typecheck",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "test": "vitest run --maxWorkers=4 --exclude \"**/phase1-benchmarks.test.ts\" && vitest run packages/core/src/__tests__/phase1-benchmarks.test.ts --maxWorkers=1 && vitest run --config browser-extension/vitest.config.ts --maxWorkers=4",
     "test:extension": "vitest run --config browser-extension/vitest.config.ts",
-    "build:desktop:dir": "corepack pnpm run build && corepack pnpm --filter @bower/desktop pack:dir",
-    "build:desktop": "corepack pnpm run build && corepack pnpm --filter @bower/desktop pack"
+    "build:extension": "node scripts/build-extension.mjs",
+    "brand:generate": "node apps/desktop/scripts/generate-brand-assets.mjs",
+    "brand:verify": "node apps/desktop/scripts/verify-brand-assets.mjs",
+    "build:desktop:dir": "pnpm run build && pnpm --filter @bower/desktop run pack:dir",
+    "build:desktop": "pnpm run build && pnpm --filter @bower/desktop run pack"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",

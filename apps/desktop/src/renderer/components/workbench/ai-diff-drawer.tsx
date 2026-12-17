@@ -183,7 +183,7 @@ export function AiDiffDrawer({
     ? (getOrComputePaletteHex([proposal.primaryColorHexOrOklch])[0] ?? "#8E8E93")
     : null;
   const bgSwatchHex = proposal.backgroundColorHexOrOklch
-    ? (getOrComputePaletteHex([proposal.backgroundColorHexOrOklch])[0] ?? "#F8F5EF")
+    ? (getOrComputePaletteHex([proposal.backgroundColorHexOrOklch])[0] ?? "#F7F7F8")
     : null;
 
   const toggleIndex = (set: Set<number>, setter: (next: Set<number>) => void, idx: number) => {
@@ -257,9 +257,9 @@ export function AiDiffDrawer({
         {staleReason && (
           <div
             role="alert"
-            className="flex items-start gap-2.5 rounded-[10px] border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[12px] text-amber-800 dark:text-amber-300"
+            className="flex items-start gap-2.5 rounded-[10px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-warning-soft)] px-3.5 py-2.5 text-[12px] text-[var(--bower-host-ink)]"
           >
-            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[var(--bower-host-ink-2)]" />
             <div className="space-y-0.5">
               <div className="font-semibold">提案已过期，禁止采纳</div>
               <div>{staleReason}</div>

@@ -1,0 +1,40 @@
+@layer base {
+/* ---------- 基础 ---------- */
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--body); }
+body { font: var(--text-body); color: var(--ink); -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; user-select: none; -webkit-user-select: none; cursor: default; }
+h1, h2, h3, p, ol, ul, dl, dd, figure { margin: 0; padding: 0; }
+ol, ul { list-style: none; }
+button, input, textarea { font: inherit; color: inherit; letter-spacing: inherit; }
+button { margin: 0; padding: 0; border: 0; background: none; text-align: inherit; cursor: default; }
+button:disabled { opacity: .42; }
+input, textarea { margin: 0; border: 0; background: none; user-select: text; -webkit-user-select: text; }
+img, canvas, video { display: block; }
+kbd { font: var(--text-meta); color: var(--ink-3); }
+em { font-style: normal; }
+hr { margin: 6px 10px; border: 0; border-top: 1px solid var(--line); }
+::selection { background: var(--ink); color: var(--body); }
+::placeholder { color: var(--ink-3); opacity: 1; }
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--mark); outline-offset: 2px; }
+input:focus-visible, textarea:focus-visible { outline-offset: 0; }
+* { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.boot { display: grid; place-items: center; height: 100vh; color: var(--ink); }
+.icon { flex: none; display: block; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: butt; stroke-linejoin: miter; }
+.glyph { flex: none; display: block; fill: none; stroke: currentColor; stroke-width: 1.4; }
+.thumb { width: 100%; height: 100%; object-fit: cover; }
+
+/* 特效组件的作用域：只做最小重置，其余全部由 Tailwind 工具类决定 */
+.fx { font-family: var(--font-ui); font-size: 16px; line-height: 1.5; color: #F1F3F5; }
+.fx *, .fx *::before, .fx *::after { box-sizing: border-box; border: 0 solid; margin: 0; padding: 0; }
+.fx button { background: transparent; color: inherit; font: inherit; text-align: center; cursor: pointer; }
+.fx button:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+.fx img { max-width: 100%; }
+.probe { position: fixed; left: -9999px; top: 0; visibility: hidden; }
+
+@media (prefers-reduced-motion: reduce) {
+  .app *, .app *::before, .app *::after, #layer * { animation-duration: 1ms !important; animation-delay: 0ms !important; transition-duration: 1ms !important; transition-delay: 0ms !important; scroll-behavior: auto !important; }
+}
+
+}

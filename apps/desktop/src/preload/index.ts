@@ -71,9 +71,14 @@ const bowerBridge: BowerHostBridge = {
     filterByColor: (input) => invokeIpc(IPC_CHANNELS.inspirations.filterByColor, input),
     batchUpdateDimensions: (input) =>
       invokeIpc(IPC_CHANNELS.inspirations.batchUpdateDimensions, input),
+    trash: (id) => invokeIpc(IPC_CHANNELS.inspirations.trash, { id }),
+    restore: (id) => invokeIpc(IPC_CHANNELS.inspirations.restore, { id }),
+    emptyTrash: () => invokeIpc(IPC_CHANNELS.inspirations.emptyTrash),
   },
   boards: {
     list: () => invokeIpc(IPC_CHANNELS.boards.list),
+    create: (input) => invokeIpc(IPC_CHANNELS.boards.create, input),
+    update: (input) => invokeIpc(IPC_CHANNELS.boards.update, input),
     upsert: (input) => invokeIpc(IPC_CHANNELS.boards.upsert, input),
     delete: (slug) => invokeIpc(IPC_CHANNELS.boards.delete, { slug }),
   },
@@ -117,6 +122,17 @@ const bowerBridge: BowerHostBridge = {
     getPairingCode: () => invokeIpc(IPC_CHANNELS.extensionBridge.getPairingCode),
     setPort: (port) => invokeIpc(IPC_CHANNELS.extensionBridge.setPort, { port }),
     rotatePairingToken: () => invokeIpc(IPC_CHANNELS.extensionBridge.rotatePairingToken),
+  },
+  auth: {
+    storageGetItem: (key) => invokeIpc(IPC_CHANNELS.auth.storageGetItem, { key }),
+    storageSetItem: (key, value) => invokeIpc(IPC_CHANNELS.auth.storageSetItem, { key, value }),
+    storageRemoveItem: (key) => invokeIpc(IPC_CHANNELS.auth.storageRemoveItem, { key }),
+    storageClear: () => invokeIpc(IPC_CHANNELS.auth.storageClear),
+    storageStatus: () => invokeIpc(IPC_CHANNELS.auth.storageStatus),
+    startOAuth: () => invokeIpc(IPC_CHANNELS.auth.startOAuth),
+    waitOAuthCallback: () => invokeIpc(IPC_CHANNELS.auth.waitOAuthCallback),
+    cancelOAuth: () => invokeIpc(IPC_CHANNELS.auth.cancelOAuth),
+    openExternalUrl: (url) => invokeIpc(IPC_CHANNELS.auth.openExternalUrl, { url }),
   },
   media: {
     getBlobUrl: (sha256: string, sessionKey?: string) => buildMediaBlobUrl(sha256, sessionKey),

@@ -114,6 +114,7 @@ export const InspirationMetaSchema = z.strictObject({
   aiAnalysis: InspirationAiAnalysisSchema.optional(),
   isDemo: z.boolean().optional(),
   status: InspirationStatusSchema.default("active"),
+  trashedAt: IsoDateTimeSchema.nullable().optional(),
   createdAt: IsoDateTimeSchema,
   updatedAt: IsoDateTimeSchema,
 });
@@ -142,12 +143,33 @@ export const BoardEntitySchema = z.strictObject({
   slug: SafeSlugSchema,
   name: z.string().trim().min(1).max(120),
   description: z.string().max(1000).optional(),
+  parentId: z.string().min(1).nullable().optional().default(null),
   isDemo: z.boolean().optional(),
   createdAt: IsoDateTimeSchema,
   updatedAt: IsoDateTimeSchema,
 });
-export type BoardEntity = z.infer<typeof BoardEntitySchema>;
+export type BoardEntity = Omit<z.infer<typeof BoardEntitySchema>, "parentId"> & {
+  parentId?: string | null;
+};
 export type BoardMeta = BoardEntity;
+
+export const CreateBoardInputSchema = z.strictObject({
+  slug: SafeSlugSchema,
+  name: z.string().trim().min(1).max(120),
+  description: z.string().max(1000).optional(),
+  parentId: z.string().min(1).nullable().optional().default(null),
+  isDemo: z.boolean().optional(),
+});
+export type CreateBoardInput = z.input<typeof CreateBoardInputSchema>;
+
+export const UpdateBoardInputSchema = z.strictObject({
+  slug: SafeSlugSchema,
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().max(1000).optional(),
+  parentId: z.string().min(1).nullable().optional(),
+  isDemo: z.boolean().optional(),
+});
+export type UpdateBoardInput = z.input<typeof UpdateBoardInputSchema>;
 
 export const NeutralWarmthSchema = z.enum(["cool", "neutral", "warm"]);
 export type NeutralWarmth = z.infer<typeof NeutralWarmthSchema>;
@@ -220,6 +242,8 @@ export const DesignTokensDtcgSchema = z.strictObject({
   neutralWarmth: NeutralWarmthSchema,
   minContrastRatio: z.number().min(4.5).default(4.5),
   color: z.record(z.string(), DtcgTokenLeafSchema).default({}),
+  surface: z.record(z.string(), DtcgTokenLeafSchema).default({}),
+  border: z.record(z.string(), DtcgTokenLeafSchema).default({}),
   typography: z.record(z.string(), DtcgTokenLeafSchema).default({}),
   spacing: z.record(z.string(), DtcgTokenLeafSchema).default({}),
   radius: z.record(z.string(), DtcgTokenLeafSchema).default({}),
@@ -228,6 +252,7 @@ export const DesignTokensDtcgSchema = z.strictObject({
 });
 export type DesignTokensDtcg = z.infer<typeof DesignTokensDtcgSchema>;
 export type DesignTokensDtcgInput = z.input<typeof DesignTokensDtcgSchema>;
+export type TasteTokens = DesignTokensDtcg;
 
 export const TasteSwatchOverridesSchema = z.strictObject({
   primary: z.string().trim().min(1).max(64).optional(),

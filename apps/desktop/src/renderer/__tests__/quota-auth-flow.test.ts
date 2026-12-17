@@ -1,0 +1,572 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import { PublishComponentDrawer } from "@/components/lab/PublishComponentDrawer";
+import { AuthDialog, ZeroQuotaDialog } from "@/components/lab/QuotaDialogs";
+import {
+  fetchAccountProfile,
+  sendEmailOtp,
+  signInWithGitHub,
+  signOutAccount,
+  signUpWithPassword,
+  verifyEmailOtp,
+} from "@/lib/auth-service";
+import { submitCommunityEffect } from "@/lib/community-publish";
+import {
+  createInitialQuotaState,
+  createSingleFlightRunner,
+  executeQuotaCopy,
+  gateCopyRequest,
+  getQuotaBalanceCopy,
+  OFFLINE_BLOCKED_MESSAGE,
+  type PendingCopyAction,
+  quotaStateFromProfile,
+  SUPABASE_MIGRATION_MESSAGE,
+  SUPABASE_OFFLINE_MESSAGE,
+  SUPABASE_UNCONFIGURED_MESSAGE,
+  type SupabaseRpcLike,
+} from "@/lib/quota-state";
+import { createRendererSupabaseClient, resolveSupabaseConfig } from "@/lib/supabase-client";
+
+function makeClient(rpcImpl: SupabaseRpcLike["rpc"]): SupabaseRpcLike {
+  return { rpc: rpcImpl };
+}
+
+function makeProfileState(overrides?: {
+  tier?: "free" | "pro";
+  freeCopyQuota?: number;
+  bonusQuota?: number;
+  pending?: PendingCopyAction | null;
+}) {
+  return quotaStateFromProfile(
+    {
+      id: "user-1",
+      email: "maker@example.com",
+      displayName: "Maker",
+      tier: overrides?.tier ?? "free",
+      freeCopyQuota: overrides?.freeCopyQuota ?? 2,
+      bonusQuota: overrides?.bonusQuota ?? 0,
+    },
+    { pending: overrides?.pending ?? null },
+  );
+}
+
+const SAMPLE_PENDING: PendingCopyAction = {
+  effectSlug: "darkroom-compare-curtain",
+  copyKind: "react",
+  sourceApp: "desktop",
+  content: "export function DarkroomCompareCurtain() {}",
+  paramsSnapshot: { handleStyle: "lens", scrollProgress: 0.63 },
+};
+
+describe("Stage 5A real auth & atomic quota flow", () => {
+  it("stashes pending copies while logged out and auto-resumes losslessly with consume_copy_quota after login", async () => {
+    const guest = createInitialQuotaState();
+    const gated = gateCopyRequest(guest, {
+      effectSlug: SAMPLE_PENDING.effectSlug,
+      copyKind: "react",
+      content: SAMPLE_PENDING.content,
+      paramsSnapshot: SAMPLE_PENDING.paramsSnapshot,
+    });
+    expect(gated.kind).toBe("login-required");
+    if (gated.kind !== "login-required") throw new Error("expected login gate");
+    expect(gated.pending).toEqual(SAMPLE_PENDING);
+    expect(gated.state.pending).toEqual(SAMPLE_PENDING);
+
+    const loggedIn = makeProfileState({ pending: gated.state.pending });
+    expect(loggedIn.pending).toEqual(SAMPLE_PENDING);
+
+    const rpc = vi.fn(async () => ({
+      data: {
+        allowed: true,
+        remaining: 1,
+        free_remaining: 1,
+        bonus_remaining: 0,
+        tier: "free",
+        reason: "consumed",
+      },
+      error: null,
+    }));
+    const writeClipboard = vi.fn(async () => true);
+    const guard = createSingleFlightRunner();
+    const [first, second] = await Promise.all([
+      guard.run("resume", () =>
+        executeQuotaCopy(loggedIn, SAMPLE_PENDING, { client: makeClient(rpc), writeClipboard }),
+      ),
+      guard.run("resume", () =>
+        executeQuotaCopy(loggedIn, SAMPLE_PENDING, { client: makeClient(rpc), writeClipboard }),
+      ),
+    ]);
+    expect([first.ran, second.ran].filter(Boolean)).toHaveLength(1);
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(rpc).toHaveBeenCalledWith("consume_copy_quota", {
+      p_effect_slug: SAMPLE_PENDING.effectSlug,
+      p_copy_kind: "react",
+      p_source_app: "desktop",
+    });
+    expect(writeClipboard).toHaveBeenCalledWith(SAMPLE_PENDING.content);
+    const result = first.ran ? first.value : second.ran ? second.value : null;
+    expect(result?.outcome).toBe("allowed");
+    expect(result?.state.quota).toBe(1);
+    expect(result?.state.freeQuota).toBe(1);
+    expect(result?.state.bonusQuota).toBe(0);
+    expect(result?.state.pending).toBeNull();
+    expect(result?.wroteClipboard).toBe(true);
+  });
+
+  it("passes through Pro unlimited copy using RPC tier/remaining fields", async () => {
+    const state = makeProfileState({ tier: "pro", freeCopyQuota: 0, bonusQuota: 0 });
+    const rpc = vi.fn(async () => ({
+      data: {
+        allowed: true,
+        remaining: -1,
+        free_remaining: 0,
+        bonus_remaining: 0,
+        tier: "pro",
+        reason: "pro_unlimited",
+      },
+      error: null,
+    }));
+    const writeClipboard = vi.fn(async () => true);
+    const result = await executeQuotaCopy(state, SAMPLE_PENDING, {
+      client: makeClient(rpc),
+      writeClipboard,
+    });
+    expect(result.outcome).toBe("allowed");
+    expect(result.state.mode).toBe("Pro");
+    expect(result.state.tier).toBe("pro");
+    expect(result.state.quota).toBe(0);
+    expect(result.wroteClipboard).toBe(true);
+    expect(writeClipboard).toHaveBeenCalledWith(SAMPLE_PENDING.content);
+    expect(getQuotaBalanceCopy(result.state.mode, result.state.quota)).toBe("Pro · 不限次数");
+  });
+
+  it("updates quota to zero and opens the real dual-track exhausted modal on quota_exhausted", async () => {
+    const state = makeProfileState({ freeCopyQuota: 1, bonusQuota: 0, pending: SAMPLE_PENDING });
+    const rpc = vi.fn(async () => ({
+      data: {
+        allowed: false,
+        remaining: 0,
+        free_remaining: 0,
+        bonus_remaining: 0,
+        tier: "free",
+        reason: "quota_exhausted",
+      },
+      error: null,
+    }));
+    const writeClipboard = vi.fn(async () => true);
+    const result = await executeQuotaCopy(state, SAMPLE_PENDING, {
+      client: makeClient(rpc),
+      writeClipboard,
+    });
+    expect(result.outcome).toBe("quota-exhausted");
+    expect(result.state.quota).toBe(0);
+    expect(result.state.freeQuota).toBe(0);
+    expect(result.state.bonusQuota).toBe(0);
+    expect(result.state.pending).toBeNull();
+    expect(result.wroteClipboard).toBe(false);
+    expect(writeClipboard).not.toHaveBeenCalled();
+
+    const onUpgradePro = vi.fn();
+    const onOpenPublish = vi.fn();
+    const html = renderToStaticMarkup(
+      React.createElement(ZeroQuotaDialog, {
+        open: true,
+        onClose: () => undefined,
+        onUpgradePro,
+        onOpenPublish,
+      }),
+    );
+    expect(html).toContain('data-testid="zero-quota-dialog"');
+    expect(html).toContain('data-testid="zero-upgrade-pro"');
+    expect(html).toContain('data-testid="zero-open-publish"');
+    expect(html).toContain("Pro 订阅");
+    expect(html).toContain("发布组件换次");
+    expect(html).toContain("不会伪造或直接修改配额");
+    expect(html).not.toContain(["模拟", "开通"].join(""));
+    expect(onUpgradePro).not.toHaveBeenCalled();
+    expect(onOpenPublish).not.toHaveBeenCalled();
+  });
+
+  it("preserves params/quota and skips clipboard on network/offline failures", async () => {
+    const state = makeProfileState({ pending: SAMPLE_PENDING });
+    const writeClipboard = vi.fn(async () => true);
+
+    const networkRpc = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    const networkResult = await executeQuotaCopy(state, SAMPLE_PENDING, {
+      client: makeClient(networkRpc),
+      writeClipboard,
+    });
+    expect(networkResult.outcome).toBe("error");
+    expect(networkResult.error?.kind).toBe("offline");
+    expect(networkResult.message).toBe(SUPABASE_OFFLINE_MESSAGE);
+    expect(networkResult.message).toBe("当前离线或无法连接账号服务，请联网后重试");
+    expect(networkResult.state.quota).toBe(state.quota);
+    expect(networkResult.state.pending).toEqual(SAMPLE_PENDING);
+    expect(networkResult.wroteClipboard).toBe(false);
+    expect(writeClipboard).not.toHaveBeenCalled();
+
+    const offlineRpc = vi.fn(async () => ({ data: null, error: null }));
+    const offlineResult = await executeQuotaCopy(state, SAMPLE_PENDING, {
+      client: makeClient(offlineRpc),
+      writeClipboard,
+      isOnline: () => false,
+    });
+    expect(offlineResult.outcome).toBe("error");
+    expect(offlineResult.error?.kind).toBe("offline");
+    expect(offlineResult.message).toBe(SUPABASE_OFFLINE_MESSAGE);
+    expect(offlineRpc).not.toHaveBeenCalled();
+    expect(offlineResult.state.quota).toBe(state.quota);
+    expect(offlineResult.state.pending).toEqual(SAMPLE_PENDING);
+    expect(writeClipboard).not.toHaveBeenCalled();
+  });
+
+  it("reports missing Supabase migration for all Postgres/PostgREST error codes without clipboard or decrement", async () => {
+    const state = makeProfileState({ pending: SAMPLE_PENDING });
+    const writeClipboard = vi.fn(async () => true);
+    for (const code of ["42P01", "PGRST205", "PGRST202", "42883"]) {
+      const rpc = vi.fn(async () => ({
+        data: null,
+        error: { code, message: `relation or function missing (${code})` },
+      }));
+      const result = await executeQuotaCopy(state, SAMPLE_PENDING, {
+        client: makeClient(rpc),
+        writeClipboard,
+      });
+      expect(result.outcome).toBe("error");
+      expect(result.error?.kind).toBe("migration-missing");
+      expect(result.message).toBe(SUPABASE_MIGRATION_MESSAGE);
+      expect(result.message).toContain("supabase/migrations/20261216_001_bower_auth_and_quota.sql");
+      expect(result.state.quota).toBe(state.quota);
+      expect(result.state.pending).toEqual(SAMPLE_PENDING);
+      expect(result.wroteClipboard).toBe(false);
+    }
+    expect(writeClipboard).not.toHaveBeenCalled();
+  });
+
+  it("normalizes missing env config without crashing and returns null clients", async () => {
+    expect(resolveSupabaseConfig({})).toBeNull();
+    expect(resolveSupabaseConfig({ VITE_SUPABASE_URL: "http://insecure.example" })).toBeNull();
+    const config = resolveSupabaseConfig({
+      VITE_SUPABASE_URL: "https://bdadzkihfhhcbtfdibkw.supabase.co/",
+      VITE_SUPABASE_PUBLISHABLE_KEY: "sb_publishable_test_key",
+    });
+    expect(config).toEqual({
+      url: "https://bdadzkihfhhcbtfdibkw.supabase.co",
+      origin: "https://bdadzkihfhhcbtfdibkw.supabase.co",
+      publishableKey: "sb_publishable_test_key",
+    });
+    expect(createRendererSupabaseClient({ config: null })).toBeNull();
+
+    const result = await executeQuotaCopy(createInitialQuotaState(), SAMPLE_PENDING, {
+      client: null,
+      writeClipboard: vi.fn(async () => true),
+    });
+    expect(result.outcome).toBe("error");
+    expect(result.error?.kind).toBe("unconfigured");
+    expect(result.message).toBe(SUPABASE_UNCONFIGURED_MESSAGE);
+    expect(result.message).toContain("VITE_SUPABASE_URL");
+    expect(result.wroteClipboard).toBe(false);
+  });
+
+  it("drives real email OTP, password signup confirmation, GitHub PKCE and profile fetch through Supabase client contracts", async () => {
+    const signInWithOtp = vi.fn(async () => ({ data: {}, error: null }));
+    const verifyOtp = vi.fn(async () => ({
+      data: { session: { access_token: "session-token" } },
+      error: null,
+    }));
+    const authClient = { auth: { signInWithOtp, verifyOtp } } as unknown as SupabaseClient;
+    const otpSent = await sendEmailOtp(authClient, "  Maker@Example.COM ");
+    expect(otpSent.ok).toBe(true);
+    expect(signInWithOtp).toHaveBeenCalledWith({
+      email: "maker@example.com",
+      options: { shouldCreateUser: true },
+    });
+    const verified = await verifyEmailOtp(authClient, "maker@example.com", "123456");
+    expect(verified.ok).toBe(true);
+    expect(verifyOtp).toHaveBeenCalledWith({
+      email: "maker@example.com",
+      token: "123456",
+      type: "email",
+    });
+
+    const signUp = vi.fn(async () => ({
+      data: { user: { id: "new-user" }, session: null },
+      error: null,
+    }));
+    const signupClient = { auth: { signUp } } as unknown as SupabaseClient;
+    const signupResult = await signUpWithPassword(signupClient, "new@example.com", "secret1");
+    expect(signupResult.ok).toBe(false);
+    expect(signupResult.requiresEmailConfirmation).toBe(true);
+    expect(signupResult.session ?? null).toBeNull();
+    expect(signupResult.message).toContain("验证邮件");
+
+    const calls: string[] = [];
+    const signInWithOAuth = vi.fn(async (args: unknown) => {
+      calls.push("signInWithOAuth");
+      expect(args).toMatchObject({
+        provider: "github",
+        options: {
+          redirectTo: "http://127.0.0.1:4321/auth/callback?nonce=n",
+          skipBrowserRedirect: true,
+        },
+      });
+      return {
+        data: { url: "https://bdadzkihfhhcbtfdibkw.supabase.co/auth/v1/authorize?provider=github" },
+        error: null,
+      };
+    });
+    const exchangeCodeForSession = vi.fn(async (code: string) => {
+      calls.push(`exchange:${code}`);
+      return { data: { session: { access_token: "github-session" } }, error: null };
+    });
+    const githubClient = {
+      auth: { signInWithOAuth, exchangeCodeForSession },
+    } as unknown as SupabaseClient;
+    const bridge = {
+      startOAuth: vi.fn(async () => {
+        calls.push("start");
+        return { redirectUrl: "http://127.0.0.1:4321/auth/callback?nonce=n" };
+      }),
+      openExternalUrl: vi.fn(async (url: string) => {
+        calls.push(`open:${url}`);
+      }),
+      waitOAuthCallback: vi.fn(async () => {
+        calls.push("wait");
+        return { code: "oauth-code-1" };
+      }),
+      cancelOAuth: vi.fn(async () => {
+        calls.push("cancel");
+      }),
+    };
+    const githubResult = await signInWithGitHub(githubClient, bridge);
+    expect(githubResult.ok).toBe(true);
+    expect(calls[0]).toBe("start");
+    expect(calls[1]).toBe("signInWithOAuth");
+    expect(calls[2]).toContain("open:https://bdadzkihfhhcbtfdibkw.supabase.co/auth/v1/authorize");
+    expect(calls[3]).toBe("wait");
+    expect(calls[4]).toBe("exchange:oauth-code-1");
+
+    const maybeSingle = vi.fn(async () => ({
+      data: {
+        id: "user-1",
+        email: "maker@example.com",
+        display_name: "Maker",
+        tier: "pro",
+        free_copy_quota: 4,
+        bonus_quota: 1,
+      },
+      error: null,
+    }));
+    const eq = vi.fn(() => ({ maybeSingle }));
+    const select = vi.fn(() => ({ eq }));
+    const from = vi.fn(() => ({ select }));
+    const profileClient = { from } as unknown as SupabaseClient;
+    const profile = await fetchAccountProfile(profileClient, "user-1");
+    expect(profile.ok).toBe(true);
+    if (profile.ok) {
+      expect(profile.profile).toMatchObject({
+        id: "user-1",
+        email: "maker@example.com",
+        displayName: "Maker",
+        tier: "pro",
+        freeCopyQuota: 4,
+        bonusQuota: 1,
+      });
+    }
+    expect(from).toHaveBeenCalledWith("profiles");
+    expect(select).toHaveBeenCalledWith(
+      "id, email, display_name, tier, free_copy_quota, bonus_quota",
+    );
+  });
+
+  it("submits community_effects inserts with RLS-safe pending fields and surfaces migration errors", async () => {
+    const insertedRows: Record<string, unknown>[] = [];
+    const single = vi.fn(async () => ({
+      data: { id: "effect-row-1", slug: "prism-card-abc", status: "pending" },
+      error: null,
+    }));
+    const select = vi.fn(() => ({ single }));
+    const insert = vi.fn((row: Record<string, unknown>) => {
+      insertedRows.push(row);
+      return { select };
+    });
+    const from = vi.fn(() => ({ insert }));
+    const client = { from } as unknown as SupabaseClient;
+    const result = await submitCommunityEffect(client, {
+      userId: "user-1",
+      effectId: "optical-prism-card",
+      name: "Optical Prism Card",
+      summary: "Glass prism hover card",
+      tags: ["prism"],
+      params: { tilt: 8 },
+      accentHex: "#71cfb7",
+    });
+    expect(result.ok).toBe(true);
+    expect(from).toHaveBeenCalledWith("community_effects");
+    const row = insertedRows[0] ?? {};
+    expect(row).toMatchObject({
+      author_user_id: "user-1",
+      title: "Optical Prism Card",
+      category: "micro-interaction",
+      status: "pending",
+    });
+    expect(typeof row.slug).toBe("string");
+    expect((row.slug as string).length).toBeLessThanOrEqual(120);
+    expect(typeof row.code_tsx).toBe("string");
+    expect((row.code_tsx as string).length).toBeGreaterThan(0);
+    expect(row).not.toHaveProperty("editors_pick");
+    expect(row).not.toHaveProperty("qualified_use_count");
+    expect(row).not.toHaveProperty("rewarded_credits");
+
+    const failingClient = {
+      from: () => ({
+        insert: () => ({
+          select: () => ({
+            single: async () => ({
+              data: null,
+              error: { code: "PGRST205", message: "Could not find table public.community_effects" },
+            }),
+          }),
+        }),
+      }),
+    } as unknown as SupabaseClient;
+    const failed = await submitCommunityEffect(failingClient, {
+      userId: "user-1",
+      name: "Broken publish",
+      summary: "Should surface migration error",
+      tags: [],
+    });
+    expect(failed.ok).toBe(false);
+    if (!failed.ok) {
+      expect(failed.error.kind).toBe("migration-missing");
+      expect(failed.error.message).toContain(
+        "supabase/migrations/20261216_001_bower_auth_and_quota.sql",
+      );
+    }
+  });
+
+  it("falls back to local signOut and clears storage when global signOut returns an error", async () => {
+    const signOut = vi.fn(async (options?: { scope?: string }) => {
+      if (options?.scope === "local") {
+        return { error: null };
+      }
+      return { error: new Error("offline") };
+    });
+    const client = { auth: { signOut } } as unknown as SupabaseClient;
+    const storageClear = vi.fn(async () => undefined);
+    await signOutAccount(client, storageClear);
+    expect(signOut).toHaveBeenNthCalledWith(1);
+    expect(signOut).toHaveBeenNthCalledWith(2, { scope: "local" });
+    expect(storageClear).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to local signOut and clears storage when global signOut throws", async () => {
+    const signOut = vi.fn(async (options?: { scope?: string }) => {
+      if (options?.scope === "local") {
+        return { error: null };
+      }
+      throw new TypeError("Failed to fetch");
+    });
+    const client = { auth: { signOut } } as unknown as SupabaseClient;
+    const storageClear = vi.fn(async () => undefined);
+    await signOutAccount(client, storageClear);
+    expect(signOut).toHaveBeenNthCalledWith(1);
+    expect(signOut).toHaveBeenNthCalledWith(2, { scope: "local" });
+    expect(storageClear).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports honest clipboard write failure after cloud quota consumption and still updates remaining quota", async () => {
+    const state = makeProfileState({ pending: SAMPLE_PENDING });
+    const rpc = vi.fn(async () => ({
+      data: {
+        allowed: true,
+        remaining: 1,
+        free_remaining: 1,
+        bonus_remaining: 0,
+        tier: "free",
+        reason: "consumed",
+      },
+      error: null,
+    }));
+    const failedWrite = await executeQuotaCopy(state, SAMPLE_PENDING, {
+      client: makeClient(rpc),
+      writeClipboard: vi.fn(async () => false),
+    });
+    expect(failedWrite.outcome).toBe("allowed");
+    expect(failedWrite.wroteClipboard).toBe(false);
+    expect(failedWrite.state.quota).toBe(1);
+    expect(failedWrite.message).toBe("云端额度已扣减，但写入剪贴板失败，请检查剪贴板权限后重试");
+    expect(failedWrite.message).not.toContain("已复制带参");
+
+    const thrownWrite = await executeQuotaCopy(state, SAMPLE_PENDING, {
+      client: makeClient(rpc),
+      writeClipboard: vi.fn(async () => {
+        throw new Error("clipboard denied");
+      }),
+    });
+    expect(thrownWrite.outcome).toBe("allowed");
+    expect(thrownWrite.wroteClipboard).toBe(false);
+    expect(thrownWrite.message).toBe("云端额度已扣减，但写入剪贴板失败，请检查剪贴板权限后重试");
+    expect(rpc).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders PublishComponentDrawer offline banner and disabled submit from explicit offline state", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(PublishComponentDrawer, {
+        open: true,
+        defaultName: "Optical Prism Card",
+        accountMode: "Free",
+        offline: true,
+        onClose: () => undefined,
+      }),
+    );
+    expect(html).toContain(OFFLINE_BLOCKED_MESSAGE);
+    expect(html).toContain('data-testid="publish-component-drawer"');
+    expect(html).toMatch(/data-testid="publish-next-button"[^>]*disabled/);
+  });
+
+  it("renders AuthDialog with pending copy summary, unconfigured and memory-only warnings", () => {
+    const baseProps = {
+      open: true,
+      pending: SAMPLE_PENDING,
+      configured: true,
+      onClose: () => undefined,
+      onSendEmailOtp: async () => ({ ok: true, message: "sent" }),
+      onVerifyEmailOtp: async () => ({ ok: true, message: "ok" }),
+      onSignInWithPassword: async () => ({ ok: true, message: "ok" }),
+      onSignUpWithPassword: async () => ({ ok: true, message: "ok" }),
+      onSignInWithGitHub: async () => ({ ok: true, message: "ok" }),
+      onCancelGitHub: async () => undefined,
+    };
+    const html = renderToStaticMarkup(
+      React.createElement(AuthDialog, {
+        ...baseProps,
+        storageMode: "memory-only",
+      }),
+    );
+    expect(html).toContain('data-testid="quota-login-dialog"');
+    expect(html).toContain("登录后继续复制");
+    expect(html).toContain("已暂存");
+    expect(html).toContain('data-testid="login-stashed-summary"');
+    expect(html).toContain("光幕裁切位置 0.63");
+    expect(html).toContain("双相暗房对比光幕");
+    expect(html).toContain('data-testid="auth-memory-storage-warning"');
+    expect(html).toContain("GitHub 登录（PKCE）");
+    expect(html).toContain("邮箱验证码");
+    expect(html).not.toContain("本地登录");
+    expect(html).not.toContain(["模拟", "登录"].join(""));
+
+    const unconfiguredHtml = renderToStaticMarkup(
+      React.createElement(AuthDialog, {
+        ...baseProps,
+        configured: false,
+      }),
+    );
+    expect(unconfiguredHtml).toContain('data-testid="auth-unconfigured-warning"');
+    expect(unconfiguredHtml).toContain("VITE_SUPABASE_URL");
+  });
+});

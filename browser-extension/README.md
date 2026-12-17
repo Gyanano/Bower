@@ -5,7 +5,7 @@ MV3 companion extension for Bower v3 with zero telemetry and end-to-end encrypte
 ## Files
 
 - `manifest.json` — Manifest V3 definition (`v0.3.0`)
-- `icons/icon-{16,32,48,128}.png` — Optimized toolbar icons (`< 30 KB` total)
+- `icons/icon-{16,32,48,128}.png` / `icons/favicon.svg` — Official P2 logo toolbar icons (`< 30 KB` total)
 - `lib/protocol.js` — Binary clip framing, magic-byte inspection, URL allowlist, and AEAD AAD/IV builders
 - `lib/storage.js` — `TRUSTED_CONTEXTS`-scoped `chrome.storage.local` accessors
 - `lib/bridge-client.js` — WebCrypto mutual-auth (`HMAC-SHA256` + `HKDF-SHA256` + `AES-256-GCM`) and `fetch` SSE client

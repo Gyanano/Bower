@@ -15,11 +15,16 @@ import {
   ApplyTasteAiProposalInputSchema,
   type AppThemePreference,
   type AppThemeState,
+  AuthOpenExternalInputSchema,
+  AuthStorageGetInputSchema,
+  AuthStorageRemoveInputSchema,
+  AuthStorageSetInputSchema,
   BatchUpdateInspirationDimensionsInputSchema,
   BowerError,
   CancelAiJobInputSchema,
   ClearDemoBoardInputSchema,
   CompileComponentPreviewInputSchema,
+  CreateBoardInputSchema,
   DeleteAiApiKeyInputSchema,
   DeleteBoardInputSchema,
   DeleteComponentInputSchema,
@@ -56,7 +61,9 @@ import {
   StartComponentReplicationInputSchema,
   StartImageAnalysisInputSchema,
   StartTasteDistillationInputSchema,
+  TrashInspirationInputSchema,
   UpdateAiSettingsInputSchema,
+  UpdateBoardInputSchema,
   UpdateInspirationInputSchema,
   UpsertBoardInputSchema,
   UpsertComponentInputSchema,
@@ -74,6 +81,16 @@ import {
 } from "electron";
 import { ZodError } from "zod";
 import { type AiJobManager, buildComponentAiReplication } from "./ai-job-manager.js";
+import {
+  OAuthFlowError,
+  type OAuthLoopbackManager,
+  resolveAllowedAuthExternalUrl,
+} from "./auth-oauth.js";
+import {
+  type AuthStorage,
+  validateAuthStorageKey,
+  validateAuthStorageValue,
+} from "./auth-storage.js";
 import type { DesktopStartupState } from "./bootstrap.js";
 import type { BridgeCredentialsStore } from "./bridge-credentials.js";
 import { exportComponentBundle } from "./component-export.js";
@@ -155,6 +172,9 @@ export function registerIpcHandlers(deps: {
   waitForBootstrap?: () => Promise<unknown>;
   waitForExtensionBridge?: () => Promise<unknown>;
   perfTracker?: MainPerfTracker;
+  authStorage?: AuthStorage;
+  oauthManager?: OAuthLoopbackManager;
+  configuredSupabaseOrigin?: string | null;
   onThemeUpdated?: (state: AppThemeState) => void;
 }): void {
   const {
@@ -174,6 +194,9 @@ export function registerIpcHandlers(deps: {
     waitForBootstrap,
     waitForExtensionBridge,
     perfTracker,
+    authStorage,
+    oauthManager,
+    configuredSupabaseOrigin,
     onThemeUpdated,
   } = deps;
 
@@ -489,6 +512,23 @@ export function registerIpcHandlers(deps: {
     return vaultManager.deleteInspiration(input);
   });
 
+  registerTrackedIpc(IPC_CHANNELS.inspirations.trash, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const { id } = TrashInspirationInputSchema.parse(rawInput);
+    return vaultManager.trashInspiration(id);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.inspirations.restore, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const { id } = TrashInspirationInputSchema.parse(rawInput);
+    return vaultManager.restoreInspiration(id);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.inspirations.emptyTrash, async () => {
+    await ensureBootstrapped();
+    return vaultManager.emptyTrash();
+  });
+
   registerTrackedIpc(IPC_CHANNELS.inspirations.search, async (_event, rawInput) => {
     await ensureBootstrapped();
     const input = SearchInspirationsInputSchema.parse(rawInput);
@@ -510,6 +550,18 @@ export function registerIpcHandlers(deps: {
   registerTrackedIpc(IPC_CHANNELS.boards.list, async () => {
     await ensureBootstrapped();
     return vaultManager.listBoards();
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.boards.create, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input = CreateBoardInputSchema.parse(rawInput);
+    return vaultManager.createBoard(input);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.boards.update, async (_event, rawInput) => {
+    await ensureBootstrapped();
+    const input = UpdateBoardInputSchema.parse(rawInput);
+    return vaultManager.updateBoard(input);
   });
 
   registerTrackedIpc(IPC_CHANNELS.boards.upsert, async (_event, rawInput) => {
@@ -1008,5 +1060,100 @@ export function registerIpcHandlers(deps: {
       throw new BowerError("BRIDGE_AUTH_FAILED", "Extension bridge server is not started");
     }
     return extensionBridge.rotatePairingToken();
+  });
+
+  const requireAuthStorage = (): AuthStorage => {
+    if (!authStorage) {
+      throw new BowerError("AUTH_ERROR", "Desktop auth storage is not initialized");
+    }
+    return authStorage;
+  };
+
+  registerTrackedIpc(IPC_CHANNELS.auth.storageGetItem, async (_event, rawInput) => {
+    const { key } = AuthStorageGetInputSchema.parse(rawInput);
+    const storage = requireAuthStorage();
+    try {
+      validateAuthStorageKey(key);
+      return storage.getItem(key);
+    } catch (error) {
+      if (error instanceof RangeError) {
+        throw new BowerError("VALIDATION_ERROR", error.message);
+      }
+      throw error;
+    }
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.auth.storageSetItem, async (_event, rawInput) => {
+    const { key, value } = AuthStorageSetInputSchema.parse(rawInput);
+    const storage = requireAuthStorage();
+    try {
+      validateAuthStorageKey(key);
+      validateAuthStorageValue(value);
+      storage.setItem(key, value);
+    } catch (error) {
+      if (error instanceof RangeError) {
+        throw new BowerError("VALIDATION_ERROR", error.message);
+      }
+      throw error;
+    }
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.auth.storageRemoveItem, async (_event, rawInput) => {
+    const { key } = AuthStorageRemoveInputSchema.parse(rawInput);
+    const storage = requireAuthStorage();
+    try {
+      validateAuthStorageKey(key);
+      storage.removeItem(key);
+    } catch (error) {
+      if (error instanceof RangeError) {
+        throw new BowerError("VALIDATION_ERROR", error.message);
+      }
+      throw error;
+    }
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.auth.storageClear, async () => {
+    requireAuthStorage().clear();
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.auth.storageStatus, async () => requireAuthStorage().status());
+
+  registerTrackedIpc(IPC_CHANNELS.auth.startOAuth, async () => {
+    if (!oauthManager) {
+      throw new BowerError("AUTH_ERROR", "OAuth manager is not initialized");
+    }
+    return oauthManager.startOAuthFlow();
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.auth.waitOAuthCallback, async () => {
+    if (!oauthManager) {
+      throw new BowerError("AUTH_ERROR", "OAuth manager is not initialized");
+    }
+    try {
+      return await oauthManager.waitForCallback();
+    } catch (error) {
+      if (error instanceof OAuthFlowError) {
+        throw new BowerError("AUTH_ERROR", error.message, { reason: error.code });
+      }
+      throw error;
+    }
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.auth.cancelOAuth, async () => {
+    oauthManager?.cancelOAuth();
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.auth.openExternalUrl, async (_event, rawInput) => {
+    const { url } = AuthOpenExternalInputSchema.parse(rawInput);
+    let safeUrl: string;
+    try {
+      safeUrl = resolveAllowedAuthExternalUrl(url, configuredSupabaseOrigin ?? "");
+    } catch (error) {
+      throw new BowerError(
+        "EXTERNAL_URL_BLOCKED",
+        error instanceof Error ? error.message : "External auth URL blocked",
+      );
+    }
+    await shell.openExternal(safeUrl);
   });
 }

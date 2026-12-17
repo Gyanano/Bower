@@ -336,6 +336,37 @@ export function deriveTasteTokens(input: DeriveTasteTokensInput = {}): DerivedTa
     ),
     "border.subtle": colorLeaf(formatOklch(borderSubtle), "Hairline divider & card border"),
     "border.strong": colorLeaf(formatOklch(borderStrong), "Focused or emphasized border"),
+    "semantic.success": colorLeaf("oklch(0.62 0.15 150)", "Success feedback color"),
+    "semantic.warning": colorLeaf("oklch(0.74 0.14 75)", "Warning feedback color"),
+    "semantic.danger": colorLeaf("oklch(0.58 0.19 25)", "Danger / destructive feedback color"),
+    "semantic.info": colorLeaf("oklch(0.62 0.13 250)", "Informational feedback color"),
+  };
+
+  const surfaceTokens: Record<string, DtcgTokenLeaf> = {
+    canvas: colorLeaf(formatOklch(bgCanvas), "Base canvas surface"),
+    card: colorLeaf(formatOklch(bgSurface), "Raised card surface"),
+    elevated: colorLeaf(formatOklch(bgElevated), "Popover / modal elevated layer"),
+    overlay: colorLeaf(
+      formatOklch(bgElevated),
+      polarity === "light"
+        ? "rgba(26, 28, 27, 0.12) overlay scrim"
+        : "rgba(0, 0, 0, 0.55) overlay scrim",
+    ),
+  };
+
+  const borderTokens: Record<string, DtcgTokenLeaf> = {
+    hairline: {
+      $value: "1px solid",
+      $type: "border",
+      $description: "Subtle card & divider hairline",
+    },
+    divider: colorLeaf(formatOklch(borderSubtle), "Section divider border"),
+    strong: colorLeaf(formatOklch(borderStrong), "Emphasized boundary border"),
+    focus: {
+      $value: `0 0 0 3px ${formatOklch(primaryColor)}`,
+      $type: "shadow",
+      $description: "Keyboard focus ring",
+    },
   };
 
   const spacingTokens: Record<string, DtcgTokenLeaf> = {
@@ -344,6 +375,18 @@ export function deriveTasteTokens(input: DeriveTasteTokensInput = {}): DerivedTa
     md: { $value: `${Math.round(BASE_SPACING_PX.md * multiplier)}px`, $type: "dimension" },
     lg: { $value: `${Math.round(BASE_SPACING_PX.lg * multiplier)}px`, $type: "dimension" },
     xl: { $value: `${Math.round(BASE_SPACING_PX.xl * multiplier)}px`, $type: "dimension" },
+    grid: { $value: "4px", $type: "dimension", $description: "Base 4px spacing grid" },
+    density: { $value: spacingScale, $type: "other", $description: "Density rhythm profile" },
+    gutter: {
+      $value: `${Math.round(BASE_SPACING_PX.md * multiplier)}px`,
+      $type: "dimension",
+      $description: "Default grid gutter",
+    },
+    section: {
+      $value: `${Math.round(BASE_SPACING_PX.xl * multiplier)}px`,
+      $type: "dimension",
+      $description: "Safe section breathing room",
+    },
   };
 
   const radiusTokens: Record<string, DtcgTokenLeaf> = {
@@ -351,7 +394,12 @@ export function deriveTasteTokens(input: DeriveTasteTokensInput = {}): DerivedTa
     md: { $value: radiusSet.md, $type: "dimension" },
     lg: { $value: radiusSet.lg, $type: "dimension" },
     pill: { $value: radiusSet.pill, $type: "dimension" },
+    base: { $value: radiusSet.sm, $type: "dimension", $description: "Base control radius" },
+    card: { $value: radiusSet.lg, $type: "dimension", $description: "Card container radius" },
+    input: { $value: radiusSet.sm, $type: "dimension", $description: "Input field radius" },
   };
+
+  const elevationBase = buildElevationTokens(elevationScale, polarity, warmth.hue);
 
   const tokens = DesignTokensDtcgSchema.parse({
     spacingScale,
@@ -360,6 +408,8 @@ export function deriveTasteTokens(input: DeriveTasteTokensInput = {}): DerivedTa
     neutralWarmth,
     minContrastRatio,
     color: colorTokens,
+    surface: surfaceTokens,
+    border: borderTokens,
     typography: {
       display: {
         $value: '600 28px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
@@ -373,14 +423,61 @@ export function deriveTasteTokens(input: DeriveTasteTokensInput = {}): DerivedTa
         $value: '500 12px/1.45 "JetBrains Mono", ui-monospace, monospace',
         $type: "typography",
       },
+      "family.sans": {
+        $value: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif',
+        $type: "fontFamily",
+      },
+      "family.display": {
+        $value: '"Newsreader", "Iowan Old Style", Georgia, serif',
+        $type: "fontFamily",
+      },
+      "family.mono": {
+        $value: '"JetBrains Mono", "Cascadia Mono", ui-monospace, monospace',
+        $type: "fontFamily",
+      },
+      "weight.regular": { $value: "400", $type: "fontWeight" },
+      "weight.medium": { $value: "500", $type: "fontWeight" },
+      "weight.semibold": { $value: "600", $type: "fontWeight" },
+      "weight.bold": { $value: "700", $type: "fontWeight" },
+      "leading.tight": { $value: "1.2", $type: "number" },
+      "leading.normal": { $value: "1.55", $type: "number" },
+      "leading.relaxed": { $value: "1.7", $type: "number" },
+      "mono.ratio": { $value: "0.86", $type: "number", $description: "Monospace scale ratio" },
     },
     spacing: spacingTokens,
     radius: radiusTokens,
-    elevation: buildElevationTokens(elevationScale, polarity, warmth.hue),
+    elevation: {
+      ...elevationBase,
+      ring: {
+        $value: `0 0 0 1px ${formatOklch(borderSubtle)}`,
+        $type: "shadow",
+        $description: "Micro light rim",
+      },
+      depth: {
+        $value: polarity === "light" ? 1 : 2,
+        $type: "number",
+        $description: "Perceptual depth layer count",
+      },
+    },
     motion: {
       fast: { $value: "120ms", $type: "duration" },
       base: { $value: "160ms", $type: "duration" },
       ease: { $value: "cubic-bezier(0.16, 1, 0.3, 1)", $type: "cubicBezier" },
+      "spring.stiffness": { $value: 320, $type: "number" },
+      "spring.damping": { $value: 28, $type: "number" },
+      "spring.mass": { $value: 1, $type: "number" },
+      "duration.micro": { $value: "120ms", $type: "duration" },
+      "duration.base": { $value: "180ms", $type: "duration" },
+      reducedMotion: {
+        $value:
+          "@media (prefers-reduced-motion: reduce): replace springs/transforms with <=1ms instant opacity/state changes",
+        $type: "other",
+      },
+      "reduced-motion": {
+        $value:
+          "@media (prefers-reduced-motion: reduce): replace springs/transforms with <=1ms instant opacity/state changes",
+        $type: "other",
+      },
     },
   });
 
@@ -443,6 +540,8 @@ export function renderTasteCssVariables(tokens: DesignTokensDtcg): string {
   const lines: string[] = [":root {"];
   const groups: ReadonlyArray<[string, Record<string, DtcgTokenLeaf>]> = [
     ["color", tokens.color],
+    ["surface", tokens.surface],
+    ["border", tokens.border],
     ["spacing", tokens.spacing],
     ["radius", tokens.radius],
     ["elevation", tokens.elevation],

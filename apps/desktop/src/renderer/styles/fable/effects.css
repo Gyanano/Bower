@@ -1,0 +1,77 @@
+
+/* ---------- 预览容器：画廊、舞台、登录框、工坊共用 ---------- */
+/* 轨道写死成 minmax(0, 1fr)：组件比容器宽时向两侧均匀溢出，始终居中 */
+.fxbox { position: relative; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; overflow: hidden; }
+.fxbox__scale { display: grid; place-items: center; grid-area: 1 / 1; }
+.fxbox.is-demo { pointer-events: none; }
+.fxbox__ring { position: absolute; left: -7px; top: -7px; width: 14px; height: 14px; border-radius: 50%; box-shadow: 0 0 0 1.5px #fff, inset 0 0 0 1px rgb(11 12 13 / .5), 0 0 0 2.5px rgb(11 12 13 / .5); opacity: 0; transition: opacity var(--t-base); }
+.fxbox__ring.is-on { opacity: .9; }
+
+/* ---------- 画廊 ---------- */
+.frame--fx .well { transition: background var(--t-base); }
+.gallery { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 12px 24px; scrollbar-gutter: stable; }
+.gallery__grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(var(--card), 100%), 1fr)); gap: 12px 8px; }
+.gallery__more { display: flex; justify-content: center; padding: 16px 0 4px; }
+.fxcard { position: relative; min-width: 0; }
+.fxcard__stage { position: relative; aspect-ratio: 4 / 3; border-radius: 6px; background: var(--stage); overflow: hidden; transition: box-shadow var(--t-quick); }
+.fxcard__stage .fxbox { position: absolute; inset: 0; }
+.fxcard__hit { position: absolute; inset: 0; border-radius: 6px; }
+.fxcard:hover .fxcard__stage { box-shadow: 0 0 0 2px var(--mark); }
+.fxcard__hit:focus-visible { outline-offset: 3px; }
+.fxcard__cap { display: flex; align-items: baseline; gap: 8px; padding: 8px 2px 6px; white-space: nowrap; pointer-events: none; }
+.fxcard__cap b { font: var(--text-strong); }
+.fxcard__cap span { color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; }
+.fxcard__cap em { margin-left: auto; font: var(--text-meta); color: var(--ink-3); }
+.quotanote { display: grid; gap: 8px; justify-items: start; padding: 12px; border-radius: 8px; background: var(--hover); }
+.quotanote p { display: grid; text-wrap: balance; font: var(--text-meta); color: var(--ink-2); gap: 2px; }
+.quotanote b { font: var(--text-strong); color: var(--ink); }
+
+/* ---------- 舞台：和画廊卡片同一块底色，两种模式都不变 ---------- */
+.frame--fx[data-right="true"] .well { background: var(--stage); color: #F1F3F5; --ink: #F1F3F5; --ink-2: #B2B7BE; --ink-3: #8C929A; --ctl: rgb(255 255 255 / .08); --hover: rgb(255 255 255 / .06); --press: rgb(255 255 255 / .14); --mark: #FFFFFF; }
+.bar--stage .bar__title { margin-left: 8px; }
+.fxstage { flex: 1; min-height: 0; display: grid; animation: fade-in var(--t-slow); }
+.fxstage__hint { flex: none; padding: 0 0 22px; text-align: center; color: var(--ink-3); }
+.take__scroll .code { margin: 0 -16px; }
+.take__scroll .code__line { padding: 0 16px; }
+.take__foot .btn--l { width: 100%; }
+
+/* ---------- Shared take panel chrome used by Fable effects (ported from dna.css) ---------- */
+.take__tabs { display: flex; align-items: center; flex: none; height: var(--h-bar); padding: 0 16px; gap: 8px; }
+.take__tabs h2 { font: var(--text-title); }
+.take__foot { flex: none; display: grid; gap: 8px; padding: 12px 16px 16px; }
+.take__foot p { font: var(--text-meta); color: var(--ink-2); }
+.take__foot .seg__item { flex: 1; }
+.take__foot .seg { display: flex; }
+
+/* Gallery card previews / palette previews keep the stage dark in both themes. */
+.fable-effects-empty { display: grid; place-items: center; height: 100%; }
+.take__scroll .sect .code { margin: 0 -16px; }
+.take__scroll .sect .code__line { padding: 0 16px; }
+.take__scroll .code__line { min-height: 19px; }
+
+/* ---------- Fable quota dialog ---------- */
+.fquota { width: 680px; max-width: 100%; padding: 28px 32px 30px; }
+.fquota h2 { font: var(--text-head); letter-spacing: -.01em; }
+.fquota__lead { margin-top: 6px; color: var(--ink-2); line-height: 20px; max-width: 560px; }
+.fquota__grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 22px; }
+.fquota__card { display: flex; flex-direction: column; gap: 10px; padding: 16px; border-radius: var(--r-well); background: var(--body); box-shadow: inset 0 0 0 1px var(--line); }
+.fquota__card h3 { font: var(--text-label); color: var(--ink-2); display: flex; align-items: center; gap: 8px; }
+.fquota__card h3 .icon { color: var(--ink-2); }
+.fquota__price { display: flex; align-items: baseline; gap: 8px; font: var(--text-head); color: var(--ink); }
+.fquota__price small { font: var(--text-meta); color: var(--ink-3); }
+.fquota__card p { color: var(--ink-2); line-height: 19px; text-wrap: pretty; }
+.fquota__card ul { display: grid; gap: 5px; color: var(--ink-2); font: var(--text-meta); line-height: 16px; }
+.fquota__card li { display: flex; gap: 7px; align-items: flex-start; }
+.fquota__card li .icon { flex: none; margin-top: 2px; color: var(--ink-3); }
+.fquota__card .btn { margin-top: auto; width: 100%; justify-content: center; }
+.fquota__rules { margin-top: 18px; display: grid; gap: 8px; padding: 14px 16px; border-radius: var(--r-well); background: var(--body); box-shadow: inset 0 0 0 1px var(--line); }
+.fquota__rules h3 { font: var(--text-label); color: var(--ink-3); }
+.fquota__rules li { display: flex; align-items: flex-start; gap: 9px; color: var(--ink-2); line-height: 19px; font: var(--text-meta); }
+.fquota__rules li b { color: var(--ink); font: var(--text-strong); white-space: nowrap; }
+.fquota__rules .icon { color: var(--ink); flex: none; margin-top: 2px; }
+.fquota__foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; color: var(--ink-3); font: var(--text-meta); }
+.fquota__foot .btn { margin-left: auto; }
+
+@media (max-width: 760px) {
+  .fquota__grid { grid-template-columns: 1fr; }
+}

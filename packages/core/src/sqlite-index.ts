@@ -220,6 +220,32 @@ export class SqliteIndexManager {
     return this.db;
   }
 
+  private ensureBackwardCompatibleColumns(db: DatabaseSync): void {
+    const tableHasColumn = (table: string, column: string): boolean => {
+      const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+      return columns.some((entry) => entry.name === column);
+    };
+    const ensureColumn = (table: string, column: string, definition: string): void => {
+      const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+      if (columns.length === 0) {
+        return;
+      }
+      if (!tableHasColumn(table, column)) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      }
+    };
+    ensureColumn("boards_index", "parent_id", "TEXT");
+    ensureColumn("inspirations_index", "trashed_at", "TEXT");
+    if (tableHasColumn("inspirations_index", "trashed_at")) {
+      db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_inspirations_trashed_at ON inspirations_index (trashed_at)",
+      );
+    }
+    if (tableHasColumn("boards_index", "parent_id")) {
+      db.exec("CREATE INDEX IF NOT EXISTS idx_boards_parent_id ON boards_index (parent_id)");
+    }
+  }
+
   private initializeOrMigrateSchema(db: DatabaseSync): boolean {
     const versionRow = db.prepare("PRAGMA user_version").get() as
       | { user_version?: number }
@@ -227,6 +253,18 @@ export class SqliteIndexManager {
     const currentVersion = versionRow?.user_version ?? 0;
 
     if (currentVersion === INDEX_SCHEMA_VERSION) {
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        this.ensureBackwardCompatibleColumns(db);
+        db.exec("COMMIT");
+      } catch (err) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // Ignore rollback failure on failed column migration.
+        }
+        throw err;
+      }
       return true;
     }
 
@@ -274,6 +312,7 @@ export class SqliteIndexManager {
           duration_ms INTEGER,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
+          trashed_at TEXT,
           meta_json TEXT NOT NULL
         );
 
@@ -288,6 +327,8 @@ export class SqliteIndexManager {
           ON inspirations_index (blob_sha256);
         CREATE INDEX idx_inspirations_media_kind
           ON inspirations_index (media_kind);
+        CREATE INDEX idx_inspirations_trashed_at
+          ON inspirations_index (trashed_at);
 
         CREATE TABLE clip_receipts_index (
           client_clip_id TEXT PRIMARY KEY,
@@ -315,11 +356,14 @@ export class SqliteIndexManager {
         CREATE TABLE boards_index (
           slug TEXT PRIMARY KEY,
           name TEXT NOT NULL,
+          parent_id TEXT,
           is_demo INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           meta_json TEXT NOT NULL
         );
+        CREATE INDEX idx_boards_parent_id
+          ON boards_index (parent_id);
 
         CREATE TABLE tastes_index (
           slug TEXT PRIMARY KEY,
@@ -422,7 +466,7 @@ export class SqliteIndexManager {
     const row = db
       .prepare(
         `SELECT
-          (SELECT COUNT(*) FROM inspirations_index) AS inspirations,
+          (SELECT COUNT(*) FROM inspirations_index WHERE trashed_at IS NULL) AS inspirations,
           (SELECT COUNT(*) FROM boards_index) AS boards,
           (SELECT COUNT(*) FROM tastes_index) AS tastes,
           (SELECT COUNT(*) FROM components_index) AS components`,
@@ -453,7 +497,8 @@ export class SqliteIndexManager {
           COALESCE(SUM(CASE WHEN is_demo = 0 AND json_array_length(board_slugs_json) = 0 THEN 1 ELSE 0 END), 0) AS inbox_count,
           COALESCE(SUM(CASE WHEN is_demo = 0 THEN 1 ELSE 0 END), 0) AS personal_total,
           COALESCE(SUM(CASE WHEN is_demo = 0 AND excluded_from_taste = 0 THEN 1 ELSE 0 END), 0) AS personal_evidence
-        FROM inspirations_index`,
+        FROM inspirations_index
+        WHERE trashed_at IS NULL`,
       )
       .get() as {
       all_count: number;
@@ -465,6 +510,7 @@ export class SqliteIndexManager {
       .prepare(
         `SELECT j.value AS slug, COUNT(*) AS count
          FROM inspirations_index i, json_each(i.board_slugs_json) j
+         WHERE i.trashed_at IS NULL
          GROUP BY j.value`,
       )
       .all() as Array<{ slug: string; count: number }>;
@@ -592,8 +638,9 @@ export class SqliteIndexManager {
       `INSERT INTO inspirations_index (
         id, blob_sha256, title, notes, capture_source, status, is_demo,
         excluded_from_taste, client_clip_id, board_slugs_json, tags_json,
-        dimensions_json, media_kind, mime_type, duration_ms, created_at, updated_at, meta_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        dimensions_json, media_kind, mime_type, duration_ms, created_at, updated_at,
+        trashed_at, meta_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         blob_sha256 = excluded.blob_sha256,
         title = excluded.title,
@@ -611,6 +658,7 @@ export class SqliteIndexManager {
         duration_ms = excluded.duration_ms,
         created_at = excluded.created_at,
         updated_at = excluded.updated_at,
+        trashed_at = excluded.trashed_at,
         meta_json = excluded.meta_json`,
     ).run(
       meta.id,
@@ -630,7 +678,8 @@ export class SqliteIndexManager {
       meta.durationMs ?? null,
       meta.createdAt,
       meta.updatedAt,
-      JSON.stringify(meta),
+      meta.trashedAt ?? null,
+      JSON.stringify({ ...meta, trashedAt: meta.trashedAt ?? null }),
     );
 
     db.prepare("DELETE FROM inspiration_colors WHERE inspiration_id = ?").run(meta.id);
@@ -668,11 +717,13 @@ export class SqliteIndexManager {
   }
 
   private upsertBoardRow(db: DatabaseSync, board: BoardEntity, fileStat?: IndexedFileStat): void {
+    const normalizedBoard = { ...board, parentId: board.parentId ?? null };
     db.prepare(
-      `INSERT INTO boards_index (slug, name, is_demo, created_at, updated_at, meta_json)
-      VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO boards_index (slug, name, parent_id, is_demo, created_at, updated_at, meta_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(slug) DO UPDATE SET
         name = excluded.name,
+        parent_id = excluded.parent_id,
         is_demo = excluded.is_demo,
         created_at = excluded.created_at,
         updated_at = excluded.updated_at,
@@ -680,10 +731,11 @@ export class SqliteIndexManager {
     ).run(
       board.slug,
       board.name,
+      normalizedBoard.parentId,
       board.isDemo ? 1 : 0,
       board.createdAt,
       board.updatedAt,
-      JSON.stringify(board),
+      JSON.stringify(normalizedBoard),
     );
 
     db.prepare("DELETE FROM search_fts WHERE entity_type = 'board' AND entity_id = ?").run(
@@ -949,13 +1001,28 @@ export class SqliteIndexManager {
     const entityId = this.getEntityIdFromPayload(payload);
     this.runInTransaction((db) => {
       const existed = this.entityRowExists(db, payload.type, entityId);
+      let activeDelta = 0;
+      if (payload.type === "inspiration") {
+        const previous = db
+          .prepare("SELECT trashed_at FROM inspirations_index WHERE id = ?")
+          .get(entityId) as { trashed_at?: string | null } | undefined;
+        const wasTrashed = (previous?.trashed_at ?? null) !== null;
+        const isTrashed = (payload.data.trashedAt ?? null) !== null;
+        if (!existed) {
+          activeDelta = isTrashed ? 0 : 1;
+        } else if (wasTrashed !== isTrashed) {
+          activeDelta = isTrashed ? -1 : 1;
+        }
+      } else if (!existed) {
+        activeDelta = 1;
+      }
       this.upsertEntityRecord(db, payload, {
         relPath,
         mtimeMs: stat.mtimeMs,
         sizeBytes: stat.size,
       });
-      if (!existed) {
-        this.adjustCachedCount(payload.type, 1);
+      if (activeDelta !== 0) {
+        this.adjustCachedCount(payload.type, activeDelta);
       }
     });
   }
@@ -966,7 +1033,11 @@ export class SqliteIndexManager {
 
   removeInspiration(id: string): void {
     this.runInTransaction((db) => {
-      if (this.deleteEntityRecord(db, "inspiration", id)) {
+      const previous = db
+        .prepare("SELECT trashed_at FROM inspirations_index WHERE id = ?")
+        .get(id) as { trashed_at?: string | null } | undefined;
+      const wasTrashed = (previous?.trashed_at ?? null) !== null;
+      if (this.deleteEntityRecord(db, "inspiration", id) && !wasTrashed) {
         this.adjustCachedCount("inspiration", -1);
       }
     });
@@ -1614,7 +1685,7 @@ export class SqliteIndexManager {
     const row = db
       .prepare(
         `SELECT meta_json FROM inspirations_index
-        WHERE blob_sha256 = ? AND is_demo = 0 AND status != 'archived'
+        WHERE blob_sha256 = ? AND is_demo = 0 AND status != 'archived' AND trashed_at IS NULL
         ORDER BY created_at ASC, id ASC
         LIMIT 1`,
       )
@@ -1678,10 +1749,17 @@ export class SqliteIndexManager {
     dimension?: string;
     mediaKind?: string;
     excludedFromTaste?: boolean;
+    onlyTrashed?: boolean;
+    includeTrashed?: boolean;
   }): { clauses: string[]; whereClause: string; params: Array<string | number> } {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
 
+    if (query.onlyTrashed) {
+      clauses.push("i.trashed_at IS NOT NULL");
+    } else if (!query.includeTrashed) {
+      clauses.push("i.trashed_at IS NULL");
+    }
     if (!query.includeDemo) {
       clauses.push("i.is_demo = 0");
     }
@@ -1772,6 +1850,8 @@ export class SqliteIndexManager {
       return this.listInspirations({
         boardSlug: input.boardSlug,
         status: input.status,
+        onlyTrashed: input.onlyTrashed,
+        includeTrashed: input.includeTrashed,
         limit: input.limit,
       });
     }
@@ -1784,6 +1864,11 @@ export class SqliteIndexManager {
     const clauses: string[] = ["f.entity_type = 'inspiration'", "search_fts MATCH ?"];
     const params: Array<string | number> = [ftsQuery];
 
+    if (input.onlyTrashed) {
+      clauses.push("i.trashed_at IS NOT NULL");
+    } else if (!input.includeTrashed) {
+      clauses.push("i.trashed_at IS NULL");
+    }
     if (input.status) {
       clauses.push("i.status = ?");
       params.push(input.status);
@@ -1833,6 +1918,11 @@ export class SqliteIndexManager {
     const clauses: string[] = ["c.l BETWEEN ? AND ?", "c.a BETWEEN ? AND ?", "c.b BETWEEN ? AND ?"];
     const filterParams: Array<string | number> = [minL, maxL, minA, maxA, minB, maxB];
 
+    if (input.onlyTrashed) {
+      clauses.push("i.trashed_at IS NOT NULL");
+    } else if (!input.includeTrashed) {
+      clauses.push("i.trashed_at IS NULL");
+    }
     if (!input.includeDemo) {
       clauses.push("i.is_demo = 0");
     }
@@ -1919,12 +2009,27 @@ export class SqliteIndexManager {
     });
   }
 
+  listTrashedInspirations(): InspirationMeta[] {
+    const db = this.requireDb();
+    const rows = db
+      .prepare(
+        `SELECT meta_json FROM inspirations_index
+        WHERE trashed_at IS NOT NULL
+        ORDER BY updated_at DESC, id ASC`,
+      )
+      .all() as Array<{ meta_json: string }>;
+    return rows.map((row) => JSON.parse(row.meta_json) as InspirationMeta);
+  }
+
   listBoards(): BoardEntity[] {
     const db = this.requireDb();
     const rows = db
       .prepare("SELECT meta_json FROM boards_index ORDER BY updated_at DESC")
       .all() as Array<{ meta_json: string }>;
-    return rows.map((row) => JSON.parse(row.meta_json) as BoardEntity);
+    return rows.map((row) => {
+      const board = JSON.parse(row.meta_json) as BoardEntity;
+      return { ...board, parentId: board.parentId ?? null };
+    });
   }
 
   listTastes(): TasteManifest[] {

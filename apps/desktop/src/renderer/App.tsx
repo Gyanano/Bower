@@ -15,6 +15,7 @@ import {
   type ExtensionBridgeStatus,
   formatMediaSessionKey,
   GEMINI_API_ORIGIN,
+  type InspirationMeta,
   normalizeHttpOrigin,
   type TasteDetail,
   type TasteManifest,
@@ -25,21 +26,36 @@ import {
   type VaultStartupState,
   type VaultStatus,
 } from "@bower/shared";
+import type { Session, SupabaseClient } from "@supabase/supabase-js";
 import { AlertTriangle, FolderOpen, RefreshCw } from "lucide-react";
 import * as React from "react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AiStatusRing } from "@/components/kokonutui/ai-status-ring";
-import type { CommandPaletteNavItem } from "@/components/smoothui/command-palette";
+import { ExploreView } from "@/components/explore/ExploreView";
+import type {
+  FablePaletteAsset,
+  FablePaletteCommand,
+  FablePaletteEffect,
+} from "@/components/fable/FableCommandPalette";
+import { FableDnaPage } from "@/components/fable/FableDnaPage";
+import { FableEffectsPage } from "@/components/fable/FableEffectsPage";
+import { FableAccountPopover } from "@/components/fable/FableOverlays";
+import { FableQuotaDialog } from "@/components/fable/FableQuotaDialog";
+import { FableDesktopShell, type FablePage } from "@/components/fable/FableShell";
+import { FableStudioPage } from "@/components/fable/FableStudioPage";
+import { FableVault, type FableVaultRequest } from "@/components/fable/FableVault";
+import { FABLE_EFFECTS, resolveFableCategoryName } from "@/components/fable/fable-effects";
+import { KIND, resolveFableKind } from "@/components/fable/fable-model";
+import { readFableView, writeFableView } from "@/components/fable/fable-persistence";
+import { EffectLabView } from "@/components/lab/EffectLabView";
+import { AuthDialog, ZeroQuotaDialog } from "@/components/lab/QuotaDialogs";
+import { BowerNextShell, type BowerNextView } from "@/components/shell";
 import type { QuickLookItem } from "@/components/smoothui/quick-look-modal";
 import { buildManualComponentDraftInput } from "@/components/studio/manual-draft";
 import { Button, Drawer, PanelErrorBoundary } from "@/components/ui";
+import { VaultView } from "@/components/vault/VaultView";
 import type { PendingDistillationProposal } from "@/components/workbench/ai-diff-drawer";
-import { GallerySearchInput } from "@/components/workbench/gallery-search-input";
-import { InspirationInspectorDrawer } from "@/components/workbench/inspiration-inspector-drawer";
-import { InspirationWorkspace } from "@/components/workbench/inspiration-workspace";
-import { LivingTasteRibbon, type RibbonColorDot } from "@/components/workbench/living-taste-ribbon";
+import type { RibbonColorDot } from "@/components/workbench/living-taste-ribbon";
 import { StudioAmbientLayer } from "@/components/workbench/studio-ambient-layer";
-import { StudioSidebar, type StudioView } from "@/components/workbench/studio-sidebar";
 import { type TasteCorpusScope, TasteWorkbench } from "@/components/workbench/taste-workbench";
 import {
   type DemoUndoToastState,
@@ -49,6 +65,17 @@ import {
   type StatusToastItem,
   ToastCenter,
 } from "@/components/workbench/toast-center";
+import {
+  type AuthActionResult,
+  cancelGitHubSignIn,
+  fetchAccountProfile,
+  sendEmailOtp,
+  signInWithGitHub,
+  signInWithPassword,
+  signOutAccount,
+  signUpWithPassword,
+  verifyEmailOtp,
+} from "@/lib/auth-service";
 import {
   type CaptureScope,
   DEFAULT_PERSONAL_TASTE_NAME,
@@ -62,11 +89,13 @@ import {
   shouldIgnoreGlobalPasteEvent,
   shouldResetScopeOnVaultTransition,
 } from "@/lib/capture-routing";
+import { submitCommunityEffect } from "@/lib/community-publish";
 import {
   attachDeepLinkLifecycle,
   requestAndCopyPairingCode,
   resolveDeepLinkNavigation,
 } from "@/lib/deep-link-controller";
+import { SEED_EFFECTS } from "@/lib/effect-registry";
 import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
 import {
   advancePaginationOffset,
@@ -82,7 +111,6 @@ import {
   listInspirationsPage,
   mergeInspirationsForDisplay,
   recalibrateLoadedInspirationsPage,
-  removeLoadedInspiration,
   getBlobUrl as resolveBlobUrl,
   getThumbUrl as resolveThumbUrl,
   runSessionBoundImageImportBatch,
@@ -90,6 +118,23 @@ import {
   type ThumbSize,
 } from "@/lib/host-bridge-adapter";
 import { resolveAnchoredQuickLookIndex } from "@/lib/media-layout";
+import {
+  type CopyRequestInput,
+  createInitialQuotaState,
+  createSingleFlightRunner,
+  executeQuotaCopy,
+  gateCopyRequest,
+  getQuotaBalanceCopy,
+  getQuotaCostCopy,
+  normalizeSupabaseError,
+  type PendingCopyAction,
+  type QuotaCopyExecutionResult,
+  type QuotaState,
+  quotaStateFromProfile,
+  SUPABASE_UNCONFIGURED_MESSAGE,
+  type SupabaseRpcLike,
+} from "@/lib/quota-state";
+import { createRendererSupabaseClient } from "@/lib/supabase-client";
 import {
   aggregateCorpusPalette,
   type BoundAiKeyDraft,
@@ -104,15 +149,29 @@ import {
   resolveActiveTasteForSession,
   resolveBoundAiKeyDraft,
 } from "@/lib/taste-helpers";
-import { oklchToDisplayHex, slugifyBoardName } from "@/lib/utils";
+import { slugifyBoardName } from "@/lib/utils";
+import { prepareVaultImportFiles } from "@/lib/vault-drop";
 import { classifyVaultEvent } from "@/lib/vault-events";
+import {
+  buildVaultAccentSyncPayload,
+  buildVaultStudioHandoff,
+  computeVaultSidebarCounts,
+  deriveVaultPreviewTokens,
+  promoteChildrenAfterFolderDelete,
+  resolveVaultTasteAccentHex,
+  resolveVaultTasteSummary,
+  type VaultSelection,
+  type VaultTastePatch,
+} from "@/lib/vault-workspace";
 
 // P2-12: code-split secondary modals & drawers out of the initial critical path
 const QuickLookModal = React.lazy(() =>
   import("@/components/smoothui/quick-look-modal").then((m) => ({ default: m.QuickLookModal })),
 );
-const CommandPalette = React.lazy(() =>
-  import("@/components/smoothui/command-palette").then((m) => ({ default: m.CommandPalette })),
+const PublishComponentDrawer = React.lazy(() =>
+  import("@/components/lab/PublishComponentDrawer").then((m) => ({
+    default: m.PublishComponentDrawer,
+  })),
 );
 const ComponentsGallery = React.lazy(() =>
   import("@/components/workbench/components-gallery").then((m) => ({
@@ -148,6 +207,34 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+async function writeClipboardText(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to the legacy DOM copy path.
+  }
+  try {
+    if (typeof document === "undefined" || typeof document.execCommand !== "function") {
+      return false;
+    }
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.left = "-9999px";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 type MotionMediaKind = "video" | "gif";
 
 interface MotionCursorState {
@@ -172,13 +259,6 @@ function motionSessionKey(session: VaultSessionRef | null): string {
   return session ? `${session.vaultInstanceKey}:${session.vaultEpoch}` : "";
 }
 
-function isMotionInspiration(
-  item: Pick<InspirationViewItem, "mediaKind" | "mimeType" | "ext">,
-): boolean {
-  const kind = inferInspirationMediaKind(item);
-  return kind === "gif" || kind === "video";
-}
-
 function mergeMotionInspirations(
   existing: readonly InspirationViewItem[],
   incoming: readonly InspirationViewItem[],
@@ -201,8 +281,60 @@ export function App() {
   const bridgeAvailable = hasHostBridge();
   const [scope, setScope] = useState<CaptureScope>({ kind: "all" });
   const [theme, setTheme] = useState<HostTheme>(readInitialTheme);
-  const [studioView, setStudioView] = useState<StudioView>("all");
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [activeView, setActiveView] = useState<BowerNextView>("vault");
+  const [fableView, setFableView] = useState<FablePage>(() => readFableView() ?? "vault");
+  const [legacyShell] = useState(
+    () =>
+      typeof window !== "undefined" && new URLSearchParams(window.location.search).has("legacy"),
+  );
+  const [fableDropLabel, setFableDropLabel] = useState("未分类");
+  const prevActiveViewRef = useRef<BowerNextView>("vault");
+  const [activeEffectId, setActiveEffectId] = useState<string>(
+    () => SEED_EFFECTS[0]?.id ?? "studio-light-beam",
+  );
+  const [fableEffectId, setFableEffectId] = useState<string | null>(null);
+  const [fableVaultRequest, setFableVaultRequest] = useState<FableVaultRequest | null>(null);
+  const [labAccentOverride, setLabAccentOverride] = useState<string | null>(null);
+  const [labTasteSummaryOverride, setLabTasteSummaryOverride] = useState<string | null>(null);
+  const [studioReference, setStudioReference] = useState<InspirationMeta | null>(null);
+  const [trashedItems, setTrashedItems] = useState<InspirationViewItem[]>([]);
+  const [loadingTrash, setLoadingTrash] = useState(false);
+  const [vaultSelectionRequest, setVaultSelectionRequest] = useState<{
+    selection: VaultSelection;
+    nonce: number;
+  } | null>(null);
+  const [publishDrawerOpen, setPublishDrawerOpen] = useState(false);
+  const [publishDefaults, setPublishDefaults] = useState<{
+    defaultName?: string;
+    effectId?: string;
+    accentHex?: string | null;
+  }>({});
+  const [accountPopoverOpen, setAccountPopoverOpen] = useState(false);
+  const [supabase] = useState<SupabaseClient | null>(() => {
+    try {
+      return createRendererSupabaseClient({
+        bridge: typeof window !== "undefined" && hasHostBridge() ? getHostBridge() : null,
+      });
+    } catch {
+      return null;
+    }
+  });
+  const supabaseRef = useRef<SupabaseClient | null>(supabase);
+  supabaseRef.current = supabase;
+  const initialOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+  const [quotaState, setQuotaState] = useState<QuotaState>(() =>
+    createInitialQuotaState({ offline: initialOffline }),
+  );
+  const quotaStateRef = useRef(quotaState);
+  quotaStateRef.current = quotaState;
+  const [authStatus, setAuthStatus] = useState<"loading" | "unauthenticated" | "authenticated">(
+    supabase ? "loading" : "unauthenticated",
+  );
+  const [authDialogOpen, setAuthDialogOpen] = useState(false);
+  const [zeroQuotaOpen, setZeroQuotaOpen] = useState(false);
+  const copyGuardRef = useRef(createSingleFlightRunner());
+  const quotaVersionRef = useRef(0);
+  const syncRequestSeqRef = useRef(0);
   const [replicateSeedSourceId, setReplicateSeedSourceId] = useState<string | null>(null);
 
   // Drawers & Modals
@@ -230,7 +362,7 @@ export function App() {
   const [motionItems, setMotionItems] = useState<InspirationViewItem[]>([]);
   const [motionHasMore, setMotionHasMore] = useState(false);
   const [loadingMoreMotion, setLoadingMoreMotion] = useState(false);
-  const [motionTotal, setMotionTotal] = useState(0);
+  const [, setMotionTotal] = useState(0);
   const [tastes, setTastes] = useState<TasteManifest[]>([]);
   const [activeTasteSlug, setActiveTasteSlug] = useState<string>("");
   const [activeTasteRecord, setActiveTasteRecord] = useState<BoundTasteDetail | null>(null);
@@ -286,10 +418,8 @@ export function App() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [globalDragOver, setGlobalDragOver] = useState(false);
   const [workspaceReady, setWorkspaceReady] = useState(false);
-  const [ribbonPulsing, setRibbonPulsing] = useState(false);
+  const [, setRibbonPulsing] = useState(false);
 
-  const mainScrollRef = useRef<HTMLElement | null>(null);
-  const collectInputRef = useRef<HTMLInputElement | null>(null);
   const pendingAiRetryRef = useRef<(() => Promise<void>) | null>(null);
   const sessionRef = useRef<VaultSessionRef | null>(null);
   const activeTasteSlugRef = useRef<string>("");
@@ -330,6 +460,7 @@ export function App() {
   const inspectorIdRef = useRef<string | null>(null);
   const inspectorRequestKeyRef = useRef<string | null>(null);
   const supplementalItemsByIdRef = useRef<ReadonlyMap<string, InspirationViewItem>>(new Map());
+  const fableImportFolderRef = useRef<string | null | undefined>(undefined);
 
   inspirationsRef.current = allInspirations;
   boardsRef.current = boards;
@@ -363,6 +494,22 @@ export function App() {
   useEffect(() => {
     activeTasteSlugRef.current = activeTasteSlug;
   }, [activeTasteSlug]);
+
+  // Keep the Fable workspace in step when legacy flows move activeView.
+  useEffect(() => {
+    if (prevActiveViewRef.current === activeView) return;
+    prevActiveViewRef.current = activeView;
+    if (activeView === "vault") {
+      setFableView("vault");
+      writeFableView("vault");
+    } else if (activeView === "studio") {
+      setFableView("studio");
+      writeFableView("studio");
+    } else if (activeView === "explore" || activeView === "lab") {
+      setFableView("effects");
+      writeFableView("effects");
+    }
+  }, [activeView]);
 
   useEffect(() => {
     return () => {
@@ -426,6 +573,360 @@ export function App() {
   const dismissStatusToast = useCallback((id: string) => {
     setStatusToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  // ---------------------------------------------------------------------------
+  // Real Supabase Auth + atomic consume_copy_quota orchestration
+  // ---------------------------------------------------------------------------
+  const commitQuotaState = useCallback(
+    (updater: (prev: QuotaState) => QuotaState, options?: { bumpVersion?: boolean }) => {
+      if (options?.bumpVersion !== false) {
+        quotaVersionRef.current += 1;
+      }
+      const next = updater(quotaStateRef.current);
+      quotaStateRef.current = next;
+      setQuotaState(next);
+    },
+    [],
+  );
+
+  const applyCopyResult = useCallback(
+    (result: QuotaCopyExecutionResult, requestPending?: PendingCopyAction) => {
+      if (result.outcome === "allowed") {
+        commitQuotaState(() => result.state);
+        pushStatusToast(
+          result.wroteClipboard ? "success" : "error",
+          result.wroteClipboard ? "已写入剪贴板" : "剪贴板写入失败",
+          result.message,
+        );
+        setAuthDialogOpen(false);
+        return;
+      }
+      if (result.outcome === "quota-exhausted") {
+        commitQuotaState(() => result.state);
+        setAuthDialogOpen(false);
+        setZeroQuotaOpen(true);
+        pushStatusToast("info", "剩余 0 次", result.message);
+        return;
+      }
+      if (result.outcome === "auth-required") {
+        commitQuotaState((prev) => ({
+          ...result.state,
+          authenticated: false,
+          mode: "Guest",
+          pending: requestPending ?? prev.pending,
+        }));
+        setAuthDialogOpen(true);
+        pushStatusToast("info", "请重新登录", result.message);
+        return;
+      }
+      commitQuotaState(() => result.state);
+      const title =
+        result.error?.kind === "migration-missing"
+          ? "Supabase 迁移尚未执行"
+          : result.error?.kind === "offline"
+            ? "当前离线"
+            : result.outcome === "error"
+              ? "无法完成复制"
+              : "无法复制";
+      pushStatusToast(result.outcome === "error" ? "error" : "info", title, result.message);
+    },
+    [commitQuotaState, pushStatusToast],
+  );
+
+  const resumePendingCopy = useCallback(async () => {
+    const current = quotaStateRef.current;
+    const pending = current.pending;
+    if (!pending || !current.authenticated) {
+      return;
+    }
+    await copyGuardRef.current.run(`resume:${pending.effectSlug}:${pending.copyKind}`, async () => {
+      const result = await executeQuotaCopy(quotaStateRef.current, pending, {
+        client: supabaseRef.current as unknown as SupabaseRpcLike | null,
+        writeClipboard: writeClipboardText,
+        isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
+      });
+      applyCopyResult(result, pending);
+      if (result.outcome === "allowed" || result.outcome === "quota-exhausted") {
+        setAuthDialogOpen(false);
+      }
+    });
+  }, [applyCopyResult]);
+
+  const syncAuthSession = useCallback(
+    async (session: Session | null) => {
+      const requestSeq = ++syncRequestSeqRef.current;
+      const user = session?.user ?? null;
+      if (!user) {
+        setAuthStatus("unauthenticated");
+        commitQuotaState((prev) =>
+          createInitialQuotaState({
+            offline: prev.offline,
+            storageMode: prev.storageMode,
+            pending: prev.pending,
+          }),
+        );
+        return;
+      }
+      setAuthStatus("authenticated");
+      const client = supabaseRef.current;
+      const metadata = user.user_metadata as Record<string, unknown> | undefined;
+      const metaName =
+        (typeof metadata?.full_name === "string" && metadata.full_name.trim()) ||
+        (typeof metadata?.name === "string" && metadata.name.trim()) ||
+        (typeof metadata?.user_name === "string" && metadata.user_name.trim()) ||
+        null;
+      if (!client) {
+        pushStatusToast("error", "账号服务未配置", SUPABASE_UNCONFIGURED_MESSAGE);
+        return;
+      }
+      const versionAtStart = quotaVersionRef.current;
+      const profileResult = await fetchAccountProfile(client, user.id);
+      if (syncRequestSeqRef.current !== requestSeq || quotaVersionRef.current !== versionAtStart) {
+        // A newer sync or a local consume/sign-out mutation superseded this profile fetch.
+        return;
+      }
+      if (!profileResult.ok) {
+        pushStatusToast("error", "读取账号资料失败", profileResult.error.message);
+        commitQuotaState((prev) => ({
+          ...prev,
+          authenticated: true,
+          userId: user.id,
+          email: user.email ?? prev.email,
+          displayName: prev.displayName ?? metaName,
+          tier: "free",
+          mode: "Free",
+          freeQuota: 0,
+          bonusQuota: 0,
+          quota: 0,
+        }));
+        return;
+      }
+      const profile = profileResult.profile;
+      commitQuotaState((prev) =>
+        quotaStateFromProfile(profile, {
+          pending: prev.pending,
+          offline: prev.offline,
+          storageMode: prev.storageMode,
+        }),
+      );
+      await resumePendingCopy();
+    },
+    [commitQuotaState, pushStatusToast, resumePendingCopy],
+  );
+
+  const handleCopyRequest = useCallback(
+    async (input: CopyRequestInput) => {
+      const gate = gateCopyRequest(quotaStateRef.current, input);
+      if (gate.kind === "login-required") {
+        commitQuotaState(() => gate.state);
+        setAuthDialogOpen(true);
+        pushStatusToast("info", "登录后自动继续复制", gate.message);
+        return;
+      }
+      const pending = gate.pending;
+      await copyGuardRef.current.run(
+        `copy:${pending.effectSlug}:${pending.copyKind}:${pending.content.length}`,
+        async () => {
+          const result = await executeQuotaCopy(quotaStateRef.current, pending, {
+            client: supabaseRef.current as unknown as SupabaseRpcLike | null,
+            writeClipboard: writeClipboardText,
+            isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
+          });
+          applyCopyResult(result, pending);
+        },
+      );
+    },
+    [applyCopyResult, commitQuotaState, pushStatusToast],
+  );
+
+  const handleSendEmailOtp = useCallback(async (email: string): Promise<AuthActionResult> => {
+    const client = supabaseRef.current;
+    if (!client) {
+      return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
+    }
+    return sendEmailOtp(client, email);
+  }, []);
+
+  const handleVerifyEmailOtp = useCallback(
+    async (email: string, token: string): Promise<AuthActionResult> => {
+      const client = supabaseRef.current;
+      if (!client) {
+        return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
+      }
+      const result = await verifyEmailOtp(client, email, token);
+      if (result.ok && result.session) {
+        await syncAuthSession(result.session);
+      }
+      return result;
+    },
+    [syncAuthSession],
+  );
+
+  const handlePasswordSignIn = useCallback(
+    async (email: string, password: string): Promise<AuthActionResult> => {
+      const client = supabaseRef.current;
+      if (!client) {
+        return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
+      }
+      const result = await signInWithPassword(client, email, password);
+      if (result.ok && result.session) {
+        await syncAuthSession(result.session);
+      }
+      return result;
+    },
+    [syncAuthSession],
+  );
+
+  const handlePasswordSignUp = useCallback(
+    async (email: string, password: string): Promise<AuthActionResult> => {
+      const client = supabaseRef.current;
+      if (!client) {
+        return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
+      }
+      const result = await signUpWithPassword(client, email, password);
+      if (result.ok && result.session) {
+        await syncAuthSession(result.session);
+      }
+      return result;
+    },
+    [syncAuthSession],
+  );
+
+  const handleGitHubSignIn = useCallback(async (): Promise<AuthActionResult> => {
+    const client = supabaseRef.current;
+    if (!client) {
+      return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
+    }
+    if (!hasHostBridge()) {
+      return { ok: false, message: "桌面端桥接不可用，无法发起 GitHub 登录" };
+    }
+    const result = await signInWithGitHub(client, getHostBridge().auth);
+    if (result.ok && result.session) {
+      await syncAuthSession(result.session);
+    }
+    return result;
+  }, [syncAuthSession]);
+
+  const handleCancelGitHub = useCallback(async () => {
+    if (!hasHostBridge()) {
+      return;
+    }
+    await cancelGitHubSignIn(getHostBridge().auth);
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    const client = supabaseRef.current;
+    const bridge = hasHostBridge() ? getHostBridge() : null;
+    await signOutAccount(client, bridge ? () => bridge.auth.storageClear() : null);
+    setAuthStatus("unauthenticated");
+    setAccountPopoverOpen(false);
+    setAuthDialogOpen(false);
+    setZeroQuotaOpen(false);
+    commitQuotaState((prev) =>
+      createInitialQuotaState({
+        offline: prev.offline,
+        storageMode: prev.storageMode,
+        pending: null,
+      }),
+    );
+    pushStatusToast("info", "已退出登录", "本地暗房与已有素材不受影响");
+  }, [commitQuotaState, pushStatusToast]);
+
+  useEffect(() => {
+    const client = supabaseRef.current;
+    let disposed = false;
+    let unsubscribe: (() => void) | null = null;
+    const updateOnlineState = () => {
+      if (typeof navigator === "undefined") {
+        return;
+      }
+      const offline = navigator.onLine === false;
+      commitQuotaState((prev) => (prev.offline === offline ? prev : { ...prev, offline }), {
+        bumpVersion: false,
+      });
+    };
+    window.addEventListener("online", updateOnlineState);
+    window.addEventListener("offline", updateOnlineState);
+
+    if (!client) {
+      setAuthStatus("unauthenticated");
+      return () => {
+        disposed = true;
+        window.removeEventListener("online", updateOnlineState);
+        window.removeEventListener("offline", updateOnlineState);
+      };
+    }
+
+    void (async () => {
+      if (hasHostBridge()) {
+        try {
+          const status = await getHostBridge().auth.storageStatus();
+          if (!disposed) {
+            commitQuotaState((prev) => ({ ...prev, storageMode: status.mode }), {
+              bumpVersion: false,
+            });
+          }
+        } catch {
+          // Keep default status; storage adapter degrades gracefully.
+        }
+      }
+      try {
+        const { data } = await client.auth.getSession();
+        if (disposed) {
+          return;
+        }
+        if (data.session?.user) {
+          await syncAuthSession(data.session);
+        } else {
+          setAuthStatus("unauthenticated");
+        }
+      } catch (error) {
+        if (!disposed) {
+          setAuthStatus("unauthenticated");
+          pushStatusToast("error", "读取账号会话失败", normalizeSupabaseError(error).message);
+        }
+      }
+      if (disposed) {
+        return;
+      }
+      const { data: subscription } = client.auth.onAuthStateChange((event, session) => {
+        if (disposed) {
+          return;
+        }
+        if (event === "SIGNED_OUT") {
+          setAuthStatus("unauthenticated");
+          commitQuotaState((prev) =>
+            createInitialQuotaState({
+              offline: prev.offline,
+              storageMode: prev.storageMode,
+              pending: null,
+            }),
+          );
+          return;
+        }
+        if (session?.user) {
+          if (
+            event === "TOKEN_REFRESHED" &&
+            quotaStateRef.current.authenticated &&
+            quotaStateRef.current.userId === session.user.id
+          ) {
+            return;
+          }
+          void syncAuthSession(session);
+        }
+      });
+      unsubscribe = () => {
+        subscription.subscription.unsubscribe();
+      };
+    })();
+
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+      window.removeEventListener("online", updateOnlineState);
+      window.removeEventListener("offline", updateOnlineState);
+    };
+  }, [commitQuotaState, pushStatusToast, syncAuthSession]);
 
   // Hydrate authoritative host theme (Electron main settings.json) on mount before writing back
   useEffect(() => {
@@ -553,6 +1054,8 @@ export function App() {
     setSelectedComponentSlug("");
     setSelectedComponentDetail(null);
     setReplicateSeedSourceId(null);
+    setTrashedItems([]);
+    setStudioReference(null);
     setPendingDistillation(null);
     setDiffDrawerOpen(false);
     setInspectorId(null);
@@ -563,7 +1066,6 @@ export function App() {
     setKeyDrafts({ "openai-compatible": null, gemini: null });
     if (options?.resetScopeAndToasts) {
       setScope({ kind: "all" });
-      setStudioView("all");
       setSearchQuery("");
       setDimensionFilter(null);
       setActiveColorFilter(null);
@@ -1044,13 +1546,6 @@ export function App() {
   }, [loadVaultSnapshot]);
 
   useEffect(() => {
-    if (studioView !== "motion" || !hasHostBridge() || !currentSession) {
-      return;
-    }
-    void ensureMotionFirstPage();
-  }, [currentSession, ensureMotionFirstPage, studioView]);
-
-  useEffect(() => {
     if (!inspectorId || !hasHostBridge() || !vaultStatus?.isOpen || !currentSession) {
       return;
     }
@@ -1170,7 +1665,7 @@ export function App() {
     components.find((c) => c.slug === selectedComponentSlug)?.version ?? 0;
   useEffect(() => {
     if (
-      studioView !== "components" ||
+      activeView !== "studio" ||
       !hasHostBridge() ||
       !selectedComponentSlug ||
       selectedComponentVersion < 0 ||
@@ -1215,7 +1710,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [studioView, selectedComponentSlug, selectedComponentVersion, currentSession]);
+  }, [activeView, selectedComponentSlug, selectedComponentVersion, currentSession]);
 
   // Search + color filter sync (depends ONLY on primitive scope values, not object ref)
   const scopeKind = scope.kind;
@@ -1388,13 +1883,14 @@ export function App() {
           setPairingModalOpen(true);
           break;
         case "view-taste":
-          setStudioView("taste");
+          setActiveView("vault");
           if (action.slug) {
             setActiveTasteSlug(action.slug);
           }
+          setTuneDrawerOpen(true);
           break;
         case "view-components":
-          setStudioView("components");
+          setActiveView("studio");
           if (action.slug) {
             setSelectedComponentSlug(action.slug);
           }
@@ -1403,21 +1899,26 @@ export function App() {
           setSettingsDrawerOpen(true);
           break;
         case "view-board":
-          setStudioView("all");
-          setScope({ kind: "board", slug: action.slug });
+          setActiveView("vault");
+          setVaultSelectionRequest({
+            selection: { kind: "folder", slug: action.slug },
+            nonce: Date.now(),
+          });
           break;
         case "view-inspiration":
-          setStudioView("all");
-          setScope({ kind: "all" });
+          setActiveView("vault");
           if (action.id) {
             setInspectorId(action.id);
           }
           break;
         case "view-inbox-or-all":
-          setStudioView("all");
+          setActiveView("vault");
           setScope(action.boardSlug ? { kind: "board", slug: action.boardSlug } : { kind: "all" });
-          if (action.query !== undefined) {
-            setSearchQuery(action.query);
+          if (action.boardSlug) {
+            setVaultSelectionRequest({
+              selection: { kind: "folder", slug: action.boardSlug },
+              nonce: Date.now(),
+            });
           }
           break;
       }
@@ -1711,58 +2212,21 @@ export function App() {
     triggerRibbonPulse,
   ]);
 
-  // Derived authoritative scope counts & filtered items (never truncated by 60-item page size)
-  const authoritativeScopeCounts = vaultStatus?.scopeCounts;
-  const allCount =
-    authoritativeScopeCounts?.all ?? vaultStatus?.counts.inspirations ?? allInspirations.length;
-
-  const inboxCount = useMemo(
-    () =>
-      authoritativeScopeCounts?.inbox ??
-      allInspirations.filter((item) => isInboxInspiration(item)).length,
-    [allInspirations, authoritativeScopeCounts],
-  );
-
-  const boardCounts = useMemo(() => {
-    if (authoritativeScopeCounts) {
-      return new Map<string, number>(Object.entries(authoritativeScopeCounts.byBoard));
-    }
-    const map = new Map<string, number>();
-    for (const item of allInspirations) {
-      for (const slug of item.boardSlugs) {
-        map.set(slug, (map.get(slug) ?? 0) + 1);
-      }
-    }
-    return map;
-  }, [allInspirations, authoritativeScopeCounts]);
-
+  // Derived filtered items (never truncated by 60-item page size)
   const hasDemoBoard = useMemo(() => boards.some((b) => isDemoBoard(b)), [boards]);
-  const hasAnyPersonalItems = useMemo(
-    () =>
-      authoritativeScopeCounts
-        ? authoritativeScopeCounts.personalTotal > 0
-        : allInspirations.some((item) => item.isDemo !== true),
-    [allInspirations, authoritativeScopeCounts],
-  );
-
-  const isViewingDemo = useMemo(() => {
-    if (scope.kind !== "board") return false;
-    const b = boards.find((board) => board.slug === scope.slug);
-    return isDemoBoard(b);
-  }, [boards, scope]);
 
   const useSupplementalForDisplay = Boolean(
     searchQuery.trim() || activeColorFilter || dimensionFilter || scope.kind !== "all",
   );
 
   const gallerySourceInspirations = useMemo(() => {
-    if (studioView !== "motion" || motionItems.length === 0) {
+    if (motionItems.length === 0) {
       return allInspirations;
     }
     const loadedIds = new Set(allInspirations.map((item) => item.id));
-    const extra = motionItems.filter((item) => !loadedIds.has(item.id));
+    const extra = motionItems.filter((item) => !loadedIds.has(item.id) && !item.trashedAt);
     return extra.length === 0 ? allInspirations : [...allInspirations, ...extra];
-  }, [allInspirations, motionItems, studioView]);
+  }, [allInspirations, motionItems]);
 
   const displayedInspirations = useMemo(() => {
     const mergedSource = mergeInspirationsForDisplay(
@@ -1806,70 +2270,8 @@ export function App() {
     supplementalItemsById,
     useSupplementalForDisplay,
   ]);
-  const loadedMotionCount = useMemo(
-    () => gallerySourceInspirations.filter((item) => isMotionInspiration(item)).length,
-    [gallerySourceInspirations],
-  );
-  const motionCount = Math.max(motionTotal, loadedMotionCount);
-
-  const visibleInspirations = useMemo(() => {
-    if (studioView !== "motion") {
-      return displayedInspirations;
-    }
-    return displayedInspirations.filter((item) => isMotionInspiration(item));
-  }, [displayedInspirations, studioView]);
+  const visibleInspirations = displayedInspirations;
   displayedInspirationsRef.current = visibleInspirations;
-
-  const activeScopeTotalCount =
-    scope.kind === "all"
-      ? allCount
-      : scope.kind === "inbox"
-        ? inboxCount
-        : (boardCounts.get(scope.slug) ?? displayedInspirations.length);
-
-  const motionFiltersActive = Boolean(
-    searchQuery.trim() || activeColorFilter || dimensionFilter || scope.kind !== "all",
-  );
-  const galleryTotalCount =
-    studioView === "motion"
-      ? motionFiltersActive
-        ? visibleInspirations.length
-        : motionTotal > 0
-          ? motionTotal
-          : visibleInspirations.length
-      : activeScopeTotalCount;
-
-  const activeAiJob = useMemo(() => {
-    const running = Object.values(aiJobsById)
-      .filter((job) => job.status === "queued" || job.status === "running")
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    return running[0] ?? null;
-  }, [aiJobsById]);
-
-  const activeBoardForTitle =
-    scope.kind === "board" ? (boards.find((board) => board.slug === scope.slug) ?? null) : null;
-  const studioViewTitle =
-    studioView === "components"
-      ? "我的组件库"
-      : studioView === "taste"
-        ? "审美基因"
-        : studioView === "motion"
-          ? "微交互与动效"
-          : scope.kind === "inbox"
-            ? "收件箱"
-            : scope.kind === "board"
-              ? activeBoardForTitle
-                ? isDemoBoard(activeBoardForTitle)
-                  ? "演练板"
-                  : activeBoardForTitle.name
-                : "画板"
-              : "全部素材";
-  const studioViewCount =
-    studioView === "components"
-      ? components.length
-      : studioView === "taste"
-        ? tastes.length
-        : visibleInspirations.length;
 
   // Living Ribbon palette dots (aggregated from personal corpus, precomputed HEX)
   const personalCorpus = useMemo(
@@ -1877,12 +2279,6 @@ export function App() {
     [allInspirations],
   );
   personalCorpusRef.current = personalCorpus;
-  const ribbonEvidenceCount = useMemo(
-    () =>
-      authoritativeScopeCounts?.personalEvidence ??
-      personalCorpus.filter((item) => item.excludedFromTaste !== true).length,
-    [authoritativeScopeCounts, personalCorpus],
-  );
   const ribbonPaletteDots = useMemo<RibbonColorDot[]>(() => {
     const rawColors = aggregateCorpusPalette(personalCorpus, 5);
     const hexes = getOrComputePaletteHex(rawColors);
@@ -1909,7 +2305,14 @@ export function App() {
       }
       const bridge = getHostBridge();
       const activeBoards = boardsRef.current;
-      const target = resolveImportTarget(sanitizeScopeForBoards(scope, activeBoards), activeBoards);
+      const fableTarget = fableImportFolderRef.current;
+      const target =
+        fableTarget !== undefined
+          ? resolveImportTarget(
+              fableTarget ? { kind: "board", slug: fableTarget } : { kind: "all" },
+              activeBoards,
+            )
+          : resolveImportTarget(sanitizeScopeForBoards(scope, activeBoards), activeBoards);
       const isBulkBatch = files.length > 1;
       const trackedBatch = isBulkBatch
         ? importBatchTrackerRef.current.beginBatch(originSession, files.length, files[0]?.name)
@@ -2114,7 +2517,14 @@ export function App() {
         setGlobalDragOver(false);
         const dropped = extractDroppedMediaFiles(event.dataTransfer.files);
         if (dropped.length > 0) {
-          void importFiles(dropped, "drop");
+          void prepareVaultImportFiles(dropped).then((prepared) => {
+            for (const error of prepared.errors) {
+              pushStatusToast("error", "HTML 导入失败", error);
+            }
+            if (prepared.files.length > 0) {
+              void importFiles(prepared.files, "drop");
+            }
+          });
         }
       } else {
         setGlobalDragOver(false);
@@ -2129,7 +2539,7 @@ export function App() {
       window.removeEventListener("dragleave", handleDragLeave);
       window.removeEventListener("drop", handleDrop);
     };
-  }, [importFiles]);
+  }, [importFiles, pushStatusToast]);
 
   const handleToggleToastDimension = useCallback(
     async (dim: DimensionTag) => {
@@ -2211,39 +2621,6 @@ export function App() {
     setScope({ kind: "inbox" });
   }, [tastes]);
 
-  // Clear / Restore Demo Board (click-to-clear isDemo only + 5s Undo)
-  const handleClearDemoBoard = useCallback(async () => {
-    if (!hasHostBridge() || !currentSession) return;
-    setBusyAction("clear-demo");
-    try {
-      const result = await getHostBridge().vault.clearDemoBoard({ session: currentSession });
-      setScope({ kind: "all" });
-      const removedInspIds = new Set(result.removedInspirationIds);
-      const removedBoardSlugs = new Set(result.removedBoardSlugs);
-      const removedTasteSlugs = new Set(result.removedTasteSlugs);
-      const removedCompSlugs = new Set(result.removedComponentSlugs);
-
-      setAllInspirations((prev) =>
-        prev.filter((item) => item.isDemo !== true && !removedInspIds.has(item.id)),
-      );
-      setBoards((prev) => prev.filter((b) => !isDemoBoard(b) && !removedBoardSlugs.has(b.slug)));
-      setTastes((prev) => prev.filter((t) => !t.isDemo && !removedTasteSlugs.has(t.slug)));
-      setComponents((prev) => prev.filter((c) => !c.isDemo && !removedCompSlugs.has(c.slug)));
-
-      setUndoDemoToast({
-        id: `undo-demo-${++toastSeqRef.current}`,
-        message: `已清除演练板（${result.removedInspirationIds.length} 张示范灵感）`,
-        vaultInstanceKey: result.vaultInstanceKey,
-        vaultEpoch: result.vaultEpoch,
-        clearGeneration: result.clearGeneration,
-      });
-    } catch (error) {
-      pushStatusToast("error", "清除演练板失败", describeError(error));
-    } finally {
-      setBusyAction(null);
-    }
-  }, [currentSession, pushStatusToast]);
-
   const handleRestoreDemoBoard = useCallback(
     async (undoContext?: DemoUndoToastState) => {
       const restoreInput = undoContext
@@ -2281,59 +2658,6 @@ export function App() {
     [currentSession, pushStatusToast],
   );
 
-  // Boards CRUD (incremental local patch)
-  const handleCreateBoard = useCallback(
-    async (name: string) => {
-      if (!hasHostBridge()) return;
-      const existing = new Set(boards.map((b) => b.slug));
-      const slug = slugifyBoardName(name, existing);
-      const created = await getHostBridge().boards.upsert({ slug, name });
-      setBoards((prev) => [...prev.filter((b) => b.slug !== created.slug), created]);
-      setScope({ kind: "board", slug: created.slug });
-    },
-    [boards],
-  );
-
-  const handleRenameBoard = useCallback(async (slug: string, name: string) => {
-    if (!hasHostBridge()) return;
-    const updated = await getHostBridge().boards.upsert({ slug, name });
-    setBoards((prev) => prev.map((b) => (b.slug === slug ? updated : b)));
-  }, []);
-
-  const handleDeleteBoard = useCallback(
-    async (slug: string) => {
-      if (!hasHostBridge()) return;
-      try {
-        await getHostBridge().boards.delete(slug);
-        setBoards((prev) => prev.filter((b) => b.slug !== slug));
-        setAllInspirations((prev) =>
-          prev.map((item) =>
-            item.boardSlugs.includes(slug)
-              ? { ...item, boardSlugs: item.boardSlugs.filter((s) => s !== slug) }
-              : item,
-          ),
-        );
-        setSupplementalItemsById((prev) => {
-          if (prev.size === 0) return prev;
-          const next = new Map(prev);
-          for (const [id, item] of prev.entries()) {
-            if (item.boardSlugs.includes(slug)) {
-              next.set(id, { ...item, boardSlugs: item.boardSlugs.filter((s) => s !== slug) });
-            }
-          }
-          return next;
-        });
-        if (scope.kind === "board" && scope.slug === slug) {
-          setScope({ kind: "all" });
-        }
-      } catch (error) {
-        pushStatusToast("error", "删除画板失败", describeError(error));
-        throw error;
-      }
-    },
-    [pushStatusToast, scope],
-  );
-
   // Inspiration mutations (incremental local patch, zero full refresh)
   const handleUpdateInspiration = useCallback(async (input: UpdateInspirationInput) => {
     if (!hasHostBridge()) return undefined;
@@ -2365,67 +2689,6 @@ export function App() {
     });
     return updated;
   }, []);
-
-  const handleDeleteInspiration = useCallback(
-    async (id: string) => {
-      if (!hasHostBridge()) return;
-      try {
-        await getHostBridge().inspirations.delete({ id });
-        galleryRevisionRef.current += 1;
-        const deletedMotionItem =
-          inspirationsRef.current.find((item) => item.id === id) ??
-          motionItemsRef.current.find((item) => item.id === id);
-        if (deletedMotionItem) {
-          const motionCursor = motionCursorRef.current;
-          if (
-            motionCursor.initialized &&
-            motionCursor.sessionKey === motionSessionKey(sessionRef.current)
-          ) {
-            const kind = inferInspirationMediaKind(deletedMotionItem);
-            if (kind === "video" || kind === "gif") {
-              motionCursor[kind] = {
-                ...motionCursor[kind],
-                offset: Math.max(0, motionCursor[kind].offset - 1),
-              };
-              motionCursorRef.current = { ...motionCursor };
-            }
-          }
-        }
-        const removedState = removeLoadedInspiration(
-          inspirationsRef.current,
-          nextPageOffsetRef.current,
-          id,
-        );
-        if (removedState.removed) {
-          inspirationsRef.current = removedState.nextInspirations;
-          nextPageOffsetRef.current = removedState.nextOffset;
-          setAllInspirations(removedState.nextInspirations);
-        }
-        setMotionItems((prev) => {
-          if (!prev.some((item) => item.id === id)) {
-            return prev;
-          }
-          const next = prev.filter((item) => item.id !== id);
-          motionItemsRef.current = next;
-          return next;
-        });
-        setSupplementalItemsById((prev) => {
-          if (!prev.has(id)) return prev;
-          const next = new Map(prev);
-          next.delete(id);
-          return next;
-        });
-        if (inspectorId === id) {
-          setInspectorId(null);
-        }
-        pushStatusToast("info", "已移除灵感");
-      } catch (error) {
-        pushStatusToast("error", "移除灵感失败", describeError(error));
-        throw error;
-      }
-    },
-    [inspectorId, pushStatusToast],
-  );
 
   // Taste mutations (incremental local patch)
   const handleSaveTaste = useCallback(
@@ -2578,21 +2841,6 @@ export function App() {
       }
     },
     [isProviderConfigured, pushStatusToast],
-  );
-
-  const handleTriggerImageAnalysis = useCallback(
-    async (item: InspirationViewItem | { id: string; isDemo?: boolean }) => {
-      if (!hasHostBridge() || !currentSession || item.isDemo) return;
-      await runWithKeyCheck("执行单图视觉解析需要先配置 AI 密钥。", async () => {
-        const job = await getHostBridge().ai.startImageAnalysis({
-          session: currentSession,
-          inspirationId: item.id,
-        });
-        setAiJobsById((prev) => ({ ...prev, [job.jobId]: job }));
-        pushStatusToast("info", "单图视觉解析已在后台启动");
-      });
-    },
-    [currentSession, pushStatusToast, runWithKeyCheck],
   );
 
   const handleTriggerTasteDistillation = useCallback(
@@ -2781,22 +3029,10 @@ export function App() {
       hasHostBridge() ? resolveThumbUrl(getHostBridge(), sha256, size, mediaSessionKey) : "",
     [mediaSessionKey],
   );
-  const getThumb240Url = useCallback(
-    (sha256: string) => getThumbForSize(sha256, 240),
-    [getThumbForSize],
-  );
-  const getThumb480Url = useCallback(
-    (sha256: string) => getThumbForSize(sha256, 480),
-    [getThumbForSize],
-  );
   const getBlobUrl = useCallback(
     (sha256: string) =>
       hasHostBridge() ? resolveBlobUrl(getHostBridge(), sha256, mediaSessionKey) : "",
     [mediaSessionKey],
-  );
-  const loadInspirationDetail = useCallback(
-    async (id: string) => (hasHostBridge() ? getHostBridge().inspirations.get(id) : null),
-    [],
   );
 
   // P2-8: prebuild Map<slug, name> for QuickLook; compute QuickLook items ONLY when modal is open
@@ -2832,24 +3068,6 @@ export function App() {
     }));
   }, [boardNameBySlug, getBlobUrl, getThumbForSize, quickLookOpen, visibleInspirations]);
 
-  const inspectorItem = useMemo(
-    () =>
-      inspectorId
-        ? (allInspirations.find((item) => item.id === inspectorId) ??
-          supplementalItemsById.get(inspectorId) ??
-          null)
-        : null,
-    [allInspirations, inspectorId, supplementalItemsById],
-  );
-
-  const activeImageAnalysisJob = useMemo(() => {
-    if (!inspectorItem) return null;
-    const jobs = Object.values(aiJobsById)
-      .filter((j) => j.kind === "image-analysis" && j.targetIdOrSlug === inspectorItem.id)
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    return jobs[0] ?? null;
-  }, [aiJobsById, inspectorItem]);
-
   const distillingBusy = useMemo(
     () =>
       Object.values(aiJobsById).some(
@@ -2861,60 +3079,6 @@ export function App() {
     [activeTasteSlug, aiJobsById],
   );
 
-  // P1-5: compute CommandPalette lists ONLY when paletteOpen === true
-  const paletteNavItems = useMemo<CommandPaletteNavItem[]>(
-    () => [
-      {
-        id: "nav-all",
-        title: "全部灵感",
-        href: "/inspirations",
-        keywords: "all inspirations gallery 全部 灵感",
-      },
-      {
-        id: "nav-taste",
-        title: "微调我的风格",
-        href: "/taste",
-        keywords: "taste style design 风格 名片",
-      },
-      {
-        id: "nav-components",
-        title: "组件风格示例库",
-        href: "/components",
-        keywords: "components examples 组件 示例",
-      },
-      {
-        id: "nav-settings",
-        title: "偏好与连接设置",
-        href: "/settings",
-        keywords: "settings extension bridge api key 设置 偏好",
-      },
-    ],
-    [],
-  );
-
-  const paletteBoards = useMemo(
-    () => (paletteOpen ? boards.map((b) => ({ id: b.slug, name: b.name })) : []),
-    [boards, paletteOpen],
-  );
-
-  const paletteInspirations = useMemo(
-    () =>
-      paletteOpen
-        ? allInspirations.slice(0, 60).map((item) => ({
-            id: item.id,
-            title: item.title,
-            imageUrl: getThumbForSize(item.blobSha256, 96),
-            tags: item.tags,
-            colors: item.paletteHex.slice(0, 4),
-          }))
-        : [],
-    [allInspirations, getThumbForSize, paletteOpen],
-  );
-
-  const handleOpenInspector = useCallback((item: InspirationViewItem) => {
-    setInspectorId(item.id);
-  }, []);
-
   const handleOpenQuickLookByItem = useCallback((item: InspirationViewItem | { id: string }) => {
     const idx = displayedInspirationsRef.current.findIndex((x) => x.id === item.id);
     setQuickLookItemId(item.id);
@@ -2922,69 +3086,21 @@ export function App() {
     setQuickLookOpen(true);
   }, []);
 
-  const handleClearAllFilters = useCallback(() => {
-    setSearchQuery("");
-    setDimensionFilter(null);
-    setActiveColorFilter(null);
-  }, []);
-
-  const handleSelectColorFilter = useCallback((targetOklch: string, label: string) => {
-    setActiveColorFilter({
-      targetOklch,
-      label,
-      swatchHex: oklchToDisplayHex(targetOklch),
-    });
-  }, []);
-
-  const handleImportManualFiles = useCallback(
-    (files: File[]) => {
-      void importFiles(files, "manual");
-    },
-    [importFiles],
-  );
-
-  const handleGoToPersonal = useCallback(() => {
-    setScope({ kind: "all" });
-  }, []);
-
-  const handleSelectStudioView = useCallback((nextView: StudioView) => {
-    setStudioView(nextView);
-    if (nextView !== "components") {
-      setReplicateSeedSourceId(null);
+  const handleVaultLoadMore = useCallback(() => {
+    if (loadingMoreInspirations || loadingMoreMotion) return;
+    if (motionHasMore && !hasMoreInspirations) {
+      void loadMoreMotionInspirations();
+      return;
     }
-    if (nextView === "components" || nextView === "taste") {
-      setInspectorId(null);
-    }
-  }, []);
-
-  const handleSelectScopeFromSidebar = useCallback((nextScope: CaptureScope) => {
-    setScope(nextScope);
-    setStudioView((prev) => (prev === "components" || prev === "taste" ? "all" : prev));
-  }, []);
-
-  const handleAiReplicateFromInspiration = useCallback(
-    (item: { id: string; isDemo?: boolean }) => {
-      if (item.isDemo) {
-        pushStatusToast("info", "示范素材不参与 AI 复刻", "先收集一张个人灵感再试");
-        return;
-      }
-      setReplicateSeedSourceId(item.id);
-      selectedComponentSlugRef.current = "";
-      selectedComponentDetailRef.current = null;
-      setSelectedComponentSlug("");
-      setSelectedComponentDetail(null);
-      setInspectorId(null);
-      setStudioView("components");
-      pushStatusToast(
-        "info",
-        "已带入参考素材",
-        "在「我的组件库」可直接点「基于此参考新建组件」或输入说明用 AI 复刻",
-        undefined,
-        "component",
-      );
-    },
-    [pushStatusToast],
-  );
+    void loadMoreInspirations();
+  }, [
+    hasMoreInspirations,
+    loadMoreInspirations,
+    loadMoreMotionInspirations,
+    loadingMoreInspirations,
+    loadingMoreMotion,
+    motionHasMore,
+  ]);
 
   const handleSelectComponentSlug = useCallback((slug: string) => {
     selectedComponentSlugRef.current = slug;
@@ -3062,6 +3178,804 @@ export function App() {
     [handleComponentCreated, pushStatusToast, vaultStatus?.isOpen],
   );
 
+  // ---------------------------------------------------------------------------
+  // Bower Next 4-view orchestration: Vault three-column, Explore -> Lab, Studio 50/50
+  // ---------------------------------------------------------------------------
+  const handleViewChange = useCallback((nextView: BowerNextView) => {
+    setActiveView(nextView);
+    if (nextView === "vault") {
+      setFableView("vault");
+      writeFableView("vault");
+    } else if (nextView === "studio") {
+      setFableView("studio");
+      writeFableView("studio");
+    } else {
+      setFableView("effects");
+      writeFableView("effects");
+    }
+  }, []);
+
+  const handleFableNavigate = useCallback((next: FablePage) => {
+    setFableView(next);
+    writeFableView(next);
+    if (next === "vault") {
+      setActiveView("vault");
+    } else if (next === "effects") {
+      setActiveView("explore");
+    } else if (next === "studio") {
+      setActiveView("studio");
+    }
+  }, []);
+
+  const handleOpenEffect = useCallback((effectId: string) => {
+    setActiveEffectId(effectId);
+    setFableView("effects");
+    writeFableView("effects");
+    setActiveView("lab");
+  }, []);
+
+  const openPublishDrawer = useCallback(
+    (defaults?: { defaultName?: string; effectId?: string; accentHex?: string | null }) => {
+      setPublishDefaults(defaults ?? {});
+      setPublishDrawerOpen(true);
+    },
+    [],
+  );
+
+  const shellAccount = useMemo(() => {
+    const identity = quotaState.displayName ?? quotaState.email ?? undefined;
+    if (!quotaState.authenticated) {
+      return {
+        authenticated: false,
+        offline: quotaState.offline,
+        plan: "Guest",
+        planLabel: "登录 / 注册",
+      };
+    }
+    if (quotaState.tier === "pro") {
+      return {
+        authenticated: true,
+        offline: quotaState.offline,
+        plan: "Pro",
+        planLabel: "Pro",
+        displayName: identity,
+        email: quotaState.email ?? undefined,
+        quotaUsed: 0,
+        quotaLimit: null,
+      };
+    }
+    return {
+      authenticated: true,
+      offline: quotaState.offline,
+      plan: "Free",
+      planLabel: "Free",
+      displayName: identity,
+      email: quotaState.email ?? undefined,
+      quotaUsed: 0,
+      quotaLimit: null,
+      quotaRemaining: quotaState.quota,
+    };
+  }, [quotaState]);
+
+  const handleOpenProSubscription = useCallback(async () => {
+    setZeroQuotaOpen(false);
+    if (!hasHostBridge()) {
+      pushStatusToast("info", "请前往 Bower 官方订阅页开通 Pro", "桌面端桥接不可用");
+      return;
+    }
+    try {
+      await getHostBridge().app.openExternal("https://bower.app/pricing");
+      pushStatusToast("info", "已打开 Pro 订阅页面", "完成订阅后请退出并重新登录刷新账号权益");
+    } catch (error) {
+      pushStatusToast("error", "打开订阅页面失败", describeError(error));
+    }
+  }, [pushStatusToast]);
+
+  const vaultPaletteOklch = useMemo(
+    () => ribbonPaletteDots.map((dot) => dot.colorValue),
+    [ribbonPaletteDots],
+  );
+  const vaultPreviewTokens = useMemo(
+    () => deriveVaultPreviewTokens(activeTasteDetail, vaultPaletteOklch),
+    [activeTasteDetail, vaultPaletteOklch],
+  );
+  const vaultAccentHex = useMemo(
+    () => activeAccentHex ?? resolveVaultTasteAccentHex(vaultPreviewTokens),
+    [activeAccentHex, vaultPreviewTokens],
+  );
+  const vaultTasteSummary = useMemo(
+    () => resolveVaultTasteSummary(activeTasteDetail, vaultPreviewTokens),
+    [activeTasteDetail, vaultPreviewTokens],
+  );
+
+  const handleZeroOpenPublish = useCallback(() => {
+    setZeroQuotaOpen(false);
+    if (!quotaStateRef.current.authenticated) {
+      setAuthDialogOpen(true);
+      return;
+    }
+    openPublishDrawer({
+      effectId: activeEffectId,
+      accentHex: labAccentOverride ?? vaultAccentHex,
+    });
+  }, [activeEffectId, labAccentOverride, openPublishDrawer, vaultAccentHex]);
+
+  const vaultItems = useMemo(() => {
+    if (supplementalItemsById.size === 0) return allInspirations;
+    const existingIds = new Set(allInspirations.map((item) => item.id));
+    const extras = [...supplementalItemsById.values()].filter(
+      (item) => !item.trashedAt && !existingIds.has(item.id),
+    );
+    return extras.length === 0 ? allInspirations : [...extras, ...allInspirations];
+  }, [allInspirations, supplementalItemsById]);
+
+  const handleVaultLoadTrash = useCallback(async () => {
+    if (!hasHostBridge() || !sessionRef.current) return;
+    const requestSession = sessionRef.current;
+    setLoadingTrash(true);
+    try {
+      const page = await listInspirationsPage(
+        getHostBridge(),
+        { onlyTrashed: true, includeDemo: true, limit: 200, offset: 0, compact: true },
+        new Map(inspirationsRef.current.map((item) => [item.id, item])),
+      );
+      if (!isSameVaultSession(sessionRef.current, requestSession)) return;
+      setTrashedItems(page.items);
+    } catch (error) {
+      pushStatusToast("error", "读取回收站失败", describeError(error));
+    } finally {
+      setLoadingTrash(false);
+    }
+  }, [pushStatusToast]);
+
+  const handleVaultLoadTrashRequest = useCallback(() => {
+    void handleVaultLoadTrash();
+  }, [handleVaultLoadTrash]);
+
+  const handleVaultTrashItem = useCallback(
+    async (id: string) => {
+      if (!hasHostBridge()) return;
+      try {
+        const trashed = await getHostBridge().inspirations.trash(id);
+        galleryRevisionRef.current += 1;
+        const hydrated = hydrateInspiration(trashed);
+        setTrashedItems((prev) => [hydrated, ...prev.filter((item) => item.id !== id)]);
+        setAllInspirations((prev) => {
+          const next = prev.filter((item) => item.id !== id);
+          inspirationsRef.current = next;
+          return next;
+        });
+        setMotionItems((prev) => {
+          const next = prev.filter((item) => item.id !== id);
+          motionItemsRef.current = next;
+          return next;
+        });
+        setSupplementalItemsById((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Map(prev);
+          next.delete(id);
+          return next;
+        });
+        pushStatusToast("info", "已移入回收站", "可在回收站随时还原");
+      } catch (error) {
+        pushStatusToast("error", "移入回收站失败", describeError(error));
+      }
+    },
+    [pushStatusToast],
+  );
+
+  const handleVaultRestoreItem = useCallback(
+    async (id: string) => {
+      if (!hasHostBridge()) return;
+      try {
+        const restored = await getHostBridge().inspirations.restore(id);
+        galleryRevisionRef.current += 1;
+        const hydrated = hydrateInspiration(restored);
+        setTrashedItems((prev) => prev.filter((item) => item.id !== id));
+        setAllInspirations((prev) => {
+          const existingIdx = prev.findIndex((item) => item.id === id);
+          if (existingIdx >= 0) {
+            const copy = prev.slice();
+            copy[existingIdx] = hydrateInspiration(restored, prev[existingIdx]);
+            inspirationsRef.current = copy;
+            return copy;
+          }
+          const next = [hydrated, ...prev];
+          inspirationsRef.current = next;
+          return next;
+        });
+        pushStatusToast("success", "已还原素材", hydrated.title);
+      } catch (error) {
+        pushStatusToast("error", "还原素材失败", describeError(error));
+      }
+    },
+    [pushStatusToast],
+  );
+
+  const handleVaultEmptyTrash = useCallback(async () => {
+    if (!hasHostBridge()) return;
+    try {
+      const result = await getHostBridge().inspirations.emptyTrash();
+      galleryRevisionRef.current += 1;
+      setTrashedItems([]);
+      pushStatusToast("success", "回收站已清空", `已彻底移除 ${result.clearedCount} 项素材`);
+    } catch (error) {
+      pushStatusToast("error", "清空回收站失败", describeError(error));
+    }
+  }, [pushStatusToast]);
+
+  const handleVaultCreateFolder = useCallback(
+    async (name: string, parentId: string | null) => {
+      if (!hasHostBridge()) return;
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const existing = new Set(boardsRef.current.map((board) => board.slug));
+      const slug = slugifyBoardName(trimmed, existing);
+      try {
+        const created = await getHostBridge().boards.upsert({
+          slug,
+          name: trimmed,
+          parentId,
+        });
+        boardsRef.current = [...boardsRef.current.filter((b) => b.slug !== created.slug), created];
+        setBoards((prev) => [...prev.filter((board) => board.slug !== created.slug), created]);
+        pushStatusToast("success", "已新建文件夹", created.name);
+      } catch (error) {
+        pushStatusToast("error", "新建文件夹失败", describeError(error));
+      }
+    },
+    [pushStatusToast],
+  );
+
+  const handleVaultRenameFolder = useCallback(
+    async (slug: string, name: string) => {
+      if (!hasHostBridge()) return;
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const existing = boardsRef.current.find((board) => board.slug === slug);
+      try {
+        const updated = await getHostBridge().boards.upsert({
+          slug,
+          name: trimmed,
+          parentId: existing?.parentId ?? null,
+        });
+        boardsRef.current = boardsRef.current.map((board) =>
+          board.slug === slug ? updated : board,
+        );
+        setBoards((prev) => prev.map((board) => (board.slug === slug ? updated : board)));
+        pushStatusToast("success", "已重命名文件夹", updated.name);
+      } catch (error) {
+        pushStatusToast("error", "重命名文件夹失败", describeError(error));
+      }
+    },
+    [pushStatusToast],
+  );
+
+  const handleVaultDeleteFolder = useCallback(
+    async (slug: string) => {
+      if (!hasHostBridge()) return;
+      try {
+        await getHostBridge().boards.delete(slug);
+        galleryRevisionRef.current += 1;
+        const nextBoards = promoteChildrenAfterFolderDelete(boardsRef.current, slug);
+        boardsRef.current = nextBoards;
+        setBoards(nextBoards);
+        const stripSlug = <T extends { boardSlugs: readonly string[] }>(item: T): T =>
+          item.boardSlugs.includes(slug)
+            ? { ...item, boardSlugs: item.boardSlugs.filter((s) => s !== slug) }
+            : item;
+        setAllInspirations((prev) => {
+          const next = prev.map((item) => stripSlug(item));
+          inspirationsRef.current = next;
+          return next;
+        });
+        setTrashedItems((prev) => prev.map((item) => stripSlug(item)));
+        setSupplementalItemsById((prev) => {
+          if (prev.size === 0) return prev;
+          const next = new Map<string, InspirationViewItem>();
+          for (const [id, item] of prev.entries()) {
+            next.set(id, stripSlug(item));
+          }
+          return next;
+        });
+        setScope((prev) => (prev.kind === "board" && prev.slug === slug ? { kind: "all" } : prev));
+        pushStatusToast("success", "已删除文件夹", "子文件夹已自动提升到上一级");
+      } catch (error) {
+        pushStatusToast("error", "删除文件夹失败", describeError(error));
+      }
+    },
+    [pushStatusToast],
+  );
+
+  const handleVaultTastePatch = useCallback(
+    async (patch: VaultTastePatch) => {
+      const activeSession = sessionRef.current;
+      if (!hasHostBridge() || !activeSession) return;
+      const targetTaste = activeTasteRecordRef.current?.detail ?? activeTasteDetail;
+      if (!targetTaste) {
+        pushStatusToast("info", "还没有可编辑的 Taste DNA", "先收录素材并等待风格提炼");
+        return;
+      }
+      const corpus = personalCorpusRef.current;
+      const palette = aggregateCorpusPalette(corpus);
+      const overrides: TasteSwatchOverrides = {
+        ...(targetTaste.manifest.swatchOverrides ?? {}),
+        ...(patch.swatchOverrides ?? {}),
+      };
+      const derived = deriveTasteTokensCached({
+        paletteOklch: palette,
+        swatchOverrides: overrides,
+        spacingScale: patch.spacingScale ?? targetTaste.tokens.spacingScale ?? "balanced",
+        radiusScale: patch.radiusScale ?? targetTaste.tokens.radiusScale ?? "restrained",
+        elevationScale: patch.elevationScale ?? targetTaste.tokens.elevationScale ?? "glass",
+        neutralWarmth: patch.neutralWarmth ?? targetTaste.tokens.neutralWarmth ?? "neutral",
+      });
+      try {
+        await handleSaveTaste({
+          session: activeSession,
+          slug: targetTaste.manifest.slug,
+          name: targetTaste.manifest.name,
+          summary: targetTaste.manifest.summary ?? "基于当前灵感实时提炼的个人风格。",
+          sourceInspirationIds: mergePreservedSourceInspirationIds({
+            existingIds: targetTaste.manifest.sourceInspirationIds,
+            loadedIds: corpus.map((item) => item.id),
+            hasUnloadedPages: hasMoreInspirationsRef.current,
+          }),
+          tags: targetTaste.manifest.tags ?? [],
+          isDemo: targetTaste.manifest.isDemo,
+          swatchOverrides: overrides,
+          tokens: derived.tokens,
+          expectedInstanceUid: targetTaste.manifest.instanceUid,
+          expectedVersion: targetTaste.manifest.version,
+        });
+        triggerRibbonPulse();
+        pushStatusToast("success", "Taste DNA 已更新", "已同步至暗房与 Effect Lab");
+      } catch (error) {
+        pushStatusToast("error", "更新 Taste DNA 失败", describeError(error));
+      }
+    },
+    [activeTasteDetail, handleSaveTaste, pushStatusToast, triggerRibbonPulse],
+  );
+
+  const handleVaultAiTasteProposal = useCallback(() => {
+    if (!activeTasteDetail) {
+      pushStatusToast("info", "还没有可用的 Taste DNA", "先收录几张灵感图");
+      return;
+    }
+    const ids = personalCorpusRef.current
+      .filter((item) => item.excludedFromTaste !== true)
+      .map((item) => item.id)
+      .slice(0, 8);
+    if (ids.length === 0) {
+      pushStatusToast("info", "至少需要 1 张灵感图", "收集素材后再生成 AI Taste 提议");
+      return;
+    }
+    void handleTriggerTasteDistillation(activeTasteDetail, ids);
+  }, [activeTasteDetail, handleTriggerTasteDistillation, pushStatusToast]);
+
+  const handleVaultSyncToLab = useCallback(() => {
+    const payload = buildVaultAccentSyncPayload(activeTasteDetail, vaultPreviewTokens);
+    setLabAccentOverride(payload.accentHex);
+    setLabTasteSummaryOverride(payload.tasteSummary);
+    setActiveView("lab");
+    pushStatusToast("info", "已同步暗房主色至 Effect Lab", payload.accentHex ?? undefined);
+  }, [activeTasteDetail, pushStatusToast, vaultPreviewTokens]);
+
+  const handleVaultSendToStudio = useCallback(
+    (item: InspirationViewItem) => {
+      const handoff = buildVaultStudioHandoff(item);
+      setStudioReference(handoff.initialReferenceInspiration);
+      setInspectorId(item.id);
+      setActiveView("studio");
+      pushStatusToast("info", "已送入组件工坊 50/50 复刻", item.title);
+    },
+    [pushStatusToast],
+  );
+
+  const handleVaultImportFiles = useCallback(
+    (files: File[]) => importFiles(files, "manual"),
+    [importFiles],
+  );
+
+  const handleFableImportFiles = useCallback(
+    (files: File[], folder?: string | null) => {
+      if (folder !== undefined) {
+        fableImportFolderRef.current = folder;
+      } else if (fableImportFolderRef.current === undefined) {
+        fableImportFolderRef.current = null;
+      }
+      return importFiles(files, "manual");
+    },
+    [importFiles],
+  );
+
+  const handleFableImportTargetChange = useCallback((folderId: string | null) => {
+    fableImportFolderRef.current = folderId;
+    setFableDropLabel(
+      folderId
+        ? (boardsRef.current.find((board) => board.slug === folderId)?.name ?? "未分类")
+        : "未分类",
+    );
+  }, []);
+
+  const handleFableDeletePermanently = useCallback(
+    async (ids: string[]) => {
+      if (!hasHostBridge() || ids.length === 0) return;
+      const removed = new Set<string>();
+      for (const id of ids) {
+        try {
+          await getHostBridge().inspirations.delete({ id, collectGarbage: true });
+          removed.add(id);
+        } catch (error) {
+          pushStatusToast("error", "彻底删除失败", describeError(error));
+        }
+      }
+      if (removed.size === 0) return;
+      galleryRevisionRef.current += 1;
+      setTrashedItems((prev) => prev.filter((item) => !removed.has(item.id)));
+      setAllInspirations((prev) => {
+        const next = prev.filter((item) => !removed.has(item.id));
+        inspirationsRef.current = next;
+        return next;
+      });
+      setMotionItems((prev) => {
+        const next = prev.filter((item) => !removed.has(item.id));
+        motionItemsRef.current = next;
+        return next;
+      });
+      setSupplementalItemsById((prev) => {
+        if (prev.size === 0) return prev;
+        let changed = false;
+        const next = new Map(prev);
+        for (const id of removed) {
+          if (next.delete(id)) changed = true;
+        }
+        return changed ? next : prev;
+      });
+      pushStatusToast(
+        "success",
+        removed.size > 1 ? `已彻底删除 ${removed.size} 张素材` : "已彻底删除素材",
+      );
+    },
+    [pushStatusToast],
+  );
+
+  const handleFableExtractTaste = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      handleFableNavigate("dna");
+      if (activeTasteDetail && !activeTasteDetail.manifest.isDemo) {
+        void handleTriggerTasteDistillation(activeTasteDetail, ids);
+        return;
+      }
+      const selected = allInspirations.filter((item) => ids.includes(item.id));
+      const paletteOklch = selected.flatMap((item) => item.paletteOklch ?? []);
+      if (!hasHostBridge() || !currentSession || !workspaceReady || paletteOklch.length === 0) {
+        pushStatusToast(
+          "info",
+          `已带 ${ids.length} 张素材到 Taste DNA`,
+          "连接本地库后可保存提炼结果",
+        );
+        return;
+      }
+      const existingPersonal = tastes.find((taste) => taste.slug === DEFAULT_PERSONAL_TASTE_SLUG);
+      let derived: ReturnType<typeof deriveTasteTokensCached>;
+      try {
+        derived = deriveTasteTokensCached({ paletteOklch });
+      } catch (error) {
+        pushStatusToast("error", "提炼 Taste DNA 失败", describeError(error));
+        return;
+      }
+      void handleSaveTaste({
+        session: currentSession,
+        slug: DEFAULT_PERSONAL_TASTE_SLUG,
+        name: existingPersonal?.name ?? DEFAULT_PERSONAL_TASTE_NAME,
+        summary: "从选中的素材提炼的个人风格。",
+        sourceInspirationIds: ids,
+        tags: [],
+        isDemo: false,
+        swatchOverrides: existingPersonal?.swatchOverrides,
+        tokens: derived.tokens,
+        expectedInstanceUid: existingPersonal?.instanceUid,
+        expectedVersion: existingPersonal?.version,
+      })
+        .then(() => {
+          setActiveTasteSlug(DEFAULT_PERSONAL_TASTE_SLUG);
+          pushStatusToast("success", `已从 ${ids.length} 张素材提炼 Taste DNA`);
+        })
+        .catch((error) => {
+          pushStatusToast("error", "提炼 Taste DNA 失败", describeError(error));
+        });
+    },
+    [
+      activeTasteDetail,
+      allInspirations,
+      currentSession,
+      handleFableNavigate,
+      handleSaveTaste,
+      handleTriggerTasteDistillation,
+      pushStatusToast,
+      tastes,
+      workspaceReady,
+    ],
+  );
+
+  // Palette data: computed only while open, with view/folder/tag jumps wired to Vault
+  const shellPaletteEffects = useMemo(
+    () =>
+      SEED_EFFECTS.map((effect) => ({
+        id: effect.id,
+        name: effect.title,
+        description: effect.description,
+        onSelect: () => handleOpenEffect(effect.id),
+      })),
+    [handleOpenEffect],
+  );
+
+  const shellPaletteInspirations = useMemo(
+    () =>
+      paletteOpen
+        ? allInspirations.slice(0, 60).map((item) => ({
+            id: item.id,
+            title: item.title,
+            tags: item.tags,
+            boardSlugs: item.boardSlugs,
+            onSelect: () => {
+              setInspectorId(item.id);
+              setFableView("vault");
+              setActiveView("vault");
+            },
+          }))
+        : [],
+    [allInspirations, paletteOpen],
+  );
+
+  const shellPaletteBoards = useMemo(
+    () =>
+      paletteOpen
+        ? boards.map((board) => ({
+            slug: board.slug,
+            name: board.name,
+            parentId: board.parentId ?? null,
+            onSelect: () => {
+              setVaultSelectionRequest({
+                selection: { kind: "folder", slug: board.slug },
+                nonce: Date.now(),
+              });
+              setFableView("vault");
+              setActiveView("vault");
+            },
+          }))
+        : [],
+    [boards, paletteOpen],
+  );
+
+  const shellPaletteTags = useMemo(() => {
+    if (!paletteOpen) return [];
+    const tagCounts = computeVaultSidebarCounts(allInspirations, trashedItems).tags;
+    return Object.entries(tagCounts).map(([name, count]) => ({
+      name,
+      count,
+      onSelect: () => {
+        setVaultSelectionRequest({
+          selection: { kind: "tag", tag: name },
+          nonce: Date.now(),
+        });
+        setFableView("vault");
+        setActiveView("vault");
+      },
+    }));
+  }, [allInspirations, paletteOpen, trashedItems]);
+
+  const shellPaletteComponents = useMemo(
+    () =>
+      paletteOpen
+        ? components.map((component) => ({
+            slug: component.slug,
+            name: component.name,
+            category: component.category,
+            onSelect: () => {
+              handleSelectComponentSlug(component.slug);
+              setFableView("studio");
+              setActiveView("studio");
+            },
+          }))
+        : [],
+    [components, handleSelectComponentSlug, paletteOpen],
+  );
+
+  const shellPaletteTastes = useMemo(
+    () =>
+      paletteOpen
+        ? tastes.map((taste) => ({
+            slug: taste.slug,
+            name: taste.name,
+            summary: taste.summary,
+            onSelect: () => {
+              setActiveTasteSlug(taste.slug);
+              setTuneDrawerOpen(true);
+            },
+          }))
+        : [],
+    [paletteOpen, tastes],
+  );
+
+  const mapFablePaletteAsset = useCallback(
+    (item: InspirationViewItem): FablePaletteAsset => {
+      const kind = resolveFableKind(item).kind;
+      let source: string | null = null;
+      const rawSource = item.sourcePageUrl ?? item.sourceImageUrl ?? null;
+      if (rawSource) {
+        try {
+          source = new URL(rawSource).hostname.replace(/^www\./, "");
+        } catch {
+          source = null;
+        }
+      }
+      const thumb = getThumbForSize(item.blobSha256, 240);
+      const preview = getThumbForSize(item.blobSha256, 480);
+      return {
+        id: item.id,
+        title: item.title,
+        meta: KIND[kind] ?? "图片",
+        tags: item.tags ?? [],
+        source,
+        thumbUrl: thumb || preview,
+        previewUrl: preview || thumb,
+        aspect: item.width && item.height ? item.width / item.height : 1.5,
+      };
+    },
+    [getThumbForSize],
+  );
+
+  const fablePaletteAssets = useMemo(
+    () => (paletteOpen ? vaultItems.map(mapFablePaletteAsset) : []),
+    [mapFablePaletteAsset, paletteOpen, vaultItems],
+  );
+
+  const fablePaletteRecentAssets = useMemo(() => {
+    if (!paletteOpen) return [];
+    return [...vaultItems]
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, 5)
+      .map(mapFablePaletteAsset);
+  }, [mapFablePaletteAsset, paletteOpen, vaultItems]);
+
+  const fablePaletteEffects = useMemo<FablePaletteEffect[]>(
+    () =>
+      FABLE_EFFECTS.map((effect) => ({
+        id: effect.id,
+        name: effect.name,
+        categoryLabel: resolveFableCategoryName(effect.cat),
+        description: effect.params.map((param) => param.label).join("，") || "无参数",
+      })),
+    [],
+  );
+
+  const fablePaletteFolders = useMemo(
+    () =>
+      paletteOpen
+        ? boards.map((board) => ({
+            slug: board.slug,
+            name: board.name,
+            parentId: board.parentId ?? null,
+          }))
+        : [],
+    [boards, paletteOpen],
+  );
+
+  const fablePaletteTags = useMemo(() => {
+    if (!paletteOpen) return [];
+    const counts = new Map<string, number>();
+    for (const item of vaultItems) {
+      for (const tag of item.tags ?? []) {
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "zh-Hans-CN"));
+  }, [paletteOpen, vaultItems]);
+
+  const fablePaletteTastes = useMemo(
+    () =>
+      paletteOpen
+        ? tastes.map((taste) => ({
+            slug: taste.slug,
+            name: taste.name,
+            summary: taste.summary,
+          }))
+        : [],
+    [paletteOpen, tastes],
+  );
+
+  const fablePaletteCommands = useMemo<FablePaletteCommand[]>(() => {
+    const mac = typeof navigator !== "undefined" && /Mac/.test(navigator.platform || "");
+    const mod = mac ? "⌘" : "Ctrl+";
+    const shift = mac ? "⇧" : "Shift+";
+    return [
+      {
+        id: "nav-vault",
+        icon: "all",
+        name: "前往暗房",
+        hint: `${mod}1`,
+        keywords: "vault 暗房 素材",
+        run: () => handleFableNavigate("vault"),
+      },
+      {
+        id: "nav-effects",
+        icon: "motion",
+        name: "前往特效库",
+        hint: `${mod}2`,
+        keywords: "effects 特效",
+        run: () => handleFableNavigate("effects"),
+      },
+      {
+        id: "nav-dna",
+        icon: "dna",
+        name: "前往 Taste DNA",
+        hint: `${mod}3`,
+        keywords: "taste dna 风格",
+        run: () => handleFableNavigate("dna"),
+      },
+      {
+        id: "nav-studio",
+        icon: "bench",
+        name: "前往组件工坊",
+        hint: `${mod}4`,
+        keywords: "studio 工坊 组件",
+        run: () => handleFableNavigate("studio"),
+      },
+      {
+        id: "import-files",
+        icon: "upload",
+        name: "选择文件收进暗房",
+        keywords: "import 导入 上传 收集",
+        run: () => {
+          if (typeof document !== "undefined") {
+            document.querySelector<HTMLInputElement>(".fable .titlebar input.file-hidden")?.click();
+          }
+        },
+      },
+      {
+        id: "new-folder",
+        icon: "plus",
+        name: "新建文件夹",
+        keywords: "folder 文件夹 收纳",
+        run: () => {
+          setFableVaultRequest({ kind: "new-folder", nonce: Date.now() });
+          handleFableNavigate("vault");
+        },
+      },
+      {
+        id: "toggle-theme",
+        icon: theme === "dark" ? "sun" : "moon",
+        name: theme === "dark" ? "切到浅色" : "切到暗色",
+        hint: `${mod}${shift}L`,
+        keywords: "theme 明暗 主题 深浅",
+        run: handleToggleTheme,
+      },
+      {
+        id: "shortcuts",
+        icon: "code",
+        name: "查看快捷键",
+        hint: "?",
+        keywords: "keys 快捷键 帮助",
+        run: () => {
+          setFableVaultRequest({ kind: "keys", nonce: Date.now() });
+          handleFableNavigate("vault");
+        },
+      },
+      {
+        id: "settings",
+        icon: "code",
+        name: "偏好与连接",
+        keywords: "settings 设置 偏好 扩展",
+        run: () => setSettingsDrawerOpen(true),
+      },
+    ];
+  }, [handleFableNavigate, handleToggleTheme, theme]);
+
   const renderTasteWorkbench = (layout: "page" | "drawer") => (
     <TasteWorkbench
       tastes={tastes}
@@ -3099,277 +4013,584 @@ export function App() {
   );
 
   return (
-    <div className="studio-shell relative flex h-screen overflow-hidden text-[var(--bower-host-ink)]">
-      <StudioAmbientLayer />
+    <div className="studio-shell relative h-screen overflow-hidden text-[var(--bower-host-ink)]">
+      {legacyShell && <StudioAmbientLayer />}
+
+      {legacyShell ? (
+        <BowerNextShell
+          view={activeView}
+          onViewChange={handleViewChange}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          account={shellAccount}
+          onAccountClick={() => {
+            if (quotaStateRef.current.authenticated) {
+              setAccountPopoverOpen((open) => !open);
+            } else {
+              setAccountPopoverOpen(false);
+              setAuthDialogOpen(true);
+            }
+          }}
+          onPublishComponent={() =>
+            openPublishDrawer({
+              effectId: activeEffectId,
+              accentHex: labAccentOverride ?? vaultAccentHex,
+            })
+          }
+          onOpenVault={() => setSettingsDrawerOpen(true)}
+          onOpenSettings={() => setSettingsDrawerOpen(true)}
+          paletteOpen={paletteOpen}
+          onPaletteOpenChange={setPaletteOpen}
+          effects={shellPaletteEffects}
+          inspirations={shellPaletteInspirations}
+          boards={shellPaletteBoards}
+          tags={shellPaletteTags}
+          components={shellPaletteComponents}
+          tastes={shellPaletteTastes}
+          className="relative z-10"
+        >
+          {!bridgeAvailable ? (
+            <div className="shrink-0 border-b border-[var(--bn-line)] bg-[var(--bower-host-warning-soft)] px-4 py-1.5 text-[11.5px] text-[var(--bower-host-ink)]">
+              预览模式：当前以界面预览状态展示，连接桌面端后即可保存本地图片与风格规范。
+            </div>
+          ) : null}
+
+          <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+            {!bridgeAvailable ? null : startupState?.status === "error" ? (
+              <div className="h-full overflow-y-auto p-6">
+                <section
+                  aria-label="本地库恢复"
+                  className="mx-auto max-w-xl rounded-[12px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] p-6 shadow-[var(--bower-host-card-shadow)]"
+                >
+                  <div className="flex items-start gap-3">
+                    <div className="flex size-10 shrink-0 items-center justify-center rounded-[10px] bg-[var(--bower-host-danger-soft)] text-[var(--bower-host-danger)]">
+                      <AlertTriangle className="size-5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <h2 className="display-voice text-[16px] text-[var(--bower-host-ink)]">
+                        需要重新连接本地灵感库
+                      </h2>
+                      <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--bower-host-ink-2)]">
+                        {startupState.message}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="mt-5 flex flex-wrap items-center gap-2.5">
+                    {startupState.vaultDir && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleRetryStartupVault()}
+                      >
+                        <RefreshCw className="size-3.5" />
+                        <span>重试打开当前库</span>
+                      </Button>
+                    )}
+                    <Button
+                      variant="soft"
+                      size="sm"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleOpenVault()}
+                    >
+                      <FolderOpen className="size-3.5" />
+                      <span>选择其他本地目录…</span>
+                    </Button>
+                  </div>
+                </section>
+              </div>
+            ) : activeView === "vault" ? (
+              <VaultView
+                items={vaultItems}
+                trashedItems={trashedItems}
+                boards={boards}
+                taste={activeTasteDetail}
+                paletteOklch={vaultPaletteOklch}
+                canPersistTaste={
+                  workspaceReady &&
+                  refreshTrackerRef.current.isReadyFor(currentSession) &&
+                  Boolean(activeTasteDetail)
+                }
+                loading={loadingGallery || loadingFilterResults}
+                loadingTrash={loadingTrash}
+                hasMore={hasMoreInspirations}
+                loadingMore={loadingMoreInspirations}
+                onLoadMore={handleVaultLoadMore}
+                onLoadTrash={handleVaultLoadTrashRequest}
+                selectedItemId={inspectorId}
+                onSelectedItemIdChange={setInspectorId}
+                getThumbUrl={getThumbForSize}
+                getBlobUrl={getBlobUrl}
+                onImportFiles={handleVaultImportFiles}
+                onOpenQuickLook={handleOpenQuickLookByItem}
+                onOpenExtensionGuide={() => setPairingModalOpen(true)}
+                onTrashItem={handleVaultTrashItem}
+                onRestoreItem={handleVaultRestoreItem}
+                onEmptyTrash={handleVaultEmptyTrash}
+                onUpdateItem={handleUpdateInspiration}
+                onCreateFolder={handleVaultCreateFolder}
+                onRenameFolder={handleVaultRenameFolder}
+                onDeleteFolder={handleVaultDeleteFolder}
+                onSendToStudio={handleVaultSendToStudio}
+                onSelectPrimary={(colorValue) => void handleQuickSetAccentColor(colorValue)}
+                onQuickSetAccent={handleQuickSetCardAccent}
+                onPatchTaste={(patch) => void handleVaultTastePatch(patch)}
+                onAiTasteProposal={handleVaultAiTasteProposal}
+                onSyncToLab={handleVaultSyncToLab}
+                onToast={pushStatusToast}
+                onOpenExternal={
+                  hasHostBridge() ? (url) => getHostBridge().app.openExternal(url) : undefined
+                }
+                dragActive={globalDragOver}
+                selectionRequest={vaultSelectionRequest}
+                className="h-full"
+              />
+            ) : activeView === "explore" ? (
+              <ExploreView onOpenEffect={handleOpenEffect} className="h-full" />
+            ) : activeView === "lab" ? (
+              <EffectLabView
+                effectId={activeEffectId}
+                vaultAccentHex={labAccentOverride ?? vaultAccentHex}
+                tasteSummary={labTasteSummaryOverride ?? vaultTasteSummary}
+                quotaState={quotaState}
+                onRequestCopy={handleCopyRequest}
+                onBack={() => setActiveView("explore")}
+                onToast={pushStatusToast}
+                className="h-full"
+              />
+            ) : (
+              <div className="h-full min-h-0 overflow-y-auto px-5 py-4 md:px-6">
+                <div className="mx-auto flex max-w-[1160px] flex-col gap-4">
+                  <PanelErrorBoundary
+                    panelName="我的组件库"
+                    variant="inline"
+                    onClose={() => setActiveView("vault")}
+                  >
+                    <Suspense fallback={null}>
+                      <ComponentsGallery
+                        tastes={tastes}
+                        activeTaste={activeTasteDetail}
+                        activeTasteSlug={activeTasteSlug}
+                        onSelectTasteSlug={setActiveTasteSlug}
+                        components={components}
+                        selectedComponentSlug={selectedComponentSlug}
+                        selectedComponent={
+                          selectedComponentDetail?.meta.slug === selectedComponentSlug
+                            ? selectedComponentDetail
+                            : null
+                        }
+                        onSelectComponentSlug={handleSelectComponentSlug}
+                        onComponentCreated={handleComponentCreated}
+                        onComponentUpdated={handleComponentListUpdated}
+                        onCreateManualComponent={handleCreateManualComponent}
+                        onShowStatusToast={(tone, title, subtitle) =>
+                          pushStatusToast(tone, title, subtitle)
+                        }
+                        onOpenAiKeyDrawer={(reasonHint) => {
+                          if (reasonHint) {
+                            setKeyDrawerReason(reasonHint);
+                          }
+                          setKeyDrawerOpen(true);
+                        }}
+                        inspirations={allInspirations}
+                        hostTheme={theme}
+                        session={currentSession}
+                        prefillSourceId={replicateSeedSourceId}
+                        initialReferenceInspiration={studioReference}
+                        onOpenPublishDrawer={(defaultName) =>
+                          openPublishDrawer({ defaultName, accentHex: vaultAccentHex })
+                        }
+                      />
+                    </Suspense>
+                  </PanelErrorBoundary>
+                </div>
+              </div>
+            )}
+          </div>
+        </BowerNextShell>
+      ) : (
+        <FableDesktopShell
+          page={fableView}
+          onNavigate={handleFableNavigate}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          account={shellAccount}
+          onAccountClick={() => {
+            if (quotaStateRef.current.authenticated) {
+              setAccountPopoverOpen((open) => !open);
+            } else {
+              setAccountPopoverOpen(false);
+              setAuthDialogOpen(true);
+            }
+          }}
+          onOpenSettings={() => setSettingsDrawerOpen(true)}
+          onOpenExtensionGuide={() => setPairingModalOpen(true)}
+          onImportFiles={(files) => handleFableImportFiles(files)}
+          paletteOpen={paletteOpen}
+          onPaletteOpenChange={setPaletteOpen}
+          palette={{
+            commands: fablePaletteCommands,
+            recentAssets: fablePaletteRecentAssets,
+            assets: fablePaletteAssets,
+            effects: fablePaletteEffects,
+            folders: fablePaletteFolders,
+            tags: fablePaletteTags,
+            tastes: fablePaletteTastes,
+            onOpenAsset: (id) => {
+              setFableVaultRequest({ kind: "open-asset", id, nonce: Date.now() });
+              handleFableNavigate("vault");
+            },
+            onTogglePick: (id) => {
+              setFableVaultRequest({ kind: "pick", id, nonce: Date.now() });
+            },
+            onSearchVault: (text) => {
+              setFableVaultRequest({ kind: "search", text, nonce: Date.now() });
+              handleFableNavigate("vault");
+            },
+            onOpenEffect: (id) => {
+              setFableEffectId(id);
+              handleFableNavigate("effects");
+            },
+            onOpenFolder: (slug) => {
+              setFableVaultRequest({
+                kind: "scope",
+                scope: { type: "folder", id: slug },
+                nonce: Date.now(),
+              });
+              handleFableNavigate("vault");
+            },
+            onFilterTag: (name) => {
+              setFableVaultRequest({ kind: "tag", tag: name, nonce: Date.now() });
+              handleFableNavigate("vault");
+            },
+            onOpenTaste: (slug) => {
+              setActiveTasteSlug(slug);
+              setTuneDrawerOpen(true);
+            },
+          }}
+          dragActive={globalDragOver}
+          dropLabel={fableDropLabel}
+          className="relative z-10"
+        >
+          {!bridgeAvailable ? (
+            <div className="shrink-0 border-b border-[var(--bn-line)] bg-[var(--bower-host-warning-soft)] px-4 py-1.5 text-[11.5px] text-[var(--bower-host-ink)]">
+              预览模式：当前以界面预览状态展示，连接桌面端后即可保存本地图片与风格规范。
+            </div>
+          ) : null}
+          <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+            {!bridgeAvailable ? null : startupState?.status === "error" ? (
+              <div className="h-full overflow-y-auto p-6">
+                <section
+                  aria-label="本地库恢复"
+                  className="mx-auto max-w-xl rounded-[12px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] p-6 shadow-[var(--bower-host-card-shadow)]"
+                >
+                  <div className="flex items-start gap-3">
+                    <div className="flex size-10 shrink-0 items-center justify-center rounded-[10px] bg-[var(--bower-host-danger-soft)] text-[var(--bower-host-danger)]">
+                      <AlertTriangle className="size-5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <h2 className="display-voice text-[16px] text-[var(--bower-host-ink)]">
+                        需要重新连接本地灵感库
+                      </h2>
+                      <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--bower-host-ink-2)]">
+                        {startupState.message}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="mt-5 flex flex-wrap items-center gap-2.5">
+                    {startupState.vaultDir && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleRetryStartupVault()}
+                      >
+                        <RefreshCw className="size-3.5" />
+                        <span>重试打开当前库</span>
+                      </Button>
+                    )}
+                    <Button
+                      variant="soft"
+                      size="sm"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleOpenVault()}
+                    >
+                      <FolderOpen className="size-3.5" />
+                      <span>选择其他本地目录…</span>
+                    </Button>
+                  </div>
+                </section>
+              </div>
+            ) : fableView === "vault" ? (
+              <FableVault
+                items={vaultItems}
+                trashedItems={trashedItems}
+                boards={boards}
+                loading={loadingGallery || loadingFilterResults}
+                loadingTrash={loadingTrash}
+                hasMore={hasMoreInspirations}
+                loadingMore={loadingMoreInspirations}
+                getThumbUrl={getThumbForSize}
+                getBlobUrl={getBlobUrl}
+                onLoadMore={handleVaultLoadMore}
+                onLoadTrash={handleVaultLoadTrashRequest}
+                onImportFiles={handleFableImportFiles}
+                onTrashItem={handleVaultTrashItem}
+                onRestoreItem={handleVaultRestoreItem}
+                onEmptyTrash={handleVaultEmptyTrash}
+                onDeletePermanently={handleFableDeletePermanently}
+                onUpdateItem={handleUpdateInspiration}
+                onCreateFolder={handleVaultCreateFolder}
+                onRenameFolder={handleVaultRenameFolder}
+                onDeleteFolder={handleVaultDeleteFolder}
+                onSendToStudio={handleVaultSendToStudio}
+                onExtractTaste={handleFableExtractTaste}
+                onOpenExtensionGuide={() => setPairingModalOpen(true)}
+                onToast={pushStatusToast}
+                onImportTargetChange={handleFableImportTargetChange}
+                request={fableVaultRequest}
+                onOpenExternal={
+                  hasHostBridge() ? (url) => getHostBridge().app.openExternal(url) : undefined
+                }
+                onOpenVaultDirectory={
+                  hasHostBridge()
+                    ? async () => {
+                        try {
+                          await getHostBridge().vault.openVaultDirectory();
+                        } catch (error) {
+                          pushStatusToast("error", "打开目录失败", describeError(error));
+                        }
+                      }
+                    : undefined
+                }
+                className="h-full"
+              />
+            ) : fableView === "effects" ? (
+              <FableEffectsPage
+                quotaState={quotaState}
+                openEffectId={fableEffectId}
+                onOpenEffectChange={setFableEffectId}
+                onRequestCopy={handleCopyRequest}
+                onToast={pushStatusToast}
+                onUpgradePro={() => void handleOpenProSubscription()}
+                onOpenPublish={() => handleFableNavigate("studio")}
+                onOpenLogin={() => setAuthDialogOpen(true)}
+                className="h-full"
+              />
+            ) : fableView === "dna" ? (
+              <FableDnaPage
+                tastes={tastes}
+                activeTaste={activeTasteDetail}
+                activeTasteSession={resolvedTasteRecord?.session ?? null}
+                isLoadingTaste={loadingActiveTaste}
+                workspaceReady={
+                  workspaceReady && refreshTrackerRef.current.isReadyFor(currentSession)
+                }
+                activeTasteSlug={activeTasteSlug}
+                onSelectTasteSlug={setActiveTasteSlug}
+                boards={boards}
+                allInspirations={allInspirations}
+                hasMoreInspirations={hasMoreInspirations}
+                session={currentSession}
+                getThumbUrl={getThumbForSize}
+                onSaveTaste={handleSaveTaste}
+                onOpenAsset={(id) => {
+                  setFableVaultRequest({ kind: "open-asset", id, nonce: Date.now() });
+                  handleFableNavigate("vault");
+                }}
+                onOpenVault={() => handleFableNavigate("vault")}
+                onToggleInspirationNoise={async (id, excluded) => {
+                  await handleUpdateInspiration({ id, excludedFromTaste: excluded });
+                }}
+                onTriggerDistillation={handleTriggerTasteDistillation}
+                distillingBusy={distillingBusy}
+                hasPendingProposal={
+                  Boolean(pendingDistillation) &&
+                  pendingDistillation?.targetSlug === activeTasteSlug &&
+                  isSameVaultSession(pendingDistillation?.targetSession, currentSession)
+                }
+                onOpenProposalDiff={() => setDiffDrawerOpen(true)}
+                onShowStatusToast={(tone, title, subtitle) =>
+                  pushStatusToast(tone, title, subtitle)
+                }
+                hostTheme={theme}
+                className="h-full"
+              />
+            ) : (
+              <FableStudioPage
+                tastes={tastes}
+                activeTaste={activeTasteDetail}
+                activeTasteSlug={activeTasteSlug}
+                onSelectTasteSlug={setActiveTasteSlug}
+                components={components}
+                selectedComponentSlug={selectedComponentSlug}
+                selectedComponent={
+                  selectedComponentDetail?.meta.slug === selectedComponentSlug
+                    ? selectedComponentDetail
+                    : null
+                }
+                onSelectComponentSlug={handleSelectComponentSlug}
+                onComponentCreated={handleComponentCreated}
+                onComponentUpdated={handleComponentListUpdated}
+                onCreateManualComponent={handleCreateManualComponent}
+                onShowStatusToast={(tone, title, subtitle) =>
+                  pushStatusToast(tone, title, subtitle)
+                }
+                onOpenAiKeyDrawer={(reasonHint) => {
+                  if (reasonHint) {
+                    setKeyDrawerReason(reasonHint);
+                  }
+                  setKeyDrawerOpen(true);
+                }}
+                inspirations={allInspirations}
+                hostTheme={theme}
+                session={currentSession}
+                prefillSourceId={replicateSeedSourceId}
+                initialReferenceInspiration={studioReference}
+                onOpenPublishDrawer={(defaultName) =>
+                  openPublishDrawer({ defaultName, accentHex: vaultAccentHex })
+                }
+                getThumbUrl={getThumbForSize}
+                getBlobUrl={getBlobUrl}
+                onOpenAsset={(id) => {
+                  setFableVaultRequest({ kind: "open-asset", id, nonce: Date.now() });
+                  handleFableNavigate("vault");
+                }}
+                onOpenVault={() => handleFableNavigate("vault")}
+                className="h-full"
+              />
+            )}
+          </div>
+        </FableDesktopShell>
+      )}
 
       {/* Global Drag & Drop Halo (P1-3: opaque soft wash without background blur) */}
-      {globalDragOver && (
-        <div className="pointer-events-none fixed inset-3 z-50 flex items-center justify-center rounded-[18px] border-2 border-dashed border-[var(--bower-host-accent)] bg-[var(--bower-host-accent-soft)]/85">
-          <div className="rounded-[14px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-6 py-4 text-center shadow-[var(--bower-host-elevated-shadow)]">
-            <div className="display-voice text-[16px] text-[var(--bower-host-ink)]">
-              松开即刻导入素材
+      {legacyShell && globalDragOver && (
+        <div className="pointer-events-none fixed inset-3 z-50 flex items-center justify-center rounded-[18px] border-2 border-dashed border-[var(--bn-accent)] bg-[var(--bn-bar)]/90 shadow-[0_0_0_4px_var(--bn-glow)]">
+          <div className="bn-elevated rounded-[14px] border border-[var(--bn-line)] bg-[var(--surface-elevated)] px-6 py-4 text-center">
+            <div className="text-[16px] font-semibold tracking-[-0.015em] text-[var(--bn-ink)]">
+              松开以收集到本机
             </div>
-            <p className="mt-1 text-[12.5px] text-[var(--bower-host-ink-2)]">
-              {scope.kind === "board" &&
-              !isViewingDemo &&
-              boards.some((board) => board.slug === scope.slug)
-                ? "支持图片、GIF 与 MP4/WebM，将直接存入当前画板"
-                : "支持图片、GIF 与 MP4/WebM，将存入收件箱并参与风格提炼"}
+            <p className="mt-1 text-[12px] text-[var(--bn-dim)]">
+              支持图片、GIF、MP4/WebM 与 HTML 长网页，直接收集入库到本地暗房
             </p>
           </div>
         </div>
       )}
 
-      {/* Hidden file picker for 收集素材 */}
-      <input
-        ref={collectInputRef}
-        type="file"
-        accept="image/png,image/jpeg,image/webp,image/gif,image/avif,video/mp4,video/webm"
-        multiple
-        className="sr-only"
-        onChange={(e) => {
-          const files = e.target.files ? Array.from(e.target.files) : [];
-          if (files.length > 0) {
-            void importFiles(files, "manual");
-          }
-          e.target.value = "";
-        }}
-      />
-
-      <StudioSidebar
-        view={studioView}
-        collapsed={sidebarCollapsed}
-        onToggleCollapsed={() => setSidebarCollapsed((value) => !value)}
-        scope={scope}
-        boards={boards}
-        allCount={allCount}
-        inboxCount={inboxCount}
-        boardCounts={boardCounts}
-        motionCount={motionCount}
-        componentsCount={components.length}
-        theme={theme}
-        onSelectView={handleSelectStudioView}
-        onSelectScope={handleSelectScopeFromSidebar}
-        onCollect={() => collectInputRef.current?.click()}
-        onCreateBoard={handleCreateBoard}
-        onRenameBoard={handleRenameBoard}
-        onDeleteBoard={handleDeleteBoard}
-        onOpenSettings={() => setSettingsDrawerOpen(true)}
-        onToggleTheme={handleToggleTheme}
-      />
-
-      <div className="relative z-10 flex min-w-0 flex-1 flex-col">
-        <header className="studio-topbar-panel studio-hairline relative z-10 flex min-h-[68px] shrink-0 flex-wrap items-center gap-3 border-b border-[var(--bower-host-border)] px-5 py-3 md:px-7">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <h1 className="truncate text-[18px] font-semibold tracking-[-0.015em] text-[var(--bower-host-ink)]">
-              {studioViewTitle}
-            </h1>
-            <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--bower-host-ink-3)]">
-              {studioViewCount} 项
-            </span>
-          </div>
-
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setPaletteOpen(true)}
-              className="hidden h-8 cursor-pointer items-center gap-2 rounded-[8px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] text-[var(--bower-host-ink-3)] transition-colors duration-150 hover:border-[var(--bower-host-border-strong)] hover:text-[var(--bower-host-ink)] focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)] md:inline-flex"
-            >
-              <span>快速跳转与查找</span>
-              <kbd className="rounded-[4px] bg-[var(--bower-host-recess)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--bower-host-ink-2)]">
-                Ctrl K
-              </kbd>
-            </button>
-
-            {(studioView === "all" || studioView === "motion") && (
-              <GallerySearchInput
-                committedQuery={searchQuery}
-                onCommitQuery={setSearchQuery}
-                dimensionFilter={dimensionFilter}
-                onDimensionFilterChange={setDimensionFilter}
-                activeColorFilter={activeColorFilter}
-                onSelectColorFilter={handleSelectColorFilter}
-                onClearAllFilters={handleClearAllFilters}
-              />
-            )}
-
-            <button
-              type="button"
-              onClick={() => setKeyDrawerOpen(true)}
-              aria-label={activeAiJob ? "AI 正在处理任务，点击配置密钥" : "AI 状态与按需密钥配置"}
-              title={activeAiJob ? "AI 正在工作" : "AI 按需空闲（点击配置或查看密钥）"}
-              className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] border border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-2 text-[11.5px] text-[var(--bower-host-ink-2)] transition-colors duration-150 hover:border-[var(--bower-host-border-strong)] hover:text-[var(--bower-host-ink)] focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
-            >
-              <AiStatusRing
-                status={activeAiJob ? "processing" : "idle"}
-                size="sm"
-                rainbowActive={Boolean(activeAiJob) && studioView !== "components"}
-              />
-              <span className="hidden lg:inline">{activeAiJob ? "AI 工作中" : "AI"}</span>
-            </button>
-          </div>
-        </header>
-
-        {!bridgeAvailable && (
-          <div className="shrink-0 border-b border-[var(--bower-host-border)] bg-[var(--bower-host-warning-soft)] px-6 py-1.5 text-[12px] text-[var(--bower-host-ink)]">
-            预览模式：当前以界面预览状态展示，连接桌面端后即可保存本地图片与风格规范。
-          </div>
-        )}
-
-        {/* Independent Scroll Main Stage */}
-        <main
-          ref={mainScrollRef}
-          className="relative min-h-0 flex-1 overflow-y-auto px-5 py-4 md:px-6"
+      {/* Account & Quota Popover */}
+      {accountPopoverOpen && !legacyShell && (
+        <FableAccountPopover
+          quotaState={quotaState}
+          authStatus={authStatus}
+          onClose={() => setAccountPopoverOpen(false)}
+          onLogout={handleSignOut}
+          onLogin={() => {
+            setAccountPopoverOpen(false);
+            setAuthDialogOpen(true);
+          }}
+          onOpenQuota={() => {
+            setAccountPopoverOpen(false);
+            setZeroQuotaOpen(true);
+          }}
+        />
+      )}
+      {accountPopoverOpen && legacyShell && (
+        // biome-ignore lint/a11y/noStaticElementInteractions: backdrop pointer dismissal closes the popover
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-end bg-black/30 p-3 pt-12"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              setAccountPopoverOpen(false);
+            }
+          }}
         >
-          <div className="mx-auto flex max-w-[1160px] flex-col gap-4">
-            {bridgeAvailable && startupState?.status === "error" ? (
-              <section
-                aria-label="本地库恢复"
-                className="mx-auto max-w-xl rounded-[12px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] p-6 shadow-[var(--bower-host-card-shadow)]"
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="账号与配额"
+            data-testid="account-quota-popover"
+            className="w-[300px] rounded-[12px] border border-[var(--bn-line)] bg-[var(--surface-elevated)] p-3.5 text-[var(--bn-ink)] shadow-[0_24px_80px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.06)]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-[13px] font-semibold">账号与配额</h3>
+              <button
+                type="button"
+                onClick={() => setAccountPopoverOpen(false)}
+                aria-label="关闭账号面板"
+                className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[6px] text-[var(--bn-dim)] hover:bg-[var(--bn-box)] hover:text-[var(--bn-ink)]"
               >
-                <div className="flex items-start gap-3">
-                  <div className="flex size-10 shrink-0 items-center justify-center rounded-[10px] bg-[var(--bower-host-danger-soft)] text-[var(--bower-host-danger)]">
-                    <AlertTriangle className="size-5" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <h2 className="display-voice text-[16px] text-[var(--bower-host-ink)]">
-                      需要重新连接本地灵感库
-                    </h2>
-                    <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--bower-host-ink-2)]">
-                      {startupState.message}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="mt-5 flex flex-wrap items-center gap-2.5">
-                  {startupState.vaultDir && (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={busyAction !== null}
-                      onClick={() => void handleRetryStartupVault()}
-                    >
-                      <RefreshCw className="size-3.5" />
-                      <span>重试打开当前库</span>
-                    </Button>
-                  )}
-                  <Button
-                    variant="soft"
-                    size="sm"
-                    disabled={busyAction !== null}
-                    onClick={() => void handleOpenVault()}
+                <span aria-hidden="true">×</span>
+              </button>
+            </div>
+            {authStatus === "loading" && (
+              <p className="mt-2 text-[12px] text-[var(--bn-dim)]">正在读取账号状态…</p>
+            )}
+            {quotaState.authenticated ? (
+              <>
+                <p className="mt-2 truncate text-[12px] font-medium text-[var(--bn-ink)]">
+                  {quotaState.displayName ?? quotaState.email ?? "已登录账号"}
+                </p>
+                {quotaState.email && quotaState.displayName && (
+                  <p className="mt-0.5 truncate text-[11px] text-[var(--bn-dim)]">
+                    {quotaState.email}
+                  </p>
+                )}
+                <p className="mt-2 text-[12px] font-medium text-[var(--bn-ink)]">
+                  {getQuotaBalanceCopy(quotaState.mode, quotaState.quota)}
+                </p>
+                <p className="mt-1 text-[11px] leading-relaxed text-[var(--bn-dim)]">
+                  {getQuotaCostCopy(quotaState.mode)}
+                </p>
+                {quotaState.storageMode === "memory-only" && (
+                  <p
+                    data-testid="account-memory-storage-warning"
+                    className="mt-2 text-[10.5px] leading-relaxed text-[var(--bn-dim)]"
                   >
-                    <FolderOpen className="size-3.5" />
-                    <span>选择其他本地目录…</span>
-                  </Button>
+                    系统加密存储不可用，会话仅保存在内存中。
+                  </p>
+                )}
+                <div className="mt-3 flex flex-col gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="account-signout-button"
+                    onClick={() => void handleSignOut()}
+                    className="h-8 cursor-pointer rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2 text-[11.5px] font-medium text-[var(--bn-ink)]"
+                  >
+                    退出登录
+                  </button>
                 </div>
-              </section>
-            ) : studioView === "components" ? (
-              <PanelErrorBoundary
-                panelName="我的组件库"
-                variant="inline"
-                onClose={() => setStudioView("all")}
-              >
-                <Suspense fallback={null}>
-                  <ComponentsGallery
-                    tastes={tastes}
-                    activeTaste={activeTasteDetail}
-                    activeTasteSlug={activeTasteSlug}
-                    onSelectTasteSlug={setActiveTasteSlug}
-                    components={components}
-                    selectedComponentSlug={selectedComponentSlug}
-                    selectedComponent={
-                      selectedComponentDetail?.meta.slug === selectedComponentSlug
-                        ? selectedComponentDetail
-                        : null
-                    }
-                    onSelectComponentSlug={handleSelectComponentSlug}
-                    onComponentCreated={handleComponentCreated}
-                    onComponentUpdated={handleComponentListUpdated}
-                    onCreateManualComponent={handleCreateManualComponent}
-                    onShowStatusToast={(tone, title, subtitle) =>
-                      pushStatusToast(tone, title, subtitle)
-                    }
-                    onOpenAiKeyDrawer={(reasonHint) => {
-                      if (reasonHint) {
-                        setKeyDrawerReason(reasonHint);
-                      }
-                      setKeyDrawerOpen(true);
-                    }}
-                    inspirations={allInspirations}
-                    hostTheme={theme}
-                    session={currentSession}
-                    prefillSourceId={replicateSeedSourceId}
-                  />
-                </Suspense>
-              </PanelErrorBoundary>
-            ) : studioView === "taste" ? (
-              renderTasteWorkbench("page")
+              </>
             ) : (
               <>
-                <LivingTasteRibbon
-                  activeTaste={activeTasteDetail}
-                  paletteDots={ribbonPaletteDots}
-                  activeAccentHex={activeAccentHex}
-                  evidenceCount={ribbonEvidenceCount}
-                  isViewingDemo={isViewingDemo}
-                  hasPendingProposal={
-                    Boolean(pendingDistillation) &&
-                    pendingDistillation?.targetSlug === activeTasteSlug &&
-                    isSameVaultSession(pendingDistillation?.targetSession, currentSession)
-                  }
-                  pulsing={ribbonPulsing}
-                  onSelectAccentColor={(colorVal) => void handleQuickSetAccentColor(colorVal)}
-                  onOpenTuneDrawer={() => setTuneDrawerOpen(true)}
-                  onGoToPersonal={handleGoToPersonal}
-                  onCopiedAi={() => pushStatusToast("success", "已复制个人设计规范与样式变量给 AI")}
-                  onCopyError={(msg) => pushStatusToast("error", "复制失败", msg)}
-                />
-
-                <InspirationWorkspace
-                  scope={scope}
-                  boards={boards}
-                  items={visibleInspirations}
-                  totalCount={galleryTotalCount}
-                  loading={loadingGallery || loadingFilterResults}
-                  hasMore={
-                    !(searchQuery.trim() || activeColorFilter) &&
-                    (studioView === "motion" ? motionHasMore : hasMoreInspirations)
-                  }
-                  loadingMore={
-                    studioView === "motion" ? loadingMoreMotion : loadingMoreInspirations
-                  }
-                  onLoadMore={() =>
-                    void (studioView === "motion"
-                      ? loadMoreMotionInspirations()
-                      : loadMoreInspirations())
-                  }
-                  searchQuery={searchQuery}
-                  dimensionFilter={dimensionFilter}
-                  activeColorFilter={activeColorFilter}
-                  onClearAllFilters={handleClearAllFilters}
-                  selectedItemId={inspectorId}
-                  getThumb240Url={getThumb240Url}
-                  getThumb480Url={getThumb480Url}
-                  getAnimatedGifUrl={getBlobUrl}
-                  onOpenQuickLook={handleOpenQuickLookByItem}
-                  onOpenInspector={handleOpenInspector}
-                  onQuickSetAccent={handleQuickSetCardAccent}
-                  onImportFiles={handleImportManualFiles}
-                  onClearDemoBoard={() => void handleClearDemoBoard()}
-                  onRestoreDemoBoard={() => void handleRestoreDemoBoard()}
-                  hasDemoBoard={hasDemoBoard}
-                  hasAnyPersonalItems={hasAnyPersonalItems}
-                  busyAction={busyAction}
-                  scrollElementRef={mainScrollRef}
-                  headingOverride={studioView === "motion" ? "微交互与动效" : undefined}
-                  onAiReplicate={handleAiReplicateFromInspiration}
-                />
+                <p className="mt-2 text-[12px] font-medium text-[var(--bn-ink)]">登录 / 注册</p>
+                <p className="mt-1 text-[11px] leading-relaxed text-[var(--bn-dim)]">
+                  {quotaState.offline
+                    ? "当前离线或无法连接账号服务，请联网后重试"
+                    : "使用 Supabase 邮箱验证码、邮箱密码或 GitHub PKCE 登录，云端配额自动同步。"}
+                </p>
+                <button
+                  type="button"
+                  data-testid="account-login-button"
+                  onClick={() => {
+                    setAccountPopoverOpen(false);
+                    setAuthDialogOpen(true);
+                  }}
+                  className="bn-cta mt-3 h-8 w-full cursor-pointer rounded-[7px] px-2 text-[11.5px] font-semibold"
+                >
+                  登录 / 注册
+                </button>
               </>
             )}
+            <p className="mt-2.5 text-[10.5px] leading-relaxed text-[var(--bn-dim)]">
+              DESIGN.md 复制始终免登录、零扣次；离线无网时本地暗房、Taste DNA 与 50/50
+              复刻照常可用。
+            </p>
           </div>
-        </main>
-      </div>
+        </div>
+      )}
 
       {/* Slide-out Drawer: 微调我的风格 */}
       <Drawer
@@ -3390,28 +4611,6 @@ export function App() {
       >
         {renderTasteWorkbench("drawer")}
       </Drawer>
-      {/* Slide-out Drawer: 灵感详情 */}
-      <InspirationInspectorDrawer
-        item={inspectorItem}
-        session={currentSession}
-        boards={boards}
-        activeJob={activeImageAnalysisJob}
-        getThumbUrl={getThumbForSize}
-        loadDetail={loadInspirationDetail}
-        onClose={() => setInspectorId(null)}
-        onOpenQuickLook={handleOpenQuickLookByItem}
-        onUpdate={handleUpdateInspiration}
-        onDelete={handleDeleteInspiration}
-        onPickAccentColor={(colorVal) => void handleQuickSetAccentColor(colorVal)}
-        onSelectColorFilter={(targetOklch, label) => {
-          setInspectorId(null);
-          setScope({ kind: "all" });
-          handleSelectColorFilter(targetOklch, label);
-        }}
-        onTriggerImageAnalysis={handleTriggerImageAnalysis}
-        onExternalError={(msg) => pushStatusToast("error", "打开来源链接失败", msg)}
-        onAiReplicate={handleAiReplicateFromInspiration}
-      />
 
       {/* Slide-out Drawer: 偏好与设置 */}
       <Drawer
@@ -3517,7 +4716,9 @@ export function App() {
                   }
                 }}
                 onRebuildIndex={handleRebuildIndex}
-                onRestoreDemoBoard={() => handleRestoreDemoBoard()}
+                onRestoreDemoBoard={async () => {
+                  await handleRestoreDemoBoard();
+                }}
                 onOpenAiKeyDrawer={() => setKeyDrawerOpen(true)}
                 busyAction={busyAction}
               />
@@ -3553,7 +4754,11 @@ export function App() {
                 }
               }}
               language="zh-CN"
-              onOpenInspector={(item) => setInspectorId(item.id)}
+              onOpenInspector={(item) => {
+                setInspectorId(item.id);
+                setFableView("vault");
+                setActiveView("vault");
+              }}
               onColorCopied={(hex) => pushStatusToast("success", `已复制色值 ${hex.toUpperCase()}`)}
               onPromptCopied={() => pushStatusToast("success", "已复制 AI 参考简报")}
               onOpenExternal={
@@ -3644,42 +4849,91 @@ export function App() {
         </PanelErrorBoundary>
       )}
 
-      {/* Ctrl+K Command Palette */}
-      <PanelErrorBoundary
-        panelName="快速命令面板"
-        variant={paletteOpen ? "overlay" : "inline"}
-        onClose={() => setPaletteOpen(false)}
-      >
-        <Suspense fallback={null}>
-          <CommandPalette
-            open={paletteOpen}
-            onOpenChange={setPaletteOpen}
-            navItems={paletteNavItems}
-            boards={paletteBoards}
-            inspirations={paletteInspirations}
-            theme={theme}
-            language="zh-CN"
-            onPasteUpload={() => collectInputRef.current?.click()}
-            onNavigate={(href) => {
-              if (href.startsWith("/taste")) setStudioView("taste");
-              else if (href.startsWith("/components")) setStudioView("components");
-              else if (href.startsWith("/settings")) setSettingsDrawerOpen(true);
-              else {
-                setStudioView("all");
-                setScope({ kind: "all" });
-              }
-            }}
-            onFilterBoard={(slug) => {
-              setStudioView("all");
-              setScope({ kind: "board", slug });
-            }}
-            onSelectInspiration={(item) => setInspectorId(item.id)}
-            onToggleTheme={handleToggleTheme}
-            onRebuildIndex={() => void handleRebuildIndex()}
-            onOpenExtensionInstaller={() => setPairingModalOpen(true)}
-          />
-        </Suspense>
-      </PanelErrorBoundary>
+      {/* Community Publish Drawer */}
+      {publishDrawerOpen && (
+        <PanelErrorBoundary
+          panelName="发布组件"
+          variant="overlay"
+          onClose={() => setPublishDrawerOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <PublishComponentDrawer
+              open={publishDrawerOpen}
+              defaultName={publishDefaults.defaultName}
+              effectId={publishDefaults.effectId}
+              accentHex={publishDefaults.accentHex ?? vaultAccentHex}
+              accountMode={quotaState.mode}
+              offline={quotaState.offline}
+              onClose={() => setPublishDrawerOpen(false)}
+              onToast={pushStatusToast}
+              onPublish={async (payload) => {
+                const current = quotaStateRef.current;
+                if (!current.authenticated || !current.userId) {
+                  throw new Error("请先登录账号后再提交发布");
+                }
+                if (current.offline) {
+                  throw new Error("当前离线或无法连接账号服务，请联网后重试");
+                }
+                const client = supabaseRef.current;
+                if (!client) {
+                  throw new Error(SUPABASE_UNCONFIGURED_MESSAGE);
+                }
+                const result = await submitCommunityEffect(client, {
+                  userId: current.userId,
+                  effectId: publishDefaults.effectId ?? payload.effectId,
+                  name: payload.name,
+                  summary: payload.summary,
+                  tags: payload.tags,
+                  params: payload.params,
+                  accentHex: payload.accentHex,
+                });
+                if (!result.ok) {
+                  throw new Error(result.error.message);
+                }
+              }}
+            />
+          </Suspense>
+        </PanelErrorBoundary>
+      )}
+
+      <AuthDialog
+        open={authDialogOpen}
+        pending={quotaState.pending}
+        configured={supabase !== null}
+        storageMode={quotaState.storageMode}
+        offline={quotaState.offline}
+        onClose={() => setAuthDialogOpen(false)}
+        onSendEmailOtp={handleSendEmailOtp}
+        onVerifyEmailOtp={handleVerifyEmailOtp}
+        onSignInWithPassword={handlePasswordSignIn}
+        onSignUpWithPassword={handlePasswordSignUp}
+        onSignInWithGitHub={handleGitHubSignIn}
+        onCancelGitHub={handleCancelGitHub}
+      />
+
+      {legacyShell ? (
+        <ZeroQuotaDialog
+          open={zeroQuotaOpen}
+          onClose={() => setZeroQuotaOpen(false)}
+          onUpgradePro={() => void handleOpenProSubscription()}
+          onOpenPublish={handleZeroOpenPublish}
+        />
+      ) : (
+        <FableQuotaDialog
+          open={zeroQuotaOpen}
+          quotaState={quotaState}
+          onClose={() => setZeroQuotaOpen(false)}
+          onUpgradePro={() => void handleOpenProSubscription()}
+          onOpenPublish={() => {
+            setZeroQuotaOpen(false);
+            handleFableNavigate("studio");
+          }}
+          onOpenLogin={() => {
+            setZeroQuotaOpen(false);
+            setAuthDialogOpen(true);
+          }}
+        />
+      )}
 
       <ToastCenter
         dimensionToast={dimensionToast}

@@ -1,7 +1,8 @@
 import type { BoardEntity, DimensionTag } from "@bower/shared";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Eraser, FolderPlus, RefreshCw, Search, Sparkles, X } from "lucide-react";
+import { Eraser, FolderPlus, RefreshCw, Search, X } from "lucide-react";
 import * as React from "react";
+import { BowerMark } from "@/components/brand/bower-mark";
 import { Button, Pill } from "@/components/ui";
 import { InspirationCard } from "@/components/workbench/inspiration-card";
 import { type CaptureScope, DIMENSION_ITEMS, isDemoBoard } from "@/lib/capture-routing";
@@ -392,7 +393,7 @@ export function InspirationWorkspace({
         ) : items.length === 0 ? (
           <section className="flex flex-col items-center justify-center rounded-[12px] border border-dashed border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-6 py-16 text-center">
             <div className="flex size-12 items-center justify-center rounded-[11px] bg-[var(--bower-host-accent-soft)] text-[var(--bower-host-accent)]">
-              {hasActiveFilters ? <Search className="size-5" /> : <Sparkles className="size-5" />}
+              {hasActiveFilters ? <Search className="size-5" /> : <BowerMark className="size-6" />}
             </div>
             <h2 className="display-voice mt-4 text-[20px] text-[var(--bower-host-ink)]">
               {hasActiveFilters

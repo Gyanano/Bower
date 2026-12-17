@@ -109,9 +109,14 @@ export const IPC_CHANNELS = {
     search: "bower:inspirations:search",
     filterByColor: "bower:inspirations:filterByColor",
     batchUpdateDimensions: "bower:inspirations:batchUpdateDimensions",
+    trash: "bower:inspirations:trash",
+    restore: "bower:inspirations:restore",
+    emptyTrash: "bower:inspirations:emptyTrash",
   },
   boards: {
     list: "bower:boards:list",
+    create: "bower:boards:create",
+    update: "bower:boards:update",
     upsert: "bower:boards:upsert",
     delete: "bower:boards:delete",
   },
@@ -151,6 +156,17 @@ export const IPC_CHANNELS = {
     getPairingCode: "bower:extensionBridge:getPairingCode",
     setPort: "bower:extensionBridge:setPort",
     rotatePairingToken: "bower:extensionBridge:rotatePairingToken",
+  },
+  auth: {
+    storageGetItem: "bower:auth:storageGetItem",
+    storageSetItem: "bower:auth:storageSetItem",
+    storageRemoveItem: "bower:auth:storageRemoveItem",
+    storageClear: "bower:auth:storageClear",
+    storageStatus: "bower:auth:storageStatus",
+    startOAuth: "bower:auth:startOAuth",
+    waitOAuthCallback: "bower:auth:waitOAuthCallback",
+    cancelOAuth: "bower:auth:cancelOAuth",
+    openExternalUrl: "bower:auth:openExternalUrl",
   },
 } as const;
 

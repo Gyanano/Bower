@@ -130,6 +130,39 @@ async function buildSandboxRuntime() {
   }
 }
 
+function loadSupabaseUrlForMain() {
+  if (process.env.VITE_SUPABASE_URL?.trim()) {
+    return process.env.VITE_SUPABASE_URL.trim();
+  }
+  const mode = (process.env.NODE_ENV?.trim() || "production").toLowerCase();
+  const envFileNames = Array.from(
+    new Set([`.env.${mode}.local`, `.env.${mode}`, ".env.local", ".env"]),
+  );
+  for (const fileName of envFileNames) {
+    const envPath = path.join(desktopDir, fileName);
+    try {
+      if (!fs.existsSync(envPath)) continue;
+      const lines = fs.readFileSync(envPath, "utf8").split(/\r?\n/);
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) continue;
+        const match = /^(?:export\s+)?VITE_SUPABASE_URL\s*=\s*(.*)$/.exec(trimmed);
+        if (!match) continue;
+        const rawValue = match[1]?.trim() ?? "";
+        const unquoted =
+          (rawValue.startsWith('"') && rawValue.endsWith('"')) ||
+          (rawValue.startsWith("'") && rawValue.endsWith("'"))
+            ? rawValue.slice(1, -1)
+            : rawValue;
+        if (unquoted.trim()) return unquoted.trim();
+      }
+    } catch {
+      // Ignore unreadable env files; renderer will surface unconfigured state.
+    }
+  }
+  return "";
+}
+
 async function runBuild() {
   const mainOut = path.join(desktopDir, "dist/main/index.cjs");
   const preloadOut = path.join(desktopDir, "dist/preload/index.cjs");
@@ -143,6 +176,9 @@ async function runBuild() {
     target: "node22",
     sourcemap: true,
     external: ["electron", "esbuild", "sharp", "node:sqlite"],
+    define: {
+      "process.env.VITE_SUPABASE_URL": JSON.stringify(loadSupabaseUrlForMain()),
+    },
   });
 
   const sandboxAssetsSrc = path.join(desktopDir, "src/main/sandbox-assets");

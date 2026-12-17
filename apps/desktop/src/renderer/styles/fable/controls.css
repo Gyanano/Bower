@@ -1,0 +1,122 @@
+/* ---------- 按钮 ---------- */
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--h-control); padding: 0 11px; border-radius: var(--r-control); font: var(--text-strong); white-space: nowrap; transition: background var(--t-quick), color var(--t-quick), transform var(--t-quick); }
+.btn:active:not(:disabled) { transform: translateY(.5px); }
+.btn--plain { background: var(--ctl); }
+.btn--plain:hover:not(:disabled) { background: var(--press); }
+.btn--primary { background: var(--mark); color: var(--on-mark); }
+.btn--primary:hover:not(:disabled) { background: color-mix(in srgb, var(--mark) 86%, var(--body)); }
+.btn--danger { background: var(--live); color: #fff; }
+:root[data-theme="dark"] .btn--danger { color: #16090A; }
+.btn--s { height: 24px; padding: 0 9px; font: var(--text-label); }
+.btn--l { height: 34px; padding: 0 14px; }
+.iconbtn { position: relative; display: grid; place-items: center; flex: none; width: var(--h-control); height: var(--h-control); border-radius: var(--r-control); color: var(--ink-2); transition: background var(--t-quick), color var(--t-quick); }
+.iconbtn:hover { background: var(--hover); color: var(--ink); }
+.iconbtn:active { background: var(--press); }
+.iconbtn.is-on { color: var(--ink); }
+.textbtn { font: var(--text-label); color: var(--ink-2); padding: 2px 4px; margin: -2px -4px; border-radius: 4px; white-space: nowrap; }
+.textbtn:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
+.linkbtn { display: inline-flex; align-items: center; gap: 5px; border-radius: 4px; color: var(--ink); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; white-space: nowrap; }
+.linkbtn:hover { text-decoration-color: currentColor; }
+
+.seg { display: inline-flex; padding: 2px; border-radius: 7px; background: var(--ctl); }
+.seg__item { display: grid; place-items: center; min-width: 28px; height: 24px; padding: 0 9px; border-radius: 5px; font: var(--text-label); color: var(--ink-2); white-space: nowrap; transition: background var(--t-quick), color var(--t-quick); }
+.seg__item:has(.icon) { padding: 0 5px; }
+.seg__item:hover { color: var(--ink); }
+.seg__item[aria-checked="true"] { background: var(--press); color: var(--ink); }
+:root[data-theme="light"] .seg__item[aria-checked="true"] { background: var(--pop); box-shadow: 0 1px 2px rgb(21 23 26 / .16); }
+
+.chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px; border-radius: 5px; background: var(--ctl); font: var(--text-meta); color: var(--ink-2); white-space: nowrap; transition: background var(--t-quick), color var(--t-quick); }
+.chip:hover { color: var(--ink); background: var(--press); }
+.chip.is-on { background: var(--mark); color: var(--on-mark); }
+.chip--held { position: relative; }
+.chip--held .icon { position: absolute; right: 0; top: 0; width: 20px; height: 24px; padding: 7px 5px; border-radius: 0 5px 5px 0; background: var(--pop); opacity: 0; transition: opacity var(--t-quick); }
+.chip--held:hover .icon, .chip--held:focus-visible .icon { opacity: 1; }
+.chip--add { background: none; box-shadow: inset 0 0 0 1px var(--line-strong); }
+.chip.is-next { box-shadow: inset 0 0 0 1.5px var(--mark); color: var(--ink); }
+
+.field { display: flex; gap: 6px; }
+.field input { flex: 1; min-width: 0; height: 34px; padding: 0 11px; border-radius: var(--r-control); background: var(--body); box-shadow: inset 0 0 0 1px var(--line); }
+.field input[aria-invalid="true"] { box-shadow: inset 0 0 0 1px var(--live); }
+.field .btn { height: 34px; }
+.field__error { min-height: 16px; margin-top: 4px; font: var(--text-meta); color: var(--live); }
+.check { display: flex; align-items: center; gap: 8px; }
+.check input { position: absolute; opacity: 0; }
+.check i { display: grid; place-items: center; width: 16px; height: 16px; border-radius: 4px; background: var(--ctl); box-shadow: inset 0 0 0 1px var(--line-strong); color: transparent; }
+.check input:checked + i { background: var(--mark); color: var(--on-mark); box-shadow: none; }
+.check input:focus-visible + i { outline: 2px solid var(--mark); outline-offset: 2px; }
+
+/* ---------- 刻度尺：所有连续量共用的一把尺 ---------- */
+.scale { position: relative; display: block; height: 24px; }
+.scale::before, .scale::after { content: ""; position: absolute; inset: 0; pointer-events: none;
+  background:
+    repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px 30px) 0 50% / 100% 12px no-repeat,
+    repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px 6px) 0 50% / 100% 6px no-repeat; }
+.scale::before { color: var(--tick); }
+.scale::after { color: var(--ink); clip-path: inset(0 calc(100% - var(--p) * 100%) 0 0); }
+/* 两端各多 6px：停在尽头的指针也抓得到，数值仍和刻度对齐 */
+.scale input { position: absolute; inset: 0 -6px; width: calc(100% + 12px); height: 100%; margin: 0; opacity: 0; cursor: ew-resize; appearance: none; -webkit-appearance: none; }
+.scale input::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 24px; }
+.scale__needle { position: absolute; left: calc(var(--p) * 100%); top: 3px; width: 2px; height: 18px; margin-left: -1px; background: var(--mark); pointer-events: none; transition: transform var(--t-quick); }
+.scale:hover .scale__needle { transform: scaleY(1.16); }
+.scale:has(input:focus-visible) .scale__needle { outline: 2px solid var(--mark); outline-offset: 2px; }
+.scale__origin { position: absolute; left: calc(var(--p) * 100%); bottom: 0; width: 0; height: 0; margin-left: -3px; border: 3px solid transparent; border-bottom: 4px solid var(--ink-3); border-top: 0; pointer-events: none; }
+.param { display: grid; grid-template-columns: 1fr auto; align-items: baseline; padding: 5px 0 3px; }
+.param__label { color: var(--ink-2); }
+.param__value { font: var(--text-strong); }
+.param__value small { font: var(--text-meta); color: var(--ink-3); margin-left: 1px; }
+.param .scale { grid-column: 1 / -1; }
+
+/* ---------- 浮层 ---------- */
+#layer { position: fixed; inset: 0; z-index: 60; pointer-events: none; }
+.pop { position: absolute; pointer-events: auto; background: var(--pop); border-radius: var(--r-well); box-shadow: var(--shadow-pop); animation: pop-in var(--t-base) var(--ease-out); }
+@keyframes pop-in { from { opacity: 0; transform: translateY(-4px); } }
+.menu { min-width: 168px; padding: 5px; }
+.menu--scroll { max-height: min(440px, calc(100vh - 80px)); overflow-y: auto; }
+.menuitem { display: flex; align-items: center; gap: 8px; width: 100%; height: 28px; padding: 0 10px; border-radius: 5px; color: var(--ink); white-space: nowrap; }
+.menuitem > span { flex: 1; }
+.menuitem .icon { color: var(--ink-2); }
+.menuitem:hover, .menuitem:focus-visible { background: var(--selected); outline: none; }
+.menuitem kbd { margin-left: 12px; }
+.menuitem:hover kbd, .menuitem:focus-visible kbd { color: var(--ink-2); }
+
+.tip { position: fixed; left: 0; top: 0; z-index: 90; padding: 5px 8px; border-radius: 5px; background: var(--ink); color: var(--body); font: var(--text-meta); white-space: pre; pointer-events: none; opacity: 0; transition: opacity var(--t-quick); }
+.tip.is-on { opacity: 1; }
+
+.toasts { position: fixed; left: 50%; bottom: 24px; z-index: 80; display: grid; gap: 6px; justify-items: center; transform: translateX(-50%); transition: bottom var(--t-slow) var(--ease-out); pointer-events: none; }
+.toasts.is-lifted { bottom: 92px; }
+.toast { display: flex; align-items: center; gap: 12px; height: 34px; padding: 0 14px; border-radius: 8px; background: var(--ink); color: var(--body); font: var(--text-strong); white-space: nowrap; pointer-events: auto; animation: toast-in var(--t-slow) var(--ease-out); }
+.toast button { text-decoration: underline; text-underline-offset: 3px; }
+.toast button:focus-visible { outline-color: var(--body); }
+@keyframes toast-in { from { opacity: 0; transform: translateY(10px); } }
+
+.scrim { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; padding: 24px; background: var(--scrim); animation: fade-in var(--t-base) ease-out; }
+@keyframes fade-in { from { opacity: 0; } }
+.dialog { position: relative; max-width: 100%; max-height: 100%; overflow: auto; background: var(--pop); border-radius: var(--r-dialog); box-shadow: var(--shadow-dialog); animation: dialog-in var(--t-slow) var(--ease-out); }
+.dialog:focus-visible { outline: none; }
+@keyframes dialog-in { from { opacity: 0; transform: translateY(10px) scale(.985); } }
+.dialog__close { position: absolute; top: 10px; right: 10px; }
+.dialog h2 { font: var(--text-head); letter-spacing: -.01em; }
+
+/* ---------- 时间尺：只有时间用安全灯红 ---------- */
+.ruler { position: relative; flex: 1; min-width: 0; align-self: stretch; cursor: ew-resize; touch-action: none; overflow: hidden; border-radius: 4px; background: var(--hover); }
+.ruler__frames { position: absolute; inset: 0; width: 100%; height: 100%; opacity: .62; }
+.ruler__ticks { position: absolute; inset: auto 0 0; height: 10px; color: var(--ink-3);
+  background:
+    repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px var(--major)) 0 100% / 100% 10px no-repeat,
+    repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px var(--minor)) 0 100% / 100% 5px no-repeat; }
+.ruler__mark { position: absolute; bottom: 9px; padding-left: 4px; font: 400 11px/12px var(--font-ui); color: var(--ink-3); pointer-events: none; }
+.ruler__frames ~ .ruler__ticks { color: #fff; }
+.ruler__frames ~ .ruler__mark { color: #fff; text-shadow: 0 0 3px #000, 0 0 1px #000; }
+.ruler__needle { position: absolute; left: 0; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--live); pointer-events: none; }
+.ruler__needle::before { content: ""; position: absolute; left: -4px; top: 0; border: 5px solid transparent; border-top: 6px solid var(--live); border-bottom: 0; }
+.transport { display: flex; align-items: center; gap: 12px; }
+.transport__keys { display: flex; gap: 2px; }
+
+/* ---------- 代码 ---------- */
+.code { margin: 0; font: var(--text-code); color: var(--ink-2); white-space: pre; overflow: auto; user-select: text; -webkit-user-select: text; cursor: text; tab-size: 2; }
+.code__line { display: block; min-width: max-content; padding: 0 12px; }
+.code__line.is-marked { background: var(--selected); color: var(--ink); }
+.k-key { color: var(--ink); font-weight: 600; }
+.k-str, .k-num { color: var(--ink); }
+.k-note { color: var(--ink-3); }

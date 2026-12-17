@@ -9,6 +9,9 @@ import type {
   ApplyTasteAiProposalInput,
   AppThemePreference,
   AppThemeState,
+  AuthOAuthCallbackResult,
+  AuthStartOAuthResult,
+  AuthStorageStatus,
   BatchUpdateInspirationDimensionsInput,
   BatchUpdateInspirationDimensionsResult,
   BoardEntity,
@@ -21,6 +24,7 @@ import type {
   ComponentMeta,
   DeleteInspirationInput,
   DeleteInspirationResult,
+  EmptyTrashResult,
   ExportComponentBundleInput,
   ExportComponentBundleResult,
   ExtensionBridgePairingCode,
@@ -57,7 +61,7 @@ import type {
   VaultStartupState,
   VaultStatus,
 } from "./ipc-schemas.js";
-import type { AiProviderId, BowerDeepLink } from "./schemas.js";
+import type { AiProviderId, BowerDeepLink, CreateBoardInput, UpdateBoardInput } from "./schemas.js";
 
 /**
  * Typed desktop host bridge exposed to the renderer on `window.bowerBridge`.
@@ -99,9 +103,14 @@ export interface BowerHostBridge {
     batchUpdateDimensions(
       input: BatchUpdateInspirationDimensionsInput,
     ): Promise<BatchUpdateInspirationDimensionsResult>;
+    trash(id: string): Promise<InspirationMeta>;
+    restore(id: string): Promise<InspirationMeta>;
+    emptyTrash(): Promise<EmptyTrashResult>;
   };
   boards: {
     list(): Promise<BoardEntity[]>;
+    create(input: CreateBoardInput): Promise<BoardEntity>;
+    update(input: UpdateBoardInput): Promise<BoardEntity>;
     upsert(input: UpsertBoardInput): Promise<BoardEntity>;
     delete(slug: string): Promise<{ deletedSlug: string }>;
   };
@@ -145,6 +154,17 @@ export interface BowerHostBridge {
     getPairingCode(): Promise<ExtensionBridgePairingCode>;
     setPort(port: number): Promise<ExtensionBridgeStatus>;
     rotatePairingToken(): Promise<ExtensionBridgePairingCode>;
+  };
+  auth: {
+    storageGetItem(key: string): Promise<string | null>;
+    storageSetItem(key: string, value: string): Promise<void>;
+    storageRemoveItem(key: string): Promise<void>;
+    storageClear(): Promise<void>;
+    storageStatus(): Promise<AuthStorageStatus>;
+    startOAuth(): Promise<AuthStartOAuthResult>;
+    waitOAuthCallback(): Promise<AuthOAuthCallbackResult>;
+    cancelOAuth(): Promise<void>;
+    openExternalUrl(url: string): Promise<void>;
   };
   media: {
     getBlobUrl(sha256: string, sessionKey?: string): string;

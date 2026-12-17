@@ -565,7 +565,7 @@ describe("Stage 2c Renderer Acceptance", () => {
     );
     expect(badgeFailHtml).not.toContain("AA ✓");
     expect(badgeFailHtml).toContain("未达 4.5:1");
-    expect(badgeFailHtml).toContain("amber-500");
+    expect(badgeFailHtml).toContain("--bower-host-warning-soft");
 
     // Clipboard failure must be reported rather than silently swallowed
     const failure = await copyPayloadToClipboard(agentExport, async () => {
@@ -1773,18 +1773,20 @@ describe("Stage 2c Renderer Acceptance", () => {
     expect(toastHtml).toContain("已收录 1 张灵感");
   });
 
-  it("12. Dual theme tokens (Gallery Light #F8F5EF & Studio Darkroom #09090B), dark default bootstrap, and --taste-* namespace isolation", () => {
+  it("12. Stage 4 tokens (Neutral Daylight #F7F7F8 & 4-level Darkroom ladder), dark default bootstrap, and --taste-* namespace isolation", () => {
     const globalsCss = fs.readFileSync(path.join(RENDERER_ROOT, "styles/globals.css"), "utf8");
     const bootstrapJs = fs.readFileSync(
       path.join(RENDERER_ROOT, "public/theme-bootstrap.js"),
       "utf8",
     );
 
-    expect(globalsCss).toContain("#F8F5EF");
-    expect(globalsCss).toContain("#002B6B");
+    expect(globalsCss).toContain("#F7F7F8");
+    expect(globalsCss).toContain("#111114");
     expect(globalsCss).toContain("#09090b");
-    expect(globalsCss).toContain("#0c0c0f");
-    expect(globalsCss).toContain("#111115");
+    expect(globalsCss).toContain("#070709");
+    expect(globalsCss).toContain("#0b0b0e");
+    expect(globalsCss).toContain("#101014");
+    expect(globalsCss).toContain("#17171d");
     expect(globalsCss).toContain("@keyframes bower-toast-shrink");
     expect(globalsCss).toContain("prefers-reduced-motion");
     expect(globalsCss).toContain("text-rendering: auto");
@@ -1806,8 +1808,8 @@ describe("Stage 2c Renderer Acceptance", () => {
 
     expect(Object.keys(lightVars).every((k) => k.startsWith("--taste-"))).toBe(true);
     expect(Object.keys(darkVars).every((k) => k.startsWith("--taste-"))).toBe(true);
-    expect(lightVars["--taste-bg"]).toBe("#F8F5EF");
-    expect(lightVars["--taste-surface"]).toBe("#FDFCFA");
+    expect(lightVars["--taste-bg"]).toBe("#F6F4F1");
+    expect(lightVars["--taste-surface"]).toBe("#FDFCFB");
     expect(darkVars["--taste-bg"]).toBe("#191714");
     expect(darkVars["--taste-surface"]).toBe("#23201C");
 
@@ -1817,7 +1819,7 @@ describe("Stage 2c Renderer Acceptance", () => {
     const darkSpecimenHtml = renderToStaticMarkup(
       React.createElement(LiveSpecimenSuite, { tokens: derived.tokens, reviewBg: "dark" }),
     );
-    expect(lightSpecimenHtml).toContain("--taste-bg:#F8F5EF");
+    expect(lightSpecimenHtml).toContain("--taste-bg:#F6F4F1");
     expect(darkSpecimenHtml).toContain("--taste-bg:#191714");
     expect(darkSpecimenHtml).not.toContain("backdrop-blur");
   });
@@ -2149,15 +2151,21 @@ describe("Stage 2c Renderer Acceptance", () => {
     expect(typeof perfSnap?.media.hitP95Ms).toBe("number");
   });
 
-  it("17. Static guards: 0 transition-all, 0 backdrop-blur, 0 <100ms setInterval timers, memo card, sourcemap off & clean main copy", () => {
+  it("17. Static guards: 0 transition-all, allowlisted Stage 4 frosted glass, 0 <100ms setInterval timers, memo card, sourcemap off & clean main copy", () => {
     const files = collectSourceFiles(RENDERER_ROOT);
     const cssFiles = [path.join(RENDERER_ROOT, "styles/globals.css")];
+    const stage4FrostedAllowlist = new Set([
+      "components/vault/VaultView.tsx",
+      "components/shell/BowerCommandPalette.tsx",
+    ]);
 
     for (const file of [...files, ...cssFiles]) {
       const content = fs.readFileSync(file, "utf8");
       const rel = path.relative(RENDERER_ROOT, file).replaceAll("\\", "/");
       expect(content, `${rel} transition-all`).not.toMatch(/transition-all|transition:\s*all/);
-      expect(content, `${rel} backdrop-blur`).not.toMatch(/backdrop-blur|backdrop-filter/);
+      if (!stage4FrostedAllowlist.has(rel)) {
+        expect(content, `${rel} backdrop-blur`).not.toMatch(/backdrop-blur|backdrop-filter/);
+      }
       // [R1-UI-NB3] Ensure 0 <100ms setInterval timers (search debounce uses one-shot 90ms setTimeout)
       expect(content, `${rel} <100ms setInterval`).not.toMatch(/\bsetInterval\b/);
       if (
@@ -3476,5 +3484,77 @@ describe("Stage 2c Renderer Acceptance", () => {
     expect(extensionClipBlock.indexOf('classified.event.kind === "clip:deduped"')).toBeLessThan(
       extensionClipBlock.indexOf("advancePaginationOffset"),
     );
+  });
+
+  it("26. [Stage 2C] App.tsx assembles Bower Next 4-view shell (vault default) with Explore/Lab, Studio 50/50, 3-column Vault and quota-state account pill", () => {
+    const appSrc = fs.readFileSync(path.join(RENDERER_ROOT, "App.tsx"), "utf8");
+
+    // 4-view shell replaces legacy single-column sidebar while keeping 7 guarded overlays
+    expect(appSrc).toContain(
+      'import { BowerNextShell, type BowerNextView } from "@/components/shell";',
+    );
+    expect(appSrc).toContain("<BowerNextShell");
+    expect(appSrc).toContain('useState<BowerNextView>("vault")');
+    expect(appSrc).toContain("<VaultView");
+    expect(appSrc).toContain("<ExploreView onOpenEffect={handleOpenEffect}");
+    expect(appSrc).toContain("<EffectLabView");
+    expect(appSrc).toContain("<ComponentsGallery");
+    expect(appSrc).toContain("<PublishComponentDrawer");
+    expect(appSrc).not.toContain("<StudioSidebar");
+    expect(appSrc).not.toContain("#sim");
+
+    // Navigation closed loops: explore -> lab, vault -> studio 50/50, vault -> lab accent sync
+    expect(appSrc).toContain("handleOpenEffect");
+    expect(appSrc).toContain("initialReferenceInspiration={studioReference}");
+    expect(appSrc).toContain("onQuickSetAccent={handleQuickSetCardAccent}");
+    expect(appSrc).toContain("onSyncToLab={handleVaultSyncToLab}");
+    expect(appSrc).toContain("buildVaultStudioHandoff");
+    expect(appSrc).toContain("buildVaultAccentSyncPayload");
+    expect(appSrc).toContain("onAccountClick={() => {");
+    expect(appSrc).toContain("createRendererSupabaseClient");
+    expect(appSrc).toContain("onOpenExtensionGuide={() => setPairingModalOpen(true)}");
+    expect(appSrc).toContain("松开以收集到本机");
+
+    // Real Supabase auth/quota replaces mock localStorage quota counters
+    expect(appSrc).toContain("getQuotaBalanceCopy(quotaState.mode, quotaState.quota)");
+    expect(appSrc).toContain("createRendererSupabaseClient");
+    expect(appSrc).toContain("handleCopyRequest");
+    expect(appSrc).toContain("submitCommunityEffect");
+    expect(appSrc).toContain("AuthDialog");
+    expect(appSrc).not.toContain("createQuotaMachine");
+    expect(appSrc).not.toContain("window.localStorage");
+
+    // 1280x800 full-stage composition: all 4 views rendered inside h-full stage with sticky lab dock
+    expect(appSrc).toContain('className="h-full"');
+    const effectLabSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/lab/EffectLabView.tsx"),
+      "utf8",
+    );
+    expect(effectLabSrc).toContain('data-testid="effect-lab-dock"');
+    expect(effectLabSrc).toContain("sticky bottom-0");
+    expect(effectLabSrc).toContain("复制带参 AI Prompt");
+    expect(effectLabSrc).toContain("复制带参 React");
+
+    // Vault three-column & 8-dim Taste DNA live under components/vault
+    const vaultFiles = fs.readdirSync(path.join(RENDERER_ROOT, "components/vault"));
+    expect(vaultFiles).toEqual(
+      expect.arrayContaining([
+        "VaultView.tsx",
+        "VaultSidebar.tsx",
+        "VaultInspector.tsx",
+        "TasteDnaPanel.tsx",
+      ]),
+    );
+    const vaultSidebarSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/vault/VaultSidebar.tsx"),
+      "utf8",
+    );
+    expect(vaultSidebarSrc).toContain("data-vault-sidebar");
+    const vaultViewSrc = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components/vault/VaultView.tsx"),
+      "utf8",
+    );
+    expect(vaultViewSrc).toContain("vault-drop-overlay");
+    expect((appSrc.match(/<PanelErrorBoundary\b/g) ?? []).length).toBe(7);
   });
 });

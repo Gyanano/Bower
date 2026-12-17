@@ -60,10 +60,15 @@ export function Drawer({
   const content = (
     <>
       {modal && (
-        <Dialog.Overlay forceMount className="fixed inset-0 z-50 bg-black/32 dark:bg-black/62" />
+        <Dialog.Overlay
+          forceMount
+          data-bower-drawer="overlay"
+          className="fixed inset-0 z-50 bg-black/32 dark:bg-black/62"
+        />
       )}
       <Dialog.Content
         forceMount
+        data-bower-drawer="content"
         aria-modal={modal ? "true" : undefined}
         aria-label={ariaLabel}
         onInteractOutside={(event) => {
@@ -82,7 +87,10 @@ export function Drawer({
           className,
         )}
       >
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--bower-host-border)] bg-[var(--bower-host-topbar)] px-5 py-3.5">
+        <div
+          data-bower-drawer="header"
+          className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--bower-host-border)] bg-[var(--bower-host-topbar)] px-5 py-3.5"
+        >
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
               <Dialog.Title className="display-voice truncate text-[16px] text-[var(--bower-host-ink)]">
@@ -116,12 +124,18 @@ export function Drawer({
           </div>
         </div>
 
-        <div className={cn("min-h-0 flex-1 overflow-y-auto px-5 py-4", bodyClassName)}>
+        <div
+          data-bower-drawer="body"
+          className={cn("min-h-0 flex-1 overflow-y-auto px-5 py-4", bodyClassName)}
+        >
           {children}
         </div>
 
         {footer && (
-          <div className="flex shrink-0 items-center justify-between gap-2.5 border-t border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-5 py-3">
+          <div
+            data-bower-drawer="footer"
+            className="flex shrink-0 items-center justify-between gap-2.5 border-t border-[var(--bower-host-border)] bg-[var(--bower-host-surface)] px-5 py-3"
+          >
             {footer}
           </div>
         )}

@@ -1,5 +1,23 @@
 import { DESIGN_MD_DERIVED_END } from "./constants.js";
 
+export const DESIGN_MD_DIMENSIONS = [
+  "Color",
+  "Surface",
+  "Border",
+  "Typography",
+  "Radius",
+  "Spacing",
+  "Elevation",
+  "Motion",
+] as const;
+export type DesignMdDimension = (typeof DESIGN_MD_DIMENSIONS)[number];
+
+export const DESIGN_MD = {
+  dimensions: DESIGN_MD_DIMENSIONS,
+  reducedMotion:
+    "respect prefers-reduced-motion: reduce — replace springs/transforms with <=1ms instant opacity/state changes",
+} as const;
+
 export interface PersonalDesignRules {
   doRules: string[];
   dontRules: string[];
