@@ -69,18 +69,9 @@ export function readFableVaultPrefs(): FableVaultPrefs {
         : undefined,
     leftOpen: typeof prefs.leftOpen === "boolean" ? prefs.leftOpen : undefined,
     rightOpen: typeof prefs.rightOpen === "boolean" ? prefs.rightOpen : undefined,
-    leftW:
-      typeof prefs.leftW === "number"
-        ? prefs.leftW
-        : prefs.leftW === null
-          ? null
-          : undefined,
+    leftW: typeof prefs.leftW === "number" ? prefs.leftW : prefs.leftW === null ? null : undefined,
     rightW:
-      typeof prefs.rightW === "number"
-        ? prefs.rightW
-        : prefs.rightW === null
-          ? null
-          : undefined,
+      typeof prefs.rightW === "number" ? prefs.rightW : prefs.rightW === null ? null : undefined,
     autoplay: typeof prefs.autoplay === "boolean" ? prefs.autoplay : undefined,
   };
 }

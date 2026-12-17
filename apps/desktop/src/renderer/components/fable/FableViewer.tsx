@@ -12,8 +12,7 @@ import {
 import { Button, IconButton, Segmented, TimeRuler, useSize } from "./fable-ui";
 
 export type FableViewerState =
-  | { id: string; compare: null }
-  | { id: string; compare: readonly string[] };
+  { id: string; compare: null } | { id: string; compare: readonly string[] };
 
 export interface FableViewerProps {
   viewer: FableViewerState;
@@ -57,19 +56,22 @@ function compareLayout(assets: readonly FableAsset[], W: number, H: number) {
   if (!best) return null;
   const rows = Array.from({ length: best.rows }, (_, r) =>
     best.sizes
-      .map((size, i) => ({ asset: assets[i], size, i }))
+      .map((size, i) => ({ asset: assets[i]!, size, i }))
       .slice(r * best.cols, (r + 1) * best.cols),
   );
   const tallest = Math.max(...best.sizes.map((b) => b.h));
   const widest = Math.max(...best.sizes.map((b) => b.w));
-  const reads = best.cols * best.rows > n ? "cell" : best.rows === 1 && H - tallest - PANE.cap >= PANE.reads ? "below" : null;
+  const reads =
+    best.cols * best.rows > n
+      ? "cell"
+      : best.rows === 1 && H - tallest - PANE.cap >= PANE.reads
+        ? "below"
+        : null;
   return { rows, widest, reads };
 }
 
 function lensStyle(lens: { x: number; y: number } | null): React.CSSProperties | undefined {
-  return lens
-    ? { transform: "scale(2.4)", transformOrigin: `${lens.x}% ${lens.y}%` }
-    : undefined;
+  return lens ? { transform: "scale(2.4)", transformOrigin: `${lens.x}% ${lens.y}%` } : undefined;
 }
 
 function useMagnify() {
@@ -126,6 +128,7 @@ export function FableViewer({
   if (!asset) return null;
   return (
     <SingleView
+      key={asset.id}
       asset={asset}
       visible={visible}
       picks={picks}
@@ -156,7 +159,7 @@ function useVideoTransport(asset: FableAsset) {
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [asset.id]);
+  }, []);
 
   React.useEffect(() => {
     const video = videoRef.current;
@@ -172,7 +175,7 @@ function useVideoTransport(asset: FableAsset) {
     } else {
       video.pause();
     }
-  }, [playing, isVideo, asset.id]);
+  }, [playing, isVideo]);
 
   const seek = (time: number) => {
     const video = videoRef.current;
@@ -236,7 +239,10 @@ function SingleView({
   const ar = asset.w / asset.h;
   const width = w || 1100;
   const height = h || 720;
-  const fit = Math.max(120, long ? Math.min(width - 64, 900) : Math.min(width - 64, (height - 32) * ar));
+  const fit = Math.max(
+    120,
+    long ? Math.min(width - 64, 900) : Math.min(width - 64, (height - 32) * ar),
+  );
   const transportRef = React.useRef(transport);
   transportRef.current = transport;
   const visibleRef = React.useRef(visible);
@@ -244,13 +250,11 @@ function SingleView({
   const assetRef = React.useRef(asset);
   assetRef.current = asset;
 
-  React.useEffect(() => magnify.reset(), [asset.id]);
-
   React.useEffect(() => {
     root.current?.focus({ preventScroll: true });
     const list = document.querySelector<HTMLElement>(".viewer .strip__item.is-on");
     list?.scrollIntoView({ block: "nearest", inline: "center" });
-  }, [asset.id]);
+  }, []);
 
   React.useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -319,10 +323,7 @@ function SingleView({
         <span className="viewer__meta">
           {index + 1} / {visible.length}
         </span>
-        <Button
-          icon={picked ? "check" : "plus"}
-          onClick={() => onTogglePick(asset.id)}
-        >
+        <Button icon={picked ? "check" : "plus"} onClick={() => onTogglePick(asset.id)}>
           {picked ? "已选片" : "选片"}
         </Button>
         <Button icon="dna" onClick={() => onExtract([asset.id])}>
@@ -336,7 +337,11 @@ function SingleView({
         {width > 0 && (
           <div
             className={cx("viewer__media", !motion && "is-still", magnify.lens && "is-zoomed")}
-            style={{ width: fit, height: long ? undefined : fit / ar, aspectRatio: long ? `${asset.w} / ${asset.h}` : undefined }}
+            style={{
+              width: fit,
+              height: long ? undefined : fit / ar,
+              aspectRatio: long ? `${asset.w} / ${asset.h}` : undefined,
+            }}
             {...(motion || long ? {} : magnify.bind)}
           >
             {asset.mediaKind === "video" ? (
@@ -366,7 +371,12 @@ function SingleView({
                 src={asset.blobUrl || asset.thumbUrl}
                 alt={asset.name}
                 draggable={false}
-                style={{ width: "100%", height: long ? "auto" : "100%", objectFit: long ? "initial" : "contain", ...lensStyle(magnify.lens) }}
+                style={{
+                  width: "100%",
+                  height: long ? "auto" : "100%",
+                  objectFit: long ? "initial" : "contain",
+                  ...lensStyle(magnify.lens),
+                }}
               />
             )}
           </div>
@@ -375,7 +385,12 @@ function SingleView({
       {transport.isVideo && (
         <div className="transport">
           <div className="transport__keys">
-            <IconButton icon="stepBack" label="上一帧" hint="," onClick={() => transport.step(-1)} />
+            <IconButton
+              icon="stepBack"
+              label="上一帧"
+              hint=","
+              onClick={() => transport.step(-1)}
+            />
             <IconButton
               icon={transport.playing ? "pause" : "play"}
               label={transport.playing ? "暂停" : "播放"}
@@ -441,7 +456,10 @@ function CompareView({
   const layout = compareLayout(assets, width, height);
   const dims = React.useMemo(() => assets.map((asset) => readDims(asset)), [assets]);
   const same = (dim: string) =>
-    dims.every((entry) => entry[dim as keyof typeof entry]?.text === dims[0]?.[dim as keyof typeof entry]?.text);
+    dims.every(
+      (entry) =>
+        entry[dim as keyof typeof entry]?.text === dims[0]?.[dim as keyof typeof entry]?.text,
+    );
 
   React.useEffect(() => {
     root.current?.focus({ preventScroll: true });
@@ -473,21 +491,32 @@ function CompareView({
         <h2>对比 {assets.length} 张</h2>
         <span className="viewer__meta">同一组选片，并排看主色和读数</span>
         <span className="bar__space" />
-        <Button kind="primary" icon="dna" onClick={() => onExtract(assets.map((asset) => asset.id))}>
+        <Button
+          kind="primary"
+          icon="dna"
+          onClick={() => onExtract(assets.map((asset) => asset.id))}
+        >
           提炼这一组
         </Button>
       </header>
       <div className="compare" ref={table} style={{ overflow: "auto" }}>
-        {layout?.rows.map((row, rowIndex) => (
-          <div className="compare__row" key={rowIndex}>
+        {layout?.rows.map((row) => (
+          <div className="compare__row" key={row.map((entry) => entry.asset.id).join("|")}>
             {row.map(({ asset, size }) => {
               const read = readDims(asset);
               const facts = ["type", "radius", "space", "motion"].filter(
                 (id) => read[id as keyof typeof read],
               ) as Array<keyof typeof read>;
               return (
-                <figure className="pane" key={asset.id} style={{ "--pane": `${Math.max(size.w, 232)}px` } as React.CSSProperties}>
-                  <div className="pane__box" style={{ height: Math.max(...row.map((item) => item.size.h)) }}>
+                <figure
+                  className="pane"
+                  key={asset.id}
+                  style={{ "--pane": `${Math.max(size.w, 232)}px` } as React.CSSProperties}
+                >
+                  <div
+                    className="pane__box"
+                    style={{ height: Math.max(...row.map((item) => item.size.h)) }}
+                  >
                     <div className="viewer__media" style={{ width: size.w, height: size.h }}>
                       {asset.mediaKind === "video" ? (
                         <video
@@ -501,7 +530,11 @@ function CompareView({
                         />
                       ) : (
                         <img
-                          src={asset.mediaKind === "gif" ? asset.blobUrl : asset.thumbUrl || asset.blobUrl}
+                          src={
+                            asset.mediaKind === "gif"
+                              ? asset.blobUrl
+                              : asset.thumbUrl || asset.blobUrl
+                          }
                           alt={asset.name}
                           draggable={false}
                         />
@@ -511,11 +544,14 @@ function CompareView({
                   <figcaption>
                     <span className="pane__palette" aria-hidden="true">
                       {asset.palette.slice(0, 5).map((color) => (
-                        <i key={color.hex} style={{ background: color.hex, flexGrow: Math.sqrt(color.share) }} />
+                        <i
+                          key={color.hex}
+                          style={{ background: color.hex, flexGrow: Math.sqrt(color.share) }}
+                        />
                       ))}
                     </span>
                     <b>{asset.name}</b>
-                    {facts.slice(0, 2).map((dim) => (
+                    {facts.slice(0, 3).map((dim) => (
                       <span key={dim}>
                         {DIMENSIONS.find((entry) => entry.id === dim)?.zh} {read[dim]?.text}
                       </span>
@@ -529,7 +565,10 @@ function CompareView({
                   {layout.reads === "below" && (
                     <dl className="pane__reads">
                       {DIMENSIONS.map((dim) => (
-                        <div key={dim.id} className={cx((!read[dim.id] || same(dim.id)) && "is-same")}>
+                        <div
+                          key={dim.id}
+                          className={cx((!read[dim.id] || same(dim.id)) && "is-same")}
+                        >
                           <dt>{dim.zh}</dt>
                           <dd>{read[dim.id]?.text || "读不出"}</dd>
                         </div>

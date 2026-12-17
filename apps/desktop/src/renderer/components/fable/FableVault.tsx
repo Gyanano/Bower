@@ -1,6 +1,7 @@
 import type { BoardEntity, UpdateInspirationInput } from "@bower/shared";
 import * as React from "react";
 import type { InspirationViewItem } from "@/lib/host-bridge-adapter";
+import { FableViewer, type FableViewerState } from "./FableViewer";
 import {
   type ColorPick,
   clamp,
@@ -8,15 +9,16 @@ import {
   cuspAt,
   cx,
   DEFAULT_TOLERANCE,
+  paintWheel,
   WHEEL,
   wheelColor,
   wheelRadius,
   wheelXY,
-  paintWheel,
 } from "./fable-color";
 import {
   allTags,
   aspectOf,
+  assetsInScope,
   type FableAsset,
   type FableFilters,
   type FableFolderNode,
@@ -36,8 +38,8 @@ import {
   layoutColumns,
   layoutRows,
   mapFableAssets,
-  neighbour,
   NO_FILTERS,
+  neighbour,
   readDims,
   SHAPE,
   SHAPE_ORDER,
@@ -46,7 +48,6 @@ import {
   WALL_GAP,
   WALL_PAD,
   type WallBox,
-  assetsInScope,
 } from "./fable-model";
 import {
   readFablePicks,
@@ -69,7 +70,6 @@ import {
   useInView,
   useSize,
 } from "./fable-ui";
-import { FableViewer, type FableViewerState } from "./FableViewer";
 
 const DAY = 86_400_000;
 
@@ -214,7 +214,9 @@ export function FableVault({
   } | null>(null);
   const [dialog, setDialog] = React.useState<FableDialogState | null>(null);
   const [editingFolderId, setEditingFolderId] = React.useState<string | null>(null);
-  const [newFolderParent, setNewFolderParent] = React.useState<string | null | undefined>(undefined);
+  const [newFolderParent, setNewFolderParent] = React.useState<string | null | undefined>(
+    undefined,
+  );
   const [keysOpen, setKeysOpen] = React.useState(false);
   const [tagInputOpen, setTagInputOpen] = React.useState(false);
   const [tagInput, setTagInput] = React.useState("");
@@ -258,13 +260,19 @@ export function FableVault({
     return next;
   }, [items, trashedItems, source]);
 
-  const assetsById = React.useMemo(() => new Map(assets.map((asset) => [asset.id, asset])), [assets]);
+  const assetsById = React.useMemo(
+    () => new Map(assets.map((asset) => [asset.id, asset])),
+    [assets],
+  );
   const live = React.useMemo(() => assets.filter((asset) => !asset.deleted), [assets]);
   const trashedCount = assets.length - live.length;
   const usedTags = React.useMemo(() => new Set(live.flatMap((asset) => asset.tags)), [live]);
   const availableTags = React.useMemo(() => allTags(live), [live]);
 
-  const inScope = React.useMemo(() => assetsInScope(assets, scope, boards), [assets, scope, boards]);
+  const inScope = React.useMemo(
+    () => assetsInScope(assets, scope, boards),
+    [assets, scope, boards],
+  );
   const visible = React.useMemo(
     () => filterAssets(inScope, { filters, tags, sort }),
     [inScope, filters, tags, sort],
@@ -346,7 +354,7 @@ export function FableVault({
       const at = previous.findIndex((asset) => asset.id === focusId);
       const next =
         at >= 0 && visible.length > 0
-          ? visible[Math.min(at, visible.length - 1)]?.id ?? null
+          ? (visible[Math.min(at, visible.length - 1)]?.id ?? null)
           : null;
       setFocusId(next);
     }
@@ -405,14 +413,17 @@ export function FableVault({
     setTags((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]));
   }, []);
 
-  const togglePick = React.useCallback((id: string) => {
-    setPicks((prev) => {
-      if (prev.includes(id)) return prev.filter((pick) => pick !== id);
-      const asset = assetsById.get(id);
-      if (!asset || asset.deleted) return prev;
-      return [...prev, id];
-    });
-  }, [assetsById]);
+  const togglePick = React.useCallback(
+    (id: string) => {
+      setPicks((prev) => {
+        if (prev.includes(id)) return prev.filter((pick) => pick !== id);
+        const asset = assetsById.get(id);
+        if (!asset || asset.deleted) return prev;
+        return [...prev, id];
+      });
+    },
+    [assetsById],
+  );
 
   const clearPicks = React.useCallback(() => setPicks([]), []);
 
@@ -451,11 +462,8 @@ export function FableVault({
       for (const id of ids) {
         void patchAsset(id, { id, boardSlugs: folder ? [folder] : [] });
       }
-      const name = folder ? boards.find((b) => b.slug === folder)?.name ?? "文件夹" : "未分类";
-      toast(
-        "success",
-        ids.length > 1 ? `${ids.length} 张已移到「${name}」` : `已移到「${name}」`,
-      );
+      const name = folder ? (boards.find((b) => b.slug === folder)?.name ?? "文件夹") : "未分类";
+      toast("success", ids.length > 1 ? `${ids.length} 张已移到「${name}」` : `已移到「${name}」`);
     },
     [boards, patchAsset, toast],
   );
@@ -475,31 +483,31 @@ export function FableVault({
   }, []);
 
   const compare = React.useCallback((ids: string[]) => {
-    if (ids.length < 2) return;
-    setViewer({ id: ids[0], compare: ids.slice(0, 4) });
+    const first = ids[0];
+    if (ids.length < 2 || !first) return;
+    setViewer({ id: first, compare: ids.slice(0, 4) });
     setMenu(null);
   }, []);
 
-  const focusTile = React.useCallback(
-    (id: string | undefined) => {
-      if (!id) return;
-      const box = wallBoxesRef.current.find((item) => item.asset.id === id);
-      const scroller = wallScrollerRef.current;
-      if (box && scroller) {
-        const viewTop = scroller.scrollTop;
-        const viewBottom = viewTop + scroller.clientHeight;
-        if (box.y < viewTop || box.y + box.h > viewBottom - 24) {
-          scroller.scrollTop = Math.max(0, box.y - 80);
-        }
+  const focusTile = React.useCallback((id: string | undefined) => {
+    if (!id) return;
+    const box = wallBoxesRef.current.find((item) => item.asset.id === id);
+    const scroller = wallScrollerRef.current;
+    if (box && scroller) {
+      const viewTop = scroller.scrollTop;
+      const viewBottom = viewTop + scroller.clientHeight;
+      if (box.y < viewTop || box.y + box.h > viewBottom - 24) {
+        scroller.scrollTop = Math.max(0, box.y - 80);
       }
-      setFocusId(id);
-      window.requestAnimationFrame(() => {
-        const el = document.querySelector(`[data-tile="${typeof CSS !== "undefined" ? CSS.escape(id) : id}"]`);
-        el?.querySelector<HTMLElement>(".tile__hit")?.focus({ preventScroll: true });
-      });
-    },
-    [],
-  );
+    }
+    setFocusId(id);
+    window.requestAnimationFrame(() => {
+      const el = document.querySelector(
+        `[data-tile="${typeof CSS !== "undefined" ? CSS.escape(id) : id}"]`,
+      );
+      el?.querySelector<HTMLElement>(".tile__hit")?.focus({ preventScroll: true });
+    });
+  }, []);
 
   const pickFiles = React.useCallback(() => {
     fileInputRef.current?.click();
@@ -508,7 +516,9 @@ export function FableVault({
   const deleteFolderConfirmed = React.useCallback(
     (slug: string) => {
       void onDeleteFolder?.(slug);
-      setScope((prev) => (prev.type === "folder" && prev.id === slug ? { type: "smart", id: "all" } : prev));
+      setScope((prev) =>
+        prev.type === "folder" && prev.id === slug ? { type: "smart", id: "all" } : prev,
+      );
     },
     [onDeleteFolder],
   );
@@ -538,9 +548,18 @@ export function FableVault({
     const onKey = (event: KeyboardEvent) => {
       if (viewer) return;
       const target = event.target as HTMLElement | null;
-      if (target?.matches?.("input,textarea,select,[contenteditable]") || (target as HTMLInputElement)?.type === "range") return;
+      if (
+        target?.matches?.("input,textarea,select,[contenteditable]") ||
+        (target as HTMLInputElement)?.type === "range"
+      )
+        return;
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       if (document.querySelector(".pop")) return;
+      const onTile =
+        !target ||
+        target === document.body ||
+        target === document.documentElement ||
+        Boolean(target.closest?.(".tile"));
       const key = event.key.toLowerCase();
       const mod = event.metaKey || event.ctrlKey;
       if (mod && key === "\\") {
@@ -554,7 +573,7 @@ export function FableVault({
         setKeysOpen(true);
         return;
       }
-      if (key.startsWith("arrow") && wallBoxesRef.current.length > 0) {
+      if (key.startsWith("arrow") && onTile && wallBoxesRef.current.length > 0) {
         event.preventDefault();
         focusTile(neighbour(wallBoxesRef.current, focusId, event.key));
         return;
@@ -578,7 +597,7 @@ export function FableVault({
       }
       const asset = focusId ? assetsById.get(focusId) : undefined;
       if (!asset) return;
-      if (key === " ") {
+      if (key === " " && onTile) {
         event.preventDefault();
         if (!asset.deleted) openViewer(asset.id);
         return;
@@ -590,7 +609,7 @@ export function FableVault({
         extract(picks.length > 0 ? picks : [asset.id]);
       } else if (key === "s") {
         onSendToStudio?.(asset.item);
-      } else if ((key === "backspace" || key === "delete") && !event.repeat) {
+      } else if ((key === "backspace" || key === "delete") && onTile && !event.repeat) {
         event.preventDefault();
         trashAssets(picks.includes(asset.id) ? picks : [asset.id]);
       }
@@ -614,9 +633,7 @@ export function FableVault({
   /* ---------- Derived render data ---------- */
   const pickedAssets = React.useMemo(
     () =>
-      picks
-        .map((id) => assetsById.get(id))
-        .filter((asset): asset is FableAsset => Boolean(asset)),
+      picks.map((id) => assetsById.get(id)).filter((asset): asset is FableAsset => Boolean(asset)),
     [picks, assetsById],
   );
 
@@ -839,18 +856,8 @@ export function FableVault({
         onOpenVaultDirectory={onOpenVaultDirectory}
       />
 
-      <Splitter
-        side="left"
-        width={leftW}
-        open={leftOpen}
-        onChange={setLeftW}
-      />
-      <Splitter
-        side="right"
-        width={rightW}
-        open={rightOpen}
-        onChange={setRightW}
-      />
+      <Splitter side="left" width={leftW} open={leftOpen} onChange={setLeftW} />
+      <Splitter side="right" width={rightW} open={rightOpen} onChange={setRightW} />
 
       {viewer && (
         <FableViewer
@@ -867,8 +874,10 @@ export function FableVault({
           onExtract={extract}
           onSendToStudio={(asset) => onSendToStudio?.(asset.item)}
           onCompareChange={(ids) => {
-            if (ids.length > 1) setViewer({ id: ids[0], compare: ids });
-            else if (ids[0]) setViewer({ id: ids[0], compare: null });
+            const first = ids[0];
+            if (!first) return;
+            if (ids.length > 1) setViewer({ id: first, compare: ids });
+            else setViewer({ id: first, compare: null });
           }}
         />
       )}
@@ -1097,11 +1106,13 @@ function FolderNode({
     );
   }
   return (
+    // biome-ignore lint/a11y/useFocusableInteractive: nested folder buttons own keyboard focus inside this tree item
     <div
       role="treeitem"
       aria-expanded={children.length > 0 ? open : undefined}
       aria-selected={active}
     >
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: pointer right-click opens the folder context menu */}
       <div
         className={cx("row", "row--tree", active && "is-on", over && "is-drop")}
         style={{ "--depth": depth } as React.CSSProperties}
@@ -1132,6 +1143,7 @@ function FolderNode({
         </button>
       </div>
       {(open || newFolderParent === board.slug) && (
+        // biome-ignore lint/a11y/useSemanticElements: ARIA tree groups are divs inside role=tree
         <div role="group">
           {open &&
             children.length > 0 &&
@@ -1434,7 +1446,11 @@ const FilterButton = React.forwardRef<
       aria-label={value ? `${label}：${value}` : label}
       {...rest}
     >
-      {swatch ? <i className="filter__swatch" style={{ background: swatch }} /> : <Icon name={icon} />}
+      {swatch ? (
+        <i className="filter__swatch" style={{ background: swatch }} />
+      ) : (
+        <Icon name={icon} />
+      )}
       <span>{value || label}</span>
     </button>
   );
@@ -1512,10 +1528,7 @@ function ColorWheel({
           </span>
         )}
         {value && (
-          <i
-            className="wheel__pick"
-            style={{ left: x, top: y, background: wheelColor(pick) }}
-          />
+          <i className="wheel__pick" style={{ left: x, top: y, background: wheelColor(pick) }} />
         )}
       </div>
       <ParamRow
@@ -1610,14 +1623,13 @@ function SetFilter({
   of: (asset: FableAsset) => string;
   assets: readonly FableAsset[];
 }): React.ReactElement {
-  const text = value.length === 1 ? options[value[0]] : value.length ? `${label} ${value.length}` : "";
+  const only = value.length === 1 ? value[0] : undefined;
+  const text = only ? (options[only] ?? "") : value.length ? `${label} ${value.length}` : "";
   return (
     <Menu
       label={`按${label}筛选`}
       className="menu"
-      trigger={(trigger) => (
-        <FilterButton icon={icon} label={label} value={text} {...trigger} />
-      )}
+      trigger={(trigger) => <FilterButton icon={icon} label={label} value={text} {...trigger} />}
     >
       {() =>
         order.map((id) => (
@@ -1686,7 +1698,7 @@ function VaultBar({
   onAutoplay: () => void;
   onEmptyTrash: () => void;
 }): React.ReactElement {
-  const modKey = typeof navigator !== "undefined" && /Mac/.test(navigator.platform) ? "⌘" : "Ctrl";
+  const modKey = typeof navigator !== "undefined" && /Mac/.test(navigator.platform) ? "⌘" : "Ctrl ";
   return (
     <div className="bar">
       <IconButton
@@ -1745,7 +1757,9 @@ function VaultBar({
             <FilterButton
               icon="calendar"
               label="时间"
-              value={filters.since ? SINCE.find(([days]) => days === filters.since)?.[1] ?? "" : ""}
+              value={
+                filters.since ? (SINCE.find(([days]) => days === filters.since)?.[1] ?? "") : ""
+              }
               {...trigger}
             />
           )}
@@ -1820,7 +1834,7 @@ function VaultBar({
         active={autoplay}
         onClick={onAutoplay}
       />
-      <div className="bar__zoom" data-tip={`缩略图大小  ${modKey} 滚轮`}>
+      <div className="bar__zoom" data-tip={`缩略图大小  ${modKey.trim()} 滚轮`}>
         <Scale
           label="缩略图大小"
           min={96}
@@ -1856,13 +1870,12 @@ function Spectrum({
   onHover: (id: string | null) => void;
   onFilter: (patch: Partial<FableFilters>) => void;
 }): React.ReactElement {
-  const sorted = React.useMemo(
-    () => [...assets].sort((a, b) => hueRank(a) - hueRank(b)),
-    [assets],
-  );
+  const sorted = React.useMemo(() => [...assets].sort((a, b) => hueRank(a) - hueRank(b)), [assets]);
   return (
     <div className="spectrum" aria-hidden="true" onPointerLeave={() => onHover(null)}>
       {sorted.map((asset) => (
+        // biome-ignore lint/a11y/noStaticElementInteractions: decorative aria-hidden spectrum pointer shortcut
+        // biome-ignore lint/a11y/useKeyWithClickEvents: decorative aria-hidden spectrum pointer shortcut
         <i
           key={asset.id}
           className={cx(hover === asset.id && "is-on")}
@@ -1934,7 +1947,7 @@ function TileMotion({
       tile.removeEventListener("pointerleave", leave);
       window.clearTimeout(rest.current);
     };
-  }, [asset.id, dur, isVideo]);
+  }, [dur, isVideo]);
 
   const shouldPlay =
     !reduced && inView && isVideo && (hand === "rest" || (hand === "away" && autoplay));
@@ -1944,7 +1957,7 @@ function TileMotion({
     if (!el) return;
     if (shouldPlay) el.play().catch(() => undefined);
     else el.pause();
-  }, [shouldPlay, asset.id]);
+  }, [shouldPlay]);
 
   React.useEffect(() => {
     if (asset.kind !== "mp4" || !autoplay) return;
@@ -2035,6 +2048,7 @@ const Tile = React.memo(function Tile({
   const motion = isMotion(asset);
   const label = `${asset.name}，${KIND[asset.kind]}`;
   return (
+    // biome-ignore lint/a11y/useSemanticElements: virtualized wall uses role=listitem inside a role=list sheet
     <div
       role="listitem"
       data-tile={asset.id}
@@ -2167,12 +2181,7 @@ function Wall({
   const width = size.w > 0 ? size.w - WALL_PAD * 2 : 880;
   const viewH = size.h > 0 ? size.h : 720;
   const { boxes, height } = React.useMemo(
-    () =>
-      (layout === "rows" ? layoutRows : layoutColumns)(
-        assets,
-        Math.max(width, 10),
-        zoom,
-      ),
+    () => (layout === "rows" ? layoutRows : layoutColumns)(assets, Math.max(width, 10), zoom),
     [assets, width, zoom, layout],
   );
   boxesRef.current = boxes;
@@ -2186,10 +2195,12 @@ function Wall({
     [],
   );
 
+  const scopeKey = `${scope.type}:${scope.id}`;
   React.useEffect(() => {
     if (scrollerRef.current) scrollerRef.current.scrollTop = 0;
     setScrollTop(0);
-  }, [scope.type, scope.id, scrollerRef]);
+    void scopeKey;
+  }, [scopeKey, scrollerRef]);
 
   React.useEffect(() => {
     if (arriving.length > 0 && scrollerRef.current) {
@@ -2261,15 +2272,18 @@ function Wall({
   for (const specialId of [focusId, hoverHue]) {
     if (!specialId) continue;
     const index = boxes.findIndex((box) => box.asset.id === specialId);
-    if (index >= 0 && !windows.has(index)) {
+    const special = index >= 0 ? boxes[index] : undefined;
+    if (special && !windows.has(index)) {
       windows.add(index);
-      rendered.push(boxes[index]);
+      rendered.push(special);
     }
   }
   rendered.sort((a, b) => boxes.indexOf(a) - boxes.indexOf(b));
   const tabId = focusId ?? boxes[0]?.asset.id ?? null;
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: blank wall click clears focus like the prototype
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape and arrow keys cover keyboard clearing/navigation
     <div
       className="wall"
       ref={scrollerRef}
@@ -2282,6 +2296,7 @@ function Wall({
       }}
     >
       {assets.length > 0 ? (
+        // biome-ignore lint/a11y/useSemanticElements: virtualized absolutely-positioned sheet cannot be a plain ul
         <div
           className={cx("wall__sheet", hoverHue && "is-scanning")}
           role="list"
@@ -2407,7 +2422,7 @@ function Tray({
 }): React.ReactElement | null {
   if (assets.length === 0) return null;
   return (
-    <div className="tray" role="region" aria-label="选片台">
+    <section className="tray" aria-label="选片台">
       <ol className="tray__strip">
         {assets.slice(0, 8).map((asset, index) => (
           <li key={asset.id}>
@@ -2442,7 +2457,7 @@ function Tray({
         </>
       )}
       <IconButton icon="close" label="清空选片" onClick={onClear} />
-    </div>
+    </section>
   );
 }
 
@@ -2465,18 +2480,14 @@ function PaletteBar({
         主色<span>{hover || "点击复制"}</span>
       </h2>
       <div className="palette" onPointerLeave={() => setHover(null)}>
-        {palette.slice(0, 6).map((color, index) => (
+        {palette.slice(0, 6).map((color) => (
           <button
             type="button"
-            key={`${color.hex}-${index}`}
+            key={color.hex}
             aria-label={`复制 ${color.hex}`}
             style={{ flexGrow: Math.sqrt(color.share || 1), background: color.hex }}
             onPointerEnter={() =>
-              setHover(
-                color.share
-                  ? `${color.hex}  ${Math.round(color.share * 100)}%`
-                  : color.hex,
-              )
+              setHover(color.share ? `${color.hex}  ${Math.round(color.share * 100)}%` : color.hex)
             }
             onFocus={() => setHover(color.hex)}
             onBlur={() => setHover(null)}
@@ -2522,7 +2533,9 @@ function DimReadout({ asset }: { asset: FableAsset }): React.ReactElement {
               {KIND[asset.kind]}读不出{rest.map((dim) => dim.zh).join("、")}
             </p>
           )}
-          <p className="dims__note">由真实主色与现有 DNA 引擎推算，无原始版式数据时只列可计算项。</p>
+          <p className="dims__note">
+            由真实主色与现有 DNA 引擎推算，无原始版式数据时只列可计算项。
+          </p>
         </>
       ) : (
         <div className="extract">
@@ -2609,7 +2622,7 @@ function TagPicker({
   const q = name.toLowerCase();
   const matches = available.filter((tag) => tag.toLowerCase().includes(q));
   const exact = matches.find((tag) => tag.toLowerCase() === q);
-  const next = q ? exact ?? matches[0] ?? null : null;
+  const next = q ? (exact ?? matches[0] ?? null) : null;
   const toggle = (tag: string) =>
     onChange(tags.includes(tag) ? tags.filter((value) => value !== tag) : [...tags, tag]);
   const add = (tag: string) => {
@@ -2690,7 +2703,7 @@ function FolderPicker({
   onUpdate: (id: string, input: UpdateInspirationInput) => unknown;
 }): React.ReactElement {
   const name = asset.folder
-    ? boards.find((board) => board.slug === asset.folder)?.name ?? "文件夹"
+    ? (boards.find((board) => board.slug === asset.folder)?.name ?? "文件夹")
     : "未分类";
   return (
     <Menu
@@ -2887,11 +2900,7 @@ function AssetInspector({
               </button>
             )}
             {onOpenVaultDirectory && (
-              <button
-                type="button"
-                className="chip"
-                onClick={() => void onOpenVaultDirectory()}
-              >
+              <button type="button" className="chip" onClick={() => void onOpenVaultDirectory()}>
                 打开本地库目录
               </button>
             )}
@@ -3053,9 +3062,7 @@ function Inspector({
     );
   }
   if (asset.deleted) {
-    return (
-      <TrashInspector asset={asset} onRestore={onRestore} onPurge={onPurge} onCopy={onCopy} />
-    );
+    return <TrashInspector asset={asset} onRestore={onRestore} onPurge={onPurge} onCopy={onCopy} />;
   }
   return (
     <AssetInspector
@@ -3101,9 +3108,9 @@ function Splitter({
   const [resizing, setResizing] = React.useState(false);
   if (!open) return null;
   const currentWidth = width ?? pane.rest;
-  const clampWidth = (value: number) =>
-    Math.round(clamp(value, pane.min, pane.max));
+  const clampWidth = (value: number) => Math.round(clamp(value, pane.min, pane.max));
   return (
+    // biome-ignore lint/a11y/useSemanticElements: focusable splitter implements the ARIA separator pattern
     <div
       className={cx("split", `split--${side}`)}
       role="separator"
@@ -3229,10 +3236,7 @@ function ContextMenuBody({
   if (asset.deleted) {
     return (
       <>
-        <MenuItem
-          icon="restore"
-          onClick={closeThen(() => onRestore(ids))}
-        >
+        <MenuItem icon="restore" onClick={closeThen(() => onRestore(ids))}>
           恢复
         </MenuItem>
         <MenuItem icon="trash" onClick={closeThen(() => onPurge(ids))}>
@@ -3471,7 +3475,9 @@ function FableTooltip(): React.ReactElement | null {
       el.classList.add("is-on");
     };
     const over = (event: Event) => {
-      const next = (event.target as HTMLElement | null)?.closest?.("[data-tip]") as HTMLElement | null;
+      const next = (event.target as HTMLElement | null)?.closest?.(
+        "[data-tip]",
+      ) as HTMLElement | null;
       if (next === target) return;
       const warm = el.classList.contains("is-on");
       hide();

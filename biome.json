@@ -15,6 +15,7 @@
       "!**/coverage",
       "!browser-extension",
       "!pnpm-lock.yaml",
+      "!.qa-artifacts",
       "!docs/.vitepress/dist",
       "!docs/.vitepress/cache",
       "!docs/index.md"
@@ -43,5 +44,12 @@
     "parser": {
       "tailwindDirectives": true
     }
-  }
+  },
+  "overrides": [
+    {
+      "includes": ["apps/desktop/src/renderer/styles/fable/**/*.css"],
+      "formatter": { "enabled": false },
+      "linter": { "enabled": false }
+    }
+  ]
 }

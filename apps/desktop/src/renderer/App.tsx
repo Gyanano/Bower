@@ -272,7 +272,8 @@ export function App() {
   const [activeView, setActiveView] = useState<BowerNextView>("vault");
   const [fableView, setFableView] = useState<FablePage>(() => readFableView() ?? "vault");
   const [legacyShell] = useState(
-    () => typeof window !== "undefined" && new URLSearchParams(window.location.search).has("legacy"),
+    () =>
+      typeof window !== "undefined" && new URLSearchParams(window.location.search).has("legacy"),
   );
   const [fableDropLabel, setFableDropLabel] = useState("未分类");
   const prevActiveViewRef = useRef<BowerNextView>("vault");
@@ -3823,158 +3824,354 @@ export function App() {
 
   return (
     <div className="studio-shell relative h-screen overflow-hidden text-[var(--bower-host-ink)]">
-      <StudioAmbientLayer />
+      {legacyShell && <StudioAmbientLayer />}
 
-      <BowerNextShell
-        view={activeView}
-        onViewChange={handleViewChange}
-        theme={theme}
-        onToggleTheme={handleToggleTheme}
-        account={shellAccount}
-        onAccountClick={() => {
-          if (quotaStateRef.current.authenticated) {
-            setAccountPopoverOpen((open) => !open);
-          } else {
-            setAccountPopoverOpen(false);
-            setAuthDialogOpen(true);
+      {legacyShell ? (
+        <BowerNextShell
+          view={activeView}
+          onViewChange={handleViewChange}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          account={shellAccount}
+          onAccountClick={() => {
+            if (quotaStateRef.current.authenticated) {
+              setAccountPopoverOpen((open) => !open);
+            } else {
+              setAccountPopoverOpen(false);
+              setAuthDialogOpen(true);
+            }
+          }}
+          onPublishComponent={() =>
+            openPublishDrawer({
+              effectId: activeEffectId,
+              accentHex: labAccentOverride ?? vaultAccentHex,
+            })
           }
-        }}
-        onPublishComponent={() =>
-          openPublishDrawer({
-            effectId: activeEffectId,
-            accentHex: labAccentOverride ?? vaultAccentHex,
-          })
-        }
-        onOpenVault={() => setSettingsDrawerOpen(true)}
-        onOpenSettings={() => setSettingsDrawerOpen(true)}
-        paletteOpen={paletteOpen}
-        onPaletteOpenChange={setPaletteOpen}
-        effects={shellPaletteEffects}
-        inspirations={shellPaletteInspirations}
-        boards={shellPaletteBoards}
-        tags={shellPaletteTags}
-        components={shellPaletteComponents}
-        tastes={shellPaletteTastes}
-        className="relative z-10"
-      >
-        {!bridgeAvailable ? (
-          <div className="shrink-0 border-b border-[var(--bn-line)] bg-[var(--bower-host-warning-soft)] px-4 py-1.5 text-[11.5px] text-[var(--bower-host-ink)]">
-            预览模式：当前以界面预览状态展示，连接桌面端后即可保存本地图片与风格规范。
-          </div>
-        ) : null}
+          onOpenVault={() => setSettingsDrawerOpen(true)}
+          onOpenSettings={() => setSettingsDrawerOpen(true)}
+          paletteOpen={paletteOpen}
+          onPaletteOpenChange={setPaletteOpen}
+          effects={shellPaletteEffects}
+          inspirations={shellPaletteInspirations}
+          boards={shellPaletteBoards}
+          tags={shellPaletteTags}
+          components={shellPaletteComponents}
+          tastes={shellPaletteTastes}
+          className="relative z-10"
+        >
+          {!bridgeAvailable ? (
+            <div className="shrink-0 border-b border-[var(--bn-line)] bg-[var(--bower-host-warning-soft)] px-4 py-1.5 text-[11.5px] text-[var(--bower-host-ink)]">
+              预览模式：当前以界面预览状态展示，连接桌面端后即可保存本地图片与风格规范。
+            </div>
+          ) : null}
 
-        <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
-          {!bridgeAvailable ? null : startupState?.status === "error" ? (
-            <div className="h-full overflow-y-auto p-6">
-              <section
-                aria-label="本地库恢复"
-                className="mx-auto max-w-xl rounded-[12px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] p-6 shadow-[var(--bower-host-card-shadow)]"
-              >
-                <div className="flex items-start gap-3">
-                  <div className="flex size-10 shrink-0 items-center justify-center rounded-[10px] bg-[var(--bower-host-danger-soft)] text-[var(--bower-host-danger)]">
-                    <AlertTriangle className="size-5" />
+          <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+            {!bridgeAvailable ? null : startupState?.status === "error" ? (
+              <div className="h-full overflow-y-auto p-6">
+                <section
+                  aria-label="本地库恢复"
+                  className="mx-auto max-w-xl rounded-[12px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] p-6 shadow-[var(--bower-host-card-shadow)]"
+                >
+                  <div className="flex items-start gap-3">
+                    <div className="flex size-10 shrink-0 items-center justify-center rounded-[10px] bg-[var(--bower-host-danger-soft)] text-[var(--bower-host-danger)]">
+                      <AlertTriangle className="size-5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <h2 className="display-voice text-[16px] text-[var(--bower-host-ink)]">
+                        需要重新连接本地灵感库
+                      </h2>
+                      <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--bower-host-ink-2)]">
+                        {startupState.message}
+                      </p>
+                    </div>
                   </div>
-                  <div className="min-w-0 flex-1">
-                    <h2 className="display-voice text-[16px] text-[var(--bower-host-ink)]">
-                      需要重新连接本地灵感库
-                    </h2>
-                    <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--bower-host-ink-2)]">
-                      {startupState.message}
-                    </p>
-                  </div>
-                </div>
 
-                <div className="mt-5 flex flex-wrap items-center gap-2.5">
-                  {startupState.vaultDir && (
+                  <div className="mt-5 flex flex-wrap items-center gap-2.5">
+                    {startupState.vaultDir && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleRetryStartupVault()}
+                      >
+                        <RefreshCw className="size-3.5" />
+                        <span>重试打开当前库</span>
+                      </Button>
+                    )}
                     <Button
-                      variant="primary"
+                      variant="soft"
                       size="sm"
                       disabled={busyAction !== null}
-                      onClick={() => void handleRetryStartupVault()}
+                      onClick={() => void handleOpenVault()}
                     >
-                      <RefreshCw className="size-3.5" />
-                      <span>重试打开当前库</span>
+                      <FolderOpen className="size-3.5" />
+                      <span>选择其他本地目录…</span>
                     </Button>
-                  )}
-                  <Button
-                    variant="soft"
-                    size="sm"
-                    disabled={busyAction !== null}
-                    onClick={() => void handleOpenVault()}
+                  </div>
+                </section>
+              </div>
+            ) : activeView === "vault" ? (
+              <VaultView
+                items={vaultItems}
+                trashedItems={trashedItems}
+                boards={boards}
+                taste={activeTasteDetail}
+                paletteOklch={vaultPaletteOklch}
+                canPersistTaste={
+                  workspaceReady &&
+                  refreshTrackerRef.current.isReadyFor(currentSession) &&
+                  Boolean(activeTasteDetail)
+                }
+                loading={loadingGallery || loadingFilterResults}
+                loadingTrash={loadingTrash}
+                hasMore={hasMoreInspirations}
+                loadingMore={loadingMoreInspirations}
+                onLoadMore={handleVaultLoadMore}
+                onLoadTrash={handleVaultLoadTrashRequest}
+                selectedItemId={inspectorId}
+                onSelectedItemIdChange={setInspectorId}
+                getThumbUrl={getThumbForSize}
+                getBlobUrl={getBlobUrl}
+                onImportFiles={handleVaultImportFiles}
+                onOpenQuickLook={handleOpenQuickLookByItem}
+                onOpenExtensionGuide={() => setPairingModalOpen(true)}
+                onTrashItem={handleVaultTrashItem}
+                onRestoreItem={handleVaultRestoreItem}
+                onEmptyTrash={handleVaultEmptyTrash}
+                onUpdateItem={handleUpdateInspiration}
+                onCreateFolder={handleVaultCreateFolder}
+                onRenameFolder={handleVaultRenameFolder}
+                onDeleteFolder={handleVaultDeleteFolder}
+                onSendToStudio={handleVaultSendToStudio}
+                onSelectPrimary={(colorValue) => void handleQuickSetAccentColor(colorValue)}
+                onQuickSetAccent={handleQuickSetCardAccent}
+                onPatchTaste={(patch) => void handleVaultTastePatch(patch)}
+                onAiTasteProposal={handleVaultAiTasteProposal}
+                onSyncToLab={handleVaultSyncToLab}
+                onToast={pushStatusToast}
+                onOpenExternal={
+                  hasHostBridge() ? (url) => getHostBridge().app.openExternal(url) : undefined
+                }
+                dragActive={globalDragOver}
+                selectionRequest={vaultSelectionRequest}
+                className="h-full"
+              />
+            ) : activeView === "explore" ? (
+              <ExploreView onOpenEffect={handleOpenEffect} className="h-full" />
+            ) : activeView === "lab" ? (
+              <EffectLabView
+                effectId={activeEffectId}
+                vaultAccentHex={labAccentOverride ?? vaultAccentHex}
+                tasteSummary={labTasteSummaryOverride ?? vaultTasteSummary}
+                quotaState={quotaState}
+                onRequestCopy={handleCopyRequest}
+                onBack={() => setActiveView("explore")}
+                onToast={pushStatusToast}
+                className="h-full"
+              />
+            ) : (
+              <div className="h-full min-h-0 overflow-y-auto px-5 py-4 md:px-6">
+                <div className="mx-auto flex max-w-[1160px] flex-col gap-4">
+                  <PanelErrorBoundary
+                    panelName="我的组件库"
+                    variant="inline"
+                    onClose={() => setActiveView("vault")}
                   >
-                    <FolderOpen className="size-3.5" />
-                    <span>选择其他本地目录…</span>
-                  </Button>
+                    <Suspense fallback={null}>
+                      <ComponentsGallery
+                        tastes={tastes}
+                        activeTaste={activeTasteDetail}
+                        activeTasteSlug={activeTasteSlug}
+                        onSelectTasteSlug={setActiveTasteSlug}
+                        components={components}
+                        selectedComponentSlug={selectedComponentSlug}
+                        selectedComponent={
+                          selectedComponentDetail?.meta.slug === selectedComponentSlug
+                            ? selectedComponentDetail
+                            : null
+                        }
+                        onSelectComponentSlug={handleSelectComponentSlug}
+                        onComponentCreated={handleComponentCreated}
+                        onComponentUpdated={handleComponentListUpdated}
+                        onCreateManualComponent={handleCreateManualComponent}
+                        onShowStatusToast={(tone, title, subtitle) =>
+                          pushStatusToast(tone, title, subtitle)
+                        }
+                        onOpenAiKeyDrawer={(reasonHint) => {
+                          if (reasonHint) {
+                            setKeyDrawerReason(reasonHint);
+                          }
+                          setKeyDrawerOpen(true);
+                        }}
+                        inspirations={allInspirations}
+                        hostTheme={theme}
+                        session={currentSession}
+                        prefillSourceId={replicateSeedSourceId}
+                        initialReferenceInspiration={studioReference}
+                        onOpenPublishDrawer={(defaultName) =>
+                          openPublishDrawer({ defaultName, accentHex: vaultAccentHex })
+                        }
+                      />
+                    </Suspense>
+                  </PanelErrorBoundary>
                 </div>
-              </section>
+              </div>
+            )}
+          </div>
+        </BowerNextShell>
+      ) : (
+        <FableDesktopShell
+          page={fableView}
+          onNavigate={handleFableNavigate}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          account={shellAccount}
+          onAccountClick={() => {
+            if (quotaStateRef.current.authenticated) {
+              setAccountPopoverOpen((open) => !open);
+            } else {
+              setAccountPopoverOpen(false);
+              setAuthDialogOpen(true);
+            }
+          }}
+          onOpenSettings={() => setSettingsDrawerOpen(true)}
+          onOpenExtensionGuide={() => setPairingModalOpen(true)}
+          onImportFiles={(files) => handleFableImportFiles(files)}
+          paletteOpen={paletteOpen}
+          onPaletteOpenChange={setPaletteOpen}
+          palette={{
+            activeView,
+            onNavigateView: handleViewChange,
+            effects: shellPaletteEffects,
+            inspirations: shellPaletteInspirations,
+            boards: shellPaletteBoards,
+            tags: shellPaletteTags,
+            components: shellPaletteComponents,
+            tastes: shellPaletteTastes,
+            onPublishComponent: () =>
+              openPublishDrawer({
+                effectId: activeEffectId,
+                accentHex: labAccentOverride ?? vaultAccentHex,
+              }),
+            onToggleTheme: handleToggleTheme,
+            theme,
+          }}
+          dragActive={globalDragOver}
+          dropLabel={fableDropLabel}
+          className="relative z-10"
+        >
+          {!bridgeAvailable ? (
+            <div className="shrink-0 border-b border-[var(--bn-line)] bg-[var(--bower-host-warning-soft)] px-4 py-1.5 text-[11.5px] text-[var(--bower-host-ink)]">
+              预览模式：当前以界面预览状态展示，连接桌面端后即可保存本地图片与风格规范。
             </div>
-          ) : activeView === "vault" ? (
-            <VaultView
-              items={vaultItems}
-              trashedItems={trashedItems}
-              boards={boards}
-              taste={activeTasteDetail}
-              paletteOklch={vaultPaletteOklch}
-              canPersistTaste={
-                workspaceReady &&
-                refreshTrackerRef.current.isReadyFor(currentSession) &&
-                Boolean(activeTasteDetail)
-              }
-              loading={loadingGallery || loadingFilterResults}
-              loadingTrash={loadingTrash}
-              hasMore={hasMoreInspirations}
-              loadingMore={loadingMoreInspirations}
-              onLoadMore={handleVaultLoadMore}
-              onLoadTrash={handleVaultLoadTrashRequest}
-              selectedItemId={inspectorId}
-              onSelectedItemIdChange={setInspectorId}
-              getThumbUrl={getThumbForSize}
-              getBlobUrl={getBlobUrl}
-              onImportFiles={handleVaultImportFiles}
-              onOpenQuickLook={handleOpenQuickLookByItem}
-              onOpenExtensionGuide={() => setPairingModalOpen(true)}
-              onTrashItem={handleVaultTrashItem}
-              onRestoreItem={handleVaultRestoreItem}
-              onEmptyTrash={handleVaultEmptyTrash}
-              onUpdateItem={handleUpdateInspiration}
-              onCreateFolder={handleVaultCreateFolder}
-              onRenameFolder={handleVaultRenameFolder}
-              onDeleteFolder={handleVaultDeleteFolder}
-              onSendToStudio={handleVaultSendToStudio}
-              onSelectPrimary={(colorValue) => void handleQuickSetAccentColor(colorValue)}
-              onQuickSetAccent={handleQuickSetCardAccent}
-              onPatchTaste={(patch) => void handleVaultTastePatch(patch)}
-              onAiTasteProposal={handleVaultAiTasteProposal}
-              onSyncToLab={handleVaultSyncToLab}
-              onToast={pushStatusToast}
-              onOpenExternal={
-                hasHostBridge() ? (url) => getHostBridge().app.openExternal(url) : undefined
-              }
-              dragActive={globalDragOver}
-              selectionRequest={vaultSelectionRequest}
-              className="h-full"
-            />
-          ) : activeView === "explore" ? (
-            <ExploreView onOpenEffect={handleOpenEffect} className="h-full" />
-          ) : activeView === "lab" ? (
-            <EffectLabView
-              effectId={activeEffectId}
-              vaultAccentHex={labAccentOverride ?? vaultAccentHex}
-              tasteSummary={labTasteSummaryOverride ?? vaultTasteSummary}
-              quotaState={quotaState}
-              onRequestCopy={handleCopyRequest}
-              onBack={() => setActiveView("explore")}
-              onToast={pushStatusToast}
-              className="h-full"
-            />
-          ) : (
-            <div className="h-full min-h-0 overflow-y-auto px-5 py-4 md:px-6">
-              <div className="mx-auto flex max-w-[1160px] flex-col gap-4">
-                <PanelErrorBoundary
-                  panelName="我的组件库"
-                  variant="inline"
-                  onClose={() => setActiveView("vault")}
+          ) : null}
+          <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+            {!bridgeAvailable ? null : startupState?.status === "error" ? (
+              <div className="h-full overflow-y-auto p-6">
+                <section
+                  aria-label="本地库恢复"
+                  className="mx-auto max-w-xl rounded-[12px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] p-6 shadow-[var(--bower-host-card-shadow)]"
                 >
+                  <div className="flex items-start gap-3">
+                    <div className="flex size-10 shrink-0 items-center justify-center rounded-[10px] bg-[var(--bower-host-danger-soft)] text-[var(--bower-host-danger)]">
+                      <AlertTriangle className="size-5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <h2 className="display-voice text-[16px] text-[var(--bower-host-ink)]">
+                        需要重新连接本地灵感库
+                      </h2>
+                      <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--bower-host-ink-2)]">
+                        {startupState.message}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="mt-5 flex flex-wrap items-center gap-2.5">
+                    {startupState.vaultDir && (
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleRetryStartupVault()}
+                      >
+                        <RefreshCw className="size-3.5" />
+                        <span>重试打开当前库</span>
+                      </Button>
+                    )}
+                    <Button
+                      variant="soft"
+                      size="sm"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleOpenVault()}
+                    >
+                      <FolderOpen className="size-3.5" />
+                      <span>选择其他本地目录…</span>
+                    </Button>
+                  </div>
+                </section>
+              </div>
+            ) : fableView === "vault" ? (
+              <FableVault
+                items={vaultItems}
+                trashedItems={trashedItems}
+                boards={boards}
+                loading={loadingGallery || loadingFilterResults}
+                loadingTrash={loadingTrash}
+                hasMore={hasMoreInspirations}
+                loadingMore={loadingMoreInspirations}
+                getThumbUrl={getThumbForSize}
+                getBlobUrl={getBlobUrl}
+                onLoadMore={handleVaultLoadMore}
+                onLoadTrash={handleVaultLoadTrashRequest}
+                onImportFiles={handleFableImportFiles}
+                onTrashItem={handleVaultTrashItem}
+                onRestoreItem={handleVaultRestoreItem}
+                onEmptyTrash={handleVaultEmptyTrash}
+                onDeletePermanently={handleFableDeletePermanently}
+                onUpdateItem={handleUpdateInspiration}
+                onCreateFolder={handleVaultCreateFolder}
+                onRenameFolder={handleVaultRenameFolder}
+                onDeleteFolder={handleVaultDeleteFolder}
+                onSendToStudio={handleVaultSendToStudio}
+                onExtractTaste={handleFableExtractTaste}
+                onOpenExtensionGuide={() => setPairingModalOpen(true)}
+                onToast={pushStatusToast}
+                onImportTargetChange={handleFableImportTargetChange}
+                onOpenExternal={
+                  hasHostBridge() ? (url) => getHostBridge().app.openExternal(url) : undefined
+                }
+                onOpenVaultDirectory={
+                  hasHostBridge()
+                    ? async () => {
+                        try {
+                          await getHostBridge().vault.openVaultDirectory();
+                        } catch (error) {
+                          pushStatusToast("error", "打开目录失败", describeError(error));
+                        }
+                      }
+                    : undefined
+                }
+                className="h-full"
+              />
+            ) : fableView === "effects" ? (
+              activeView === "lab" ? (
+                <EffectLabView
+                  effectId={activeEffectId}
+                  vaultAccentHex={labAccentOverride ?? vaultAccentHex}
+                  tasteSummary={labTasteSummaryOverride ?? vaultTasteSummary}
+                  quotaState={quotaState}
+                  onRequestCopy={handleCopyRequest}
+                  onBack={() => setActiveView("explore")}
+                  onToast={pushStatusToast}
+                  className="h-full"
+                />
+              ) : (
+                <ExploreView onOpenEffect={handleOpenEffect} className="h-full" />
+              )
+            ) : fableView === "dna" ? (
+              <div className="fable-legacy">{renderTasteWorkbench("page")}</div>
+            ) : (
+              <div className="fable-legacy fable-legacy--clean">
+                <div className="mx-auto flex max-w-[1160px] flex-col gap-4">
                   <Suspense fallback={null}>
                     <ComponentsGallery
                       tastes={tastes}
@@ -4011,15 +4208,15 @@ export function App() {
                       }
                     />
                   </Suspense>
-                </PanelErrorBoundary>
+                </div>
               </div>
-            </div>
-          )}
-        </div>
-      </BowerNextShell>
+            )}
+          </div>
+        </FableDesktopShell>
+      )}
 
       {/* Global Drag & Drop Halo (P1-3: opaque soft wash without background blur) */}
-      {globalDragOver && (
+      {legacyShell && globalDragOver && (
         <div className="pointer-events-none fixed inset-3 z-50 flex items-center justify-center rounded-[18px] border-2 border-dashed border-[var(--bn-accent)] bg-[var(--bn-bar)]/90 shadow-[0_0_0_4px_var(--bn-glow)]">
           <div className="bn-elevated rounded-[14px] border border-[var(--bn-line)] bg-[var(--surface-elevated)] px-6 py-4 text-center">
             <div className="text-[16px] font-semibold tracking-[-0.015em] text-[var(--bn-ink)]">

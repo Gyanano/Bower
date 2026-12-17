@@ -1,7 +1,7 @@
 import * as React from "react";
 import {
-  type BowerCommandPaletteProps,
   BowerCommandPalette,
+  type BowerCommandPaletteProps,
 } from "@/components/shell/BowerCommandPalette";
 import { cx } from "./fable-color";
 import { Button, Icon, IconButton, Mark, Menu } from "./fable-ui";
@@ -45,13 +45,13 @@ export interface FableShellProps {
   palette: Omit<BowerCommandPaletteProps, "open" | "onOpenChange">;
   dragActive?: boolean;
   dropLabel?: string;
-  children: React.ReactNode;
+  children?: React.ReactNode;
   className?: string;
 }
 
 function modKeyLabel(): string {
   if (typeof navigator === "undefined") return "⌘";
-  return /Mac|iPhone|iPad/.test(navigator.platform || "") ? "⌘" : "Ctrl";
+  return /Mac|iPhone|iPad/.test(navigator.platform || "") ? "⌘" : "Ctrl ";
 }
 
 function FableTitlebar({
@@ -65,6 +65,7 @@ function FableTitlebar({
   onOpenExtensionGuide,
   onPaletteOpenChange,
   onImportFiles,
+  paletteOpen,
 }: {
   page: FablePage;
   onNavigate: (page: FablePage) => void;
@@ -76,12 +77,14 @@ function FableTitlebar({
   onOpenExtensionGuide?: () => void;
   onPaletteOpenChange: (open: boolean) => void;
   onImportFiles: (files: File[]) => unknown;
+  paletteOpen: boolean;
 }): React.ReactElement {
   const nav = React.useRef<HTMLElement>(null);
   const tick = React.useRef<HTMLElement>(null);
   const fileInput = React.useRef<HTMLInputElement>(null);
   const mod = modKeyLabel();
-  const shift = typeof navigator !== "undefined" && /Mac/.test(navigator.platform || "") ? "⇧" : "Shift ";
+  const shift =
+    typeof navigator !== "undefined" && /Mac/.test(navigator.platform || "") ? "⇧" : "Shift ";
 
   const placeTick = React.useCallback(() => {
     const el = nav.current?.querySelector<HTMLElement>("[aria-current]");
@@ -91,10 +94,15 @@ function FableTitlebar({
   }, []);
 
   React.useEffect(() => {
+    if (!page) return;
     placeTick();
-    window.addEventListener("resize", placeTick);
-    return () => window.removeEventListener("resize", placeTick);
-  }, [placeTick, page]);
+  }, [page, placeTick]);
+
+  React.useEffect(() => {
+    const onResize = () => placeTick();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [placeTick]);
 
   React.useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -102,9 +110,10 @@ function FableTitlebar({
       const command = event.metaKey || event.ctrlKey;
       if (command && key === "k") {
         event.preventDefault();
-        onPaletteOpenChange(true);
+        onPaletteOpenChange(!paletteOpen);
         return;
       }
+      if (paletteOpen) return;
       const target = event.target as HTMLElement | null;
       const editable = Boolean(
         target?.matches?.("input,textarea,select,[contenteditable]") ||
@@ -126,7 +135,7 @@ function FableTitlebar({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onNavigate, onPaletteOpenChange, onToggleTheme]);
+  }, [onNavigate, onPaletteOpenChange, onToggleTheme, paletteOpen]);
 
   const accountName = account.displayName ?? account.name ?? account.email ?? "账号";
   const initial = accountName.trim().slice(0, 1).toUpperCase() || "B";
@@ -137,7 +146,7 @@ function FableTitlebar({
   return (
     <header className="titlebar">
       <div className="titlebar__start">
-        <span className="brand" aria-label="Bower">
+        <span className="brand">
           <Mark size={19} />
         </span>
         <nav className="nav" ref={nav} aria-label="工作区">
@@ -255,11 +264,7 @@ function FableTitlebar({
             {isPro ? "Pro" : remaining !== undefined ? `${remaining} 次` : "账号"}
           </button>
         ) : (
-          <button
-            type="button"
-            className="account"
-            onClick={onAccountClick}
-          >
+          <button type="button" className="account" onClick={onAccountClick}>
             登录
           </button>
         )}
@@ -321,6 +326,7 @@ export function FableDesktopShell({
         onOpenExtensionGuide={onOpenExtensionGuide}
         onPaletteOpenChange={onPaletteOpenChange}
         onImportFiles={onImportFiles}
+        paletteOpen={paletteOpen}
       />
       <main className="stagearea">{children}</main>
       {dragActive && (
@@ -328,11 +334,7 @@ export function FableDesktopShell({
           <p>松手收进「{dropLabel || "未分类"}」</p>
         </div>
       )}
-      <BowerCommandPalette
-        open={paletteOpen}
-        onOpenChange={onPaletteOpenChange}
-        {...palette}
-      />
+      <BowerCommandPalette open={paletteOpen} onOpenChange={onPaletteOpenChange} {...palette} />
     </div>
   );
 }

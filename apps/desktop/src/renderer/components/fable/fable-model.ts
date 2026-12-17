@@ -8,8 +8,8 @@ import {
   cx,
   hexToOklch,
   type Oklch,
-  type PaletteEntry,
   oklchToHex,
+  type PaletteEntry,
   signatureFromPalette,
 } from "./fable-color";
 
@@ -78,12 +78,16 @@ export function normalizeHex(color: string): string {
 }
 
 function parseOklch(raw: string): { L: number; C: number; H: number } | null {
-  const m =
-    /oklch\(\s*([\d.]+%?)\s+([\d.]+)\s+([\d.]+)(?:deg)?(?:\s*\/\s*[\d.]+%?)?\s*\)/i.exec(raw.trim());
+  const m = /oklch\(\s*([\d.]+%?)\s+([\d.]+)\s+([\d.]+)(?:deg)?(?:\s*\/\s*[\d.]+%?)?\s*\)/i.exec(
+    raw.trim(),
+  );
   if (!m) return null;
-  const lRaw = m[1].endsWith("%") ? Number.parseFloat(m[1]) / 100 : Number.parseFloat(m[1]);
-  const c = Number.parseFloat(m[2]);
-  const h = Number.parseFloat(m[3]);
+  const lToken = m[1] ?? "0";
+  const cToken = m[2] ?? "0";
+  const hToken = m[3] ?? "0";
+  const lRaw = lToken.endsWith("%") ? Number.parseFloat(lToken) / 100 : Number.parseFloat(lToken);
+  const c = Number.parseFloat(cToken);
+  const h = Number.parseFloat(hToken);
   if (![lRaw, c, h].every(Number.isFinite)) return null;
   return { L: lRaw, C: c, H: h };
 }
@@ -107,7 +111,7 @@ function buildPalette(item: InspirationViewItem): PaletteEntry[] {
   return unique.map((hex, i) => ({
     hex,
     oklch: hexToOklch(hex),
-    share: weights[i] / total,
+    share: (weights[i] ?? 0.1) / total,
   }));
 }
 
@@ -117,7 +121,10 @@ export function resolveFableKind(item: InspirationViewItem): {
 } {
   const mk =
     item.mediaKind ??
-    (item.mimeType === "video/mp4" || item.mimeType === "video/webm" || item.ext === "mp4" || item.ext === "webm"
+    (item.mimeType === "video/mp4" ||
+    item.mimeType === "video/webm" ||
+    item.ext === "mp4" ||
+    item.ext === "webm"
       ? "video"
       : item.mimeType === "image/gif" || item.ext === "gif"
         ? "gif"
@@ -232,10 +239,7 @@ export const NO_FILTERS: FableFilters = {
   since: 0,
 };
 
-export function isFiltered(
-  filters: FableFilters,
-  tags: readonly string[],
-): boolean {
+export function isFiltered(filters: FableFilters, tags: readonly string[]): boolean {
   return Boolean(
     filters.text ||
       filters.color ||
@@ -247,13 +251,7 @@ export function isFiltered(
 }
 
 export const matchText = (asset: FableAsset, text: string): boolean => {
-  const hay = [
-    asset.name,
-    ...asset.tags,
-    KIND[asset.kind],
-    asset.source ?? "",
-    asset.note,
-  ]
+  const hay = [asset.name, ...asset.tags, KIND[asset.kind], asset.source ?? "", asset.note]
     .join(" ")
     .toLowerCase();
   return text
@@ -402,10 +400,7 @@ export function layoutRows(
   const flush = (height: number, full: boolean) => {
     let x = 0;
     row.forEach((asset, i) => {
-      const w =
-        full && i === row.length - 1
-          ? usable - x
-          : Math.round(aspectOf(asset) * height);
+      const w = full && i === row.length - 1 ? usable - x : Math.round(aspectOf(asset) * height);
       boxes.push({
         asset,
         x,
@@ -422,11 +417,7 @@ export function layoutRows(
   for (const asset of assets) {
     const ar = aspectOf(asset);
     const next = heightOf(row.length + 1, sum + ar);
-    if (
-      row.length &&
-      next < target &&
-      heightOf(row.length, sum) - target < target - next
-    ) {
+    if (row.length && next < target && heightOf(row.length, sum) - target < target - next) {
       flush(heightOf(row.length, sum), true);
     }
     row.push(asset);
@@ -450,14 +441,15 @@ export function layoutColumns(
   const boxes = assets.map((asset) => {
     const c = tops.indexOf(Math.min(...tops));
     const h = Math.round(colW / clamp(asset.w / asset.h, 0.5, 2.2));
+    const top = tops[c] ?? 0;
     const box: WallBox = {
       asset,
       x: Math.round(c * (colW + WALL_GAP)),
-      y: tops[c],
+      y: top,
       w: Math.round(colW),
       h,
     };
-    tops[c] += h + WALL_GAP;
+    tops[c] = top + h + WALL_GAP;
     return box;
   });
   return { boxes, height: Math.max(0, Math.max(0, ...tops) - WALL_GAP) };
@@ -474,6 +466,7 @@ export function neighbour(
   if (key === "ArrowLeft") return boxes[Math.max(0, i - 1)]?.asset.id;
   if (key === "ArrowRight") return boxes[Math.min(boxes.length - 1, i + 1)]?.asset.id;
   const from = boxes[i];
+  if (!from) return boxes[0]?.asset.id;
   const cx0 = from.x + from.w / 2;
   const down = key === "ArrowDown";
   let best: WallBox | null = null;
@@ -570,13 +563,19 @@ export function readDims(asset: FableAsset): Partial<Record<FableDimensionId, Di
     out.border = { text: border, p: { line: 1 } };
   }
   const bodyType = dna.typography["body"]?.$value;
-  const weight = dna.typography["weight.medium"]?.$value ?? dna.typography["weight.regular"]?.$value;
+  const weight =
+    dna.typography["weight.medium"]?.$value ?? dna.typography["weight.regular"]?.$value;
   if (typeof bodyType === "string") {
     const sizeMatch = /(\d+(?:\.\d+)?)px(?:\s*\/\s*(\d+(?:\.\d+)?))?/.exec(bodyType);
     const size = sizeMatch ? Number(sizeMatch[1]) : 14;
-    const line = sizeMatch?.[2] ? Number(sizeMatch[2]) : size * 1.55;
-    const w = typeof weight === "number" || typeof weight === "string" ? Number(weight) || 400 : 400;
-    out.type = { text: `${w} ${Math.round(size)} px，${(line / Math.max(size, 1)).toFixed(2)} 倍`, p: { weight: w, size } };
+    const explicitLine = sizeMatch?.[2] ? Number(sizeMatch[2]) : 0;
+    const lineRatio = explicitLine > 0 ? explicitLine : 1.55;
+    const w =
+      typeof weight === "number" || typeof weight === "string" ? Number(weight) || 400 : 400;
+    out.type = {
+      text: `${w} ${Math.round(size)} px，${lineRatio.toFixed(2)} 倍`,
+      p: { weight: w, size },
+    };
   }
   const radius = dna.radius["base"]?.$value;
   if (typeof radius === "string") {
@@ -610,5 +609,5 @@ export function allTags(assets: readonly FableAsset[]): string[] {
   return [...set].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
 }
 
+export type { ColorPick, ColorSignature, Oklch, PaletteEntry };
 export { colorMatch, cx };
-export type { Oklch, ColorSignature, ColorPick, PaletteEntry };

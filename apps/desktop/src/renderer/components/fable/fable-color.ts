@@ -1,4 +1,4 @@
-/* Fable color engine: OKLCH wheel, signatures and palette matching (ported from the Fable 5.2 prototype). */
+/* Fable color engine: oklch wheel, signatures and palette matching (ported from the Fable 5.2 prototype). */
 
 export interface Oklch {
   l: number;
@@ -89,8 +89,8 @@ const CUSP: ReadonlyArray<readonly [number, number]> = (() => {
     return { l, c: Math.hypot(a, b), h: ((Math.atan2(b, a) * 180) / Math.PI + 360) % 360 };
   }).sort((p, q) => p.h - q.h);
   return Array.from({ length: 361 }, (_, h) => {
-    const q = ring.find((s) => s.h >= h) || ring[0];
-    const p = ring[(ring.indexOf(q) - 1 + ring.length) % ring.length];
+    const q = ring.find((s) => s.h >= h) ?? ring[0]!;
+    const p = ring[(ring.indexOf(q) - 1 + ring.length) % ring.length]!;
     const t = q.h > p.h ? (h - p.h) / (q.h - p.h) : 0;
     return [lerp(p.l, q.l, t), lerp(p.c, q.c, t)] as const;
   });
@@ -100,8 +100,8 @@ export const cuspAt = (h: number): { l: number; c: number } => {
   const wrapped = ((h % 360) + 360) % 360;
   const i = Math.floor(wrapped);
   const t = wrapped - i;
-  const p = CUSP[i];
-  const q = CUSP[i + 1];
+  const p = CUSP[i] ?? CUSP[0]!;
+  const q = CUSP[i + 1] ?? p;
   return { l: lerp(p[0], q[0], t), c: lerp(p[1], q[1], t) };
 };
 

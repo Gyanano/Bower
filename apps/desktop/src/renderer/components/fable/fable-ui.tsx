@@ -41,7 +41,8 @@ const GLYPHS: Record<string, string> = {
   calendar: "M2.6 3.8h10.8v9.4H2.6zM2.6 6.8h10.8M5.4 2.4v2.4M10.6 2.4v2.4",
   upload: "M8 10.4V2.8M5 5.8l3-3 3 3M2.8 10.4v2.8h10.4v-2.8",
   reset: "M3.2 6.4h6.2a3.4 3.4 0 1 1 0 6.8H5.6M5.8 3.8 3.2 6.4 5.8 9",
-  offline: "M2 5.8C5.4 2.8 10.6 2.8 14 5.8M4.4 8.4c2-1.7 5.2-1.7 7.2 0M6.6 10.9c.8-.7 2-.7 2.8 0M2.8 13.4 13.2 2.6",
+  offline:
+    "M2 5.8C5.4 2.8 10.6 2.8 14 5.8M4.4 8.4c2-1.7 5.2-1.7 7.2 0M6.6 10.9c.8-.7 2-.7 2.8 0M2.8 13.4 13.2 2.6",
   code: "M5.6 4.4 2 8l3.6 3.6M10.4 4.4 14 8l-3.6 3.6",
   sort: "M4.6 3v10M2.4 10.8 4.6 13l2.2-2.2M11.4 13V3M9.2 5.2 11.4 3l2.2 2.2",
   eye: "M1.6 8c1.7-2.8 3.8-4.2 6.4-4.2S12.7 5.2 14.4 8c-1.7 2.8-3.8 4.2-6.4 4.2S3.3 10.8 1.6 8zM8 6.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6z",
@@ -166,6 +167,7 @@ export function Segmented<T extends string | number>({
   return (
     <div className="seg" role="radiogroup" aria-label={label}>
       {options.map(([id, text, icon]) => (
+        // biome-ignore lint/a11y/useSemanticElements: segmented control uses radio role with roving button styling
         <button
           key={String(id)}
           type="button"
@@ -297,11 +299,7 @@ export function Popover({
       const w = el.offsetWidth;
       const h = el.offsetHeight;
       const x =
-        align === "end"
-          ? a.right - w
-          : align === "center"
-            ? a.left + a.width / 2 - w / 2
-            : a.left;
+        align === "end" ? a.right - w : align === "center" ? a.left + a.width / 2 - w / 2 : a.left;
       const below = a.bottom + 6;
       const maxW = typeof window !== "undefined" ? window.innerWidth : 1440;
       const maxH = typeof window !== "undefined" ? window.innerHeight : 900;
@@ -414,6 +412,7 @@ export function MenuItem({
   ...rest
 }: MenuItemProps): React.ReactElement {
   return (
+    // biome-ignore lint/a11y/useAriaPropsSupportedByRole: button acts as menuitemcheckbox with aria-checked
     <button
       type="button"
       className={cx("menuitem", checked && "is-on", className)}
@@ -448,8 +447,8 @@ export function DimGlyph({
   const unit = clamp(Number(p.unit ?? 4) * 1.15, 3, 10);
   const elev = Number(p.elev ?? 1);
   const ease = Array.isArray(p.ease) ? p.ease : [0.16, 1, 0.3, 1];
-  const X = (v: number) => 3 + v * 22;
-  const Y = (v: number) => 17 - v * 14;
+  const mapX = (v: number) => 3 + v * 22;
+  const mapY = (v: number) => 17 - v * 14;
   let shape: React.ReactNode = null;
   switch (id) {
     case "color": {
@@ -458,15 +457,7 @@ export function DimGlyph({
           ? colors.slice(0, 3)
           : [light - 0.14, light, light + 0.14].map((l) => oklchToHex(clamp(l), chroma, hue));
       shape = palette.map((hex, index) => (
-        <rect
-          key={index}
-          x={3 + index * 7.5}
-          y="3"
-          width="7"
-          height="14"
-          fill={hex}
-          stroke="none"
-        />
+        <rect key={hex} x={3 + index * 7.5} y="3" width="7" height="14" fill={hex} stroke="none" />
       ));
       break;
     }
@@ -486,7 +477,13 @@ export function DimGlyph({
       break;
     case "border":
       shape = p.line ? (
-        <rect x="4" y="3" width="20" height="14" strokeWidth={Math.max(0.7, Number(p.line) * 1.2)} />
+        <rect
+          x="4"
+          y="3"
+          width="20"
+          height="14"
+          strokeWidth={Math.max(0.7, Number(p.line) * 1.2)}
+        />
       ) : (
         <rect x="4" y="3" width="20" height="14" strokeDasharray="1.5 3" />
       );
@@ -538,7 +535,7 @@ export function DimGlyph({
     case "motion":
       shape = (
         <path
-          d={`M3 17C${X(ease[0] ?? 0.16)} ${Y(ease[1] ?? 1)} ${X(ease[2] ?? 0.3)} ${Y(ease[3] ?? 1)} 25 3`}
+          d={`M3 17C${mapX(ease[0] ?? 0.16)} ${mapY(ease[1] ?? 1)} ${mapX(ease[2] ?? 0.3)} ${mapY(ease[3] ?? 1)} 25 3`}
         />
       );
       break;
@@ -657,11 +654,7 @@ export function TimeRuler({
       {children}
       <span className="ruler__ticks" />
       {marks.map((m) => (
-        <span
-          key={m}
-          className="ruler__mark"
-          style={{ left: `${(m / safeDuration) * 100}%` }}
-        >
+        <span key={m} className="ruler__mark" style={{ left: `${(m / safeDuration) * 100}%` }}>
           {m.toFixed(step < 1 ? 1 : 0)}s
         </span>
       ))}
@@ -697,13 +690,17 @@ export function Dialog({ title, onClose, className, children }: DialogProps): Re
     if (event.key !== "Tab") return;
     const el = ref.current;
     if (!el) return;
-    const stops = [...el.querySelectorAll<HTMLElement>("button:not(:disabled),input,textarea,select,a[href]")].filter(
-      (node) => node.offsetParent,
-    );
+    const stops = [
+      ...el.querySelectorAll<HTMLElement>("button:not(:disabled),input,textarea,select,a[href]"),
+    ].filter((node) => node.offsetParent);
     const first = stops[0];
     const last = stops[stops.length - 1];
     if (!first || !last) return;
-    if (event.shiftKey ? document.activeElement === first || document.activeElement === ref.current : document.activeElement === last) {
+    if (
+      event.shiftKey
+        ? document.activeElement === first || document.activeElement === ref.current
+        : document.activeElement === last
+    ) {
       event.preventDefault();
       (event.shiftKey ? last : first).focus();
     }
