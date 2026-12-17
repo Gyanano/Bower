@@ -31,8 +31,17 @@ import { AlertTriangle, FolderOpen, RefreshCw } from "lucide-react";
 import * as React from "react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExploreView } from "@/components/explore/ExploreView";
+import type {
+  FablePaletteAsset,
+  FablePaletteCommand,
+  FablePaletteEffect,
+} from "@/components/fable/FableCommandPalette";
+import { FableEffectsPage } from "@/components/fable/FableEffectsPage";
+import { FableQuotaDialog } from "@/components/fable/FableQuotaDialog";
 import { FableDesktopShell, type FablePage } from "@/components/fable/FableShell";
-import { FableVault } from "@/components/fable/FableVault";
+import { FableVault, type FableVaultRequest } from "@/components/fable/FableVault";
+import { FABLE_EFFECTS, resolveFableCategoryName } from "@/components/fable/fable-effects";
+import { KIND, resolveFableKind } from "@/components/fable/fable-model";
 import { readFableView, writeFableView } from "@/components/fable/fable-persistence";
 import { EffectLabView } from "@/components/lab/EffectLabView";
 import { AuthDialog, ZeroQuotaDialog } from "@/components/lab/QuotaDialogs";
@@ -280,6 +289,8 @@ export function App() {
   const [activeEffectId, setActiveEffectId] = useState<string>(
     () => SEED_EFFECTS[0]?.id ?? "studio-light-beam",
   );
+  const [fableEffectId, setFableEffectId] = useState<string | null>(null);
+  const [fableVaultRequest, setFableVaultRequest] = useState<FableVaultRequest | null>(null);
   const [labAccentOverride, setLabAccentOverride] = useState<string | null>(null);
   const [labTasteSummaryOverride, setLabTasteSummaryOverride] = useState<string | null>(null);
   const [studioReference, setStudioReference] = useState<InspirationMeta | null>(null);
@@ -3786,6 +3797,182 @@ export function App() {
     [paletteOpen, tastes],
   );
 
+  const mapFablePaletteAsset = useCallback(
+    (item: InspirationViewItem): FablePaletteAsset => {
+      const kind = resolveFableKind(item).kind;
+      let source: string | null = null;
+      const rawSource = item.sourcePageUrl ?? item.sourceImageUrl ?? null;
+      if (rawSource) {
+        try {
+          source = new URL(rawSource).hostname.replace(/^www\./, "");
+        } catch {
+          source = null;
+        }
+      }
+      const thumb = getThumbForSize(item.blobSha256, 240);
+      const preview = getThumbForSize(item.blobSha256, 480);
+      return {
+        id: item.id,
+        title: item.title,
+        meta: KIND[kind] ?? "图片",
+        tags: item.tags ?? [],
+        source,
+        thumbUrl: thumb || preview,
+        previewUrl: preview || thumb,
+        aspect: item.width && item.height ? item.width / item.height : 1.5,
+      };
+    },
+    [getThumbForSize],
+  );
+
+  const fablePaletteAssets = useMemo(
+    () => (paletteOpen ? vaultItems.map(mapFablePaletteAsset) : []),
+    [mapFablePaletteAsset, paletteOpen, vaultItems],
+  );
+
+  const fablePaletteRecentAssets = useMemo(() => {
+    if (!paletteOpen) return [];
+    return [...vaultItems]
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+      .slice(0, 5)
+      .map(mapFablePaletteAsset);
+  }, [mapFablePaletteAsset, paletteOpen, vaultItems]);
+
+  const fablePaletteEffects = useMemo<FablePaletteEffect[]>(
+    () =>
+      FABLE_EFFECTS.map((effect) => ({
+        id: effect.id,
+        name: effect.name,
+        categoryLabel: resolveFableCategoryName(effect.cat),
+        description: effect.params.map((param) => param.label).join("，") || "无参数",
+      })),
+    [],
+  );
+
+  const fablePaletteFolders = useMemo(
+    () =>
+      paletteOpen
+        ? boards.map((board) => ({
+            slug: board.slug,
+            name: board.name,
+            parentId: board.parentId ?? null,
+          }))
+        : [],
+    [boards, paletteOpen],
+  );
+
+  const fablePaletteTags = useMemo(() => {
+    if (!paletteOpen) return [];
+    const counts = new Map<string, number>();
+    for (const item of vaultItems) {
+      for (const tag of item.tags ?? []) {
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "zh-Hans-CN"));
+  }, [paletteOpen, vaultItems]);
+
+  const fablePaletteTastes = useMemo(
+    () =>
+      paletteOpen
+        ? tastes.map((taste) => ({
+            slug: taste.slug,
+            name: taste.name,
+            summary: taste.summary,
+          }))
+        : [],
+    [paletteOpen, tastes],
+  );
+
+  const fablePaletteCommands = useMemo<FablePaletteCommand[]>(() => {
+    const mac = typeof navigator !== "undefined" && /Mac/.test(navigator.platform || "");
+    const mod = mac ? "⌘" : "Ctrl+";
+    const shift = mac ? "⇧" : "Shift+";
+    return [
+      {
+        id: "nav-vault",
+        icon: "all",
+        name: "前往暗房",
+        hint: `${mod}1`,
+        keywords: "vault 暗房 素材",
+        run: () => handleFableNavigate("vault"),
+      },
+      {
+        id: "nav-effects",
+        icon: "motion",
+        name: "前往特效库",
+        hint: `${mod}2`,
+        keywords: "effects 特效",
+        run: () => handleFableNavigate("effects"),
+      },
+      {
+        id: "nav-dna",
+        icon: "dna",
+        name: "前往 Taste DNA",
+        hint: `${mod}3`,
+        keywords: "taste dna 风格",
+        run: () => handleFableNavigate("dna"),
+      },
+      {
+        id: "nav-studio",
+        icon: "bench",
+        name: "前往组件工坊",
+        hint: `${mod}4`,
+        keywords: "studio 工坊 组件",
+        run: () => handleFableNavigate("studio"),
+      },
+      {
+        id: "import-files",
+        icon: "upload",
+        name: "选择文件收进暗房",
+        keywords: "import 导入 上传 收集",
+        run: () => {
+          if (typeof document !== "undefined") {
+            document.querySelector<HTMLInputElement>(".fable .titlebar input.file-hidden")?.click();
+          }
+        },
+      },
+      {
+        id: "new-folder",
+        icon: "plus",
+        name: "新建文件夹",
+        keywords: "folder 文件夹 收纳",
+        run: () => {
+          setFableVaultRequest({ kind: "new-folder", nonce: Date.now() });
+          handleFableNavigate("vault");
+        },
+      },
+      {
+        id: "toggle-theme",
+        icon: theme === "dark" ? "sun" : "moon",
+        name: theme === "dark" ? "切到浅色" : "切到暗色",
+        hint: `${mod}${shift}L`,
+        keywords: "theme 明暗 主题 深浅",
+        run: handleToggleTheme,
+      },
+      {
+        id: "shortcuts",
+        icon: "code",
+        name: "查看快捷键",
+        hint: "?",
+        keywords: "keys 快捷键 帮助",
+        run: () => {
+          setFableVaultRequest({ kind: "keys", nonce: Date.now() });
+          handleFableNavigate("vault");
+        },
+      },
+      {
+        id: "settings",
+        icon: "code",
+        name: "偏好与连接",
+        keywords: "settings 设置 偏好 扩展",
+        run: () => setSettingsDrawerOpen(true),
+      },
+    ];
+  }, [handleFableNavigate, handleToggleTheme, theme]);
+
   const renderTasteWorkbench = (layout: "page" | "drawer") => (
     <TasteWorkbench
       tastes={tastes}
@@ -4040,21 +4227,44 @@ export function App() {
           paletteOpen={paletteOpen}
           onPaletteOpenChange={setPaletteOpen}
           palette={{
-            activeView,
-            onNavigateView: handleViewChange,
-            effects: shellPaletteEffects,
-            inspirations: shellPaletteInspirations,
-            boards: shellPaletteBoards,
-            tags: shellPaletteTags,
-            components: shellPaletteComponents,
-            tastes: shellPaletteTastes,
-            onPublishComponent: () =>
-              openPublishDrawer({
-                effectId: activeEffectId,
-                accentHex: labAccentOverride ?? vaultAccentHex,
-              }),
-            onToggleTheme: handleToggleTheme,
-            theme,
+            commands: fablePaletteCommands,
+            recentAssets: fablePaletteRecentAssets,
+            assets: fablePaletteAssets,
+            effects: fablePaletteEffects,
+            folders: fablePaletteFolders,
+            tags: fablePaletteTags,
+            tastes: fablePaletteTastes,
+            onOpenAsset: (id) => {
+              setFableVaultRequest({ kind: "open-asset", id, nonce: Date.now() });
+              handleFableNavigate("vault");
+            },
+            onTogglePick: (id) => {
+              setFableVaultRequest({ kind: "pick", id, nonce: Date.now() });
+            },
+            onSearchVault: (text) => {
+              setFableVaultRequest({ kind: "search", text, nonce: Date.now() });
+              handleFableNavigate("vault");
+            },
+            onOpenEffect: (id) => {
+              setFableEffectId(id);
+              handleFableNavigate("effects");
+            },
+            onOpenFolder: (slug) => {
+              setFableVaultRequest({
+                kind: "scope",
+                scope: { type: "folder", id: slug },
+                nonce: Date.now(),
+              });
+              handleFableNavigate("vault");
+            },
+            onFilterTag: (name) => {
+              setFableVaultRequest({ kind: "tag", tag: name, nonce: Date.now() });
+              handleFableNavigate("vault");
+            },
+            onOpenTaste: (slug) => {
+              setActiveTasteSlug(slug);
+              setTuneDrawerOpen(true);
+            },
           }}
           dragActive={globalDragOver}
           dropLabel={fableDropLabel}
@@ -4136,6 +4346,7 @@ export function App() {
                 onOpenExtensionGuide={() => setPairingModalOpen(true)}
                 onToast={pushStatusToast}
                 onImportTargetChange={handleFableImportTargetChange}
+                request={fableVaultRequest}
                 onOpenExternal={
                   hasHostBridge() ? (url) => getHostBridge().app.openExternal(url) : undefined
                 }
@@ -4153,20 +4364,17 @@ export function App() {
                 className="h-full"
               />
             ) : fableView === "effects" ? (
-              activeView === "lab" ? (
-                <EffectLabView
-                  effectId={activeEffectId}
-                  vaultAccentHex={labAccentOverride ?? vaultAccentHex}
-                  tasteSummary={labTasteSummaryOverride ?? vaultTasteSummary}
-                  quotaState={quotaState}
-                  onRequestCopy={handleCopyRequest}
-                  onBack={() => setActiveView("explore")}
-                  onToast={pushStatusToast}
-                  className="h-full"
-                />
-              ) : (
-                <ExploreView onOpenEffect={handleOpenEffect} className="h-full" />
-              )
+              <FableEffectsPage
+                quotaState={quotaState}
+                openEffectId={fableEffectId}
+                onOpenEffectChange={setFableEffectId}
+                onRequestCopy={handleCopyRequest}
+                onToast={pushStatusToast}
+                onUpgradePro={() => void handleOpenProSubscription()}
+                onOpenPublish={() => handleFableNavigate("studio")}
+                onOpenLogin={() => setAuthDialogOpen(true)}
+                className="h-full"
+              />
             ) : fableView === "dna" ? (
               <div className="fable-legacy">{renderTasteWorkbench("page")}</div>
             ) : (
@@ -4645,12 +4853,29 @@ export function App() {
         onCancelGitHub={handleCancelGitHub}
       />
 
-      <ZeroQuotaDialog
-        open={zeroQuotaOpen}
-        onClose={() => setZeroQuotaOpen(false)}
-        onUpgradePro={() => void handleOpenProSubscription()}
-        onOpenPublish={handleZeroOpenPublish}
-      />
+      {legacyShell ? (
+        <ZeroQuotaDialog
+          open={zeroQuotaOpen}
+          onClose={() => setZeroQuotaOpen(false)}
+          onUpgradePro={() => void handleOpenProSubscription()}
+          onOpenPublish={handleZeroOpenPublish}
+        />
+      ) : (
+        <FableQuotaDialog
+          open={zeroQuotaOpen}
+          quotaState={quotaState}
+          onClose={() => setZeroQuotaOpen(false)}
+          onUpgradePro={() => void handleOpenProSubscription()}
+          onOpenPublish={() => {
+            setZeroQuotaOpen(false);
+            handleFableNavigate("studio");
+          }}
+          onOpenLogin={() => {
+            setZeroQuotaOpen(false);
+            setAuthDialogOpen(true);
+          }}
+        />
+      )}
 
       <ToastCenter
         dimensionToast={dimensionToast}

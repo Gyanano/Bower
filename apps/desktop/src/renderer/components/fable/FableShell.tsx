@@ -1,8 +1,8 @@
 import * as React from "react";
 import {
-  BowerCommandPalette,
-  type BowerCommandPaletteProps,
-} from "@/components/shell/BowerCommandPalette";
+  FableCommandPalette,
+  type FableCommandPaletteProps,
+} from "@/components/fable/FableCommandPalette";
 import { cx } from "./fable-color";
 import { Button, Icon, IconButton, Mark, Menu } from "./fable-ui";
 
@@ -42,7 +42,7 @@ export interface FableShellProps {
   onImportFiles: (files: File[]) => unknown;
   paletteOpen: boolean;
   onPaletteOpenChange: (open: boolean) => void;
-  palette: Omit<BowerCommandPaletteProps, "open" | "onOpenChange">;
+  palette: Omit<FableCommandPaletteProps, "onClose">;
   dragActive?: boolean;
   dropLabel?: string;
   children?: React.ReactNode;
@@ -334,7 +334,9 @@ export function FableDesktopShell({
           <p>松手收进「{dropLabel || "未分类"}」</p>
         </div>
       )}
-      <BowerCommandPalette open={paletteOpen} onOpenChange={onPaletteOpenChange} {...palette} />
+      {paletteOpen && (
+        <FableCommandPalette {...palette} onClose={() => onPaletteOpenChange(false)} />
+      )}
     </div>
   );
 }

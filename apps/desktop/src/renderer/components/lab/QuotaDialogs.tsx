@@ -1,6 +1,8 @@
 import { Check, LoaderCircle, Mail, ShieldCheck, Sparkles, X } from "lucide-react";
 import * as React from "react";
+import { formatFableParamValue } from "@/components/effects/fable/fable-effect-copy";
 import { BN_FONT, BN_TOKENS } from "@/components/effects/tokens";
+import { getFableEffect } from "@/components/fable/fable-effects";
 import { getEffectById, summarizeEffectParams } from "@/lib/effect-registry";
 import {
   type AuthStorageMode,
@@ -27,6 +29,17 @@ function ModalShell({
   testId: string;
   children: React.ReactNode;
 }) {
+  React.useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
   if (!open) return null;
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click delegates to the close action
@@ -143,11 +156,21 @@ export function AuthDialog({
 
   const actionText = pending?.copyKind === "prompt" ? "AI Prompt" : "React";
   const title = pending ? "登录后继续复制" : "登录 / 注册 Bower";
+  const pendingFableEffect = pending ? getFableEffect(pending.effectSlug) : null;
   const pendingEffectTitle = pending
-    ? (getEffectById(pending.effectSlug)?.title ?? pending.effectSlug)
+    ? (getEffectById(pending.effectSlug)?.title ?? pendingFableEffect?.name ?? pending.effectSlug)
     : null;
+  const pendingFableParams = pendingFableEffect
+    ? pendingFableEffect.params
+        .map((param) => {
+          const value = pending?.paramsSnapshot[param.key] ?? param.value;
+          return `${param.label} ${formatFableParamValue(param, value)}${param.unit}`;
+        })
+        .join(" · ")
+    : "";
   const pendingParamSummary = pending
     ? summarizeEffectParams(pending.effectSlug, pending.paramsSnapshot) ||
+      pendingFableParams ||
       "已保留当前全部调参、画布比例与暗房主色。"
     : null;
   const disabled = !configured || offline || busyAction !== null;
@@ -247,8 +270,9 @@ export function AuthDialog({
       testId="quota-login-dialog"
     >
       <p className="m-0 text-[13px] leading-relaxed" style={{ color: BN_TOKENS.dim }}>
-        登录后自动恢复当前参数并继续刚才的复制。Free 赠送 {FREE_INITIAL_QUOTA} 次，每次复制扣 1
-        次；浏览与调参始终无需登录。
+        登录后自动恢复当前参数并继续刚才的复制。新账号有 {FREE_INITIAL_QUOTA} 次一次性免费复制；早鸟
+        Pro 订阅后复制不再扣次，剩余免费次数不结转，创作者组件所得次数永久保留。
+        浏览与调参始终无需登录。
       </p>
 
       {pending && (
@@ -586,7 +610,8 @@ export function ZeroQuotaDialog({
       testId="zero-quota-dialog"
     >
       <p className="m-0 text-[13px] leading-relaxed" style={{ color: BN_TOKENS.dim }}>
-        当前参数已保留。可以继续调参，或选择一种方式补充次数。客户端不会伪造或直接修改配额。
+        当前参数已保留。免费 2
+        次是一次性额度，用完后不再结转；可以继续调参，或选择一种方式补充次数。客户端不会伪造或直接修改配额。
       </p>
 
       <div className="grid gap-4 md:grid-cols-2">
@@ -605,7 +630,8 @@ export function ZeroQuotaDialog({
           </b>
           <p className="m-0 flex-1 text-[12px] leading-relaxed" style={{ color: BN_TOKENS.dim }}>
             年付买 10 送 2，相当于赠 {PRO_PRICING.yearlyMonthsFree}{" "}
-            个月；开通后复制不限次数，并保留暗房全部能力。请在官方订阅页完成开通，之后重新登录刷新账号权益。
+            个月；开通后复制不限次数，不扣任何次数，并保留暗房全部能力。订阅后剩余免费次数直接清零、不结转；创作者组件所得次数永久保留，Pro
+            过期后仍可用。请在官方订阅页完成开通，之后重新登录刷新账号权益。
           </p>
           <button
             type="button"
@@ -639,6 +665,7 @@ export function ZeroQuotaDialog({
             首单破冰 {PUBLISH_QUOTA_RULES.firstOrder} → 稳态 {PUBLISH_QUOTA_RULES.steady}，编辑精选
             +{PUBLISH_QUOTA_RULES.featuredBonus}，单件 {PUBLISH_QUOTA_RULES.perComponentMonthlyCap}{" "}
             次 / 月、月 {PUBLISH_QUOTA_RULES.monthlySoftCap} 次软上限。
+            {PUBLISH_QUOTA_RULES.summaryNote}。
           </p>
           <button
             type="button"

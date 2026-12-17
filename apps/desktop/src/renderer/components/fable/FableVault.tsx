@@ -75,6 +75,16 @@ const DAY = 86_400_000;
 
 export type FableVaultTone = "success" | "error" | "info";
 
+export type FableVaultRequest =
+  | { kind: "open-asset"; id: string; nonce: number }
+  | { kind: "focus-asset"; id: string; nonce: number }
+  | { kind: "scope"; scope: FableScope; nonce: number }
+  | { kind: "tag"; tag: string; nonce: number }
+  | { kind: "search"; text: string; nonce: number }
+  | { kind: "pick"; id: string; nonce: number }
+  | { kind: "new-folder"; nonce: number }
+  | { kind: "keys"; nonce: number };
+
 export interface FableVaultProps {
   items: readonly InspirationViewItem[];
   trashedItems: readonly InspirationViewItem[];
@@ -103,6 +113,7 @@ export interface FableVaultProps {
   onOpenVaultDirectory?: () => unknown;
   onToast?: (tone: FableVaultTone, title: string, subtitle?: string) => void;
   onImportTargetChange?: (folderId: string | null) => void;
+  request?: FableVaultRequest | null;
   className?: string;
 }
 
@@ -188,6 +199,7 @@ export function FableVault({
   onOpenVaultDirectory,
   onToast,
   onImportTargetChange,
+  request,
   className,
 }: FableVaultProps): React.ReactElement {
   const initialPrefs = React.useMemo(() => readFableVaultPrefs(), []);
@@ -629,6 +641,59 @@ export function FableVault({
     trashAssets,
     viewer,
   ]);
+
+  // External navigation requests from the command palette / shell keep the vault in sync.
+  React.useEffect(() => {
+    if (!request) return;
+    switch (request.kind) {
+      case "open-asset":
+        setScope({ type: "smart", id: "all" });
+        setFilters(NO_FILTERS);
+        setTags([]);
+        setFocusId(request.id);
+        setViewer({ id: request.id, compare: null });
+        setMenu(null);
+        break;
+      case "focus-asset":
+        setScope({ type: "smart", id: "all" });
+        setFilters(NO_FILTERS);
+        setTags([]);
+        setFocusId(request.id);
+        window.requestAnimationFrame(() => {
+          const el = document.querySelector(
+            `[data-tile="${typeof CSS !== "undefined" ? CSS.escape(request.id) : request.id}"]`,
+          );
+          el?.scrollIntoView({ block: "nearest" });
+          el?.querySelector<HTMLElement>(".tile__hit")?.focus({ preventScroll: true });
+        });
+        break;
+      case "scope":
+        setScope(request.scope);
+        setFilters(NO_FILTERS);
+        setTags([]);
+        break;
+      case "tag":
+        setScope({ type: "smart", id: "all" });
+        setFilters(NO_FILTERS);
+        setTags([request.tag]);
+        break;
+      case "search":
+        setScope({ type: "smart", id: "all" });
+        setFilters({ ...NO_FILTERS, text: request.text });
+        setTags([]);
+        break;
+      case "pick":
+        togglePick(request.id);
+        break;
+      case "new-folder":
+        setLeftOpen(true);
+        setNewFolderParent(null);
+        break;
+      case "keys":
+        setKeysOpen(true);
+        break;
+    }
+  }, [request, togglePick]);
 
   /* ---------- Derived render data ---------- */
   const pickedAssets = React.useMemo(

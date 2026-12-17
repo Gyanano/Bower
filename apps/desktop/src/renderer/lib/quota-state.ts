@@ -62,7 +62,7 @@ export const FREE_INITIAL_QUOTA = 2;
 export const OFFLINE_BLOCKED_MESSAGE = "离线中 · 云端操作暂停，暗房仍可使用";
 export const SUPABASE_OFFLINE_MESSAGE = "当前离线或无法连接账号服务，请联网后重试";
 export const SUPABASE_MIGRATION_MESSAGE =
-  "Supabase 迁移尚未执行，请先在 SQL Editor 运行 `supabase/migrations/20261216_001_bower_auth_and_quota.sql`";
+  "Supabase 迁移尚未执行，请先在 SQL Editor 运行 `supabase/migrations/20261216_001_bower_auth_and_quota.sql` 与 `supabase/migrations/20261217_001_fable_quota_economy.sql`";
 export const SUPABASE_UNCONFIGURED_MESSAGE =
   "Supabase 环境变量未配置，请在 apps/desktop/.env.local 中填写 VITE_SUPABASE_URL 与 VITE_SUPABASE_PUBLISHABLE_KEY 后重试";
 export const SUPABASE_GENERIC_MESSAGE = "账号服务暂不可用，请稍后重试";
@@ -81,7 +81,139 @@ export const PUBLISH_QUOTA_RULES = {
   perComponentMonthlyCap: 10,
   monthlySoftCap: 15,
   summary: "首单破冰 5:1 → 稳态 10:1 · 编辑精选 +2 · 单件 10 次/月 · 月 15 次软上限",
+  creditsNeverExpire: true,
+  summaryNote: "创作者组件所得次数永不清零、不过期，Pro 过期后仍可用",
 } as const;
+
+/** Board-approved Fable quota/economy policy (shared by UI copy, local state and SQL migration). */
+export const QUOTA_ECONOMY = {
+  freeInitial: FREE_INITIAL_QUOTA,
+  freeOneTime: true,
+  freeClearedOnPaid: true,
+  proUnlimited: true,
+  creatorCreditsNeverExpire: true,
+} as const;
+
+export const QUOTA_ECONOMY_RULES = [
+  {
+    id: "pro-unlimited",
+    title: "早鸟 Pro 订阅后不扣次",
+    detail: "Pro 订阅期内复制 React 源码 / AI Prompt 不再消耗任何次数。",
+  },
+  {
+    id: "free-one-time",
+    title: "免费 2 次是一次性额度",
+    detail: "未用或用 1 次后立刻订阅 / 充值，剩余免费次数直接清零，不结转。",
+  },
+  {
+    id: "creator-credits",
+    title: "创作者组件所得次数永久有效",
+    detail: "通过发布组件换来的次数永不清零、不过期，Pro 过期后仍保留可用。",
+  },
+] as const;
+
+export interface QuotaWalletView {
+  proUnlimited: boolean;
+  freeOneTime: number;
+  creatorCredits: number;
+  total: number;
+  hasCopiesAvailable: boolean;
+}
+
+export function quotaWallet(state: QuotaState): QuotaWalletView {
+  const proUnlimited = state.tier === "pro";
+  const freeOneTime = proUnlimited ? 0 : normalizeCount(state.freeQuota);
+  const creatorCredits = normalizeCount(state.bonusQuota);
+  const total = freeOneTime + creatorCredits;
+  return {
+    proUnlimited,
+    freeOneTime,
+    creatorCredits,
+    total,
+    hasCopiesAvailable: proUnlimited || total > 0,
+  };
+}
+
+export function describeQuotaWallet(state: QuotaState): {
+  balance: string;
+  detail: string;
+  cost: string;
+  actionLabel: string | null;
+} {
+  if (state.mode === "Offline") {
+    return {
+      balance: "当前离线",
+      detail: "试玩和调参仍可用；复制代码需要联网验证账号与次数。",
+      cost: "联网后按账号额度计算，离线时不会写入剪贴板",
+      actionLabel: "查看次数规则",
+    };
+  }
+  if (!state.authenticated) {
+    return {
+      balance: "试玩和调参都不用登录",
+      detail: `复制代码时登录；新账号有 ${FREE_INITIAL_QUOTA} 次一次性免费复制。`,
+      cost: "登录后继续刚才的复制，参数保持不变",
+      actionLabel: "查看怎么拿次数",
+    };
+  }
+  const wallet = quotaWallet(state);
+  if (wallet.proUnlimited) {
+    return {
+      balance: "早鸟 Pro · 无限次数",
+      detail: "订阅期内复制不扣次；此前创作者组件所得的次数也永久保留。",
+      cost: "已是早鸟 Pro，复制不再扣次",
+      actionLabel: "查看权益",
+    };
+  }
+  if (wallet.freeOneTime > 0 || wallet.creatorCredits > 0) {
+    const detailParts: string[] = [];
+    if (wallet.freeOneTime > 0) {
+      detailParts.push(`${wallet.freeOneTime} 次一次性免费（订阅或充值后剩余不结转）`);
+    }
+    if (wallet.creatorCredits > 0) {
+      detailParts.push(`${wallet.creatorCredits} 次创作者所得（永久有效）`);
+    }
+    return {
+      balance: `还剩 ${wallet.total} 次`,
+      detail: detailParts.join(" · "),
+      cost: `扣 1 次，还剩 ${wallet.total} 次`,
+      actionLabel: "怎么拿到更多次数",
+    };
+  }
+  return {
+    balance: "免费次数用完了",
+    detail: "试玩和调参不受影响；开通 Pro 或发布组件获得次数。",
+    cost: "免费次数已用完，看怎么拿次数",
+    actionLabel: "怎么拿到更多次数",
+  };
+}
+
+/** Local mirror of the SQL paid-entitlement rule: any paid action clears the one-time free quota. */
+export function applyLocalPaidEntitlement(
+  state: QuotaState,
+  kind: "pro" | "credits",
+  credits = 0,
+): QuotaState {
+  const bonus =
+    normalizeCount(state.bonusQuota) + (kind === "credits" ? normalizeCount(credits) : 0);
+  if (kind === "pro") {
+    return {
+      ...state,
+      authenticated: true,
+      tier: "pro",
+      mode: "Pro",
+      freeQuota: 0,
+      bonusQuota: normalizeCount(state.bonusQuota),
+      quota: normalizeCount(state.bonusQuota),
+    };
+  }
+  return {
+    ...state,
+    freeQuota: 0,
+    bonusQuota: bonus,
+    quota: bonus,
+  };
+}
 
 export const QUALIFIED_USE_RULES = [
   {
@@ -149,7 +281,8 @@ export function quotaStateFromProfile(
   },
 ): QuotaState {
   const tier: AccountTier = profile.tier === "pro" ? "pro" : "free";
-  const freeQuota = normalizeCount(profile.freeCopyQuota);
+  // Paid Pro activates the one-time free quota reset: leftover free copies never carry over.
+  const freeQuota = tier === "pro" ? 0 : normalizeCount(profile.freeCopyQuota);
   const bonusQuota = normalizeCount(profile.bonusQuota);
   return {
     mode: tier === "pro" ? "Pro" : "Free",
@@ -207,9 +340,9 @@ export function getQuotaBalanceCopy(mode: AccountMode, quota: number): string {
 
 export function getQuotaCostCopy(mode: AccountMode): string {
   if (mode === "Guest") return "每次复制扣 1 次，登录后自动继续并保留当前参数";
-  if (mode === "Pro") return "复制不扣次数";
+  if (mode === "Pro") return "早鸟 Pro 订阅期内复制不扣次；创作者组件所得次数永久保留";
   if (mode === "Offline") return "复制与云端同步已暂停，重新联网后可用";
-  return "每次复制扣 1 次，同一组件重复复制也计次";
+  return "每次复制扣 1 次；免费 2 次为一次性额度，订阅或充值后剩余不结转";
 }
 
 // ---------------------------------------------------------------------------
@@ -416,7 +549,10 @@ export interface QuotaCopyDeps {
 
 function updateStateFromAllowedRpc(current: QuotaState, data: ConsumeCopyQuotaData): QuotaState {
   const tier: AccountTier = data.tier === "pro" ? "pro" : current.tier;
-  const freeQuota = normalizeCount(data.free_remaining);
+  const proUnlimited = tier === "pro";
+  // Creator credits live in bonusQuota and are never cleared; one-time free quota is always
+  // zero for Pro (if a legacy RPC still reports free_remaining, it is ignored).
+  const freeQuota = proUnlimited ? 0 : normalizeCount(data.free_remaining);
   const bonusQuota = normalizeCount(data.bonus_remaining);
   const remaining = data.remaining >= 0 ? normalizeCount(data.remaining) : freeQuota + bonusQuota;
   return {

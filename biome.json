@@ -50,6 +50,11 @@
       "includes": ["apps/desktop/src/renderer/styles/fable/**/*.css"],
       "formatter": { "enabled": false },
       "linter": { "enabled": false }
+    },
+    {
+      "includes": ["apps/desktop/src/renderer/components/effects/fable/ported/**/*.jsx"],
+      "formatter": { "enabled": false },
+      "linter": { "enabled": false }
     }
   ]
 }
