@@ -1,0 +1,241 @@
+/* Fable 5.2 overlay integration: legacy drawers/dialogs in Fable mode share the
+   same paper surfaces, hairline borders, Bower Sans typography and dialog chrome. */
+
+body:has(.fable) {
+  --bower-host-window-bg: var(--body);
+  --bower-host-canvas: var(--body);
+  --bower-host-sidebar: var(--body);
+  --bower-host-topbar: var(--body);
+  --bower-host-surface: var(--pop);
+  --bower-host-surface-hover: var(--press);
+  --bower-host-recess: var(--hover);
+  --bower-host-well: color-mix(in srgb, var(--pop) 88%, var(--ink) 6%);
+  --bower-host-ink: var(--ink);
+  --bower-host-ink-2: var(--ink-2);
+  --bower-host-ink-3: var(--ink-3);
+  --bower-host-border: var(--line);
+  --bower-host-border-strong: var(--line-strong);
+  --bower-host-anti-bleed: var(--line);
+  --bower-host-accent: var(--mark);
+  --bower-host-accent-hover: color-mix(in srgb, var(--mark) 86%, var(--body));
+  --bower-host-accent-active: color-mix(in srgb, var(--mark) 78%, var(--body));
+  --bower-host-accent-fg: var(--on-mark);
+  --bower-host-accent-soft: var(--selected);
+  --bower-host-accent-soft-ink: var(--ink);
+  --bower-host-selected-bg: var(--selected);
+  --bower-host-selected-ink: var(--ink);
+  --bower-host-selected-ring: inset 0 0 0 1.5px var(--mark);
+  --bower-host-ring: color-mix(in srgb, var(--mark) 42%, transparent);
+  --bower-host-danger: var(--live);
+  --bower-host-danger-hover: var(--live);
+  --bower-host-danger-fg: #fff;
+  --bower-host-danger-soft: color-mix(in srgb, var(--live) 16%, transparent);
+  --bower-host-success: #62c98d;
+  --bower-host-success-soft: color-mix(in srgb, #62c98d 16%, transparent);
+  --bower-host-warning: var(--ink-2);
+  --bower-host-warning-soft: var(--hover);
+  --bower-host-card-shadow: var(--shadow-pop);
+  --bower-host-card-shadow-hover: var(--shadow-pop);
+  --bower-host-pill-shadow: var(--shadow-pop);
+  --bower-host-elevated-shadow: var(--shadow-dialog);
+  --bower-host-inner-highlight: inset 0 1px 0 rgb(255 255 255 / .06);
+  --bower-host-card-radius: var(--r-well);
+  --bower-host-well-radius: var(--r-well);
+  --bower-host-control-radius: var(--r-control);
+  --bower-host-track-radius: var(--r-control);
+  --bower-host-font-display: var(--font-ui);
+  --bower-host-font-body: var(--font-ui);
+  --bower-host-font-label: var(--font-ui);
+  --bower-host-font-mono: var(--font-code);
+  --bower-host-label-tracking: .04em;
+  --bower-host-studio-bg: var(--body);
+  --bower-host-studio-panel: var(--body);
+  --bower-host-studio-surface: var(--pop);
+  --bower-host-studio-elevated: var(--pop);
+  --bower-host-studio-hairline: var(--line);
+  --bower-host-studio-hairline-hover: var(--line-strong);
+}
+
+body:has(.fable) [data-bower-drawer="overlay"] {
+  background: var(--scrim) !important;
+  backdrop-filter: blur(4px);
+}
+
+body:has(.fable) [data-bower-drawer="content"] {
+  background: var(--pop) !important;
+  color: var(--ink) !important;
+  border: 1px solid var(--edge) !important;
+  border-radius: var(--r-dialog) !important;
+  box-shadow: var(--shadow-dialog) !important;
+  font-family: var(--font-ui) !important;
+}
+
+body:has(.fable) [data-bower-drawer="header"] {
+  background: var(--body) !important;
+  border-color: var(--line) !important;
+  padding: 13px 16px !important;
+}
+
+body:has(.fable) [data-bower-drawer="header"] [role="heading"] {
+  font: var(--text-title) !important;
+  color: var(--ink) !important;
+  letter-spacing: 0 !important;
+}
+
+body:has(.fable) [data-bower-drawer="header"] [role="heading"] + * {
+  color: var(--ink-3);
+}
+
+body:has(.fable) [data-bower-drawer="header"] button {
+  border-radius: var(--r-control) !important;
+  color: var(--ink-2) !important;
+  background: var(--ctl) !important;
+  border-color: var(--line) !important;
+}
+
+body:has(.fable) [data-bower-drawer="header"] button:hover {
+  background: var(--press) !important;
+  color: var(--ink) !important;
+}
+
+body:has(.fable) [data-bower-drawer="body"] {
+  background: var(--pop) !important;
+  padding: 16px 18px !important;
+  color: var(--ink) !important;
+}
+
+body:has(.fable) [data-bower-drawer="footer"] {
+  background: var(--body) !important;
+  border-color: var(--line) !important;
+}
+
+/* Form controls inside Fable-mode drawers follow Fable's quiet field rhythm. */
+body:has(.fable) [data-bower-drawer="body"] input:not([type="range"]):not([type="checkbox"]):not([type="radio"]),
+body:has(.fable) [data-bower-drawer="body"] textarea,
+body:has(.fable) [data-bower-drawer="body"] select {
+  background-color: var(--well) !important;
+  color: var(--ink) !important;
+  border-color: var(--line-strong) !important;
+  border-radius: var(--r-control) !important;
+  font-family: var(--font-ui);
+}
+
+body:has(.fable) [data-bower-drawer="body"] button[role="tab"],
+body:has(.fable) [data-bower-drawer="body"] [role="radio"] {
+  color: var(--ink-2);
+}
+
+body:has(.fable) [data-bower-drawer="body"] [aria-checked="true"],
+body:has(.fable) [data-bower-drawer="body"] [aria-selected="true"] {
+  color: var(--ink);
+}
+
+/* Publish drawer (three real steps backed by Supabase submit). */
+body:has(.fable) [data-testid="publish-component-drawer"] {
+  background: var(--pop) !important;
+  color: var(--ink) !important;
+  border-left: 1px solid var(--edge) !important;
+  box-shadow: var(--shadow-dialog) !important;
+  font-family: var(--font-ui) !important;
+  max-width: 500px !important;
+  margin: 8px 8px 8px 0 !important;
+  height: calc(100vh - 16px) !important;
+  border-radius: var(--r-dialog) !important;
+}
+
+body:has(.fable) [data-testid="publish-component-drawer"] > div {
+  border-color: var(--line) !important;
+}
+
+body:has(.fable) [data-testid="publish-component-drawer"] h2 {
+  font: var(--text-head) !important;
+  letter-spacing: -.01em;
+}
+
+body:has(.fable) [data-testid="publish-component-drawer"] input,
+body:has(.fable) [data-testid="publish-component-drawer"] textarea {
+  background: var(--well) !important;
+  color: var(--ink) !important;
+  border: 1px solid var(--line-strong) !important;
+  border-radius: var(--r-control) !important;
+  font-family: var(--font-ui) !important;
+}
+
+body:has(.fable) [data-testid="publish-component-drawer"] button {
+  font-family: var(--font-ui);
+}
+
+/* Auth dialog + legacy quota dialog: recolor the shell to Fable paper while
+   keeping every real Supabase auth control untouched. */
+body:has(.fable) [data-testid="quota-login-dialog"],
+body:has(.fable) [data-testid="zero-quota-dialog"] {
+  background: var(--pop) !important;
+  color: var(--ink) !important;
+  border: 1px solid var(--edge) !important;
+  border-radius: var(--r-dialog) !important;
+  box-shadow: var(--shadow-dialog) !important;
+  font-family: var(--font-ui) !important;
+}
+
+body:has(.fable) [data-testid="quota-login-dialog"] h2,
+body:has(.fable) [data-testid="zero-quota-dialog"] h2 {
+  font: var(--text-head) !important;
+  color: var(--ink) !important;
+}
+
+body:has(.fable) [data-testid="quota-login-dialog"] p,
+body:has(.fable) [data-testid="zero-quota-dialog"] p {
+  color: var(--ink-2) !important;
+}
+
+body:has(.fable) [data-testid="quota-login-dialog"] input,
+body:has(.fable) [data-testid="zero-quota-dialog"] input {
+  background: var(--well) !important;
+  color: var(--ink) !important;
+  border-color: var(--line-strong) !important;
+  border-radius: var(--r-control) !important;
+  font-family: var(--font-ui) !important;
+}
+
+body:has(.fable) [data-testid="quota-login-dialog"] .bn-cta,
+body:has(.fable) [data-testid="zero-quota-dialog"] .bn-cta {
+  background: var(--mark) !important;
+  color: var(--on-mark) !important;
+  border-radius: var(--r-control) !important;
+  box-shadow: none !important;
+}
+
+body:has(.fable) [data-testid="quota-login-dialog"] > div,
+body:has(.fable) [data-testid="zero-quota-dialog"] > div {
+  border-color: var(--line) !important;
+}
+
+/* Fable account popover (real quota/auth state). */
+.fable-account-pop {
+  position: fixed;
+  z-index: 70;
+  right: 12px;
+  top: calc(var(--h-titlebar) + 6px);
+  width: 300px;
+  padding: 14px;
+  border-radius: var(--r-dialog);
+  background: var(--pop);
+  color: var(--ink);
+  border: 1px solid var(--edge);
+  box-shadow: var(--shadow-pop);
+  font: var(--text-body);
+}
+.fable-account-pop__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.fable-account-pop__head h3 { font: var(--text-title); }
+.fable-account-pop__scrim { position: fixed; inset: 0; z-index: 69; background: transparent; }
+.fable-account-pop__name { margin-top: 10px; font: var(--text-strong); color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fable-account-pop__email { margin-top: 2px; color: var(--ink-3); font: var(--text-meta); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fable-account-pop__balance { margin-top: 12px; display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding-top: 10px; border-top: 1px solid var(--line); font: var(--text-strong); }
+.fable-account-pop__balance span { color: var(--ink-2); font: var(--text-meta); }
+.fable-account-pop__detail { margin-top: 4px; color: var(--ink-2); font: var(--text-meta); line-height: 17px; }
+.fable-account-pop__actions { display: flex; align-items: center; gap: 6px; margin-top: 12px; }
+.fable-account-pop__actions .btn { flex: 1; }
+.fable-account-pop__note { margin-top: 10px; color: var(--ink-3); font: var(--text-meta); line-height: 16px; }
+.fable-account-pop__warn { margin-top: 8px; padding: 6px 8px; border-radius: var(--r-control); background: color-mix(in srgb, var(--live) 12%, transparent); color: var(--ink); font: var(--text-meta); }
+.fable-account-pop__login { display: grid; gap: 8px; margin-top: 10px; }
+.fable-account-pop__login p { color: var(--ink-2); font: var(--text-meta); line-height: 17px; }

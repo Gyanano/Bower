@@ -36,9 +36,12 @@ import type {
   FablePaletteCommand,
   FablePaletteEffect,
 } from "@/components/fable/FableCommandPalette";
+import { FableDnaPage } from "@/components/fable/FableDnaPage";
 import { FableEffectsPage } from "@/components/fable/FableEffectsPage";
+import { FableAccountPopover } from "@/components/fable/FableOverlays";
 import { FableQuotaDialog } from "@/components/fable/FableQuotaDialog";
 import { FableDesktopShell, type FablePage } from "@/components/fable/FableShell";
+import { FableStudioPage } from "@/components/fable/FableStudioPage";
 import { FableVault, type FableVaultRequest } from "@/components/fable/FableVault";
 import { FABLE_EFFECTS, resolveFableCategoryName } from "@/components/fable/fable-effects";
 import { KIND, resolveFableKind } from "@/components/fable/fable-model";
@@ -4376,48 +4379,87 @@ export function App() {
                 className="h-full"
               />
             ) : fableView === "dna" ? (
-              <div className="fable-legacy">{renderTasteWorkbench("page")}</div>
+              <FableDnaPage
+                tastes={tastes}
+                activeTaste={activeTasteDetail}
+                activeTasteSession={resolvedTasteRecord?.session ?? null}
+                isLoadingTaste={loadingActiveTaste}
+                workspaceReady={
+                  workspaceReady && refreshTrackerRef.current.isReadyFor(currentSession)
+                }
+                activeTasteSlug={activeTasteSlug}
+                onSelectTasteSlug={setActiveTasteSlug}
+                boards={boards}
+                allInspirations={allInspirations}
+                hasMoreInspirations={hasMoreInspirations}
+                session={currentSession}
+                getThumbUrl={getThumbForSize}
+                onSaveTaste={handleSaveTaste}
+                onOpenAsset={(id) => {
+                  setFableVaultRequest({ kind: "open-asset", id, nonce: Date.now() });
+                  handleFableNavigate("vault");
+                }}
+                onOpenVault={() => handleFableNavigate("vault")}
+                onToggleInspirationNoise={async (id, excluded) => {
+                  await handleUpdateInspiration({ id, excludedFromTaste: excluded });
+                }}
+                onTriggerDistillation={handleTriggerTasteDistillation}
+                distillingBusy={distillingBusy}
+                hasPendingProposal={
+                  Boolean(pendingDistillation) &&
+                  pendingDistillation?.targetSlug === activeTasteSlug &&
+                  isSameVaultSession(pendingDistillation?.targetSession, currentSession)
+                }
+                onOpenProposalDiff={() => setDiffDrawerOpen(true)}
+                onShowStatusToast={(tone, title, subtitle) =>
+                  pushStatusToast(tone, title, subtitle)
+                }
+                hostTheme={theme}
+                className="h-full"
+              />
             ) : (
-              <div className="fable-legacy fable-legacy--clean">
-                <div className="mx-auto flex max-w-[1160px] flex-col gap-4">
-                  <Suspense fallback={null}>
-                    <ComponentsGallery
-                      tastes={tastes}
-                      activeTaste={activeTasteDetail}
-                      activeTasteSlug={activeTasteSlug}
-                      onSelectTasteSlug={setActiveTasteSlug}
-                      components={components}
-                      selectedComponentSlug={selectedComponentSlug}
-                      selectedComponent={
-                        selectedComponentDetail?.meta.slug === selectedComponentSlug
-                          ? selectedComponentDetail
-                          : null
-                      }
-                      onSelectComponentSlug={handleSelectComponentSlug}
-                      onComponentCreated={handleComponentCreated}
-                      onComponentUpdated={handleComponentListUpdated}
-                      onCreateManualComponent={handleCreateManualComponent}
-                      onShowStatusToast={(tone, title, subtitle) =>
-                        pushStatusToast(tone, title, subtitle)
-                      }
-                      onOpenAiKeyDrawer={(reasonHint) => {
-                        if (reasonHint) {
-                          setKeyDrawerReason(reasonHint);
-                        }
-                        setKeyDrawerOpen(true);
-                      }}
-                      inspirations={allInspirations}
-                      hostTheme={theme}
-                      session={currentSession}
-                      prefillSourceId={replicateSeedSourceId}
-                      initialReferenceInspiration={studioReference}
-                      onOpenPublishDrawer={(defaultName) =>
-                        openPublishDrawer({ defaultName, accentHex: vaultAccentHex })
-                      }
-                    />
-                  </Suspense>
-                </div>
-              </div>
+              <FableStudioPage
+                tastes={tastes}
+                activeTaste={activeTasteDetail}
+                activeTasteSlug={activeTasteSlug}
+                onSelectTasteSlug={setActiveTasteSlug}
+                components={components}
+                selectedComponentSlug={selectedComponentSlug}
+                selectedComponent={
+                  selectedComponentDetail?.meta.slug === selectedComponentSlug
+                    ? selectedComponentDetail
+                    : null
+                }
+                onSelectComponentSlug={handleSelectComponentSlug}
+                onComponentCreated={handleComponentCreated}
+                onComponentUpdated={handleComponentListUpdated}
+                onCreateManualComponent={handleCreateManualComponent}
+                onShowStatusToast={(tone, title, subtitle) =>
+                  pushStatusToast(tone, title, subtitle)
+                }
+                onOpenAiKeyDrawer={(reasonHint) => {
+                  if (reasonHint) {
+                    setKeyDrawerReason(reasonHint);
+                  }
+                  setKeyDrawerOpen(true);
+                }}
+                inspirations={allInspirations}
+                hostTheme={theme}
+                session={currentSession}
+                prefillSourceId={replicateSeedSourceId}
+                initialReferenceInspiration={studioReference}
+                onOpenPublishDrawer={(defaultName) =>
+                  openPublishDrawer({ defaultName, accentHex: vaultAccentHex })
+                }
+                getThumbUrl={getThumbForSize}
+                getBlobUrl={getBlobUrl}
+                onOpenAsset={(id) => {
+                  setFableVaultRequest({ kind: "open-asset", id, nonce: Date.now() });
+                  handleFableNavigate("vault");
+                }}
+                onOpenVault={() => handleFableNavigate("vault")}
+                className="h-full"
+              />
             )}
           </div>
         </FableDesktopShell>
@@ -4438,7 +4480,23 @@ export function App() {
       )}
 
       {/* Account & Quota Popover */}
-      {accountPopoverOpen && (
+      {accountPopoverOpen && !legacyShell && (
+        <FableAccountPopover
+          quotaState={quotaState}
+          authStatus={authStatus}
+          onClose={() => setAccountPopoverOpen(false)}
+          onLogout={handleSignOut}
+          onLogin={() => {
+            setAccountPopoverOpen(false);
+            setAuthDialogOpen(true);
+          }}
+          onOpenQuota={() => {
+            setAccountPopoverOpen(false);
+            setZeroQuotaOpen(true);
+          }}
+        />
+      )}
+      {accountPopoverOpen && legacyShell && (
         // biome-ignore lint/a11y/noStaticElementInteractions: backdrop pointer dismissal closes the popover
         <div
           className="fixed inset-0 z-50 flex items-start justify-end bg-black/30 p-3 pt-12"
