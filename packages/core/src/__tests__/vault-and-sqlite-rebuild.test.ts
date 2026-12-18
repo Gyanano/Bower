@@ -440,6 +440,8 @@ describe("SQLite index pragmas", () => {
       expect(fs.existsSync(status.indexDbPath)).toBe(true);
 
       const reopened = await vault.open(workspace.vaultDir, { createIfMissing: false });
+      expect(status.createdThisSession).toBe(true);
+      expect(reopened.createdThisSession).toBeUndefined();
       expect(reopened.cacheDir).toBe(expectedCacheDir);
       expect(reopened.indexDbPath).toBe(path.join(expectedCacheDir, "index.sqlite"));
     } finally {
