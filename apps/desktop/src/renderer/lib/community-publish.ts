@@ -6,6 +6,8 @@ import {
   normalizeCommunityRpcError,
   PUBLISH_EMPTY_CODE_MESSAGE,
   PUBLISH_INVALID_CATEGORY_MESSAGE,
+  PUBLISH_INVALID_SUMMARY_MESSAGE,
+  PUBLISH_INVALID_TITLE_MESSAGE,
   PUBLISH_REJECT_MESSAGES,
   type PublishCategory,
   PublishRejectCode,
@@ -13,6 +15,7 @@ import {
   PublishSourceKind,
   parseRpcJson,
   SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE,
+  unicodeCodePointLength,
 } from "@/lib/community-moderation";
 import {
   buildAiPrompt,
@@ -126,6 +129,15 @@ export async function submitCommunityEffect(
   if (!isPublishCategory(category)) {
     return rejectPublish(PublishRejectCode.INVALID_INPUT, PUBLISH_INVALID_CATEGORY_MESSAGE);
   }
+  const title = input.name.trim();
+  const titleLength = unicodeCodePointLength(title);
+  if (titleLength < 1 || titleLength > 120) {
+    return rejectPublish(PublishRejectCode.INVALID_INPUT, PUBLISH_INVALID_TITLE_MESSAGE);
+  }
+  const summary = (input.summary ?? "").trim();
+  if (unicodeCodePointLength(summary) > 2000) {
+    return rejectPublish(PublishRejectCode.INVALID_INPUT, PUBLISH_INVALID_SUMMARY_MESSAGE);
+  }
   let codeTsx: string;
   let promptTemplate: string;
   if (explicitCode !== undefined) {
@@ -150,8 +162,6 @@ export async function submitCommunityEffect(
           });
   }
   const slug = buildCommunitySlug(input.name);
-  const title = input.name.trim().slice(0, 120);
-  const summary = input.summary.trim().slice(0, 2000);
   try {
     const { data, error } = await client.rpc("submit_community_effect", {
       p_slug: slug,
@@ -181,13 +191,20 @@ export async function submitCommunityEffect(
       };
     }
     if (payload.ok) {
+      const status = payload.status;
+      if (status !== "published" && status !== "pending") {
+        return rejectPublish(
+          PublishRejectCode.INVALID_RESPONSE,
+          PUBLISH_REJECT_MESSAGES.INVALID_RESPONSE,
+        );
+      }
       const rawFlags = payload.reviewFlags ?? payload.review_flags;
       const reviewFlags = Array.isArray(rawFlags) ? rawFlags.filter(isPublishReviewFlag) : [];
       return {
         ok: true,
         id: typeof payload.id === "string" ? payload.id : "",
         slug: typeof payload.slug === "string" && payload.slug.length > 0 ? payload.slug : slug,
-        status: payload.status === "published" ? "published" : "pending",
+        status,
         reviewFlags,
       };
     }

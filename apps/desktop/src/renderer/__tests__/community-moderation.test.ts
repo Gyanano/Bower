@@ -14,6 +14,8 @@ import {
   PUBLISH_EMPTY_CODE_MESSAGE,
   PUBLISH_FORM_CONTRACT,
   PUBLISH_INVALID_CATEGORY_MESSAGE,
+  PUBLISH_INVALID_SUMMARY_MESSAGE,
+  PUBLISH_INVALID_TITLE_MESSAGE,
   PUBLISH_REJECT_CODES,
   PUBLISH_REJECT_MESSAGES,
   PUBLISH_REVIEW_FLAGS,
@@ -81,11 +83,12 @@ describe("community moderation P0 contract", () => {
       "strike",
       "info",
     ]);
-    expect(PUBLISH_REJECT_CODES).toHaveLength(24);
+    expect(PUBLISH_REJECT_CODES).toHaveLength(25);
     expect(PUBLISH_REJECT_CODES).toEqual(
       expect.arrayContaining([
         PublishRejectCode.AUTH_REQUIRED,
         PublishRejectCode.INVALID_INPUT,
+        PublishRejectCode.INVALID_RESPONSE,
         PublishRejectCode.INVALID_SOURCE,
         PublishRejectCode.DECLARATION_REQUIRED,
         PublishRejectCode.REMIX_SOURCE_REQUIRED,
@@ -118,6 +121,13 @@ describe("community moderation P0 contract", () => {
     expect(PUBLISH_EMPTY_CODE_MESSAGE).toBe("请填写组件源码。");
     expect(PUBLISH_INVALID_CATEGORY_MESSAGE).toBe(
       "请选择有效分类（按钮、文字、数字与进度、卡片、导航、反馈与控件、背景与画面）。",
+    );
+    expect(PUBLISH_INVALID_TITLE_MESSAGE).toBe("标题需为 1–120 个字符（按 Unicode 码点计）。");
+    expect(PUBLISH_INVALID_SUMMARY_MESSAGE).toBe(
+      "简介不能超过 2000 个字符（按 Unicode 码点计，可为空）。",
+    );
+    expect(PUBLISH_REJECT_MESSAGES.INVALID_RESPONSE).toBe(
+      "发布返回状态异常，请检查投稿记录后再试。",
     );
     expect(PUBLISH_REJECT_MESSAGES.DECLARATION_REQUIRED).toBe(
       "发布前请确认原创或授权声明（不含付费库源码、保留第三方 OSS 署名）。",
@@ -255,7 +265,31 @@ describe("community moderation P0 contract", () => {
       PUBLISH_INVALID_CATEGORY_MESSAGE,
     );
     expect(COMMUNITY_MODERATION_CONTRACT.messages.emptyCode).toBe(PUBLISH_EMPTY_CODE_MESSAGE);
+    expect(COMMUNITY_MODERATION_CONTRACT.messages.titleInvalid).toBe(PUBLISH_INVALID_TITLE_MESSAGE);
+    expect(COMMUNITY_MODERATION_CONTRACT.messages.summaryInvalid).toBe(
+      PUBLISH_INVALID_SUMMARY_MESSAGE,
+    );
+    expect(COMMUNITY_MODERATION_CONTRACT.messages.invalidResponse).toBe(
+      PUBLISH_REJECT_MESSAGES.INVALID_RESPONSE,
+    );
+    expect(COMMUNITY_MODERATION_CONTRACT.validation.title).toContain("without truncation");
+    expect(COMMUNITY_MODERATION_CONTRACT.validation.summary).toContain("empty allowed");
+    expect(COMMUNITY_MODERATION_CONTRACT.validation.responseStatus).toContain("INVALID_RESPONSE");
+    expect(COMMUNITY_MODERATION_CONTRACT.rpc.submitCommunityEffect.statusRule).toContain(
+      "INVALID_RESPONSE",
+    );
     expect(COMMUNITY_MODERATION_CONTRACT.enums.publishCategories).toEqual(PUBLISH_CATEGORIES);
+    expect(PUBLISH_FORM_CONTRACT.title).toMatchObject({
+      required: true,
+      minLength: 1,
+      maxLength: 120,
+    });
+    expect(PUBLISH_FORM_CONTRACT.summary).toMatchObject({
+      required: false,
+      minLength: 0,
+      maxLength: 2000,
+      default: "",
+    });
     expect(PUBLISH_FORM_CONTRACT.category.required).toBe(true);
     expect(PUBLISH_FORM_CONTRACT.category.enum).toEqual(PUBLISH_CATEGORIES);
     expect(PUBLISH_FORM_CONTRACT.rightsDeclared.mustBe).toBe(true);
@@ -337,8 +371,38 @@ describe("community moderation P0 contract", () => {
         rightsDeclared: true,
         sourceKind: "original",
       }),
-    ).toMatchObject({ ok: false, field: "title", code: "INVALID_INPUT" });
+    ).toMatchObject({
+      ok: false,
+      field: "title",
+      code: "INVALID_INPUT",
+      message: PUBLISH_INVALID_TITLE_MESSAGE,
+    });
 
+    expect(
+      validatePublishFormContract({
+        title: "😀".repeat(120),
+        summary: "Summary",
+        category: "card",
+        rightsDeclared: true,
+        sourceKind: "original",
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      validatePublishFormContract({
+        title: "😀".repeat(121),
+        summary: "Summary",
+        category: "card",
+        rightsDeclared: true,
+        sourceKind: "original",
+      }),
+    ).toMatchObject({
+      ok: false,
+      field: "title",
+      code: "INVALID_INPUT",
+      message: PUBLISH_INVALID_TITLE_MESSAGE,
+    });
+
+    // Backend allows empty summary (summary text NOT NULL DEFAULT ''), only <=2000 code points.
     expect(
       validatePublishFormContract({
         title: "Title",
@@ -347,7 +411,38 @@ describe("community moderation P0 contract", () => {
         rightsDeclared: true,
         sourceKind: "original",
       }),
-    ).toMatchObject({ ok: false, field: "summary", code: "INVALID_INPUT" });
+    ).toEqual({ ok: true });
+    expect(
+      validatePublishFormContract({
+        title: "Title",
+        category: "card",
+        rightsDeclared: true,
+        sourceKind: "original",
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      validatePublishFormContract({
+        title: "Title",
+        summary: "简😀".repeat(1000),
+        category: "card",
+        rightsDeclared: true,
+        sourceKind: "original",
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      validatePublishFormContract({
+        title: "Title",
+        summary: `${"简😀".repeat(1000)}a`,
+        category: "card",
+        rightsDeclared: true,
+        sourceKind: "original",
+      }),
+    ).toMatchObject({
+      ok: false,
+      field: "summary",
+      code: "INVALID_INPUT",
+      message: PUBLISH_INVALID_SUMMARY_MESSAGE,
+    });
 
     for (const invalidCategory of ["", "  ", "micro-interaction", "data-display"]) {
       expect(
@@ -383,6 +478,9 @@ describe("community moderation P0 contract", () => {
     );
     expect(mapCommunityPublishError(PublishRejectCode.STATE_CHANGED)).toBe(
       "记录状态已变化，请刷新后重试。",
+    );
+    expect(mapCommunityPublishError("INVALID_RESPONSE")).toBe(
+      "发布返回状态异常，请检查投稿记录后再试。",
     );
     expect(mapCommunityPublishError("UNKNOWN_CODE")).toBe(PUBLISH_REJECT_MESSAGES.UNKNOWN);
     expect(mapCommunityPublishError("UNKNOWN_CODE", "后端返回的原始提示")).toBe(

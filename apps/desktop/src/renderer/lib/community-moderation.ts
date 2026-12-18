@@ -57,6 +57,7 @@ export const PUBLISH_CATEGORY_LABELS: Readonly<Record<PublishCategory, string>> 
 export const PublishRejectCode = {
   AUTH_REQUIRED: "AUTH_REQUIRED",
   INVALID_INPUT: "INVALID_INPUT",
+  INVALID_RESPONSE: "INVALID_RESPONSE",
   INVALID_SOURCE: "INVALID_SOURCE",
   DECLARATION_REQUIRED: "DECLARATION_REQUIRED",
   REMIX_SOURCE_REQUIRED: "REMIX_SOURCE_REQUIRED",
@@ -85,6 +86,7 @@ export type PublishRejectCode = (typeof PublishRejectCode)[keyof typeof PublishR
 export const PUBLISH_REJECT_CODES: readonly PublishRejectCode[] = [
   PublishRejectCode.AUTH_REQUIRED,
   PublishRejectCode.INVALID_INPUT,
+  PublishRejectCode.INVALID_RESPONSE,
   PublishRejectCode.INVALID_SOURCE,
   PublishRejectCode.DECLARATION_REQUIRED,
   PublishRejectCode.REMIX_SOURCE_REQUIRED,
@@ -163,6 +165,7 @@ export const PUBLISH_PENDING_NOTICE = "已提交人工审核，审核通过后�
 export const PUBLISH_REJECT_MESSAGES: Readonly<Record<PublishRejectCode, string>> = {
   AUTH_REQUIRED: "请先登录账号后再提交发布。",
   INVALID_INPUT: "发布内容不完整或格式不正确，请检查标题、简介与分类。",
+  INVALID_RESPONSE: "发布返回状态异常，请检查投稿记录后再试。",
   INVALID_SOURCE: "来源信息无效，请选择原创、改编或开源署名并填写有效来源。",
   DECLARATION_REQUIRED: "发布前请确认原创或授权声明（不含付费库源码、保留第三方 OSS 署名）。",
   REMIX_SOURCE_REQUIRED: "改编作品请填写来源组件或出处。",
@@ -210,9 +213,14 @@ export const PUBLISH_INVALID_CATEGORY_MESSAGE =
 
 export const PUBLISH_EMPTY_CODE_MESSAGE = "请填写组件源码。";
 
+export const PUBLISH_INVALID_TITLE_MESSAGE = "标题需为 1–120 个字符（按 Unicode 码点计）。";
+
+export const PUBLISH_INVALID_SUMMARY_MESSAGE =
+  "简介不能超过 2000 个字符（按 Unicode 码点计，可为空）。";
+
 export interface PublishFormContract {
   title: string;
-  summary: string;
+  summary?: string;
   category: PublishCategory;
   rightsDeclared: true;
   sourceKind: PublishSourceKind;
@@ -223,8 +231,8 @@ export interface PublishFormContract {
 }
 
 export const PUBLISH_FORM_CONTRACT = {
-  title: { required: true, maxLength: 120 },
-  summary: { required: true, maxLength: 2000 },
+  title: { required: true, minLength: 1, maxLength: 120 },
+  summary: { required: false, minLength: 0, maxLength: 2000, default: "" },
   category: { required: true, enum: PUBLISH_CATEGORIES },
   rightsDeclared: { required: true, mustBe: true },
   sourceKind: {
@@ -263,15 +271,15 @@ export function validatePublishFormContract(form: {
       ok: false,
       field: "title",
       code: PublishRejectCode.INVALID_INPUT,
-      message: PUBLISH_REJECT_MESSAGES.INVALID_INPUT,
+      message: PUBLISH_INVALID_TITLE_MESSAGE,
     };
   }
-  if (!summary || unicodeCodePointLength(summary) > 2000) {
+  if (unicodeCodePointLength(summary) > 2000) {
     return {
       ok: false,
       field: "summary",
       code: PublishRejectCode.INVALID_INPUT,
-      message: PUBLISH_REJECT_MESSAGES.INVALID_INPUT,
+      message: PUBLISH_INVALID_SUMMARY_MESSAGE,
     };
   }
   if (!isPublishCategory(form.category)) {
@@ -337,6 +345,14 @@ export const COMMUNITY_MODERATION_CONTRACT = {
     legacyEffect:
       "{ effectId, params, accentHex? }: old effect entry keeps buildReactSnippet + buildAiPrompt generation",
   },
+  validation: {
+    title:
+      "trim then 1..120 Unicode code points; empty or over-limit rejects INVALID_INPUT before RPC, full trimmed value sent without truncation",
+    summary:
+      "trim then 0..2000 Unicode code points (empty allowed); over-limit rejects INVALID_INPUT before RPC, full trimmed value sent without truncation",
+    responseStatus:
+      "ok:true only accepts status === 'published' || status === 'pending'; missing/empty/unknown => INVALID_RESPONSE, no guessing to pending and no retry",
+  },
   rpcNames: [
     "submit_community_effect",
     "update_my_community_effect",
@@ -363,9 +379,10 @@ export const COMMUNITY_MODERATION_CONTRACT = {
       auth: "author bound to auth.uid(); client userId is never sent",
       params: {
         p_slug: "string",
-        p_title: "string (max 120)",
+        p_title: "string (trimmed 1..120 Unicode code points, full value sent without truncation)",
         p_category: "PublishCategory (7 values, required; missing/invalid rejected before RPC)",
-        p_summary: "string (max 2000)",
+        p_summary:
+          "string (trimmed 0..2000 Unicode code points, empty allowed, full value sent without truncation)",
         p_code_tsx:
           "string (explicit code raw when codeTsx provided, else generated legacy snippet)",
         p_prompt_template:
@@ -379,6 +396,8 @@ export const COMMUNITY_MODERATION_CONTRACT = {
       },
       explicitCodeRule:
         "codeTsx !== undefined enters the explicit workshop branch: trimmed codeTsx must be non-empty; promptTemplate is optional (missing/blank => '', explicit non-empty sent raw); explicit branch never calls buildReactSnippet/buildAiPrompt and never falls back to SEED_EFFECTS/effectId",
+      statusRule:
+        "ok:true only accepts status === 'published' or 'pending'; missing/empty/unknown status returns INVALID_RESPONSE without retry and without status field",
       dedupeNote:
         "前端只透传 codeTsx/promptTemplate，不因 promptTemplate 不同而跳过 RPC；后端按 code_norm_sha256 命中官方/站内/同作者重复即拒（即使 promptTemplate 不同或为空）",
       returns: {
@@ -529,7 +548,10 @@ export const COMMUNITY_MODERATION_CONTRACT = {
     reportReasons: REPORT_REASON_LABELS,
     categories: PUBLISH_CATEGORY_LABELS,
     categoryInvalid: PUBLISH_INVALID_CATEGORY_MESSAGE,
+    titleInvalid: PUBLISH_INVALID_TITLE_MESSAGE,
+    summaryInvalid: PUBLISH_INVALID_SUMMARY_MESSAGE,
     emptyCode: PUBLISH_EMPTY_CODE_MESSAGE,
+    invalidResponse: PUBLISH_REJECT_MESSAGES.INVALID_RESPONSE,
     migration: COMMUNITY_MODERATION_MIGRATION_MESSAGE,
   },
   form: PUBLISH_FORM_CONTRACT,

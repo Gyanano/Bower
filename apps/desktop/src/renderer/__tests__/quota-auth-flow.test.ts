@@ -17,6 +17,8 @@ import {
   PUBLISH_CATEGORIES,
   PUBLISH_EMPTY_CODE_MESSAGE,
   PUBLISH_INVALID_CATEGORY_MESSAGE,
+  PUBLISH_INVALID_SUMMARY_MESSAGE,
+  PUBLISH_INVALID_TITLE_MESSAGE,
   PUBLISH_PENDING_NOTICE,
   PUBLISH_REJECT_CODES,
   PUBLISH_REJECT_MESSAGES,
@@ -726,6 +728,208 @@ describe("Stage 5A real auth & atomic quota flow", () => {
           }
         }
       }
+    }
+  });
+
+  it("validates title 1–120 and summary 0–2000 by Unicode code points without silent truncation", async () => {
+    const rpc = vi.fn(
+      async (
+        _name: string,
+        _args: Record<string, unknown>,
+      ): Promise<{
+        data: unknown;
+        error: unknown;
+      }> => ({
+        data: {
+          ok: true,
+          id: "bounded-id",
+          slug: "bounded-card",
+          status: "pending",
+          reviewFlags: [],
+        },
+        error: null,
+      }),
+    );
+    const client = { rpc } as unknown as SupabaseClient;
+    const base = {
+      userId: "user-1",
+      effectId: "optical-prism-card",
+      name: "Bounded Card",
+      summary: "Summary",
+      tags: [],
+      category: "card" as const,
+      rightsDeclared: true,
+    };
+
+    const title120 = "😀".repeat(120);
+    expect(title120.length).toBe(240);
+    const titleAccepted = await submitCommunityEffect(client, {
+      ...base,
+      name: `  ${title120}  `,
+      summary: "  😀简介混排  ",
+    });
+    expect(titleAccepted.ok).toBe(true);
+    expect(rpc).toHaveBeenCalledTimes(1);
+    let args = rpc.mock.calls[0]?.[1] ?? {};
+    expect(args.p_title).toBe(title120);
+    expect([...(args.p_title as string)]).toHaveLength(120);
+    expect(args.p_summary).toBe("😀简介混排");
+
+    const mixedTitle = "组件😀".repeat(40);
+    expect([...mixedTitle]).toHaveLength(120);
+    expect(mixedTitle.length).toBe(160);
+    const mixedAccepted = await submitCommunityEffect(client, {
+      ...base,
+      name: mixedTitle,
+      summary: "",
+    });
+    expect(mixedAccepted.ok).toBe(true);
+    args = rpc.mock.calls[1]?.[1] ?? {};
+    expect(args.p_title).toBe(mixedTitle);
+    expect(args.p_summary).toBe("");
+
+    const whitespaceSummary = await submitCommunityEffect(client, {
+      ...base,
+      summary: "   ",
+    });
+    expect(whitespaceSummary.ok).toBe(true);
+    expect(rpc.mock.calls[2]?.[1]?.p_summary).toBe("");
+
+    const summary2000 = "简😀".repeat(1000);
+    expect([...summary2000]).toHaveLength(2000);
+    expect(summary2000.length).toBe(3000);
+    const summaryAccepted = await submitCommunityEffect(client, {
+      ...base,
+      summary: `  ${summary2000}  `,
+    });
+    expect(summaryAccepted.ok).toBe(true);
+    args = rpc.mock.calls[3]?.[1] ?? {};
+    expect(args.p_summary).toBe(summary2000);
+    expect([...(args.p_summary as string)]).toHaveLength(2000);
+
+    for (const invalidTitle of ["", "   ", "😀".repeat(121), `${"组件😀".repeat(40)}x`]) {
+      const blockedRpc = vi.fn();
+      const result = await submitCommunityEffect({ rpc: blockedRpc } as unknown as SupabaseClient, {
+        ...base,
+        name: invalidTitle,
+      });
+      expect(result).toEqual({
+        ok: false,
+        code: PublishRejectCode.INVALID_INPUT,
+        message: PUBLISH_INVALID_TITLE_MESSAGE,
+        error: {
+          kind: "rejected",
+          code: PublishRejectCode.INVALID_INPUT,
+          message: PUBLISH_INVALID_TITLE_MESSAGE,
+        },
+      });
+      expect(result).not.toHaveProperty("status");
+      expect(blockedRpc).not.toHaveBeenCalled();
+    }
+
+    for (const invalidSummary of ["😀".repeat(2001), `${"简😀".repeat(1000)}x`]) {
+      const blockedRpc = vi.fn();
+      const result = await submitCommunityEffect({ rpc: blockedRpc } as unknown as SupabaseClient, {
+        ...base,
+        summary: invalidSummary,
+      });
+      expect(result).toEqual({
+        ok: false,
+        code: PublishRejectCode.INVALID_INPUT,
+        message: PUBLISH_INVALID_SUMMARY_MESSAGE,
+        error: {
+          kind: "rejected",
+          code: PublishRejectCode.INVALID_INPUT,
+          message: PUBLISH_INVALID_SUMMARY_MESSAGE,
+        },
+      });
+      expect(blockedRpc).not.toHaveBeenCalled();
+    }
+  });
+
+  it("strictly accepts only published or pending status and returns INVALID_RESPONSE without retry", async () => {
+    const base = {
+      userId: "user-1",
+      name: "Status Card",
+      summary: "Status summary",
+      tags: [],
+      category: "card" as const,
+      rightsDeclared: true,
+    };
+    for (const status of ["published", "pending"] as const) {
+      const rpc = vi.fn(
+        async (
+          _name: string,
+          _args: Record<string, unknown>,
+        ): Promise<{
+          data: unknown;
+          error: unknown;
+        }> => ({
+          data: {
+            ok: true,
+            id: "status-id",
+            slug: "status-card",
+            status,
+            reviewFlags: status === "pending" ? ["NEW_ACCOUNT"] : [],
+          },
+          error: null,
+        }),
+      );
+      const result = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, base);
+      expect(result).toEqual({
+        ok: true,
+        id: "status-id",
+        slug: "status-card",
+        status,
+        reviewFlags: status === "pending" ? ["NEW_ACCOUNT"] : [],
+      });
+      expect(rpc).toHaveBeenCalledTimes(1);
+    }
+
+    for (const status of [
+      undefined,
+      null,
+      "",
+      "   ",
+      "draft",
+      "approved",
+      "PUBLISHED",
+      "pending ",
+    ]) {
+      const rpc = vi.fn(
+        async (
+          _name: string,
+          _args: Record<string, unknown>,
+        ): Promise<{
+          data: unknown;
+          error: unknown;
+        }> => ({
+          data: {
+            ok: true,
+            id: "bad-id",
+            slug: "bad-card",
+            status,
+            reviewFlags: ["NEW_ACCOUNT"],
+          },
+          error: null,
+        }),
+      );
+      const result = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, base);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe(PublishRejectCode.INVALID_RESPONSE);
+        expect(result.message).toBe("发布返回状态异常，请检查投稿记录后再试。");
+        expect(result.error).toEqual({
+          kind: "rejected",
+          code: PublishRejectCode.INVALID_RESPONSE,
+          message: "发布返回状态异常，请检查投稿记录后再试。",
+        });
+        expect(result).not.toHaveProperty("status");
+        expect(result).not.toHaveProperty("id");
+        expect(result).not.toHaveProperty("slug");
+        expect(result).not.toHaveProperty("reviewFlags");
+      }
+      expect(rpc).toHaveBeenCalledTimes(1);
     }
   });
 
