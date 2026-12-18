@@ -32,8 +32,9 @@ import { SandboxPreview, type SandboxPreviewStatus } from "@/components/studio/S
 import { StudioAiPanel, useStudioAi } from "@/components/studio/StudioAiPanel";
 import type { StudioAiBridgeLike } from "@/components/studio/studio-ai";
 import type { InspirationViewItem } from "@/lib/host-bridge-adapter";
-import { getOrComputePaletteHex } from "@/lib/host-bridge-adapter";
+import { getOrComputePaletteHex, inferInspirationMediaKind } from "@/lib/host-bridge-adapter";
 import { useStudioSplit } from "./StudioSplitter";
+import { StudioTransport } from "./StudioTransport";
 
 export interface FableStudioPageProps {
   tastes: readonly TasteManifest[];
@@ -98,14 +99,6 @@ function componentSourceName(name: string): string {
     .split(/\s+/)
     .map((part) => part.slice(0, 1).toUpperCase() + part.slice(1))
     .join("");
-}
-
-function parseMotionDurations(code: string): number[] {
-  const found: number[] = [];
-  for (const match of code.matchAll(/(?:transition|animation)[^;\n]*?(\d+(?:\.\d+)?)\s*(ms|s)/gi)) {
-    found.push((match[2]?.toLowerCase() === "s" ? Number(match[1]) * 1000 : Number(match[1])) ?? 0);
-  }
-  return found.filter((value) => value > 0).slice(0, 6);
 }
 
 function previewPropSample(key: string): string {
@@ -213,7 +206,6 @@ export function FableStudioPage({
   const [compileError, setCompileError] = React.useState<string | null>(null);
   const [compiling, setCompiling] = React.useState(false);
   const [previewStatus, setPreviewStatus] = React.useState<SandboxPreviewStatus>("loading");
-  const [previewActive, setPreviewActive] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
   const [saveError, setSaveError] = React.useState<string | null>(null);
   const [exporting, setExporting] = React.useState(false);
@@ -223,8 +215,8 @@ export function FableStudioPage({
     initialReferenceInspiration?.id ?? selectedComponent?.meta.sourceInspirationIds?.[0] ?? null,
   );
   const [mode, setMode] = React.useState<"side" | "overlay">("side");
-  const [rate, setRate] = React.useState<number>(1);
-  const [timelineTime, setTimelineTime] = React.useState(0);
+  const video = React.useRef<HTMLVideoElement>(null);
+  const ghost = React.useRef<HTMLCanvasElement>(null);
   const [infoOpen, setInfoOpen] = React.useState(false);
   const [aiOpen, setAiOpen] = React.useState(false);
 
@@ -372,7 +364,6 @@ export function FableStudioPage({
           setPreviewResult(result);
           setCompileError(null);
           setPreviewStatus("loading");
-          setPreviewActive(true);
         })
         .catch((error: unknown) => {
           if (cancelled) return;
@@ -495,6 +486,7 @@ export function FableStudioPage({
     return null;
   }, [initialReferenceInspiration, inspirations, referenceId]);
 
+  const media = referenceItem ? inferInspirationMediaKind(referenceItem) : "image";
   const referenceUrl = mediaUrlFor(referenceItem, getBlobUrl, getThumbUrl);
   const sourceName = componentSourceName(draftName || detail?.meta.name || "Component");
   const codeLines = draftCode.split("\n");
@@ -519,19 +511,6 @@ export function FableStudioPage({
     activeTaste?.tokens.motion.base?.$value !== undefined
       ? String(activeTaste.tokens.motion.base.$value)
       : "160ms";
-  const codeDurations = React.useMemo(() => parseMotionDurations(draftCode), [draftCode]);
-  const timelineBars = codeDurations.map((duration, index) => ({
-    id: `motion-${index}-${duration}`,
-    duration,
-    index,
-  }));
-  const timelineDuration = Math.max(0.8, Math.max(...codeDurations, 600) / 1000 + 0.3);
-  const codeWindow = Math.max(
-    0.15,
-    Math.min(0.65, Math.max(1, codeDurations[0] ?? 240) / 1000 / timelineDuration),
-  );
-  const referenceDuration = referenceItem?.durationMs ? referenceItem.durationMs / 1000 : 0;
-
   const readings = React.useMemo(() => {
     if (!detail) return [];
     const refDims =
@@ -628,11 +607,6 @@ export function FableStudioPage({
   ]);
   const judged = readings.filter((row) => row.ok !== null);
   const okCount = judged.filter((row) => row.ok === true).length;
-
-  React.useEffect(() => {
-    if (previewActive) return;
-    setTimelineTime(0);
-  }, [previewActive]);
 
   React.useEffect(() => {
     if (!aiOpen) return;
@@ -818,12 +792,24 @@ export function FableStudioPage({
         <div className="bench__stage" style={{ background: "var(--stage)" }}>
           {referenceItem ? (
             <div className="fstudio__ref">
-              <img
-                key={referenceItem.id}
-                src={referenceUrl}
-                alt={referenceItem.title}
-                draggable={false}
-              />
+              {media === "video" ? (
+                <video
+                  key={referenceItem.blobSha256}
+                  ref={video}
+                  src={referenceUrl}
+                  aria-label={referenceItem.title}
+                  muted
+                  playsInline
+                  preload="auto"
+                />
+              ) : (
+                <img
+                  key={referenceItem.id}
+                  src={referenceUrl}
+                  alt={referenceItem.title}
+                  draggable={false}
+                />
+              )}
               <footer>
                 <span>
                   <b>{referenceItem.title}</b>
@@ -905,15 +891,24 @@ export function FableStudioPage({
             </div>
           ) : (
             <>
-              {mode === "overlay" && referenceItem && (
-                <img
-                  className="fstudio__ghost"
-                  src={referenceUrl}
-                  alt=""
-                  aria-hidden="true"
-                  draggable={false}
-                />
-              )}
+              {mode === "overlay" &&
+                referenceItem &&
+                (media === "video" ? (
+                  <canvas
+                    key={referenceItem.blobSha256}
+                    ref={ghost}
+                    className="fstudio__ghost"
+                    aria-label="参考视频叠影"
+                  />
+                ) : (
+                  <img
+                    className="fstudio__ghost"
+                    src={referenceUrl}
+                    alt=""
+                    aria-hidden="true"
+                    draggable={false}
+                  />
+                ))}
               <div
                 className="fstudio__stage-inner"
                 style={{
@@ -935,7 +930,7 @@ export function FableStudioPage({
                       cacheKey={previewResult.cacheKey}
                       previewUrl={previewResult.previewUrl}
                       title={`${draftName || detail.meta.name} 预览`}
-                      active={previewActive}
+                      active
                       canvasColorScheme={hostTheme}
                       onStatusChange={(status) => setPreviewStatus(status)}
                     />
@@ -950,12 +945,6 @@ export function FableStudioPage({
                   )}
                 </div>
               </div>
-              {!previewActive && previewResult && (
-                <div className="fstudio__paused">
-                  <Icon name="pause" />
-                  预览已暂停
-                </div>
-              )}
             </>
           )}
         </div>
@@ -963,114 +952,19 @@ export function FableStudioPage({
 
       {upper.splitter}
       <div className="studio__time">
-        <div className="transport__keys">
-          <IconButton
-            icon="stepBack"
-            label="上一帧"
-            onClick={() => setTimelineTime((t) => Math.max(0, t - 0.05 * rate))}
-          />
-          <IconButton
-            icon={previewActive ? "pause" : "play"}
-            label={previewActive ? "暂停预览" : "播放预览"}
-            onClick={() => setPreviewActive((v) => !v)}
-          />
-          <IconButton
-            icon="stepFwd"
-            label="下一帧"
-            onClick={() => setTimelineTime((t) => Math.min(timelineDuration, t + 0.05 * rate))}
-          />
-        </div>
-        <div
-          className="ruler fstudio__ruler"
-          role="slider"
-          tabIndex={0}
-          aria-label="预览时间轴"
-          aria-valuemin={0}
-          aria-valuemax={timelineDuration}
-          aria-valuenow={Number(timelineTime.toFixed(2))}
-          style={
-            {
-              "--minor": `${10 / timelineDuration}%`,
-              "--major": `${100 / timelineDuration}%`,
-            } as React.CSSProperties
-          }
-          onPointerDown={(event) => {
-            const rect = event.currentTarget.getBoundingClientRect();
-            setTimelineTime(
-              Math.max(
-                0,
-                Math.min(
-                  timelineDuration,
-                  ((event.clientX - rect.left) / rect.width) * timelineDuration,
-                ),
-              ),
-            );
-          }}
-        >
-          <span className="lane">
-            <b>参考</b>
-            {referenceDuration > 0 && (
-              <i
-                className="lane__bar"
-                style={{
-                  left: "0%",
-                  width: `${Math.min(100, (referenceDuration / timelineDuration) * 100)}%`,
-                }}
-              />
-            )}
-          </span>
-          <span className="lane">
-            <b>你的</b>
-            {timelineBars.map((bar) => (
-              <i
-                key={bar.id}
-                className={cx("lane__bar", bar.index % 2 === 1 && "lane__bar--lead")}
-                style={{
-                  left: `${Math.min(90, bar.index * 14)}%`,
-                  width: `${Math.min(100, (bar.duration / 1000 / timelineDuration) * 100)}%`,
-                }}
-              />
-            ))}
-            {codeDurations.length === 0 && (
-              <i
-                className="lane__bar"
-                style={{ left: "0%", width: `${Math.min(100, codeWindow * 100)}%` }}
-              />
-            )}
-          </span>
-          <span className="ruler__ticks" />
-          {Array.from(
-            { length: Math.floor(timelineDuration / 0.5 + 1e-6) + 1 },
-            (_, index) => index * 0.5,
-          ).map((mark) => (
-            <span
-              key={mark}
-              className="ruler__mark"
-              style={{ left: `${(mark / timelineDuration) * 100}%` }}
-            >
-              {mark.toFixed(1)}s
-            </span>
-          ))}
-          <i
-            className="ruler__needle"
-            style={{ left: `${(timelineTime / timelineDuration) * 100}%` }}
-          />
-        </div>
-        <Segmented
-          label="播放速度"
-          value={rate}
-          options={[
-            [0.5, "½×"],
-            [1, "1×"],
-            [2, "2×"],
-          ]}
-          onChange={setRate}
+        <StudioTransport
+          key={referenceItem?.blobSha256 ?? "empty"}
+          video={video}
+          overlay={ghost}
+          showOverlay={mode === "overlay"}
+          videoReference={media === "video"}
+          animatedReference={media === "gif"}
+          code={draftCode}
         />
         <IconButton
           icon="expand"
           label="重新编译预览"
           onClick={() => {
-            setPreviewActive(true);
             setRefreshNonce((value) => value + 1);
           }}
         />
