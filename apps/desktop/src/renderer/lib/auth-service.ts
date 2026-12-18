@@ -256,8 +256,7 @@ export async function fetchAccountProfile(
         error: {
           kind: "migration-missing",
           code: "PROFILE_NOT_FOUND",
-          message:
-            "未找到账号资料，请确认已在 SQL Editor 运行 `supabase/migrations/20261216_001_bower_auth_and_quota.sql` 后重新登录",
+          message: "未找到账号资料，请稍后重新登录",
         },
       };
     }

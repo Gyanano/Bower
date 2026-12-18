@@ -589,3 +589,19 @@ it("keeps unknown provider errors intact for callers but never exposes them to t
     "验证码不正确或已过期，请重新获取",
   );
 });
+
+it("keeps the missing profile diagnostic code without displaying SQL instructions", async () => {
+  const client = {
+    from: () => ({
+      select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
+    }),
+  } as unknown as SupabaseClient;
+  expect(await fetchAccountProfile(client, "missing")).toEqual({
+    ok: false,
+    error: {
+      kind: "migration-missing",
+      code: "PROFILE_NOT_FOUND",
+      message: "未找到账号资料，请稍后重新登录",
+    },
+  });
+});
