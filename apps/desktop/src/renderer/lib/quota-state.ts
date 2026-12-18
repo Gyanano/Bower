@@ -7,6 +7,7 @@ export type QuotaCopyKind = "react" | "prompt";
 export type AuthStorageMode = "encrypted" | "memory-only";
 
 export interface PendingCopyAction {
+  actionId: string;
   effectSlug: string;
   copyKind: QuotaCopyKind;
   sourceApp: "desktop";
@@ -302,12 +303,24 @@ export function quotaStateFromProfile(
   };
 }
 
+let pendingCopyActionSeq = 0;
+
+function createCopyActionId(): string {
+  pendingCopyActionSeq += 1;
+  const randomPart =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `copy-${pendingCopyActionSeq}-${randomPart}`;
+}
+
 export function createPendingCopy(input: CopyRequestInput): PendingCopyAction {
   const paramsSnapshot: Record<string, EffectParamValue> = {};
   for (const [key, value] of Object.entries(input.paramsSnapshot ?? {})) {
     paramsSnapshot[key] = value;
   }
   return {
+    actionId: createCopyActionId(),
     effectSlug: input.effectSlug,
     copyKind: input.copyKind,
     sourceApp: "desktop",
@@ -582,6 +595,12 @@ export interface QuotaCopyDeps {
    * immediately before writing the clipboard. Returning false aborts without fallback.
    */
   verifyIdentity?: () => boolean | Promise<boolean>;
+  /**
+   * Invoked synchronously immediately before consume_copy_quota is sent over the wire.
+   * Callers use this to durably mark the copy action as dispatched so an identity change
+   * or UI reset can never cause the same user copy action to be charged twice.
+   */
+  beforeConsume?: () => void;
 }
 
 function updateStateFromAllowedRpc(current: QuotaState, data: ConsumeCopyQuotaData): QuotaState {
@@ -684,6 +703,7 @@ export async function executeQuotaCopy(
 
   let response: SupabaseRpcResponse;
   try {
+    deps.beforeConsume?.();
     const request = pinVerifiedAuthHeader(
       deps.client.rpc("consume_copy_quota", {
         p_effect_slug: pending.effectSlug,

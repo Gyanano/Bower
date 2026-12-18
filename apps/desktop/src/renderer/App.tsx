@@ -152,7 +152,10 @@ import {
   SUPABASE_UNCONFIGURED_MESSAGE,
   type SupabaseRpcLike,
 } from "@/lib/quota-state";
-import { createRendererSupabaseClient } from "@/lib/supabase-client";
+import {
+  createRendererSupabaseClient,
+  signOutLocalSessionIfTokenMatches,
+} from "@/lib/supabase-client";
 import {
   aggregateCorpusPalette,
   type BoundAiKeyDraft,
@@ -424,6 +427,10 @@ export function App() {
   const [authDialogOpen, setAuthDialogOpen] = useState(false);
   const [zeroQuotaOpen, setZeroQuotaOpen] = useState(false);
   const copyGuardRef = useRef(createSingleFlightRunner());
+  // Per-copy-action dispatch ledger. It deliberately lives outside quota UI state and is
+  // never reset by authEpoch clears/sign-out/identity switches: once a user copy action has
+  // sent consume_copy_quota it can never be auto-sent again by any later login/recovery.
+  const copyActionLedgerRef = useRef<Map<string, "dispatched" | "settled">>(new Map());
   const quotaVersionRef = useRef(0);
   const syncRequestSeqRef = useRef(0);
   const authEpochRef = useRef(0);
@@ -698,10 +705,38 @@ export function App() {
     [],
   );
 
+  const clearPendingCopyForAction = useCallback(
+    (actionId: string) => {
+      if (quotaStateRef.current.pending?.actionId !== actionId) {
+        return;
+      }
+      commitQuotaState(
+        (prev) => (prev.pending?.actionId === actionId ? { ...prev, pending: null } : prev),
+        { bumpVersion: false },
+      );
+    },
+    [commitQuotaState],
+  );
+
+  const mergeCopyResultState = useCallback(
+    (prev: QuotaState, resultState: QuotaState, actionId: string): QuotaState => {
+      // A newer pending action must never be erased by an older copy response.
+      if (prev.pending && prev.pending.actionId !== actionId && resultState.pending === null) {
+        return { ...resultState, pending: prev.pending };
+      }
+      return resultState;
+    },
+    [],
+  );
+
   const applyCopyResult = useCallback(
     (result: QuotaCopyExecutionResult, requestPending?: PendingCopyAction) => {
+      const actionId = requestPending?.actionId ?? "";
+      const applyState = () => {
+        commitQuotaState((prev) => mergeCopyResultState(prev, result.state, actionId));
+      };
       if (result.outcome === "allowed") {
-        commitQuotaState(() => result.state);
+        applyState();
         pushStatusToast(
           result.wroteClipboard ? "success" : "error",
           result.wroteClipboard ? "已写入剪贴板" : "剪贴板写入失败",
@@ -711,7 +746,7 @@ export function App() {
         return;
       }
       if (result.outcome === "quota-exhausted") {
-        commitQuotaState(() => result.state);
+        applyState();
         handleAuthDialogCloseRef.current();
         setZeroQuotaOpen(true);
         pushStatusToast("info", "剩余 0 次", result.message);
@@ -719,7 +754,7 @@ export function App() {
       }
       if (result.outcome === "auth-required") {
         commitQuotaState((prev) => ({
-          ...result.state,
+          ...mergeCopyResultState(prev, result.state, actionId),
           authenticated: false,
           mode: "Guest",
           pending: requestPending ?? prev.pending,
@@ -729,11 +764,11 @@ export function App() {
         return;
       }
       if (result.outcome === "identity-changed") {
-        commitQuotaState(() => result.state);
+        applyState();
         pushStatusToast("info", "登录状态已变化", result.message);
         return;
       }
-      commitQuotaState(() => result.state);
+      applyState();
       const title =
         result.error?.kind === "migration-missing"
           ? "账号服务暂不可用"
@@ -744,7 +779,7 @@ export function App() {
               : "无法复制";
       pushStatusToast(result.outcome === "error" ? "error" : "info", title, result.message);
     },
-    [commitQuotaState, pushStatusToast],
+    [commitQuotaState, mergeCopyResultState, pushStatusToast],
   );
 
   const isCopyIdentityCurrent = useCallback(
@@ -844,17 +879,72 @@ export function App() {
     [isCopyIdentityCurrent],
   );
 
+  const finalizeCopyResult = useCallback(
+    (
+      pending: PendingCopyAction,
+      identity: { userId: string; accessToken: string; epoch: number },
+      result: QuotaCopyExecutionResult,
+    ) => {
+      const wasDispatched = copyActionLedgerRef.current.has(pending.actionId);
+      if (wasDispatched) {
+        copyActionLedgerRef.current.set(pending.actionId, "settled");
+      }
+      if (!isCopyIdentityCurrent(identity)) {
+        // Identity changed while the response was in flight (or recovery failed): discard
+        // stale UI feedback/quota state, but key any pending cleanup to this exact action.
+        // The action stays recorded as dispatched/settled so no later login can resend it.
+        if (wasDispatched) {
+          clearPendingCopyForAction(pending.actionId);
+        }
+        return;
+      }
+      applyCopyResult(result, pending);
+      if (result.outcome === "allowed" || result.outcome === "quota-exhausted") {
+        handleAuthDialogCloseRef.current();
+      }
+    },
+    [applyCopyResult, clearPendingCopyForAction, isCopyIdentityCurrent],
+  );
+
   const resumePendingCopy = useCallback(async () => {
     const current = quotaStateRef.current;
     const pending = current.pending;
     if (!pending || !current.authenticated) {
       return;
     }
-    await copyGuardRef.current.run(`resume:${pending.effectSlug}:${pending.copyKind}`, async () => {
+    const ledgerStatus = copyActionLedgerRef.current.get(pending.actionId);
+    if (ledgerStatus === "dispatched") {
+      // The original request is still in flight; it alone owns this action's response.
+      return;
+    }
+    if (ledgerStatus === "settled") {
+      clearPendingCopyForAction(pending.actionId);
+      return;
+    }
+    if (authRecoveryRef.current || authAttemptsInFlightRef.current.size > 0) {
+      return;
+    }
+    await copyGuardRef.current.run(`resume:${pending.actionId}`, async () => {
+      const live = quotaStateRef.current;
+      const activePending = live.pending;
+      if (!activePending || activePending.actionId !== pending.actionId || !live.authenticated) {
+        return;
+      }
+      const liveLedger = copyActionLedgerRef.current.get(pending.actionId);
+      if (liveLedger === "dispatched") {
+        return;
+      }
+      if (liveLedger === "settled") {
+        clearPendingCopyForAction(pending.actionId);
+        return;
+      }
       // Auto-copy is strictly bound to a verified userId + authEpoch + profileReady + live
       // active/stored token. Recovery/switch/not-ready states simply leave pending armed.
       const verified = await resolveCopyIdentity();
       if (!verified.ok) {
+        return;
+      }
+      if (quotaStateRef.current.pending?.actionId !== pending.actionId) {
         return;
       }
       const { identity } = verified;
@@ -864,16 +954,20 @@ export function App() {
         isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
         accessToken: identity.accessToken,
         verifyIdentity: () => verifyCopyIdentityCurrent(identity),
+        beforeConsume: () => {
+          if (!copyActionLedgerRef.current.has(pending.actionId)) {
+            copyActionLedgerRef.current.set(pending.actionId, "dispatched");
+          }
+        },
       });
-      if (!isCopyIdentityCurrent(identity)) {
-        return;
-      }
-      applyCopyResult(result, pending);
-      if (result.outcome === "allowed" || result.outcome === "quota-exhausted") {
-        handleAuthDialogCloseRef.current();
-      }
+      finalizeCopyResult(pending, identity, result);
     });
-  }, [applyCopyResult, isCopyIdentityCurrent, resolveCopyIdentity, verifyCopyIdentityCurrent]);
+  }, [
+    clearPendingCopyForAction,
+    finalizeCopyResult,
+    resolveCopyIdentity,
+    verifyCopyIdentityCurrent,
+  ]);
 
   const syncAuthSession = useCallback(
     async (session: Session | null, options?: { attemptId?: number }): Promise<boolean> => {
@@ -1041,19 +1135,44 @@ export function App() {
       if (!client || !canClear()) {
         return false;
       }
-      const stored = await readClientSession(client);
-      if (!stored || !matches(stored) || !canClear()) {
-        return false;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (!canClear()) {
+          return false;
+        }
+        const stored = await readClientSession(client);
+        if (!stored || !matches(stored)) {
+          return attempt > 0;
+        }
+        if (!canClear()) {
+          return false;
+        }
+        const expectedTokens = new Set<string>();
+        if (stored.access_token) {
+          expectedTokens.add(stored.access_token);
+        }
+        if (expectedTokens.size === 0) {
+          return false;
+        }
+        authRecoverySigningOutRef.current = true;
+        try {
+          // Token-guarded atomic removal: the storage adapter re-reads the persisted slot
+          // and refuses to delete if a newer/different session (for example C) landed after
+          // the read above. This must work even while a recovery lock is held.
+          await withTimeout(signOutLocalSessionIfTokenMatches(client, expectedTokens), 1500);
+        } catch {
+          // Verify storage below even if the SDK signOut wrapper timed out.
+        } finally {
+          authRecoverySigningOutRef.current = false;
+        }
+        const after = await readClientSession(client);
+        if (!after || !matches(after)) {
+          // Confirm cleanup by re-reading: null or a legitimately newer session is fine;
+          // a persisted session matching the stale predicate is not.
+          return true;
+        }
       }
-      authRecoverySigningOutRef.current = true;
-      try {
-        await withTimeout(client.auth.signOut({ scope: "local" }), 1500);
-        return true;
-      } catch {
-        return false;
-      } finally {
-        authRecoverySigningOutRef.current = false;
-      }
+      const residual = await readClientSession(client);
+      return !residual || !matches(residual);
     },
     [],
   );
@@ -1079,10 +1198,14 @@ export function App() {
         if (token) ownedTokens.add(token);
       }
       clearAuthIdentityState();
+      const clearedEpoch = authEpochRef.current;
       await discardStoredSessionIfMatches(
         client,
         (stored) => ownedTokens.size === 0 || ownedTokens.has(stored.access_token ?? ""),
-        () => activeSessionRef.current === null && authRecoveryRef.current === null,
+        // Cleanup must not be blocked by authRecoveryRef: a recovery continuation that
+        // settles late can call failClosed while still inside the recovery lock. Generation
+        // + token guards keep a newer login/session from being deleted.
+        () => activeSessionRef.current === null && authEpochRef.current === clearedEpoch,
       );
       pushStatusToast("info", "登录状态已失效", "请重新登录后再继续");
     },
@@ -1211,7 +1334,7 @@ export function App() {
           await discardStoredSessionIfMatches(
             client,
             (candidate) => (candidate.access_token ?? "") === failedToken,
-            () => authAttemptRef.current?.id === pendingNow.id && authRecoveryRef.current === null,
+            () => authAttemptRef.current?.id === pendingNow.id,
           );
         }
         return;
@@ -1223,8 +1346,7 @@ export function App() {
             failedToken !== "" ? (candidate.access_token ?? "") === failedToken : true,
           () =>
             activeSessionRef.current === null &&
-            (!authAttemptRef.current || authAttemptRef.current.id === attemptId) &&
-            authRecoveryRef.current === null,
+            (!authAttemptRef.current || authAttemptRef.current.id === attemptId),
         );
       }
       if (
@@ -1497,6 +1619,10 @@ export function App() {
           }
         } finally {
           authRecoveryRef.current = null;
+          // The recovery lock deliberately pauses pending copies while identity/storage
+          // settle. Once unlocked, schedule any not-yet-dispatched pending action once for
+          // the now-verified identity; the action ledger guarantees at-most-once dispatch.
+          void resumePendingCopy();
         }
       })();
       authRecoveryRef.current = { promise };
@@ -1536,11 +1662,14 @@ export function App() {
             stored.user?.id === stillActive.user.id &&
             !isSessionExpired(stored)
           ) {
+            void resumePendingCopy();
             return;
           }
           const restored = await reassertActiveSessionStrict(client, stillActive, activeEpoch);
           if (!restored) {
             await failClosedActiveIdentity(client, stillActive, activeEpoch, [staleToken]);
+          } else {
+            void resumePendingCopy();
           }
         }
         return;
@@ -1557,6 +1686,8 @@ export function App() {
           const restored = await reassertActiveSessionStrict(client, activeAfterRead, activeEpoch);
           if (!restored) {
             await failClosedActiveIdentity(client, activeAfterRead, activeEpoch, [staleToken]);
+          } else {
+            void resumePendingCopy();
           }
         }
         return;
@@ -1570,6 +1701,7 @@ export function App() {
       if (!matchesStaleToken && !(!pendingNow && actual.user.id === staleUserId)) {
         return;
       }
+      const cleanupEpoch = authEpochRef.current;
       // Re-read storage immediately before local cleanup and match the exact stale token so a
       // narrower race cannot delete a freshly written C session.
       await discardStoredSessionIfMatches(
@@ -1580,10 +1712,15 @@ export function App() {
             : (stored.access_token ?? "") === actualToken && stored.user?.id === staleUserId,
         () =>
           activeSessionRef.current === null &&
-          authRecoveryRef.current === null &&
+          authEpochRef.current === cleanupEpoch &&
           (matchesStaleToken || !authAttemptRef.current),
       );
-      if (!activeSessionRef.current && !authAttemptRef.current && !authRecoveryRef.current) {
+      if (
+        !activeSessionRef.current &&
+        !authAttemptRef.current &&
+        !authRecoveryRef.current &&
+        authEpochRef.current === cleanupEpoch
+      ) {
         clearAuthIdentityState();
       }
     },
@@ -1592,6 +1729,7 @@ export function App() {
       discardStoredSessionIfMatches,
       failClosedActiveIdentity,
       reassertActiveSessionStrict,
+      resumePendingCopy,
     ],
   );
 
@@ -1717,36 +1855,37 @@ export function App() {
         return;
       }
       const pending = gate.pending;
-      await copyGuardRef.current.run(
-        `copy:${pending.effectSlug}:${pending.copyKind}:${pending.content.length}`,
-        async () => {
-          const verified = await resolveCopyIdentity();
-          if (!verified.ok) {
-            commitQuotaState((prev) =>
-              prev.authenticated && prev.userId ? { ...prev, pending } : prev,
-            );
-            pushStatusToast("info", "登录状态正在确认", "请稍候后再复制，当前参数已暂存");
-            return;
-          }
-          const { identity } = verified;
-          const result = await executeQuotaCopy(quotaStateRef.current, pending, {
-            client: supabaseRef.current as unknown as SupabaseRpcLike | null,
-            writeClipboard: writeClipboardText,
-            isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
-            accessToken: identity.accessToken,
-            verifyIdentity: () => verifyCopyIdentityCurrent(identity),
-          });
-          if (!isCopyIdentityCurrent(identity)) {
-            return;
-          }
-          applyCopyResult(result, pending);
-        },
-      );
+      await copyGuardRef.current.run(`copy:${pending.actionId}`, async () => {
+        if (copyActionLedgerRef.current.has(pending.actionId)) {
+          return;
+        }
+        const verified = await resolveCopyIdentity();
+        if (!verified.ok) {
+          commitQuotaState((prev) =>
+            prev.authenticated && prev.userId ? { ...prev, pending } : prev,
+          );
+          pushStatusToast("info", "登录状态正在确认", "请稍候后再复制，当前参数已暂存");
+          return;
+        }
+        const { identity } = verified;
+        const result = await executeQuotaCopy(quotaStateRef.current, pending, {
+          client: supabaseRef.current as unknown as SupabaseRpcLike | null,
+          writeClipboard: writeClipboardText,
+          isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
+          accessToken: identity.accessToken,
+          verifyIdentity: () => verifyCopyIdentityCurrent(identity),
+          beforeConsume: () => {
+            if (!copyActionLedgerRef.current.has(pending.actionId)) {
+              copyActionLedgerRef.current.set(pending.actionId, "dispatched");
+            }
+          },
+        });
+        finalizeCopyResult(pending, identity, result);
+      });
     },
     [
-      applyCopyResult,
       commitQuotaState,
-      isCopyIdentityCurrent,
+      finalizeCopyResult,
       pushStatusToast,
       resolveCopyIdentity,
       verifyCopyIdentityCurrent,

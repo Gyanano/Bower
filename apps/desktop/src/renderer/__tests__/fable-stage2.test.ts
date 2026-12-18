@@ -540,6 +540,7 @@ describe("Fable 5.2 quota economy rules", () => {
   it("keeps Pro unlimited without decrement and consumes free then creator credits atomically", async () => {
     const writeClipboard = vi.fn(async () => true);
     const pending = {
+      actionId: "copy-action-fable-stage2-unit",
       effectSlug: "tilt",
       copyKind: "react" as const,
       sourceApp: "desktop" as const,
@@ -675,7 +676,9 @@ describe("Fable 5.2 quota economy rules", () => {
       error: null,
     }));
     const writeClipboard = vi.fn(async () => true);
-    const result = await executeQuotaCopy(loggedIn, loggedIn.pending!, {
+    const pendingCopy = loggedIn.pending;
+    if (!pendingCopy) throw new Error("expected pending copy");
+    const result = await executeQuotaCopy(loggedIn, pendingCopy, {
       client: { rpc } as unknown as SupabaseRpcLike,
       writeClipboard,
     });
@@ -722,6 +725,7 @@ describe("Fable 5.2 quota economy rules", () => {
       React.createElement(AuthDialog, {
         open: true,
         pending: {
+          actionId: "copy-action-fable-stage2-auth-dialog",
           effectSlug: "tilt",
           copyKind: "react",
           sourceApp: "desktop",

@@ -456,6 +456,7 @@ class FakeSupabaseClient {
     beforeRead?: () => Promise<void> | void;
     beforeWrite?: (session: Session | null) => Promise<void> | void;
   } = {};
+  beforeGuardedSignOutLocal: (() => Promise<void> | void) | null = null;
   mineByUser: Record<string, Array<Record<string, string>>> = {};
   profileErrors = new Map<string, unknown>();
   private passwordGates = new Map<string, ReturnType<typeof createDeferred<Session>>>();
@@ -656,6 +657,25 @@ class FakeSupabaseClient {
       await this.persistSession(null);
       await this.notify("SIGNED_OUT", null);
       return { error: null };
+    },
+    signOutLocalIfTokenMatches: async (expectedAccessTokens: ReadonlySet<string>) => {
+      if (this.beforeGuardedSignOutLocal) {
+        const hook = this.beforeGuardedSignOutLocal;
+        this.beforeGuardedSignOutLocal = null;
+        await hook();
+      }
+      const current = this.currentSession;
+      if (!current) {
+        return { attempted: false, preservedDifferentSession: false };
+      }
+      const token = current.access_token ?? "";
+      if (!token || !expectedAccessTokens.has(token)) {
+        return { attempted: false, preservedDifferentSession: Boolean(token) };
+      }
+      this.signOutCalls += 1;
+      await this.persistSession(null);
+      await this.notify("SIGNED_OUT", null);
+      return { attempted: true, preservedDifferentSession: false };
     },
     getSession: async () => {
       if (this.storageHooks.beforeRead) {
@@ -2725,6 +2745,302 @@ it("timeout A late write then failed C restore cleanup clears both UI and storag
     mounted.dom.restore();
   }
 }, 20000);
+
+async function runStaleAllowedCopyReloginRegression(
+  reloginEmail: "a@example.com" | "c@example.com",
+) {
+  const fake = new FakeSupabaseClient();
+  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
+  const clipboard = installFakeClipboard();
+  const detail = makeEntryDetail({
+    slug: `fable-copy-stale-allowed-${reloginEmail.split("@")[0]}`,
+    name: "Fable Draft",
+  });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    // Recovery of A times out after a stale C sign-in event; the old setSession(A) is still pending.
+    const setGate = fake.deferSetSession();
+    await fake.activateSession(fake.createSessionForEmail("c@example.com"), "SIGNED_IN");
+    await flushApp(4);
+    expect(fake.setSessionCalls.length).toBeGreaterThanOrEqual(1);
+    await waitForRecoveryTimeout();
+    expect(fake.currentSession).toBeNull();
+
+    // Guest clicks copy exactly once and signs in as C. Hold C's consume response.
+    await openFablePromptCopyForGuest(dom);
+    const rpcGate = createDeferred<void>();
+    fake.rpcGate = rpcGate;
+    await submitPasswordLogin(dom, "c@example.com", "secret-c");
+    await flushApp(8);
+    await waitForMini(() => fake.rpcCalls.some((call) => call.name === "consume_copy_quota"));
+    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(1);
+    expect(clipboard.writes).toHaveLength(0);
+    const cSession = fake.currentSession;
+    if (!cSession) throw new Error("expected C session");
+    fake.failSetSessionForToken(cSession.access_token, {
+      name: "AuthApiError",
+      code: "AUTH_SESSION_ERROR",
+      message: "reassert C failed",
+    });
+
+    // A's late restore writes storage back to A; reasserting C fails and clears the UI.
+    await React.act(async () => {
+      setGate.resolve();
+      await Promise.resolve();
+    });
+    await waitForMini(
+      () =>
+        fake.currentSession === null &&
+        (accountButton(dom)?.getAttribute("data-bn-account-state") ?? "") !== "authenticated",
+      "failed C reassert did not clear to guest",
+    );
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Carol");
+
+    // Return C's allowed response while Guest: response is stale, clipboard stays empty,
+    // and the pending action must be cleared by actionId while its sent mark remains.
+    await React.act(async () => {
+      rpcGate.resolve();
+      await Promise.resolve();
+    });
+    fake.rpcGate = null;
+    await flushApp(12);
+    expect(clipboard.writes).toHaveLength(0);
+    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(1);
+    expect(dom.container.textContent).not.toContain("已复制带参");
+
+    // Logging in again without clicking copy must never re-send consume_copy_quota.
+    const displayName = reloginEmail === "a@example.com" ? "Alice" : "Carol";
+    await loginWithPassword(dom, reloginEmail, "secret", displayName);
+    await flushApp(12);
+    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(1);
+    expect(clipboard.writes).toHaveLength(0);
+    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
+    expect(fake.listCalls).toHaveLength(0);
+  } finally {
+    clipboard.restore();
+    dom.restore();
+  }
+}
+
+it("single Guest copy click never double-consumes after C allowed response returns stale then same-account C relogin", async () => {
+  await runStaleAllowedCopyReloginRegression("c@example.com");
+});
+
+it("single Guest copy click never double-consumes after C allowed response returns stale then switch-account A relogin", async () => {
+  await runStaleAllowedCopyReloginRegression("a@example.com");
+});
+
+it("single Guest copy click with a valid allowed response consumes once and writes clipboard once", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
+  const clipboard = installFakeClipboard();
+  const detail = makeEntryDetail({ slug: "fable-copy-single-valid", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openFablePromptCopyForGuest(dom);
+    await submitPasswordLogin(dom, "c@example.com", "secret-c");
+    await flushApp(16);
+    await waitForAccountAuthenticated(dom, "Carol");
+    await waitForMini(
+      () => clipboard.writes.length === 1,
+      "valid copy did not write clipboard once",
+    );
+    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(1);
+    expect(clipboard.writes).toHaveLength(1);
+  } finally {
+    clipboard.restore();
+    dom.restore();
+  }
+});
+
+async function runRecoveryUnlockResumesOnceAfterCProfileFirst(
+  kind: "github-retry" | "password-to-github",
+) {
+  const fake = new FakeSupabaseClient();
+  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
+  const clipboard = installFakeClipboard();
+  const detail = makeEntryDetail({
+    slug: `fable-recovery-unlock-resume-${kind}`,
+    name: "Fable Draft",
+  });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openFablePromptCopyForGuest(dom);
+    let firstExchange: ReturnType<typeof createDeferred<Session>> | null = null;
+    let secondExchange: ReturnType<typeof createDeferred<Session>> | null = null;
+    let bPasswordGate: ReturnType<typeof createDeferred<Session>> | null = null;
+    if (kind === "github-retry") {
+      firstExchange = fake.deferExchange();
+      secondExchange = fake.deferExchange();
+      await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+      await flushApp(2);
+      await waitForMini(
+        () => fake.exchangeCodes.length === 1,
+        "first GitHub exchange did not start",
+      );
+      await clickElement(byTestId(dom.container, "auth-cancel-oauth")[0]);
+      await flushApp(2);
+      await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+      await flushApp(2);
+      await waitForMini(
+        () => fake.exchangeCodes.length === 2,
+        "second GitHub exchange did not start",
+      );
+    } else {
+      bPasswordGate = fake.deferPassword("b@example.com");
+      await submitPasswordLogin(dom, "b@example.com", "secret-b");
+      await flushApp(2);
+      await closeAuthDialog(dom);
+      await openAuthDialog(dom);
+      secondExchange = fake.deferExchange();
+      await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+      await flushApp(2);
+      await waitForMini(() => fake.exchangeCodes.length === 1, "GitHub exchange did not start");
+    }
+
+    const cSession = fake.createSessionForEmail("c@example.com");
+    const bSession = fake.createSessionForEmail("b@example.com");
+    // C's profile returns first and C authenticates before the canceled B attempt lands late.
+    secondExchange?.resolve(cSession);
+    await waitForMini(
+      () => fake.profileRequests.includes("user-c"),
+      "C profile fetch did not start",
+    );
+    await waitForAccountAuthenticated(dom, "Carol");
+    await flushApp(6);
+    expect(fake.currentSession?.user.id).toBe("user-c");
+
+    // B arrives late from the canceled first attempt, starting recovery of C while the
+    // pending copy still has not been dispatched.
+    if (kind === "github-retry") {
+      firstExchange?.resolve(bSession);
+    } else {
+      bPasswordGate?.resolve(bSession);
+    }
+    await flushApp(12);
+    await waitForAccountAuthenticated(dom, "Carol");
+    await waitForMini(
+      () => clipboard.writes.length === 1,
+      "recovery unlock did not resume the pending copy once for C",
+    );
+    const consumeCalls = fake.rpcCalls.filter((call) => call.name === "consume_copy_quota");
+    expect(consumeCalls).toHaveLength(1);
+    expect(consumeCalls[0]?.sessionUserId).toBe("user-c");
+    expect(consumeCalls[0]?.fetchedTokenUserId).toBe("user-c");
+    expect(consumeCalls[0]?.authHeader).toBe(`Bearer ${cSession.access_token}`);
+    expect(clipboard.writes).toHaveLength(1);
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(fake.profileRequests).toContain("user-c");
+    expect(fake.rpcCalls.filter((call) => call.sessionUserId === "user-b")).toHaveLength(0);
+    expect(dom.container.textContent).not.toContain("Bob");
+    expect(fake.currentSession?.user.id).toBe("user-c");
+  } finally {
+    clipboard.restore();
+    dom.restore();
+  }
+}
+
+it("recovery unlock resumes pending copy once for GitHub cancel+retry when C profile returns before late B", async () => {
+  await runRecoveryUnlockResumesOnceAfterCProfileFirst("github-retry");
+});
+
+it("recovery unlock resumes pending copy once for password-cancel then GitHub when C profile returns before late B", async () => {
+  await runRecoveryUnlockResumesOnceAfterCProfileFirst("password-to-github");
+});
+
+it("failed C reassert cleanup inside recovery lock clears late A storage so remount stays Guest", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-in-window-cleanup", name: "Fable Draft" });
+  let mounted = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(mounted.dom, "a@example.com", "secret-a", "Alice");
+    const setGate = fake.deferSetSession();
+    await fake.activateSession(fake.createSessionForEmail("c@example.com"), "SIGNED_IN");
+    await flushApp(4);
+    expect(fake.setSessionCalls.length).toBeGreaterThanOrEqual(1);
+
+    // Start C login while recovery(setSession A) is still pending, within the 1.5s window.
+    await loginWithPassword(mounted.dom, "c@example.com", "secret-c", "Carol");
+    const cSession = fake.currentSession;
+    if (!cSession) throw new Error("expected C session");
+    fake.failSetSessionForToken(cSession.access_token, {
+      name: "AuthApiError",
+      code: "AUTH_SESSION_ERROR",
+      message: "reassert C failed",
+    });
+    await React.act(async () => {
+      setGate.resolve();
+      await Promise.resolve();
+    });
+    await flushApp(16);
+
+    expect(fake.currentSession).toBeNull();
+    expect(accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(mounted.dom.container.textContent).not.toContain("Carol");
+
+    mounted.dom.restore();
+    mounted = await mountRealApp({ entry: "fable", detail, client: fake });
+    await flushApp(10);
+    expect(fake.currentSession).toBeNull();
+    expect(accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(mounted.dom.container.textContent).not.toContain("Alice");
+    expect(mounted.dom.container.textContent).not.toContain("Carol");
+    expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(1);
+  } finally {
+    mounted.dom.restore();
+  }
+}, 15000);
+
+it("token-guarded cleanup preserves a newer C session written after the last read and remounts as C", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-narrow-token-cleanup", name: "Fable Draft" });
+  let mounted = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(mounted.dom, "a@example.com", "secret-a", "Alice");
+    const setGate = fake.deferSetSession();
+    await fake.activateSession(fake.createSessionForEmail("c@example.com"), "SIGNED_IN");
+    await flushApp(4);
+    await loginWithPassword(mounted.dom, "c@example.com", "secret-c", "Carol");
+    const cSession = fake.currentSession;
+    if (!cSession) throw new Error("expected C session");
+    fake.failSetSessionForToken(cSession.access_token, {
+      name: "AuthApiError",
+      code: "AUTH_SESSION_ERROR",
+      message: "reassert C failed",
+    });
+    const newerCSession = fake.createSessionForEmail("c@example.com");
+    fake.beforeGuardedSignOutLocal = () => {
+      // C lands in storage after cleanup's last read but before atomic removal.
+      fake.setCurrentSessionSilently(newerCSession);
+    };
+    await React.act(async () => {
+      setGate.resolve();
+      await Promise.resolve();
+    });
+    await flushApp(16);
+
+    expect(fake.currentSession?.access_token).toBe(newerCSession.access_token);
+    expect(fake.currentSession?.user.id).toBe("user-c");
+
+    mounted.dom.restore();
+    mounted = await mountRealApp({ entry: "fable", detail, client: fake });
+    await waitForAccountAuthenticated(mounted.dom, "Carol");
+    expect(fake.currentSession?.access_token).toBe(newerCSession.access_token);
+    expect(mounted.dom.container.textContent).not.toContain("Alice");
+    expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(1);
+    expect(fake.profileRequests).toContain("user-c");
+  } finally {
+    mounted.dom.restore();
+  }
+}, 15000);
 
 it("wires App, both studio entries, and the drawer through the same publication source and submit handler", () => {
   const rendererRoot = path.resolve(import.meta.dirname, "..");

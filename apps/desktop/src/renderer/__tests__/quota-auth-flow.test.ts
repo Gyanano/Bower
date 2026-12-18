@@ -47,7 +47,11 @@ import {
   SUPABASE_UNCONFIGURED_MESSAGE,
   type SupabaseRpcLike,
 } from "@/lib/quota-state";
-import { createRendererSupabaseClient, resolveSupabaseConfig } from "@/lib/supabase-client";
+import {
+  createPkceSafeStorage,
+  createRendererSupabaseClient,
+  resolveSupabaseConfig,
+} from "@/lib/supabase-client";
 import { authFeedback } from "../components/lab/QuotaDialogs";
 import { normalizeSupabaseError } from "../lib/quota-state";
 
@@ -75,6 +79,7 @@ function makeProfileState(overrides?: {
 }
 
 const SAMPLE_PENDING: PendingCopyAction = {
+  actionId: "copy-action-sample",
   effectSlug: "darkroom-compare-curtain",
   copyKind: "react",
   sourceApp: "desktop",
@@ -93,11 +98,17 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     });
     expect(gated.kind).toBe("login-required");
     if (gated.kind !== "login-required") throw new Error("expected login gate");
-    expect(gated.pending).toEqual(SAMPLE_PENDING);
-    expect(gated.state.pending).toEqual(SAMPLE_PENDING);
+    expect(gated.pending).toMatchObject({
+      ...SAMPLE_PENDING,
+      actionId: expect.any(String),
+    });
+    expect(typeof gated.pending.actionId).toBe("string");
+    expect(gated.pending.actionId.length).toBeGreaterThan(0);
+    expect(gated.pending.actionId).not.toBe(SAMPLE_PENDING.actionId);
+    expect(gated.state.pending).toEqual(gated.pending);
 
     const loggedIn = makeProfileState({ pending: gated.state.pending });
-    expect(loggedIn.pending).toEqual(SAMPLE_PENDING);
+    expect(loggedIn.pending).toEqual(gated.pending);
 
     const rpc = vi.fn(async () => ({
       data: {
@@ -1908,6 +1919,81 @@ it("maps jwt and refresh auth keywords to fixed copy without leaking raw backend
     expect(normalized.message).toBe("请求过于频繁，请稍后再试");
     expect(normalized.message).not.toContain(message);
   }
+});
+
+it("assigns a unique actionId per copy action and marks dispatched before consume_copy_quota is sent", async () => {
+  const first = gateCopyRequest(createInitialQuotaState(), {
+    effectSlug: "darkroom-compare-curtain",
+    copyKind: "prompt",
+    content: "prompt one",
+    paramsSnapshot: {},
+  });
+  const second = gateCopyRequest(createInitialQuotaState(), {
+    effectSlug: "darkroom-compare-curtain",
+    copyKind: "prompt",
+    content: "prompt one",
+    paramsSnapshot: {},
+  });
+  expect(first.pending.actionId).not.toBe(second.pending.actionId);
+
+  const order: string[] = [];
+  const rpc = vi.fn(async () => {
+    order.push("rpc");
+    return {
+      data: {
+        allowed: true,
+        remaining: 1,
+        free_remaining: 1,
+        bonus_remaining: 0,
+        tier: "free",
+        reason: "consumed",
+      },
+      error: null,
+    };
+  });
+  await executeQuotaCopy(makeProfileState({ pending: first.pending }), first.pending, {
+    client: makeClient(rpc),
+    writeClipboard: async () => true,
+    beforeConsume: () => order.push("beforeConsume"),
+  });
+  expect(order).toEqual(["beforeConsume", "rpc"]);
+});
+
+it("token-guarded local signOut deletes only the actual expected session and preserves a newer C write", async () => {
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, value);
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+  };
+  const pkceSafe = createPkceSafeStorage(storage);
+  const sessionKey = "sb-test-auth-token";
+  const verifierKey = "sb-test-auth-code-verifier";
+  store.set(sessionKey, JSON.stringify({ access_token: "token-a" }));
+  store.set(`${sessionKey}-user`, JSON.stringify({ id: "user-a" }));
+  store.set(verifierKey, "pkce-verifier");
+
+  pkceSafe.beginLocalSignOut(["token-a"]);
+  // A newer C session lands after the last read but before removeItem executes.
+  store.set(sessionKey, JSON.stringify({ access_token: "token-c" }));
+  await pkceSafe.storage.removeItem(sessionKey);
+  await pkceSafe.storage.removeItem(`${sessionKey}-user`);
+  expect(store.get(sessionKey)).toBe(JSON.stringify({ access_token: "token-c" }));
+  expect(pkceSafe.didPreserveDifferentSession()).toBe(true);
+  pkceSafe.endLocalSignOut();
+  expect(store.get(verifierKey)).toBe("pkce-verifier");
+
+  // Once matched against the actual current token, removal proceeds and verifier survives.
+  pkceSafe.beginLocalSignOut(["token-c"]);
+  await pkceSafe.storage.removeItem(sessionKey);
+  expect(store.has(sessionKey)).toBe(false);
+  expect(pkceSafe.didPreserveDifferentSession()).toBe(false);
+  pkceSafe.endLocalSignOut();
+  expect(store.get(verifierKey)).toBe("pkce-verifier");
 });
 
 it("keeps the missing profile diagnostic code without displaying SQL instructions", async () => {
