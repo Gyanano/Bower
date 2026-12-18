@@ -179,6 +179,8 @@ export const InspirationScopeCountsSchema = z.strictObject({
 export type InspirationScopeCounts = z.infer<typeof InspirationScopeCountsSchema>;
 
 export interface VaultStatus {
+  /** True only during the open that created vault.json. Never persisted. */
+  createdThisSession?: boolean;
   isOpen: boolean;
   vaultDir: string | null;
   cacheDir: string | null;

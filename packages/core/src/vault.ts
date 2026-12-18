@@ -264,6 +264,7 @@ export interface ImportExtensionClipResult {
 }
 
 interface VaultContext {
+  readonly createdThisSession: boolean;
   readonly vaultDir: string;
   readonly cacheDir: string;
   readonly canonicalBlobsRoot: string;
@@ -1605,6 +1606,7 @@ export class VaultManager {
     return {
       isOpen: true,
       vaultDir: params.ctx.vaultDir,
+      ...(params.ctx.createdThisSession ? { createdThisSession: true } : {}),
       cacheDir: params.ctx.cacheDir,
       indexDbPath: params.ctx.indexManager.dbPath,
       manifest: params.ctx.manifest,
@@ -2304,6 +2306,7 @@ export class VaultManager {
 
               const candidateEpoch = this.vaultEpochCounter + 1;
               const candidateCtx: VaultContext = {
+                createdThisSession: shouldWriteNewManifest,
                 vaultDir: resolvedVault,
                 cacheDir,
                 canonicalBlobsRoot,
@@ -2444,6 +2447,7 @@ export class VaultManager {
 
             const candidateEpoch = this.vaultEpochCounter + 1;
             const candidateCtx: VaultContext = {
+              createdThisSession: shouldWriteNewManifest,
               vaultDir: resolvedVault,
               cacheDir,
               canonicalBlobsRoot,
@@ -2731,6 +2735,7 @@ export class VaultManager {
 
       const candidateEpoch = this.vaultEpochCounter + 1;
       const candidateCtx: VaultContext = {
+        createdThisSession: shouldWriteNewManifest,
         vaultDir: resolvedVault,
         cacheDir,
         canonicalBlobsRoot,

@@ -35,3 +35,24 @@ export const FABLE_EFFECT_SOURCES: Readonly<Record<string, string>> = {
   decode:
     "import { useEffect, useState } from 'react'\n\nconst POOL = '01<>/{}[]=+*#%&'\n\nexport default function DecodeText({\n  speed = 46,\n  tail = 5,\n  size = 26,\n}) {\n  const text = 'cubic-bezier(.32,.72,0,1)'\n  const [round, setRound] = useState(0)\n  const [head, setHead] = useState(0)\n\n  useEffect(() => {\n    const start = performance.now()\n    let frame = 0\n    const tick = (now) => {\n      const next = (now - start) / speed\n      setHead(next)\n      if (next < text.length + tail) frame = requestAnimationFrame(tick)\n    }\n    frame = requestAnimationFrame(tick)\n    return () => cancelAnimationFrame(frame)\n  }, [round, speed, tail])\n\n  return (\n    <button\n      onClick={() => setRound((n) => n + 1)}\n      className=\"whitespace-pre px-4 py-12 font-mono tracking-[-.02em] text-[#F1F3F5]\"\n      style={{ fontSize: size * 0.9 }}\n    >\n      {[...text].map((glyph, i) => {\n        if (i < head - tail) return <span key={i}>{glyph}</span>\n        if (i < head) return <span key={i} className=\"text-[#7D838B]\">{POOL[(i * 7 + Math.floor(head * 3)) % POOL.length]}</span>\n        return <span key={i}> </span>\n      })}\n    </button>\n  )\n}\n",
 };
+
+// Workshop template only. Never add it to the public catalog or seed data.
+export const BUILTIN_SWITCH_SOURCE = `import { useState } from "react";
+
+export default function Switch() {
+  const [on, setOn] = useState(false);
+  return (
+    <button type="button" role="switch" aria-label="开关"
+      aria-checked={on} onClick={() => setOn(!on)}
+      style={{
+        width: 72, height: 40, padding: 4, border: 0, borderRadius: 24,
+        cursor: "pointer", background: on ? "#187758" : "#71717a",
+      }}>
+      <span style={{
+        display: "block", width: 32, height: 32, borderRadius: "50%",
+        background: "white", transform: on ? "translateX(32px)" : "none",
+        boxShadow: "0 2px 5px #0003",
+      }} />
+    </button>
+  );
+}`;
