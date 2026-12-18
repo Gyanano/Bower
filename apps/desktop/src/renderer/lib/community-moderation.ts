@@ -349,7 +349,7 @@ export const COMMUNITY_MODERATION_CONTRACT = {
     title:
       "trim then 1..120 Unicode code points; empty or over-limit rejects INVALID_INPUT before RPC, full trimmed value sent without truncation",
     summary:
-      "trim then 0..2000 Unicode code points (empty allowed); over-limit rejects INVALID_INPUT before RPC, full trimmed value sent without truncation",
+      "trim then 0..2000 Unicode code points (empty allowed; empty/blank normalized to ''); over-limit rejects INVALID_INPUT before RPC, full trimmed value sent without truncation; applies to new drafts and metadata updates",
     responseStatus:
       "ok:true only accepts status === 'published' || status === 'pending'; missing/empty/unknown => INVALID_RESPONSE, no guessing to pending and no retry",
   },
@@ -382,7 +382,7 @@ export const COMMUNITY_MODERATION_CONTRACT = {
         p_title: "string (trimmed 1..120 Unicode code points, full value sent without truncation)",
         p_category: "PublishCategory (7 values, required; missing/invalid rejected before RPC)",
         p_summary:
-          "string (trimmed 0..2000 Unicode code points, empty allowed, full value sent without truncation)",
+          "string (trimmed 0..2000 Unicode code points, empty/blank normalized to '', full value sent without truncation; applies to new and updated drafts)",
         p_code_tsx:
           "string (explicit code raw when codeTsx provided, else generated legacy snippet)",
         p_prompt_template:
@@ -435,7 +435,8 @@ export const COMMUNITY_MODERATION_CONTRACT = {
         p_effect_id: "string",
         p_title: "string (trimmed 1..120 Unicode code points)",
         p_category: "PublishCategory (7 values)",
-        p_summary: "string (trimmed <= 2000 Unicode code points; empty allowed)",
+        p_summary:
+          "string (trimmed 0..2000 Unicode code points, empty/blank normalized to '', full value sent without truncation; applies to new and updated drafts)",
       },
       immutableFields: [
         "source_kind",

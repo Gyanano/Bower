@@ -423,6 +423,15 @@ describe("community moderation P0 contract", () => {
     expect(
       validatePublishFormContract({
         title: "Title",
+        summary: "   ",
+        category: "card",
+        rightsDeclared: true,
+        sourceKind: "original",
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      validatePublishFormContract({
+        title: "Title",
         summary: "简😀".repeat(1000),
         category: "card",
         rightsDeclared: true,
@@ -920,6 +929,47 @@ describe("updateMyCommunityEffect", () => {
       category: "text",
       summary: "",
       updatedAt: "2026-12-19T13:00:00.000Z",
+    });
+
+    rpc.mockImplementationOnce(async () => ({
+      data: {
+        ok: true,
+        id: "effect-3",
+        status: "draft",
+        title: "Draft Title",
+        category: "text",
+        summary: "",
+        updatedAt: "2026-12-19T14:00:00.000Z",
+      },
+      error: null,
+    }));
+    const clearedSummary = await updateMyCommunityEffect(client, {
+      effectId: " effect-3 ",
+      title: "  Draft Title  ",
+      category: "text",
+      summary: "",
+    });
+    const clearedParams = rpc.mock.calls[rpc.mock.calls.length - 1]?.[1] ?? {};
+    expect(Object.keys(clearedParams).sort()).toEqual([
+      "p_category",
+      "p_effect_id",
+      "p_summary",
+      "p_title",
+    ]);
+    expect(clearedParams).toEqual({
+      p_effect_id: "effect-3",
+      p_title: "Draft Title",
+      p_category: "text",
+      p_summary: "",
+    });
+    expect(clearedSummary).toEqual({
+      ok: true,
+      id: "effect-3",
+      status: "draft",
+      title: "Draft Title",
+      category: "text",
+      summary: "",
+      updatedAt: "2026-12-19T14:00:00.000Z",
     });
   });
 

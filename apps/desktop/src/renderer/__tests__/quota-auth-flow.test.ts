@@ -795,9 +795,9 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(whitespaceSummary.ok).toBe(true);
     expect(rpc.mock.calls[2]?.[1]?.p_summary).toBe("");
 
-    const summary2000 = "简😀".repeat(1000);
+    const summary2000 = "😀".repeat(2000);
     expect([...summary2000]).toHaveLength(2000);
-    expect(summary2000.length).toBe(3000);
+    expect(summary2000.length).toBe(4000);
     const summaryAccepted = await submitCommunityEffect(client, {
       ...base,
       summary: `  ${summary2000}  `,
@@ -806,6 +806,15 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     args = rpc.mock.calls[3]?.[1] ?? {};
     expect(args.p_summary).toBe(summary2000);
     expect([...(args.p_summary as string)]).toHaveLength(2000);
+
+    const mixedSummary2000 = "简😀".repeat(1000);
+    expect([...mixedSummary2000]).toHaveLength(2000);
+    const mixedSummaryAccepted = await submitCommunityEffect(client, {
+      ...base,
+      summary: mixedSummary2000,
+    });
+    expect(mixedSummaryAccepted.ok).toBe(true);
+    expect(rpc.mock.calls[4]?.[1]?.p_summary).toBe(mixedSummary2000);
 
     for (const invalidTitle of ["", "   ", "😀".repeat(121), `${"组件😀".repeat(40)}x`]) {
       const blockedRpc = vi.fn();
