@@ -419,7 +419,7 @@ export function createMockBowerHostBridge(options?: {
 
   const appInfo: AppInfo = {
     name: "Bower",
-    version: "3.0.0-alpha.0",
+    version: "3.0.0",
     platform: normalizeBowerPlatform("other"),
     arch: "x64",
     electronVersion: "45.7.0",
