@@ -8,6 +8,7 @@ import {
   STARTER_DEMO_BOARD_SLUG,
   STARTER_DEMO_COMPONENT_SLUGS,
   STARTER_DEMO_INSPIRATION_IDS,
+  STARTER_DEMO_INSPIRATION_SPECS,
   STARTER_DEMO_TASTE_SLUG,
   VaultManager,
 } from "@bower/core";
@@ -339,4 +340,36 @@ describe("[STD-B3] MainWindowLifecycleCoordinator single-window bootstrap & send
     router.markHandshakeReady(w.win.webContents);
     expect(w.sentLinks).toHaveLength(2);
   });
+});
+
+it("loads five packaged stills with matching photography metadata and usable thumbnails", async () => {
+  const originals = await loadStarterDemoImages({
+    resourceDirOverride: path.resolve(import.meta.dirname, "../../../resources/starter-demo"),
+  });
+  expect(STARTER_DEMO_INSPIRATION_SPECS.map((s) => s.title)).toEqual([
+    "纸脊晨光",
+    "深蓝折射",
+    "陶土切面",
+    "雾中叶影",
+    "暗房余温",
+  ]);
+  let bytes = 0;
+  for (const spec of STARTER_DEMO_INSPIRATION_SPECS) {
+    const image = originals[spec.id];
+    if (!image) throw new Error(spec.id);
+    expect(image.byteLength).toBeGreaterThan(1024);
+    bytes += image.byteLength;
+    expect(await sharp(image).metadata()).toMatchObject({
+      format: "webp",
+      width: 960,
+      height: 640,
+      space: "srgb",
+    });
+    expect(spec.tags).toHaveLength(3);
+    for (const width of [96, 240]) {
+      const thumb = await sharp(image).resize(width).toBuffer({ resolveWithObject: true });
+      expect(thumb.info.width).toBe(width);
+    }
+  }
+  expect(bytes).toBeLessThanOrEqual(330 * 1024);
 });
