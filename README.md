@@ -9,7 +9,7 @@
   ·
   <a href="https://bower-web-gyanano.vercel.app/docs"><strong>阅读完整文档（快速开始与使用指南）→</strong></a>
   ·
-  <a href="https://github.com/Gyanano/Bower/releases">下载桌面端（Windows / macOS）</a>
+  <a href="https://github.com/Gyanano/Bower/releases">下载 Windows x64 桌面端（安装版 / 便携版）与浏览器扩展（macOS 桌面端包暂未发布）</a>
   ·
   <a href="https://bower-web-gyanano.vercel.app/docs/guide/browser-extension">浏览器扩展</a>
 </p>
@@ -26,7 +26,7 @@
 
 ## 3 步快速开始
 
-1. 前往 [Releases](https://github.com/Gyanano/Bower/releases) 下载并安装 Windows / macOS 桌面端（免登录、打开即自动建库）。
+1. 前往 [Releases](https://github.com/Gyanano/Bower/releases) 下载并安装 Windows x64 桌面端（`.exe` 安装版或 `.zip` 便携版；免登录、打开即自动建库），也可下载浏览器扩展（`bower-extension-v0.3.0.zip`，在 Chrome / Edge 中以「加载已解压的扩展程序」方式加载，详见[浏览器扩展文档](https://bower-web-gyanano.vercel.app/docs/guide/browser-extension)）；macOS 桌面端包暂未发布，暂无 macOS 发布包。
 2. 拖入你的第一批灵感图、MP4 动效或按 `Ctrl/⌘ + V` 粘贴截图，30 秒点亮顶部「我的审美名片」。
 3. 进入左侧「我的组件库」，直接点击 **「+ 新建组件」** 或选素材 **「对照参考」** 编写并导出离线预览包。
 
