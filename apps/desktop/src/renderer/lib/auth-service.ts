@@ -166,7 +166,7 @@ function normalizedOAuthError(error: unknown): AuthActionResult {
       return fail("GitHub 授权未完成，请重试");
     }
     if (reason === "oauth_external_url_blocked" || record.code === "EXTERNAL_URL_BLOCKED") {
-      return fail("外部授权地址不在允许的 Supabase 域名内");
+      return fail("登录地址无效，请重新发起登录");
     }
     if (reason === "oauth_no_active_flow") {
       return fail("GitHub 登录流程尚未开始，请重试");

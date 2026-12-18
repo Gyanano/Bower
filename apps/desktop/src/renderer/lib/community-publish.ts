@@ -44,7 +44,7 @@ export async function submitCommunityEffect(
       error: {
         kind: "unconfigured",
         code: "SUPABASE_UNCONFIGURED",
-        message: "Supabase 环境变量未配置，无法提交组件审核",
+        message: "账号服务暂不可用，无法提交审核",
       },
     };
   }

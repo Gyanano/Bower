@@ -317,8 +317,8 @@ export function BowerNextShell({
                 onlineAccount
                   ? `${planLabel}${identity ? ` · ${identity}` : ""} · 点击查看剩余次数或退出登录`
                   : offline
-                    ? "当前离线，联网后可登录使用云端配额"
-                    : "登录 / 注册 Supabase 账号，云端复制配额与发布"
+                    ? "当前离线，联网登录后可查看复制次数"
+                    : "登录后可同步复制次数和提交组件"
               }
             >
               {onlineAccount || !offline ? (
@@ -345,8 +345,8 @@ export function BowerNextShell({
                 onlineAccount
                   ? `${planLabel}${identity ? ` · ${identity}` : ""}`
                   : offline
-                    ? "当前离线，联网后可登录使用云端配额"
-                    : "登录 / 注册 Supabase 账号"
+                    ? "当前离线，联网登录后可查看复制次数"
+                    : "登录或注册 Bower 账号"
               }
             >
               {onlineAccount || !offline ? (

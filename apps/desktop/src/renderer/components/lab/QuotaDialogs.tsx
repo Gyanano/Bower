@@ -536,7 +536,7 @@ export function AuthDialog({
         {busyAction === "github" && (
           <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
         )}
-        使用 GitHub 登录（PKCE）
+        使用 GitHub 登录
       </button>
 
       {busyAction === "github" && (
@@ -581,8 +581,7 @@ export function AuthDialog({
       )}
 
       <p className="m-0 text-[11px] leading-relaxed" style={{ color: BN_TOKENS.dim }}>
-        使用真实 Supabase Auth：支持邮箱 6 位验证码、邮箱密码与 GitHub PKCE。
-        会话通过桌面端系统加密存储保存，不会写入 Vault。
+        可用邮箱验证码、密码或 GitHub 登录。 登录信息不会写入素材库。
       </p>
     </ModalShell>
   );
@@ -611,7 +610,7 @@ export function ZeroQuotaDialog({
     >
       <p className="m-0 text-[13px] leading-relaxed" style={{ color: BN_TOKENS.dim }}>
         当前参数已保留。免费 2
-        次是一次性额度，用完后不再结转；可以继续调参，或选择一种方式补充次数。客户端不会伪造或直接修改配额。
+        次是一次性额度，用完后不再结转；可以继续调参，或选择一种方式补充次数。剩余次数以账号显示为准。
       </p>
 
       <div className="grid gap-4 md:grid-cols-2">
@@ -693,7 +692,7 @@ export function ZeroQuotaDialog({
           className="cursor-pointer select-none text-[12px] font-medium"
           style={{ color: BN_TOKENS.dim }}
         >
-          Qualified Use 防刷铁律 · {QUALIFIED_USE_RULES.length} 条规则
+          有效使用条件 · {QUALIFIED_USE_RULES.length} 条规则
         </summary>
         <ul className="m-0 mt-3 grid list-none gap-1.5 p-0 md:grid-cols-2">
           {QUALIFIED_USE_RULES.map((rule) => (

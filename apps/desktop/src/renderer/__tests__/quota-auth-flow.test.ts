@@ -188,7 +188,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(html).toContain("每日 0 点重置");
     expect(html).not.toContain("次 / 月");
     expect(html).not.toContain("月 15");
-    expect(html).toContain("不会伪造或直接修改配额");
+    expect(html).toContain("剩余次数以账号显示为准");
     expect(html).not.toContain(["模拟", "开通"].join(""));
     expect(onUpgradePro).not.toHaveBeenCalled();
     expect(onOpenPublish).not.toHaveBeenCalled();
@@ -244,7 +244,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       expect(result.outcome).toBe("error");
       expect(result.error?.kind).toBe("migration-missing");
       expect(result.message).toBe(SUPABASE_MIGRATION_MESSAGE);
-      expect(result.message).toContain("supabase/migrations/20261216_001_bower_auth_and_quota.sql");
+      expect(result.message).toContain("账号服务尚未就绪");
       expect(result.state.quota).toBe(state.quota);
       expect(result.state.pending).toEqual(SAMPLE_PENDING);
       expect(result.wroteClipboard).toBe(false);
@@ -273,7 +273,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(result.outcome).toBe("error");
     expect(result.error?.kind).toBe("unconfigured");
     expect(result.message).toBe(SUPABASE_UNCONFIGURED_MESSAGE);
-    expect(result.message).toContain("VITE_SUPABASE_URL");
+    expect(result.message).toContain("暂时无法登录");
     expect(result.wroteClipboard).toBe(false);
   });
 
@@ -448,9 +448,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(failed.ok).toBe(false);
     if (!failed.ok) {
       expect(failed.error.kind).toBe("migration-missing");
-      expect(failed.error.message).toContain(
-        "supabase/migrations/20261216_001_bower_auth_and_quota.sql",
-      );
+      expect(failed.error.message).toContain("账号服务尚未就绪");
     }
   });
 
@@ -560,7 +558,8 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(html).toContain("光幕裁切位置 0.63");
     expect(html).toContain("双相暗房对比光幕");
     expect(html).toContain('data-testid="auth-memory-storage-warning"');
-    expect(html).toContain("GitHub 登录（PKCE）");
+    expect(html).toContain("使用 GitHub 登录");
+    expect(html).not.toMatch(/Supabase|PKCE|VITE_/i);
     expect(html).toContain("邮箱验证码");
     expect(html).not.toContain("本地登录");
     expect(html).not.toContain(["模拟", "登录"].join(""));
@@ -572,6 +571,6 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       }),
     );
     expect(unconfiguredHtml).toContain('data-testid="auth-unconfigured-warning"');
-    expect(unconfiguredHtml).toContain("VITE_SUPABASE_URL");
+    expect(unconfiguredHtml).toContain("暂时无法登录");
   });
 });
