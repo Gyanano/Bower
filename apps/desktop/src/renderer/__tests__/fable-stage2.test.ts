@@ -88,7 +88,9 @@ describe("Fable 5.2 Stage 2 effects library", () => {
     expect(FABLE_EFFECTS).toHaveLength(19);
     expect(Object.keys(FABLE_EFFECT_COMPONENTS).sort()).toEqual([...EXPECTED_EFFECT_IDS].sort());
     expect(Object.keys(FABLE_EFFECT_SOURCES).sort()).toEqual([...EXPECTED_EFFECT_IDS].sort());
-    expect(Object.keys(FABLE_EFFECT_DEMOS).sort()).toEqual([...EXPECTED_EFFECT_IDS].sort());
+    expect(Object.keys(FABLE_EFFECT_DEMOS).sort()).toEqual(
+      EXPECTED_EFFECT_IDS.filter((id) => id !== "dotphase").sort(),
+    );
     expect(FABLE_EFFECTS.filter((effect) => effect.pick)).toHaveLength(4);
     expect(FABLE_EFFECT_CATEGORIES).toHaveLength(8);
     for (const effect of FABLE_EFFECTS) {
@@ -116,6 +118,27 @@ describe("Fable 5.2 Stage 2 effects library", () => {
     }
     expect(getFableEffect("tilt")?.name).toBe("倾斜登机牌");
     expect(getFableEffect("missing")).toBeNull();
+  });
+
+  it("does not auto-demo dotphase or register immediate-resolve demo scripts", () => {
+    // dotphase plays via its own CSS animation; it must not install a no-op demo handler
+    // that would spin DemoDriver.loop as a microtask busy loop.
+    expect(FABLE_EFFECT_DEMOS.dotphase).toBeUndefined();
+    expect(Object.keys(FABLE_EFFECT_DEMOS).sort()).toEqual(
+      EXPECTED_EFFECT_IDS.filter((id) => id !== "dotphase").sort(),
+    );
+    for (const [id, script] of Object.entries(FABLE_EFFECT_DEMOS)) {
+      const source = script.toString();
+      expect(source, id).not.toMatch(/=>\s*\{\s*(void\s+\w+\s*;?\s*)?\}/);
+      expect(source, id).toMatch(/await\s+d\.(wait|move)\(/);
+    }
+    const driverSource = fs.readFileSync(
+      path.join(RENDERER_ROOT, "components", "effects", "fable", "FableEffectInstance.tsx"),
+      "utf8",
+    );
+    expect(driverSource).toContain("const started = performance.now();");
+    expect(driverSource).toContain("performance.now() - started < 40");
+    expect(driverSource).toContain("await this.wait(120);");
   });
 
   it("renders all 19 real effect components inside the preview wrapper in gallery mode", () => {

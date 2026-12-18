@@ -911,9 +911,6 @@ export const FABLE_EFFECT_DEMOS: Readonly<Record<string, (d: FableDemoDriver) =>
     d.leave();
     await d.wait(700);
   },
-  dotphase: async (d: FableDemoDriver) => {
-    void d;
-  },
   toasts: async (d: FableDemoDriver) => {
     await d.wait(600);
     d.click();

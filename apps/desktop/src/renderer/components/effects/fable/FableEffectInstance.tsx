@@ -39,7 +39,9 @@ class DemoDriver implements FableDemoDriver {
   async loop(script: (d: FableDemoDriver) => Promise<void>): Promise<void> {
     await this.wait(200 + Math.random() * 900);
     while (!this.dead && this.root) {
+      const started = performance.now();
       await script(this);
+      if (!this.dead && this.root && performance.now() - started < 40) await this.wait(120);
     }
   }
 
