@@ -306,7 +306,8 @@ describe("Fable 5.2 Stage 3 Fable account overlay", () => {
       }),
     );
     expect(guestHtml).toContain("登录 / 注册 Bower");
-    expect(guestHtml).toContain("Supabase 邮箱验证码");
+    expect(guestHtml).toContain("用邮箱验证码、密码或 GitHub 登录");
+    expect(guestHtml).not.toMatch(/Supabase|PKCE/i);
     expect(guestHtml).not.toContain(["模", "拟", "登", "录"].join(""));
   });
 });

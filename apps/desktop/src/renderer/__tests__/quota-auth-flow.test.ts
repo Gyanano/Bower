@@ -28,6 +28,8 @@ import {
   type SupabaseRpcLike,
 } from "@/lib/quota-state";
 import { createRendererSupabaseClient, resolveSupabaseConfig } from "@/lib/supabase-client";
+import { authFeedback } from "../components/lab/QuotaDialogs";
+import { normalizeSupabaseError } from "../lib/quota-state";
 
 function makeClient(rpcImpl: SupabaseRpcLike["rpc"]): SupabaseRpcLike {
   return { rpc: rpcImpl };
@@ -188,7 +190,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(html).toContain("每日 0 点重置");
     expect(html).not.toContain("次 / 月");
     expect(html).not.toContain("月 15");
-    expect(html).toContain("不会伪造或直接修改配额");
+    expect(html).toContain("剩余次数以账号显示为准");
     expect(html).not.toContain(["模拟", "开通"].join(""));
     expect(onUpgradePro).not.toHaveBeenCalled();
     expect(onOpenPublish).not.toHaveBeenCalled();
@@ -244,7 +246,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       expect(result.outcome).toBe("error");
       expect(result.error?.kind).toBe("migration-missing");
       expect(result.message).toBe(SUPABASE_MIGRATION_MESSAGE);
-      expect(result.message).toContain("supabase/migrations/20261216_001_bower_auth_and_quota.sql");
+      expect(result.message).toContain("账号服务尚未就绪");
       expect(result.state.quota).toBe(state.quota);
       expect(result.state.pending).toEqual(SAMPLE_PENDING);
       expect(result.wroteClipboard).toBe(false);
@@ -273,7 +275,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(result.outcome).toBe("error");
     expect(result.error?.kind).toBe("unconfigured");
     expect(result.message).toBe(SUPABASE_UNCONFIGURED_MESSAGE);
-    expect(result.message).toContain("VITE_SUPABASE_URL");
+    expect(result.message).toContain("暂时无法登录");
     expect(result.wroteClipboard).toBe(false);
   });
 
@@ -448,9 +450,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(failed.ok).toBe(false);
     if (!failed.ok) {
       expect(failed.error.kind).toBe("migration-missing");
-      expect(failed.error.message).toContain(
-        "supabase/migrations/20261216_001_bower_auth_and_quota.sql",
-      );
+      expect(failed.error.message).toContain("账号服务尚未就绪");
     }
   });
 
@@ -534,7 +534,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(html).toMatch(/data-testid="publish-next-button"[^>]*disabled/);
   });
 
-  it("renders AuthDialog with pending copy summary, unconfigured and memory-only warnings", () => {
+  it("preserves pending copy details without preemptive errors in the login dialog", () => {
     const baseProps = {
       open: true,
       pending: SAMPLE_PENDING,
@@ -559,8 +559,9 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(html).toContain('data-testid="login-stashed-summary"');
     expect(html).toContain("光幕裁切位置 0.63");
     expect(html).toContain("双相暗房对比光幕");
-    expect(html).toContain('data-testid="auth-memory-storage-warning"');
-    expect(html).toContain("GitHub 登录（PKCE）");
+    expect(html).not.toContain("登录信息不会写入素材库");
+    expect(html).toContain("使用 GitHub 登录");
+    expect(html).not.toMatch(/Supabase|PKCE|VITE_/i);
     expect(html).toContain("邮箱验证码");
     expect(html).not.toContain("本地登录");
     expect(html).not.toContain(["模拟", "登录"].join(""));
@@ -571,7 +572,36 @@ describe("Stage 5A real auth & atomic quota flow", () => {
         configured: false,
       }),
     );
-    expect(unconfiguredHtml).toContain('data-testid="auth-unconfigured-warning"');
-    expect(unconfiguredHtml).toContain("VITE_SUPABASE_URL");
+    expect(unconfiguredHtml).not.toMatch(
+      /auth-unconfigured-warning|暂时无法登录|自动恢复当前参数|Pro 订阅|登录信息不会写入素材库|role="alert"/,
+    );
+    expect(unconfiguredHtml).toContain('data-testid="auth-send-otp-button"');
+    expect(unconfiguredHtml).not.toMatch(/<button[^>]* disabled=/);
+  });
+});
+
+it("keeps unknown provider errors intact for callers but never exposes them to the dialog", () => {
+  const raw = "unexpected token in callback?code=private-data";
+  const result = normalizeSupabaseError({ name: "AuthApiError", code: "AUTH_799", message: raw });
+  expect(result).toEqual({ kind: "auth", code: "AUTH_799", message: raw });
+  expect(authFeedback({ ok: false, message: result.message })).toBe("暂时无法登录，请稍后重试");
+  expect(authFeedback({ ok: false, message: "验证码不正确或已过期，请重新获取" })).toBe(
+    "验证码不正确或已过期，请重新获取",
+  );
+});
+
+it("keeps the missing profile diagnostic code without displaying SQL instructions", async () => {
+  const client = {
+    from: () => ({
+      select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
+    }),
+  } as unknown as SupabaseClient;
+  expect(await fetchAccountProfile(client, "missing")).toEqual({
+    ok: false,
+    error: {
+      kind: "migration-missing",
+      code: "PROFILE_NOT_FOUND",
+      message: "未找到账号资料，请稍后重新登录",
+    },
   });
 });

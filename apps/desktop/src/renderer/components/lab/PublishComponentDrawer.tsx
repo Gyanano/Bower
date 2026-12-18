@@ -141,7 +141,7 @@ export function PublishComponentDrawer({
       return;
     }
     if (unauthenticated) {
-      const message = "请先登录账号后再提交发布；发布通过审核后按 Qualified Use 规则结算换次。";
+      const message = "请先登录再提交。审核通过后，有效使用可换取复制次数。";
       setError(message);
       onToast?.("info", "发布需要先登录", message);
       return;
@@ -155,11 +155,7 @@ export function PublishComponentDrawer({
         await onPublish(payload);
       }
       setSubmitted(true);
-      onToast?.(
-        "success",
-        "已提交审核",
-        "组件已通过 3 步体检并提交云端审核，通过后按 Qualified Use 结算",
-      );
+      onToast?.("success", "已提交审核", "审核通过后，有效使用可换取复制次数。");
     } catch (publishError) {
       const message = publishError instanceof Error ? publishError.message : String(publishError);
       setError(message);
@@ -328,7 +324,7 @@ export function PublishComponentDrawer({
                   {PUBLISH_QUOTA_RULES.dailySoftCap} 次（{PUBLISH_QUOTA_RULES.dailyReset}）。
                 </p>
                 <p className="m-0 mt-2" style={{ color: BN_TOKENS.dim }}>
-                  发布后当其他创作者真实复制并使用该组件时，按 Qualified Use 规则结算次数。
+                  发布后，其他创作者复制并使用该组件，符合条件的使用可换取复制次数。
                 </p>
               </div>
 
@@ -340,12 +336,10 @@ export function PublishComponentDrawer({
                   color: BN_TOKENS.dim,
                 }}
               >
-                <div style={{ color: BN_TOKENS.accent }}>
-                  {BOWER_PUBLISH_CONTRACT.method} {BOWER_PUBLISH_CONTRACT.path}
-                </div>
-                <div className="mt-1">provider: {BOWER_PUBLISH_CONTRACT.provider}</div>
-                <div>fields: {BOWER_PUBLISH_CONTRACT.fields.join(", ")}</div>
-                <div>response: {BOWER_PUBLISH_CONTRACT.responseFields.join(", ")}</div>
+                <div style={{ color: BN_TOKENS.accent }}>提交内容</div>
+                <div className="mt-1">组件名称、分类和简介</div>
+                <div>组件代码和配套提示词</div>
+                <div>确认后提交审核</div>
               </div>
 
               {submitted && (
@@ -354,8 +348,7 @@ export function PublishComponentDrawer({
                   className="rounded-[8px] px-3 py-2 text-[12px]"
                   style={{ background: "rgba(226,232,240,0.12)", color: BN_TOKENS.accent }}
                 >
-                  已提交审核 · 组件已写入 community_effects（pending），等待云端审核与 Qualified Use
-                  结算。
+                  已提交，正在等待审核。
                 </div>
               )}
             </div>
@@ -388,12 +381,12 @@ export function PublishComponentDrawer({
               className="mt-4 rounded-[8px] px-3 py-2 text-[12px]"
               style={{ background: "rgba(226,232,240,0.08)", color: BN_TOKENS.dim }}
             >
-              请先登录账号后再提交发布；发布通过审核后按 Qualified Use 规则结算换次。
+              请先登录再提交。审核通过后，有效使用可换取复制次数。
             </div>
           )}
 
           <p className="m-0 mt-4 text-[11px]" style={{ color: BN_TOKENS.dim }}>
-            发布流程 · 提交至 Supabase community_effects 审核，不会在客户端伪造配额或奖励。
+            组件通过审核后才会公开。
           </p>
         </div>
 

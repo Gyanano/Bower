@@ -622,7 +622,7 @@ export function App() {
       commitQuotaState(() => result.state);
       const title =
         result.error?.kind === "migration-missing"
-          ? "Supabase 迁移尚未执行"
+          ? "账号服务暂不可用"
           : result.error?.kind === "offline"
             ? "当前离线"
             : result.outcome === "error"
@@ -676,7 +676,7 @@ export function App() {
         (typeof metadata?.user_name === "string" && metadata.user_name.trim()) ||
         null;
       if (!client) {
-        pushStatusToast("error", "账号服务未配置", SUPABASE_UNCONFIGURED_MESSAGE);
+        pushStatusToast("error", "无法连接账号服务", SUPABASE_UNCONFIGURED_MESSAGE);
         return;
       }
       const versionAtStart = quotaVersionRef.current;
@@ -4569,7 +4569,7 @@ export function App() {
                 <p className="mt-1 text-[11px] leading-relaxed text-[var(--bn-dim)]">
                   {quotaState.offline
                     ? "当前离线或无法连接账号服务，请联网后重试"
-                    : "使用 Supabase 邮箱验证码、邮箱密码或 GitHub PKCE 登录，云端配额自动同步。"}
+                    : "用邮箱验证码、密码或 GitHub 登录，复制次数会自动同步。"}
                 </p>
                 <button
                   type="button"

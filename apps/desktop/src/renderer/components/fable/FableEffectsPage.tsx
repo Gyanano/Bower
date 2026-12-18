@@ -468,7 +468,7 @@ function EffectTake({
   const handleCopy = (kind: "react" | "prompt") => {
     const content = kind === "react" ? code : buildFableAiPrompt(effect, merged, code);
     if (!onRequestCopy) {
-      onToast?.("error", "复制链路未就绪", "当前没有连接到桌面端剪贴板与配额校验");
+      onToast?.("error", "暂时无法复制", "请稍后重试");
       return;
     }
     void Promise.resolve(
