@@ -27,12 +27,15 @@ import {
   DEFAULT_PREVIEW_PARAMS,
   formatStudioError,
 } from "@/components/studio/ComponentStudio";
+import { buildManualComponentDraftInput } from "@/components/studio/manual-draft";
 import { normalizePublication } from "@/components/studio/PublicationPanel";
 import { SandboxPreview, type SandboxPreviewStatus } from "@/components/studio/SandboxPreview";
 import { StudioAiPanel, useStudioAi } from "@/components/studio/StudioAiPanel";
 import type { StudioAiBridgeLike } from "@/components/studio/studio-ai";
 import type { InspirationViewItem } from "@/lib/host-bridge-adapter";
 import { getOrComputePaletteHex } from "@/lib/host-bridge-adapter";
+import { useStudioSplit } from "./StudioSplitter";
+import { createSwitchCopy } from "./studio-selection";
 
 export interface FableStudioPageProps {
   tastes: readonly TasteManifest[];
@@ -42,6 +45,7 @@ export interface FableStudioPageProps {
   components: readonly ComponentMeta[];
   selectedComponentSlug: string | null;
   selectedComponent: ComponentDetail | null;
+  builtin?: boolean;
   onSelectComponentSlug: (slug: string) => void;
   onComponentCreated?: (detail: ComponentDetail, originSession?: VaultSessionRef | null) => void;
   onComponentUpdated?: (
@@ -162,6 +166,18 @@ function mediaUrlFor(
   return getThumbUrl(item.blobSha256, 960);
 }
 
+export function previewReadingText(
+  error: string | null,
+  compiling: boolean,
+  status: SandboxPreviewStatus,
+  hasPreview: boolean,
+) {
+  if (error) return "预览失败";
+  if (compiling) return "编译中";
+  if (status === "ready") return "就绪";
+  return hasPreview ? "已生成" : "等待";
+}
+
 export function FableStudioPage({
   tastes,
   activeTaste,
@@ -169,7 +185,9 @@ export function FableStudioPage({
   onSelectTasteSlug,
   components,
   selectedComponentSlug,
-  selectedComponent,
+  selectedComponent: vaultComponent,
+  builtin = false,
+  onComponentCreated,
   onSelectComponentSlug,
   onComponentUpdated,
   onCreateManualComponent,
@@ -187,6 +205,20 @@ export function FableStudioPage({
   onOpenVault,
   className,
 }: FableStudioPageProps): React.ReactElement {
+  const selectedComponent = React.useMemo(
+    () => (builtin ? createSwitchCopy() : vaultComponent),
+    [builtin, vaultComponent],
+  );
+  const mounted = React.useRef(false);
+  React.useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const lastGood = React.useRef<CompileComponentPreviewResult | null>(null);
+  // React can fail asynchronously after the sandbox has announced readiness.
+  const previousGood = React.useRef<CompileComponentPreviewResult | null>(null);
   const bridge = React.useMemo<Partial<BowerHostBridge> | null>(
     () => (typeof window !== "undefined" && window.bowerBridge ? window.bowerBridge : null),
     [],
@@ -237,6 +269,11 @@ export function FableStudioPage({
   sessionRef.current = session;
   const activeTasteSlugRef = React.useRef(activeTasteSlug);
   activeTasteSlugRef.current = activeTasteSlug;
+  const layoutRef = React.useRef<HTMLDivElement>(null);
+  const lowerRef = React.useRef<HTMLDivElement>(null);
+  // Subtract the toolbar (60), the two gutters (8 each) and bottom padding (8).
+  const upper = useStudioSplit("horizontal", useSize(layoutRef).h - 84);
+  const lower = useStudioSplit("vertical", useSize(lowerRef).w - 8);
   const stageRef = React.useRef<HTMLDivElement>(null);
   const { w: stageW, h: stageH } = useSize(stageRef);
   const editorRef = React.useRef<HTMLTextAreaElement>(null);
@@ -268,9 +305,6 @@ export function FableStudioPage({
     setPreviewParams(detail?.meta.previewParams ?? DEFAULT_PREVIEW_PARAMS);
     setPublication(normalizePublication(detail?.meta.publication));
     setSaveError(null);
-    setCompileError(null);
-    setPreviewResult(null);
-    setPreviewStatus("loading");
   }, []);
 
   // Keep local draft in sync with the selected component unless the user is mid-edit.
@@ -311,7 +345,7 @@ export function FableStudioPage({
   const { controller: aiController, state: aiState } = useStudioAi({
     bridge: bridge as StudioAiBridgeLike,
     getSession: resolveSession,
-    getComponent: () => savedDetailRef.current,
+    getComponent: () => (builtin ? null : savedDetailRef.current),
     getTasteSlug: () => activeTasteSlugRef.current || savedDetailRef.current?.meta.tasteSlug || "",
     getEditGeneration: () => editGenerationRef.current,
     onShowStatusToast,
@@ -343,16 +377,16 @@ export function FableStudioPage({
       setCompiling(false);
       return;
     }
-    const slug = savedDetail.meta.slug;
+
     let cancelled = false;
     setCompiling(true);
     const timer = setTimeout(() => {
       void resolveSession()
         .then((resolved) => {
           if (cancelled) return null;
+          if (!draftCode.trim()) throw new Error("请填写组件代码");
           return compilePreview({
             ...(resolved ? { session: resolved } : {}),
-            slug,
             code: draftCode,
             runtimeDeps: savedDetail.meta.runtimeDeps,
             previewParams: previewStageParams,
@@ -365,12 +399,12 @@ export function FableStudioPage({
           if (cancelled || !result) return;
           setPreviewResult(result);
           setCompileError(null);
-          setPreviewStatus("loading");
+          setPreviewStatus(lastGood.current?.cacheKey === result.cacheKey ? "ready" : "loading");
           setPreviewActive(true);
         })
         .catch((error: unknown) => {
           if (cancelled) return;
-          setPreviewResult(null);
+          setPreviewResult(lastGood.current);
           setCompileError(formatStudioError(error));
         })
         .finally(() => {
@@ -396,13 +430,20 @@ export function FableStudioPage({
     const detail = savedDetailRef.current;
     if (!detail || !bridge?.components?.upsert || saving || saveInFlightRef.current) return;
     saveInFlightRef.current = true;
+    const generation = editGenerationRef.current;
     setSaving(true);
     setSaveError(null);
     try {
       const resolved = await resolveSession();
       if (!resolved) throw new Error("本地库尚未就绪，请稍后再试");
+      if (!mounted.current) return;
+      const identity = builtin
+        ? buildManualComponentDraftInput({ existingSlugs: components.map((item) => item.slug) })
+        : null;
       const input = buildComponentUpsertInput({
-        meta: detail.meta,
+        meta: identity
+          ? { ...detail.meta, slug: identity.slug, instanceUid: identity.instanceUid }
+          : detail.meta,
         code: draftCode,
         name: draftName,
         summary: draftSummary,
@@ -413,15 +454,27 @@ export function FableStudioPage({
         session: resolved,
         expectedVersion: detail.meta.version,
         expectedInstanceUid: detail.meta.instanceUid,
-        createOnly: false,
+        createOnly: builtin,
       });
       const updated = await bridge.components.upsert(input);
+      if (!mounted.current) return;
+      if (generation !== editGenerationRef.current) {
+        onComponentUpdated?.(updated, resolved, { listOnly: true });
+        if (!builtin) setSavedDetail(updated);
+        onShowStatusToast("info", "已保存，仍有新的修改");
+        return;
+      }
       draftDirtyRef.current = false;
       editGenerationRef.current += 1;
-      applyDetail(updated);
-      onComponentUpdated?.(updated, resolved);
+      if (builtin) {
+        onComponentCreated?.(updated, resolved);
+      } else {
+        applyDetail(updated);
+        onComponentUpdated?.(updated, resolved);
+      }
       onShowStatusToast("success", "组件已保存", `${updated.meta.name} · v${updated.meta.version}`);
     } catch (error) {
+      if (!mounted.current) return;
       const message = formatStudioError(error);
       setSaveError(message);
       onShowStatusToast("error", "保存组件失败", message);
@@ -433,7 +486,8 @@ export function FableStudioPage({
 
   const handleExport = async () => {
     const detail = savedDetailRef.current;
-    if (!detail || typeof bridge?.components?.exportBundle !== "function" || exporting) return;
+    if (builtin || !detail || typeof bridge?.components?.exportBundle !== "function" || exporting)
+      return;
     setExporting(true);
     try {
       const resolved = await resolveSession();
@@ -537,15 +591,12 @@ export function FableStudioPage({
       (referenceItem?.paletteOklch?.[0]
         ? (getOrComputePaletteHex([referenceItem.paletteOklch[0]])[0] ?? "—")
         : "—");
-    const statusText = compileError
-      ? "编译错误"
-      : compiling
-        ? "编译中"
-        : previewStatus === "ready"
-          ? "就绪"
-          : previewResult
-            ? "已生成"
-            : "等待";
+    const statusText = previewReadingText(
+      compileError,
+      compiling,
+      previewStatus,
+      Boolean(previewResult),
+    );
     return [
       {
         id: "framework",
@@ -640,14 +691,15 @@ export function FableStudioPage({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [aiOpen]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: save handler reads latest draft state through refs
+  const saveRef = React.useRef(handleSave);
+  saveRef.current = handleSave;
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const mod = event.ctrlKey || event.metaKey;
       if (mod && event.key.toLowerCase() === "s") {
         if (aiOpen || infoOpen) return;
         event.preventDefault();
-        void handleSave();
+        void saveRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -685,6 +737,11 @@ export function FableStudioPage({
     });
   };
 
+  const selectComponent = (slug: string) => {
+    if (slug === selectedComponentSlug || saving) return;
+    if (!draftDirtyRef.current || window.confirm("切换后将丢弃未保存的修改，继续吗？"))
+      onSelectComponentSlug(slug);
+  };
   const referencePicker = (
     <Menu
       label="切换参考素材"
@@ -751,13 +808,27 @@ export function FableStudioPage({
           onClick={trigger.onClick}
           data-testid="studio-component-switcher"
         >
-          {components.length > 0 ? `${components.length} 个组件` : "新建组件"}
+          {builtin
+            ? "开关 · 内置"
+            : components.length > 0
+              ? `${components.length} 个组件`
+              : "新建组件"}
           <Icon name="down" size={10} />
         </button>
       )}
     >
       {(close) => (
         <>
+          <MenuItem
+            icon="bench"
+            checked={builtin}
+            onClick={() => {
+              close();
+              selectComponent("");
+            }}
+          >
+            开关 · 内置
+          </MenuItem>
           {components.map((meta) => (
             <MenuItem
               key={meta.slug}
@@ -765,7 +836,7 @@ export function FableStudioPage({
               checked={meta.slug === selectedComponentSlug}
               onClick={() => {
                 close();
-                onSelectComponentSlug(meta.slug);
+                selectComponent(meta.slug);
               }}
             >
               {meta.name}
@@ -789,8 +860,14 @@ export function FableStudioPage({
   );
 
   return (
-    <div className={cx("studio", className)} data-mode={mode} data-testid="fable-studio-page">
-      <section className="well bench" aria-label="参考">
+    <div
+      ref={layoutRef}
+      style={{ "--preview-height": upper.track } as React.CSSProperties}
+      className={cx("studio", className)}
+      data-mode={mode}
+      data-testid="fable-studio-page"
+    >
+      <section id={upper.id} className="well bench" aria-label="参考">
         <div className="bar">
           <h1 className="bar__title">参考</h1>
           {referencePicker}
@@ -840,7 +917,13 @@ export function FableStudioPage({
           <h1 className="bar__title">你的组件</h1>
           {componentSwitcher}
           <span className={cx("status", (compileError || saveError) && "is-bad")} role="status">
-            {compileError ? "停在上一个能跑的版本" : saving ? "保存中…" : "实时预览"}
+            {compileError
+              ? previewResult
+                ? "预览失败，保留上次成功画面"
+                : "预览失败"
+              : saving
+                ? "保存中…"
+                : "实时预览"}
           </span>
           <span className="bar__space" />
           {detail && (
@@ -851,10 +934,10 @@ export function FableStudioPage({
               onClick={() => void handleSave()}
               data-testid="fstudio-save"
             >
-              {saving ? "保存中…" : "保存组件"}
+              {saving ? "保存中…" : builtin ? "另存为新组件" : "保存组件"}
             </Button>
           )}
-          {onOpenPublishDrawer && detail && (
+          {!builtin && onOpenPublishDrawer && detail && (
             <Button
               icon="upload"
               size="s"
@@ -925,7 +1008,23 @@ export function FableStudioPage({
                       title={`${draftName || detail.meta.name} 预览`}
                       active={previewActive}
                       canvasColorScheme={hostTheme}
-                      onStatusChange={(status) => setPreviewStatus(status)}
+                      onStatusChange={(status) => {
+                        if (!mounted.current) return;
+                        setPreviewStatus(status);
+                        if (status === "ready") {
+                          if (lastGood.current?.cacheKey !== previewResult.cacheKey) {
+                            previousGood.current = lastGood.current;
+                            lastGood.current = previewResult;
+                          }
+                        } else if (status === "error") {
+                          if (lastGood.current?.cacheKey === previewResult.cacheKey) {
+                            lastGood.current = previousGood.current;
+                            previousGood.current = null;
+                          }
+                          setPreviewResult(lastGood.current);
+                          setCompileError("组件运行失败，请检查代码后重试");
+                        }
+                      }}
                     />
                   ) : (
                     <div className="fstudio__preview-wait" role="status">
@@ -949,6 +1048,7 @@ export function FableStudioPage({
         </div>
       </section>
 
+      {upper.splitter}
       <div className="studio__time">
         <div className="transport__keys">
           <IconButton
@@ -1072,145 +1172,155 @@ export function FableStudioPage({
         />
       </div>
 
-      <section className="well readings" aria-label="对照读数">
-        <div className="bar">
-          <h2 className="bar__title">对照读数</h2>
-          <span className="bar__count">
-            {judged.length > 0
-              ? `${okCount} / ${judged.length} 项一致`
-              : `${readings.length} 项实时读数`}
-          </span>
-          <span className="bar__space" />
-          {onOpenAiKeyDrawer && (
-            <IconButton
-              icon="dna"
-              label="AI 复刻与微调"
-              onClick={() => setAiOpen(true)}
-              data-testid="fstudio-ai-open"
-            />
-          )}
-        </div>
-        <div className="readings__scroll">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">项目</th>
-                <th scope="col">参考</th>
-                <th scope="col">你的</th>
-                <th scope="col">
-                  <span className="sr">操作</span>
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {readings.map((row) => (
-                <tr key={row.id} className={cx(row.ok === false && "is-off")}>
-                  <th scope="row">{row.label}</th>
-                  <td>
-                    {"color" in row && row.color ? (
-                      <>
-                        <i
-                          className="dot"
-                          style={{
-                            background: row.ref && row.ref !== "—" ? row.ref : "transparent",
-                          }}
-                        />
-                        {row.ref}
-                      </>
-                    ) : (
-                      (row.ref ?? "—")
-                    )}
-                  </td>
-                  <td>
-                    {"color" in row && row.color ? (
-                      <>
-                        <i className="dot" style={{ background: row.mine }} />
-                        {row.mine}
-                      </>
-                    ) : (
-                      row.mine
-                    )}
-                  </td>
-                  <td>
-                    {row.ok === true ? (
-                      <Icon name="check" size={14} />
-                    ) : row.ok === false ? (
-                      <span className="fstudio__dot-bad" aria-hidden="true" />
-                    ) : null}
-                  </td>
+      <div
+        className="studio-lower"
+        ref={lowerRef}
+        style={{ "--readings-width": lower.track } as React.CSSProperties}
+      >
+        <section id={lower.id} className="well readings" aria-label="对照读数">
+          <div className="bar">
+            <h2 className="bar__title">对照读数</h2>
+            <span className="bar__count">
+              {judged.length > 0
+                ? `${okCount} / ${judged.length} 项一致`
+                : `${readings.length} 项实时读数`}
+            </span>
+            <span className="bar__space" />
+            {onOpenAiKeyDrawer && (
+              <IconButton
+                icon="dna"
+                label="AI 复刻与微调"
+                onClick={() =>
+                  builtin ? onShowStatusToast("info", "请先另存为新组件") : setAiOpen(true)
+                }
+                data-testid="fstudio-ai-open"
+              />
+            )}
+          </div>
+          <div className="readings__scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">项目</th>
+                  <th scope="col">参考</th>
+                  <th scope="col">你的</th>
+                  <th scope="col">
+                    <span className="sr">操作</span>
+                  </th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
+              </thead>
+              <tbody>
+                {readings.map((row) => (
+                  <tr key={row.id} className={cx(row.ok === false && "is-off")}>
+                    <th scope="row">{row.label}</th>
+                    <td>
+                      {"color" in row && row.color ? (
+                        <>
+                          <i
+                            className="dot"
+                            style={{
+                              background: row.ref && row.ref !== "—" ? row.ref : "transparent",
+                            }}
+                          />
+                          {row.ref}
+                        </>
+                      ) : (
+                        (row.ref ?? "—")
+                      )}
+                    </td>
+                    <td>
+                      {"color" in row && row.color ? (
+                        <>
+                          <i className="dot" style={{ background: row.mine }} />
+                          {row.mine}
+                        </>
+                      ) : (
+                        row.mine
+                      )}
+                    </td>
+                    <td>
+                      {row.ok === true ? (
+                        <Icon name="check" size={14} />
+                      ) : row.ok === false ? (
+                        <span className="fstudio__dot-bad" aria-hidden="true" />
+                      ) : null}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
 
-      <section className="well editor" aria-label="代码">
-        <div className="bar">
-          <h2 className="bar__title">{sourceName}.jsx</h2>
-          <span className="bar__count editor__note">
-            <span>React 和 Tailwind</span>
-            <span>Tab 缩进，按 Esc 离开编辑区</span>
-          </span>
-          <span className="bar__space" />
-          {detail && (
-            <button
-              type="button"
-              className="textbtn"
-              onClick={() => {
-                draftDirtyRef.current = false;
-                setDraftCode(detail.code);
-                setSaveError(null);
-              }}
-            >
-              还原
-            </button>
+        {lower.splitter}
+        <section className="well editor" aria-label="代码">
+          <div className="bar">
+            <h2 className="bar__title">{sourceName}.jsx</h2>
+            <span className="bar__count editor__note">
+              <span>React 和 Tailwind</span>
+              <span>Tab 缩进，按 Esc 离开编辑区</span>
+            </span>
+            <span className="bar__space" />
+            {detail && (
+              <button
+                type="button"
+                className="textbtn"
+                onClick={() => {
+                  draftDirtyRef.current = false;
+                  setDraftCode(detail.code);
+                  setSaveError(null);
+                }}
+              >
+                还原
+              </button>
+            )}
+            <IconButton icon="code" label="组件资料" onClick={() => setInfoOpen(true)} />
+            <IconButton icon="copy" label="复制代码" onClick={() => void handleCopyCode()} />
+          </div>
+          <div className="editor__body">
+            <div className="editor__gutter" ref={gutterRef} aria-hidden="true">
+              {gutterLines.map((line) => (
+                <span key={line.id}>{line.index + 1}</span>
+              ))}
+            </div>
+            <div className="editor__text">
+              <pre ref={highlightRef} aria-hidden="true">
+                {highlightedLines.map((line) => (
+                  <React.Fragment key={line.id}>
+                    {highlightLine(line.line)}
+                    {line.index < codeLines.length - 1 ? "\n" : ""}
+                  </React.Fragment>
+                ))}
+              </pre>
+              <textarea
+                ref={editorRef}
+                aria-label="组件代码"
+                data-testid="fstudio-code-editor"
+                spellCheck={false}
+                autoCapitalize="off"
+                autoCorrect="off"
+                wrap="off"
+                value={draftCode}
+                onChange={(event) => updateCode(event.target.value)}
+                onScroll={syncEditorScroll}
+                onKeyDown={onEditorKeyDown}
+              />
+            </div>
+          </div>
+          {compileError && (
+            <p className="editor__error" role="alert">
+              {compileError}
+            </p>
           )}
-          <IconButton icon="code" label="组件资料" onClick={() => setInfoOpen(true)} />
-          <IconButton icon="copy" label="复制代码" onClick={() => void handleCopyCode()} />
-        </div>
-        <div className="editor__body">
-          <div className="editor__gutter" ref={gutterRef} aria-hidden="true">
-            {gutterLines.map((line) => (
-              <span key={line.id}>{line.index + 1}</span>
-            ))}
-          </div>
-          <div className="editor__text">
-            <pre ref={highlightRef} aria-hidden="true">
-              {highlightedLines.map((line) => (
-                <React.Fragment key={line.id}>
-                  {highlightLine(line.line)}
-                  {line.index < codeLines.length - 1 ? "\n" : ""}
-                </React.Fragment>
-              ))}
-            </pre>
-            <textarea
-              ref={editorRef}
-              aria-label="组件代码"
-              data-testid="fstudio-code-editor"
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-              wrap="off"
-              value={draftCode}
-              onChange={(event) => updateCode(event.target.value)}
-              onScroll={syncEditorScroll}
-              onKeyDown={onEditorKeyDown}
-            />
-          </div>
-        </div>
-        {compileError && (
-          <p className="editor__error" role="alert">
-            {compileError}
-          </p>
-        )}
-      </section>
-
+        </section>
+      </div>
       {infoOpen && detail && (
         <Dialog title="组件资料" className="fstudio-meta" onClose={() => setInfoOpen(false)}>
           <h2>组件资料</h2>
           <p className="fstudio-meta__lead">
-            {detail.meta.slug} · v{detail.meta.version} · 保存前可先调整名称、分类与说明。
+            {builtin
+              ? "正在编辑内置开关的副本，另存后可继续使用。"
+              : `${detail.meta.slug} · v${detail.meta.version} · 保存前可先调整名称、分类与说明。`}
           </p>
           <label className="label" htmlFor="fstudio-name">
             组件名称
@@ -1278,7 +1388,9 @@ export function FableStudioPage({
             <Button
               size="s"
               icon="upload"
-              disabled={exporting || typeof bridge?.components?.exportBundle !== "function"}
+              disabled={
+                builtin || exporting || typeof bridge?.components?.exportBundle !== "function"
+              }
               onClick={() => void handleExport()}
             >
               {exporting ? "导出中…" : "导出静态预览包"}
@@ -1290,7 +1402,7 @@ export function FableStudioPage({
               disabled={saving}
               onClick={() => void handleSave()}
             >
-              {saving ? "保存中…" : "保存组件"}
+              {saving ? "保存中…" : builtin ? "另存为新组件" : "保存组件"}
             </Button>
           </div>
           <p className="fstudio-meta__note">
