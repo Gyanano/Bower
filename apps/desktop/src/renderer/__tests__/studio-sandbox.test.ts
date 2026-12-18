@@ -1170,8 +1170,11 @@ describe("Step 4C Codex R1 B6 component list decoupling & async draft protection
       clickButtonByText("重新载入最新");
       await flushAct();
       await React.act(async () => {
-        await new Promise((r) => setTimeout(r, 20));
-        await Promise.resolve();
+        const deadline = Date.now() + 1000;
+        while (findCodeEditor()?.value !== v2Code && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 10));
+          await Promise.resolve();
+        }
       });
       expect(findCodeEditor()?.value).toBe(v2Code);
       expect(dom.container.textContent).toContain("v2");
