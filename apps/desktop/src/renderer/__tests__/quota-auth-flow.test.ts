@@ -12,7 +12,15 @@ import {
   signUpWithPassword,
   verifyEmailOtp,
 } from "@/lib/auth-service";
-import { submitCommunityEffect } from "@/lib/community-publish";
+import {
+  COMMUNITY_MODERATION_MIGRATION_MESSAGE,
+  PUBLISH_PENDING_NOTICE,
+  PUBLISH_REJECT_CODES,
+  PUBLISH_REJECT_MESSAGES,
+  PublishRejectCode,
+  SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE,
+  submitCommunityEffect,
+} from "@/lib/community-publish";
 import {
   createInitialQuotaState,
   createSingleFlightRunner,
@@ -388,69 +396,303 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     );
   });
 
-  it("submits community_effects inserts with RLS-safe pending fields and surfaces migration errors", async () => {
-    const insertedRows: Record<string, unknown>[] = [];
-    const single = vi.fn(async () => ({
-      data: { id: "effect-row-1", slug: "prism-card-abc", status: "pending" },
+  it("submits community effects through the submit_community_effect RPC with declaration and source fields", async () => {
+    const rpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
+      data: {
+        ok: true,
+        id: "effect-row-1",
+        slug: "optical-prism-card-abc",
+        status: "published",
+        reviewFlags: ["DISCLOSED_SOURCE", "NOT_A_FLAG"],
+      },
       error: null,
     }));
-    const select = vi.fn(() => ({ single }));
-    const insert = vi.fn((row: Record<string, unknown>) => {
-      insertedRows.push(row);
-      return { select };
-    });
-    const from = vi.fn(() => ({ insert }));
-    const client = { from } as unknown as SupabaseClient;
+    const from = vi.fn();
+    const client = { rpc, from } as unknown as SupabaseClient;
     const result = await submitCommunityEffect(client, {
       userId: "user-1",
       effectId: "optical-prism-card",
-      name: "Optical Prism Card",
-      summary: "Glass prism hover card",
+      name: "  Optical Prism Card  ",
+      summary: "  Glass prism hover card  ",
       tags: ["prism"],
       params: { tilt: 8 },
       accentHex: "#71cfb7",
+      category: "data-display",
+      rightsDeclared: true,
+      sourceKind: "remix",
+      sourceRef: "component:glass-card-01",
+      sourceCredit: "Glass UI OSS (MIT)",
+      coverSha256: "sha256-cover",
+      coverPhash: "phash-cover",
     });
-    expect(result.ok).toBe(true);
-    expect(from).toHaveBeenCalledWith("community_effects");
-    const row = insertedRows[0] ?? {};
-    expect(row).toMatchObject({
-      author_user_id: "user-1",
-      title: "Optical Prism Card",
-      category: "micro-interaction",
-      status: "pending",
+    expect(from).not.toHaveBeenCalled();
+    expect(rpc).toHaveBeenCalledTimes(1);
+    const [rpcName, args] = rpc.mock.calls[0] ?? ["", {}];
+    expect(rpcName).toBe("submit_community_effect");
+    expect(args).toMatchObject({
+      p_title: "Optical Prism Card",
+      p_category: "data-display",
+      p_summary: "Glass prism hover card",
+      p_rights_declared: true,
+      p_source_kind: "remix",
+      p_source_ref: "component:glass-card-01",
+      p_source_credit: "Glass UI OSS (MIT)",
+      p_cover_sha256: "sha256-cover",
+      p_cover_phash: "phash-cover",
     });
-    expect(typeof row.slug).toBe("string");
-    expect((row.slug as string).length).toBeLessThanOrEqual(120);
-    expect(typeof row.code_tsx).toBe("string");
-    expect((row.code_tsx as string).length).toBeGreaterThan(0);
-    expect(row).not.toHaveProperty("editors_pick");
-    expect(row).not.toHaveProperty("qualified_use_count");
-    expect(row).not.toHaveProperty("rewarded_credits");
+    expect(Object.keys(args).sort()).toEqual(
+      [
+        "p_category",
+        "p_code_tsx",
+        "p_cover_phash",
+        "p_cover_sha256",
+        "p_prompt_template",
+        "p_rights_declared",
+        "p_slug",
+        "p_source_credit",
+        "p_source_kind",
+        "p_source_ref",
+        "p_summary",
+        "p_title",
+      ].sort(),
+    );
+    expect(args).not.toHaveProperty("user_id");
+    expect(args).not.toHaveProperty("author_user_id");
+    expect(args).not.toHaveProperty("p_user_id");
+    expect(typeof args.p_slug).toBe("string");
+    expect((args.p_slug as string).length).toBeLessThanOrEqual(120);
+    expect(typeof args.p_code_tsx).toBe("string");
+    expect((args.p_code_tsx as string).length).toBeGreaterThan(0);
+    expect(typeof args.p_prompt_template).toBe("string");
+    expect((args.p_prompt_template as string).length).toBeGreaterThan(0);
+    expect(result).toEqual({
+      ok: true,
+      id: "effect-row-1",
+      slug: "optical-prism-card-abc",
+      status: "published",
+      reviewFlags: ["DISCLOSED_SOURCE"],
+    });
+  });
 
-    const failingClient = {
-      from: () => ({
-        insert: () => ({
-          select: () => ({
-            single: async () => ({
-              data: null,
-              error: { code: "PGRST205", message: "Could not find table public.community_effects" },
-            }),
-          }),
-        }),
+  it("uses backward-compatible defaults and parses JSON-string pending responses with review flags", async () => {
+    const rpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
+      data: JSON.stringify({
+        ok: true,
+        id: "effect-row-2",
+        slug: "legacy-card-xyz",
+        status: "pending",
+        reviewFlags: ["NEW_ACCOUNT", "KEYWORD_FLAG", "NOT_A_FLAG"],
       }),
-    } as unknown as SupabaseClient;
-    const failed = await submitCommunityEffect(failingClient, {
+      error: null,
+    }));
+    const client = { rpc } as unknown as SupabaseClient;
+    const result = await submitCommunityEffect(client, {
       userId: "user-1",
-      name: "Broken publish",
-      summary: "Should surface migration error",
+      effectId: "optical-prism-card",
+      name: "Legacy Card",
+      summary: "Legacy summary",
       tags: [],
     });
-    expect(failed.ok).toBe(false);
-    if (!failed.ok) {
-      expect(failed.error.kind).toBe("migration-missing");
-      expect(failed.error.message).toContain(
-        "supabase/migrations/20261216_001_bower_auth_and_quota.sql",
-      );
+    const args = rpc.mock.calls[0]?.[1] ?? {};
+    expect(args).toMatchObject({
+      p_title: "Legacy Card",
+      p_category: "micro-interaction",
+      p_summary: "Legacy summary",
+      p_rights_declared: false,
+      p_source_kind: "original",
+      p_source_ref: "",
+      p_source_credit: "",
+      p_cover_sha256: null,
+      p_cover_phash: null,
+    });
+    expect(result).toEqual({
+      ok: true,
+      id: "effect-row-2",
+      slug: "legacy-card-xyz",
+      status: "pending",
+      reviewFlags: ["NEW_ACCOUNT", "KEYWORD_FLAG"],
+    });
+    expect(PUBLISH_PENDING_NOTICE).toBe("已提交人工审核，审核通过后公开，结果见通知");
+  });
+
+  it("maps submit_community_effect rejection payloads to reject codes and Chinese guidance", async () => {
+    for (const code of PUBLISH_REJECT_CODES) {
+      const rpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
+        data: { ok: false, code },
+        error: null,
+      }));
+      const result = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+        userId: "user-1",
+        name: "Rejected Card",
+        summary: "Rejected summary",
+        tags: [],
+        rightsDeclared: true,
+      });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe(code);
+        expect(result.error).toEqual({
+          kind: "rejected",
+          code,
+          message: PUBLISH_REJECT_MESSAGES[code],
+        });
+        expect(result.message).toBe(PUBLISH_REJECT_MESSAGES[code]);
+        expect(result.message.length).toBeGreaterThan(0);
+      }
+    }
+    expect(PUBLISH_REJECT_MESSAGES.DECLARATION_REQUIRED).toBe(
+      "发布前请确认原创或授权声明（不含付费库源码、保留第三方 OSS 署名）。",
+    );
+    expect(PUBLISH_REJECT_MESSAGES.REMIX_SOURCE_REQUIRED).toBe("改编作品请填写来源组件或出处。");
+    expect(PUBLISH_REJECT_MESSAGES.DAILY_LIMIT).toContain("每日 0 点（北京时间）重置");
+    expect(PUBLISH_REJECT_MESSAGES.ACCOUNT_SUSPENDED.length).toBeGreaterThan(0);
+    for (const code of [
+      "G0_OFFICIAL_SOURCE",
+      "G0_OFFICIAL_TEMPLATE",
+      "G0_OFFICIAL_COVER",
+      "G0_OFFICIAL_SAMPLE",
+      "G0_BLACKLIST",
+      "G0_DUPLICATE_SITE",
+      "G0_SAME_AUTHOR_DUPLICATE",
+    ] as const) {
+      expect(PUBLISH_REJECT_MESSAGES[code].length).toBeGreaterThan(0);
+    }
+  });
+
+  it("keeps backend rejection messages, payload metadata and unknown-code fallback", async () => {
+    const conflictRpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
+      data: JSON.stringify({
+        ok: false,
+        code: "SLUG_CONFLICT",
+        message: "slug already exists, please retry",
+        id: "existing-id",
+        slug: "optical-prism-card-abc",
+        status: "pending",
+      }),
+      error: null,
+    }));
+    const conflict = await submitCommunityEffect(
+      { rpc: conflictRpc } as unknown as SupabaseClient,
+      {
+        userId: "user-1",
+        name: "Conflict Card",
+        summary: "Conflict summary",
+        tags: [],
+        rightsDeclared: true,
+      },
+    );
+    expect(conflict).toMatchObject({
+      ok: false,
+      code: PublishRejectCode.SLUG_CONFLICT,
+      message: "slug already exists, please retry",
+      id: "existing-id",
+      slug: "optical-prism-card-abc",
+      status: "pending",
+      error: {
+        kind: "rejected",
+        code: "SLUG_CONFLICT",
+        message: "slug already exists, please retry",
+      },
+    });
+
+    const unknownRpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
+      data: { ok: false, code: "FUTURE_REJECT_CODE" },
+      error: null,
+    }));
+    const unknown = await submitCommunityEffect({ rpc: unknownRpc } as unknown as SupabaseClient, {
+      userId: "user-1",
+      name: "Unknown Reject Card",
+      summary: "Unknown summary",
+      tags: [],
+      rightsDeclared: true,
+    });
+    expect(unknown).toMatchObject({
+      ok: false,
+      code: "UNKNOWN",
+      message: PUBLISH_REJECT_MESSAGES.UNKNOWN,
+      error: {
+        kind: "rejected",
+        code: "UNKNOWN",
+        message: PUBLISH_REJECT_MESSAGES.UNKNOWN,
+      },
+    });
+  });
+
+  it("normalizes submit RPC transport errors, missing migrations, malformed payloads and unconfigured clients", async () => {
+    for (const code of ["PGRST202", "42883"]) {
+      const rpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
+        data: null,
+        error: {
+          code,
+          message: `Could not find the function public.submit_community_effect (${code})`,
+        },
+      }));
+      const result = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+        userId: "user-1",
+        name: "Migration Card",
+        summary: "Needs migration",
+        tags: [],
+      });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe(code);
+        expect(result.error).toMatchObject({ kind: "migration-missing", code });
+        expect(result.error.message).toBe(COMMUNITY_MODERATION_MIGRATION_MESSAGE);
+        expect(result.message).toContain("升级");
+        expect(result.message).toContain("迁移");
+      }
+    }
+
+    const throwingRpc = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    const offline = await submitCommunityEffect({ rpc: throwingRpc } as unknown as SupabaseClient, {
+      userId: "user-1",
+      name: "Offline Card",
+      summary: "Offline summary",
+      tags: [],
+    });
+    expect(offline.ok).toBe(false);
+    if (!offline.ok) {
+      expect(offline.error.kind).toBe("offline");
+      expect(offline.error.message).toBe(SUPABASE_OFFLINE_MESSAGE);
+      expect(offline.code).toBe("SUPABASE_OFFLINE");
+    }
+
+    const malformedRpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
+      data: "not-json",
+      error: null,
+    }));
+    const malformed = await submitCommunityEffect(
+      { rpc: malformedRpc } as unknown as SupabaseClient,
+      {
+        userId: "user-1",
+        name: "Malformed Card",
+        summary: "Malformed summary",
+        tags: [],
+      },
+    );
+    expect(malformed.ok).toBe(false);
+    if (!malformed.ok) {
+      expect(malformed.error.kind).toBe("rpc");
+      expect(malformed.code).toBe("INVALID_RPC_RESPONSE");
+    }
+
+    const unconfigured = await submitCommunityEffect(null, {
+      userId: "user-1",
+      name: "No Client Card",
+      summary: "No client summary",
+      tags: [],
+    });
+    expect(unconfigured.ok).toBe(false);
+    if (!unconfigured.ok) {
+      expect(unconfigured.code).toBe("SUPABASE_UNCONFIGURED");
+      expect(unconfigured.message).toBe(SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE);
+      expect(unconfigured.error).toMatchObject({
+        kind: "unconfigured",
+        code: "SUPABASE_UNCONFIGURED",
+        message: SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE,
+      });
     }
   });
 

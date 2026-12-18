@@ -1,14 +1,28 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
+  isPublishRejectCode,
+  isPublishReviewFlag,
+  normalizeCommunityRpcError,
+  PUBLISH_REJECT_MESSAGES,
+  PublishRejectCode,
+  type PublishReviewFlag,
+  PublishSourceKind,
+  parseRpcJson,
+  SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE,
+} from "@/lib/community-moderation";
+import {
   buildAiPrompt,
   buildReactSnippet,
   type EffectParamValue,
   getEffectById,
   SEED_EFFECTS,
 } from "@/lib/effect-registry";
-import { type NormalizedSupabaseError, normalizeSupabaseError } from "@/lib/quota-state";
+import type { NormalizedSupabaseError, NormalizedSupabaseErrorKind } from "@/lib/quota-state";
+
+export * from "@/lib/community-moderation";
 
 export interface PublishCommunityEffectInput {
+  /** Kept for existing callers; the RPC binds the author to auth.uid() and never receives this. */
   userId: string;
   effectId?: string;
   name: string;
@@ -16,11 +30,49 @@ export interface PublishCommunityEffectInput {
   tags: string[];
   params?: Readonly<Record<string, EffectParamValue>>;
   accentHex?: string | null;
+  category?: string;
+  rightsDeclared?: boolean;
+  sourceKind?: PublishSourceKind;
+  sourceRef?: string;
+  sourceCredit?: string;
+  coverSha256?: string | null;
+  coverPhash?: string | null;
+}
+
+export type PublishCommunityStatus = "published" | "pending";
+
+export interface PublishCommunityEffectError {
+  kind: NormalizedSupabaseErrorKind | "rejected" | "rpc";
+  code: string;
+  message: string;
 }
 
 export type PublishCommunityEffectResult =
-  | { ok: true; id: string; slug: string; status: string }
-  | { ok: false; error: NormalizedSupabaseError };
+  | {
+      ok: true;
+      id: string;
+      slug: string;
+      status: PublishCommunityStatus;
+      reviewFlags: PublishReviewFlag[];
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      error: PublishCommunityEffectError;
+      id?: string;
+      slug?: string;
+      status?: string;
+    };
+
+function failFromNormalized(error: NormalizedSupabaseError): PublishCommunityEffectResult {
+  return {
+    ok: false,
+    code: error.code,
+    message: error.message,
+    error: { kind: error.kind, code: error.code, message: error.message },
+  };
+}
 
 function buildCommunitySlug(name: string): string {
   const base = name
@@ -41,10 +93,12 @@ export async function submitCommunityEffect(
   if (!client) {
     return {
       ok: false,
+      code: "SUPABASE_UNCONFIGURED",
+      message: SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE,
       error: {
         kind: "unconfigured",
         code: "SUPABASE_UNCONFIGURED",
-        message: "Supabase 环境变量未配置，无法提交组件审核",
+        message: SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE,
       },
     };
   }
@@ -60,32 +114,67 @@ export async function submitCommunityEffect(
     vaultAccentHex: input.accentHex ?? undefined,
   });
   const slug = buildCommunitySlug(input.name);
+  const title = input.name.trim().slice(0, 120);
+  const summary = input.summary.trim().slice(0, 2000);
+  const category = input.category?.trim() || "micro-interaction";
   try {
-    const { data, error } = await client
-      .from("community_effects")
-      .insert({
-        slug,
-        author_user_id: input.userId,
-        title: input.name.trim().slice(0, 120),
-        category: "micro-interaction",
-        summary: input.summary.trim().slice(0, 2000),
-        code_tsx: codeTsx,
-        prompt_template: promptTemplate,
-        status: "pending",
-      })
-      .select("id, slug, status")
-      .single();
+    const { data, error } = await client.rpc("submit_community_effect", {
+      p_slug: slug,
+      p_title: title,
+      p_category: category,
+      p_summary: summary,
+      p_code_tsx: codeTsx,
+      p_prompt_template: promptTemplate,
+      p_rights_declared: Boolean(input.rightsDeclared),
+      p_source_kind: input.sourceKind ?? PublishSourceKind.original,
+      p_source_ref: input.sourceRef ?? "",
+      p_source_credit: input.sourceCredit ?? "",
+      p_cover_sha256: input.coverSha256 ?? null,
+      p_cover_phash: input.coverPhash ?? null,
+    });
     if (error) {
-      return { ok: false, error: normalizeSupabaseError(error) };
+      return failFromNormalized(normalizeCommunityRpcError(error));
     }
-    const row = (data ?? {}) as Record<string, unknown>;
+    const payload = parseRpcJson(data);
+    if (!payload || typeof payload.ok !== "boolean") {
+      const message = "发布服务返回异常，请稍后重试或升级客户端";
+      return {
+        ok: false,
+        code: "INVALID_RPC_RESPONSE",
+        message,
+        error: { kind: "rpc", code: "INVALID_RPC_RESPONSE", message },
+      };
+    }
+    if (payload.ok) {
+      const rawFlags = payload.reviewFlags ?? payload.review_flags;
+      const reviewFlags = Array.isArray(rawFlags) ? rawFlags.filter(isPublishReviewFlag) : [];
+      return {
+        ok: true,
+        id: typeof payload.id === "string" ? payload.id : "",
+        slug: typeof payload.slug === "string" && payload.slug.length > 0 ? payload.slug : slug,
+        status: payload.status === "published" ? "published" : "pending",
+        reviewFlags,
+      };
+    }
+    const rawCode = typeof payload.code === "string" ? payload.code.trim() : "";
+    const code: PublishRejectCode = isPublishRejectCode(rawCode)
+      ? rawCode
+      : PublishRejectCode.UNKNOWN;
+    const rawMessage = typeof payload.message === "string" ? payload.message.trim() : "";
+    const message = rawMessage.length > 0 ? rawMessage : PUBLISH_REJECT_MESSAGES[code];
+    const rejectId = typeof payload.id === "string" ? payload.id : undefined;
+    const rejectSlug = typeof payload.slug === "string" ? payload.slug : undefined;
+    const rejectStatus = typeof payload.status === "string" ? payload.status : undefined;
     return {
-      ok: true,
-      id: typeof row.id === "string" ? row.id : "",
-      slug: typeof row.slug === "string" ? row.slug : slug,
-      status: typeof row.status === "string" ? row.status : "pending",
+      ok: false,
+      code,
+      message,
+      error: { kind: "rejected", code, message },
+      ...(rejectId !== undefined ? { id: rejectId } : {}),
+      ...(rejectSlug !== undefined ? { slug: rejectSlug } : {}),
+      ...(rejectStatus !== undefined ? { status: rejectStatus } : {}),
     };
   } catch (error) {
-    return { ok: false, error: normalizeSupabaseError(error) };
+    return failFromNormalized(normalizeCommunityRpcError(error));
   }
 }
