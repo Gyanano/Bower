@@ -1,5 +1,6 @@
 import { ComponentDetailSchema } from "@bower/shared";
 import { afterEach, expect, it, vi } from "vitest";
+import { previewReadingText } from "@/components/fable/FableStudioPage";
 import {
   BUILTIN_SWITCH_SOURCE,
   FABLE_EFFECT_SOURCES,
@@ -47,4 +48,12 @@ it("respects existing order, remembers only a valid choice for each vault, and i
   expect(restoreStudioSelection("old", false, [first])).toBe(first.slug);
   rememberStudioSelection("old", null);
   expect(restoreStudioSelection("old", false, list)).toBe("");
+});
+
+it("uses the same reading for syntax errors and runtime throws even if the last good frame is ready", () => {
+  for (const reason of ["Unexpected token", "组件运行失败，请检查代码后重试"]) {
+    expect(previewReadingText(reason, false, "ready", true)).toBe("预览失败");
+    expect(previewReadingText(reason, false, "error", false)).toBe("预览失败");
+  }
+  expect(previewReadingText(null, false, "ready", true)).toBe("就绪");
 });

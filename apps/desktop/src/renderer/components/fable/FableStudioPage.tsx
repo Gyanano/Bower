@@ -166,6 +166,18 @@ function mediaUrlFor(
   return getThumbUrl(item.blobSha256, 960);
 }
 
+export function previewReadingText(
+  error: string | null,
+  compiling: boolean,
+  status: SandboxPreviewStatus,
+  hasPreview: boolean,
+) {
+  if (error) return "预览失败";
+  if (compiling) return "编译中";
+  if (status === "ready") return "就绪";
+  return hasPreview ? "已生成" : "等待";
+}
+
 export function FableStudioPage({
   tastes,
   activeTaste,
@@ -579,15 +591,12 @@ export function FableStudioPage({
       (referenceItem?.paletteOklch?.[0]
         ? (getOrComputePaletteHex([referenceItem.paletteOklch[0]])[0] ?? "—")
         : "—");
-    const statusText = compileError
-      ? "编译错误"
-      : compiling
-        ? "编译中"
-        : previewStatus === "ready"
-          ? "就绪"
-          : previewResult
-            ? "已生成"
-            : "等待";
+    const statusText = previewReadingText(
+      compileError,
+      compiling,
+      previewStatus,
+      Boolean(previewResult),
+    );
     return [
       {
         id: "framework",
