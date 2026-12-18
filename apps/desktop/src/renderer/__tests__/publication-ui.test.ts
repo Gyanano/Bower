@@ -462,6 +462,7 @@ class FakeSupabaseClient {
   private profileGates = new Map<string, ReturnType<typeof createDeferred<FakeProfileResult>>>();
   private exchangeGates: Array<ReturnType<typeof createDeferred<Session>>> = [];
   private setSessionErrors: unknown[] = [];
+  private setSessionErrorsByToken = new Map<string, unknown>();
   private sessionsByToken = new Map<string, Session>();
   private listeners = new Set<(event: string, session: Session | null) => void>();
   private sessionSeq = 0;
@@ -548,6 +549,10 @@ class FakeSupabaseClient {
 
   failProfile(userId: string, error: unknown) {
     this.profileErrors.set(userId, error);
+  }
+
+  failSetSessionForToken(accessToken: string, error: unknown) {
+    this.setSessionErrorsByToken.set(accessToken, error);
   }
 
   resolveProfile(userId: string, row: FakeProfileRow | null = this.profileRow(userId)) {
@@ -664,6 +669,12 @@ class FakeSupabaseClient {
         const gate = this.setSessionGate;
         this.setSessionGate = null;
         await gate.promise;
+      }
+      if (this.setSessionErrorsByToken.has(input.access_token)) {
+        return {
+          data: { user: null, session: null },
+          error: this.setSessionErrorsByToken.get(input.access_token),
+        };
       }
       if (this.setSessionErrors.length > 0) {
         return {
@@ -2514,6 +2525,206 @@ it("a late recovery restore after timeout cannot preseed a fresh Guest login as 
     dom.restore();
   }
 }, 15000);
+
+async function runCopyCancelRetryLateBRace(kind: "github-retry" | "password-to-github") {
+  const fake = new FakeSupabaseClient();
+  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
+  const clipboard = installFakeClipboard();
+  const detail = makeEntryDetail({ slug: `fable-copy-late-b-${kind}`, name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openFablePromptCopyForGuest(dom);
+    let firstExchange: ReturnType<typeof createDeferred<Session>> | null = null;
+    let secondExchange: ReturnType<typeof createDeferred<Session>> | null = null;
+    let bPasswordGate: ReturnType<typeof createDeferred<Session>> | null = null;
+    if (kind === "github-retry") {
+      firstExchange = fake.deferExchange();
+      secondExchange = fake.deferExchange();
+      await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+      await flushApp(2);
+      await waitForMini(
+        () => fake.exchangeCodes.length === 1,
+        "first GitHub exchange did not start",
+      );
+      await clickElement(byTestId(dom.container, "auth-cancel-oauth")[0]);
+      await flushApp(2);
+      await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+      await flushApp(2);
+      await waitForMini(
+        () => fake.exchangeCodes.length === 2,
+        "second GitHub exchange did not start",
+      );
+    } else {
+      bPasswordGate = fake.deferPassword("b@example.com");
+      await submitPasswordLogin(dom, "b@example.com", "secret-b");
+      await flushApp(2);
+      expect(fake.passwordStarts).toEqual(["b@example.com"]);
+      await closeAuthDialog(dom);
+      await openAuthDialog(dom);
+      secondExchange = fake.deferExchange();
+      await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+      await flushApp(2);
+      await waitForMini(() => fake.exchangeCodes.length === 1, "GitHub exchange did not start");
+    }
+
+    // C login succeeds, but its profile response is deliberately held while C's setSession restore
+    // is still pending. This is the exact window where a late B storage write used to charge B.
+    fake.deferProfile("user-c");
+    const setGate = fake.deferSetSession();
+    const cSession = fake.createSessionForEmail("c@example.com");
+    const bSession = fake.createSessionForEmail("b@example.com");
+    if (kind === "github-retry") {
+      secondExchange?.resolve(cSession);
+    } else {
+      secondExchange?.resolve(cSession);
+    }
+    await flushApp(8);
+    expect(fake.profileRequests).toContain("user-c");
+    expect(fake.currentSession?.user.id).toBe("user-c");
+
+    // Late B write lands in shared storage while C's profile is still pending.
+    if (kind === "github-retry") {
+      firstExchange?.resolve(bSession);
+    } else {
+      bPasswordGate?.resolve(bSession);
+    }
+    await flushApp(10);
+    await waitForMini(
+      () => fake.setSessionCalls.length >= 1,
+      "C restore setSession did not start during late B write",
+    );
+
+    // Release C's profile while C's setSession restore is still gated: old B must stay at zero
+    // consume/clipboard/publish and C auto-copy must stay paused.
+    fake.resolveProfile("user-c");
+    await flushApp(10);
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(0);
+    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
+    expect(fake.rpcCalls.filter((call) => call.name === "update_my_community_effect")).toHaveLength(
+      0,
+    );
+    expect(fake.listCalls).toHaveLength(0);
+    expect(clipboard.writes).toHaveLength(0);
+
+    // Safe recovery completes C restore; auto-copy then runs exactly once, pinned to C.
+    setGate.resolve();
+    await flushApp(16);
+    await waitForMini(
+      () => clipboard.writes.length === 1,
+      "C safe recovery did not resume the pending copy once",
+    );
+    const consumeCalls = fake.rpcCalls.filter((call) => call.name === "consume_copy_quota");
+    expect(consumeCalls).toHaveLength(1);
+    expect(consumeCalls[0]?.sessionUserId).toBe("user-c");
+    expect(consumeCalls[0]?.fetchedTokenUserId).toBe("user-c");
+    expect(consumeCalls[0]?.authHeader).toBe(`Bearer ${cSession.access_token}`);
+    expect(clipboard.writes).toHaveLength(1);
+    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
+    expect(fake.rpcCalls.filter((call) => call.name === "update_my_community_effect")).toHaveLength(
+      0,
+    );
+    expect(fake.listCalls).toHaveLength(0);
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(dom.container.textContent).not.toContain("Bob");
+    expect(fake.currentSession?.user.id).toBe("user-c");
+  } finally {
+    clipboard.restore();
+    dom.restore();
+  }
+}
+
+it("copy AI Prompt GitHub cancel+retry pauses auto-copy during late B storage write and resumes once for C", async () => {
+  await runCopyCancelRetryLateBRace("github-retry");
+});
+
+it("copy AI Prompt password cancel then GitHub pauses auto-copy during late B storage write and resumes once for C", async () => {
+  await runCopyCancelRetryLateBRace("password-to-github");
+});
+
+it("copy pins the verified C token on consume and skips clipboard when storage switches during the RPC", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
+  const clipboard = installFakeClipboard();
+  const detail = makeEntryDetail({ slug: "fable-copy-clipboard-recheck", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openFablePromptCopyForGuest(dom);
+    let cToken = "";
+    fake.beforeRequestTokenFetch = async () => {
+      await Promise.resolve();
+      const current = fake.currentSession;
+      if (current?.user.id === "user-c" && !cToken) {
+        cToken = current.access_token;
+        fake.setCurrentSessionSilently(fake.createSessionForEmail("b@example.com"));
+      }
+    };
+    await submitPasswordLogin(dom, "c@example.com", "secret-c");
+    await flushApp(16);
+    const consumeCalls = fake.rpcCalls.filter((call) => call.name === "consume_copy_quota");
+    expect(consumeCalls).toHaveLength(1);
+    expect(consumeCalls[0]?.sessionUserId).toBe("user-c");
+    expect(consumeCalls[0]?.fetchedTokenUserId).toBe("user-b");
+    expect(consumeCalls[0]?.authHeader).toBe(`Bearer ${cToken}`);
+    expect(clipboard.writes).toHaveLength(0);
+    expect(dom.container.textContent).not.toContain("已复制带参");
+  } finally {
+    clipboard.restore();
+    dom.restore();
+  }
+});
+
+it("timeout A late write then failed C restore cleanup clears both UI and storage and requires reauth on remount", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-late-a-failed-c", name: "Fable Draft" });
+  let mounted = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(mounted.dom, "a@example.com", "secret-a", "Alice");
+    const setGate = fake.deferSetSession();
+    await fake.activateSession(fake.createSessionForEmail("c@example.com"), "SIGNED_IN");
+    await flushApp(4);
+    expect(fake.setSessionCalls.length).toBeGreaterThanOrEqual(1);
+    await waitForRecoveryTimeout();
+    expect(fake.currentSession).toBeNull();
+
+    // C logs in while the old A setSession is still pending, then settling A writes storage
+    // before C's re-assert fails. UI must not keep showing C while storage/remount has A.
+    await loginWithPassword(mounted.dom, "c@example.com", "secret-c", "Carol");
+    const cSession = fake.currentSession;
+    if (!cSession) throw new Error("expected C session before late A write");
+    fake.failSetSessionForToken(cSession.access_token, {
+      name: "AuthApiError",
+      code: "AUTH_SESSION_ERROR",
+      message: "reassert C failed",
+    });
+    setGate.resolve();
+    await flushApp(16);
+
+    expect(fake.currentSession).toBeNull();
+    expect(accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(mounted.dom.container.textContent).not.toContain("Carol");
+
+    // Remount must be guest (neither stale A nor mismatched C), and cannot submit before reauth.
+    mounted.dom.restore();
+    mounted = await mountRealApp({ entry: "fable", detail, client: fake });
+    await flushApp(8);
+    expect(fake.currentSession).toBeNull();
+    expect(accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(mounted.dom.container.textContent).not.toContain("Alice");
+    expect(mounted.dom.container.textContent).not.toContain("Carol");
+    const submitBefore = fake.rpcCalls.filter((call) => call.name === "submit_community_effect");
+    expect(submitBefore).toHaveLength(0);
+    expect(fake.listCalls).toHaveLength(0);
+    expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(1);
+    expect(fake.profileRequests.filter((id) => id === "user-c")).toHaveLength(1);
+  } finally {
+    mounted.dom.restore();
+  }
+}, 20000);
 
 it("wires App, both studio entries, and the drawer through the same publication source and submit handler", () => {
   const rendererRoot = path.resolve(import.meta.dirname, "..");

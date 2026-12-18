@@ -584,6 +584,151 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     ]);
   });
 
+  it("pins the verified Authorization header on consume_copy_quota and fails closed on empty or mismatched identity", async () => {
+    const state = makeProfileState({ pending: SAMPLE_PENDING });
+    const headers: Array<{ name: string; value: string }> = [];
+    const createBuilder = <T>(result: T) => {
+      const builder = {
+        setHeader(name: string, value: string) {
+          headers.push({ name, value });
+          return builder;
+        },
+        // biome-ignore lint/suspicious/noThenProperty: mimics a PostgREST thenable query builder for await
+        then<TResult1 = T, TResult2 = never>(
+          onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
+          onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+        ) {
+          return Promise.resolve(result).then(onfulfilled ?? undefined, onrejected ?? undefined);
+        },
+      };
+      return builder;
+    };
+    const rpc = vi.fn(() =>
+      createBuilder({
+        data: {
+          allowed: true,
+          remaining: 1,
+          free_remaining: 1,
+          bonus_remaining: 0,
+          tier: "free",
+          reason: "consumed",
+        },
+        error: null,
+      }),
+    );
+    const clipboard = vi.fn(async () => true);
+    const result = await executeQuotaCopy(state, SAMPLE_PENDING, {
+      client: { rpc: rpc as unknown as SupabaseRpcLike["rpc"] },
+      writeClipboard: clipboard,
+      accessToken: "verified-token-c",
+      verifyIdentity: () => true,
+    });
+    expect(result.outcome).toBe("allowed");
+    expect(result.wroteClipboard).toBe(true);
+    expect(clipboard).toHaveBeenCalledWith(SAMPLE_PENDING.content);
+    expect(headers).toEqual([{ name: "Authorization", value: "Bearer verified-token-c" }]);
+
+    const emptyClipboard = vi.fn(async () => true);
+    const emptyRpc = vi.fn(async () => ({ data: null, error: null }));
+    const emptyResult = await executeQuotaCopy(state, SAMPLE_PENDING, {
+      client: makeClient(emptyRpc),
+      writeClipboard: emptyClipboard,
+      accessToken: "   ",
+      verifyIdentity: () => true,
+    });
+    expect(emptyResult.outcome).toBe("auth-required");
+    expect(emptyResult.wroteClipboard).toBe(false);
+    expect(emptyRpc).not.toHaveBeenCalled();
+    expect(emptyClipboard).not.toHaveBeenCalled();
+
+    const mismatchClipboard = vi.fn(async () => true);
+    let verifyCalls = 0;
+    const mismatchResult = await executeQuotaCopy(state, SAMPLE_PENDING, {
+      client: makeClient(rpc as unknown as SupabaseRpcLike["rpc"]),
+      writeClipboard: mismatchClipboard,
+      accessToken: "verified-token-c",
+      verifyIdentity: () => {
+        verifyCalls += 1;
+        return verifyCalls === 1;
+      },
+    });
+    expect(mismatchResult.outcome).toBe("identity-changed");
+    expect(mismatchResult.wroteClipboard).toBe(false);
+    expect(mismatchResult.state.pending).toBeNull();
+    expect(mismatchClipboard).not.toHaveBeenCalled();
+  });
+
+  it("preserves a pending GitHub PKCE verifier across a local stale-session signOut so retry exchange succeeds", async () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: async (key: string) => store.get(key) ?? null,
+      setItem: async (key: string, value: string) => {
+        store.set(key, value);
+      },
+      removeItem: async (key: string) => {
+        store.delete(key);
+      },
+    };
+    let tokenRequests = 0;
+    const fetchStub = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/token")) {
+        tokenRequests += 1;
+        return new Response(
+          JSON.stringify({
+            access_token: "c-token",
+            token_type: "bearer",
+            expires_in: 3600,
+            refresh_token: "c-refresh",
+            user: {
+              id: "user-c",
+              aud: "authenticated",
+              role: "authenticated",
+              email: "c@example.com",
+              app_metadata: {},
+              user_metadata: {},
+              created_at: "2026-12-19T00:00:00.000Z",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("{}", {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const client = createRendererSupabaseClient({
+      config: {
+        url: "https://test.supabase.co",
+        origin: "https://test.supabase.co",
+        publishableKey: "sb_publishable_test",
+      },
+      storage,
+      fetch: fetchStub,
+    });
+    expect(client).not.toBeNull();
+    if (!client) throw new Error("expected client");
+    const oauth = await client.auth.signInWithOAuth({
+      provider: "github",
+      options: { redirectTo: "http://127.0.0.1:4321/auth/callback", skipBrowserRedirect: true },
+    });
+    expect(oauth.error).toBeNull();
+    const flowId = (oauth.data as { flowId?: string }).flowId;
+    expect([...store.keys()].some((key) => key.includes("code-verifier"))).toBe(true);
+
+    await client.auth.signOut({ scope: "local" });
+    expect([...store.keys()].some((key) => key.includes("code-verifier"))).toBe(true);
+
+    const exchanged = await client.auth.exchangeCodeForSession(
+      "oauth-code-c",
+      flowId ? { flowId } : undefined,
+    );
+    expect(exchanged.error).toBeNull();
+    expect(tokenRequests).toBe(1);
+    expect(exchanged.data.session?.access_token).toBe("c-token");
+  });
+
   it("rejects missing or false rights declaration before RPC with Chinese INVALID_INPUT", async () => {
     for (const rightsDeclared of [undefined, false, "true" as never]) {
       const rpc = vi.fn();

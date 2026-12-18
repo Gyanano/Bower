@@ -1,4 +1,5 @@
 import type { EffectParamValue } from "@/lib/effect-registry";
+import { pinVerifiedAuthHeader } from "@/lib/publish-auth";
 
 export type AccountMode = "Guest" | "Free" | "Pro" | "Offline";
 export type AccountTier = "free" | "pro";
@@ -553,7 +554,7 @@ function parseQuotaRpcData(raw: unknown): ConsumeCopyQuotaData | null {
 }
 
 export type QuotaCopyOutcome =
-  "allowed" | "quota-exhausted" | "auth-required" | "rejected" | "error";
+  "allowed" | "quota-exhausted" | "auth-required" | "rejected" | "error" | "identity-changed";
 
 export interface QuotaCopyExecutionResult {
   outcome: QuotaCopyOutcome;
@@ -569,6 +570,18 @@ export interface QuotaCopyDeps {
   client: SupabaseRpcLike | null;
   writeClipboard: (text: string) => Promise<boolean>;
   isOnline?: () => boolean;
+  /**
+   * Previously verified access token for the exact userId/authEpoch this copy belongs to.
+   * When supplied, `consume_copy_quota` pins it with PostgREST `setHeader` so a late shared
+   * storage write by a stale login can never charge another account. Empty/invalid tokens
+   * fail closed without falling back to shared storage.
+   */
+  accessToken?: string;
+  /**
+   * Re-checks the live active identity/userId/token/authEpoch before consuming and again
+   * immediately before writing the clipboard. Returning false aborts without fallback.
+   */
+  verifyIdentity?: () => boolean | Promise<boolean>;
 }
 
 function updateStateFromAllowedRpc(current: QuotaState, data: ConsumeCopyQuotaData): QuotaState {
@@ -636,14 +649,50 @@ export async function executeQuotaCopy(
       error: normalized,
     };
   }
+  if (deps.accessToken !== undefined && deps.accessToken.trim().length === 0) {
+    const normalized: NormalizedSupabaseError = {
+      kind: "auth",
+      code: "SUPABASE_AUTH_REQUIRED",
+      message: "登录状态已失效，请重新登录后继续",
+    };
+    return {
+      outcome: "auth-required",
+      state: current,
+      message: normalized.message,
+      wroteClipboard: false,
+      error: normalized,
+    };
+  }
+  const verifyIdentity = async (): Promise<boolean> => {
+    if (!deps.verifyIdentity) {
+      return true;
+    }
+    try {
+      return (await deps.verifyIdentity()) === true;
+    } catch {
+      return false;
+    }
+  };
+  if (!(await verifyIdentity())) {
+    return {
+      outcome: "identity-changed",
+      state: current,
+      message: "登录状态正在确认，请稍候后再复制",
+      wroteClipboard: false,
+    };
+  }
 
   let response: SupabaseRpcResponse;
   try {
-    response = await deps.client.rpc("consume_copy_quota", {
-      p_effect_slug: pending.effectSlug,
-      p_copy_kind: pending.copyKind,
-      p_source_app: "desktop",
-    });
+    const request = pinVerifiedAuthHeader(
+      deps.client.rpc("consume_copy_quota", {
+        p_effect_slug: pending.effectSlug,
+        p_copy_kind: pending.copyKind,
+        p_source_app: "desktop",
+      }),
+      deps.accessToken,
+    );
+    response = await request;
   } catch (error) {
     const normalized = normalizeSupabaseError(error);
     return {
@@ -684,6 +733,18 @@ export async function executeQuotaCopy(
 
   if (data.allowed) {
     const nextState = updateStateFromAllowedRpc(current, data);
+    if (!(await verifyIdentity())) {
+      // The quota RPC already succeeded for the verified identity, but the live session/user/
+      // token/epoch no longer matches it. Never write the clipboard under another identity and
+      // never leave the pending copy armed for an automatic double consume.
+      return {
+        outcome: "identity-changed",
+        state: { ...nextState, pending: null },
+        message: "登录状态已变化，剪贴板未写入，请重新确认登录状态后重试",
+        wroteClipboard: false,
+        data,
+      };
+    }
     let wroteClipboard = false;
     try {
       wroteClipboard = await deps.writeClipboard(pending.content);

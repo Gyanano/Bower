@@ -290,6 +290,18 @@ function isSessionExpired(session: Session | null | undefined, nowMs = Date.now(
   return false;
 }
 
+async function readClientSession(client: SupabaseClient | null): Promise<Session | null> {
+  if (!client) {
+    return null;
+  }
+  try {
+    const result = await client.auth.getSession();
+    return result?.data?.session ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function writeClipboardText(text: string): Promise<boolean> {
   try {
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -716,6 +728,11 @@ export function App() {
         pushStatusToast("info", "请重新登录", result.message);
         return;
       }
+      if (result.outcome === "identity-changed") {
+        commitQuotaState(() => result.state);
+        pushStatusToast("info", "登录状态已变化", result.message);
+        return;
+      }
       commitQuotaState(() => result.state);
       const title =
         result.error?.kind === "migration-missing"
@@ -730,21 +747,125 @@ export function App() {
     [commitQuotaState, pushStatusToast],
   );
 
+  const isCopyIdentityCurrent = useCallback(
+    (identity: { userId: string; accessToken: string; epoch: number }): boolean => {
+      const state = quotaStateRef.current;
+      const active = activeSessionRef.current;
+      return (
+        authEpochRef.current === identity.epoch &&
+        !authRecoveryRef.current &&
+        authAttemptsInFlightRef.current.size === 0 &&
+        profileReadyRef.current &&
+        state.authenticated &&
+        state.userId === identity.userId &&
+        active?.user.id === identity.userId &&
+        activeSessionTokenRef.current === identity.accessToken &&
+        active?.access_token === identity.accessToken &&
+        !isSessionExpired(active)
+      );
+    },
+    [],
+  );
+
+  const resolveCopyIdentity = useCallback(
+    async (expected?: {
+      userId: string;
+      accessToken: string;
+      epoch: number;
+    }): Promise<
+      { ok: true; identity: { userId: string; accessToken: string; epoch: number } } | { ok: false }
+    > => {
+      const client = supabaseRef.current;
+      if (!client) {
+        return { ok: false };
+      }
+      const state = quotaStateRef.current;
+      const active = activeSessionRef.current;
+      const token = activeSessionTokenRef.current;
+      if (
+        !state.authenticated ||
+        !state.userId ||
+        !profileReadyRef.current ||
+        authRecoveryRef.current ||
+        authAttemptsInFlightRef.current.size > 0 ||
+        !active ||
+        active.user.id !== state.userId ||
+        !token ||
+        active.access_token !== token ||
+        isSessionExpired(active)
+      ) {
+        return { ok: false };
+      }
+      const epoch = authEpochRef.current;
+      const userId = state.userId;
+      if (
+        expected &&
+        (expected.userId !== userId || expected.epoch !== epoch || expected.accessToken !== token)
+      ) {
+        return { ok: false };
+      }
+      const stored = await readClientSession(client);
+      const after = quotaStateRef.current;
+      if (
+        !stored ||
+        stored.user?.id !== userId ||
+        stored.access_token !== token ||
+        isSessionExpired(stored) ||
+        authEpochRef.current !== epoch ||
+        authRecoveryRef.current ||
+        authAttemptsInFlightRef.current.size > 0 ||
+        !profileReadyRef.current ||
+        !after.authenticated ||
+        after.userId !== userId ||
+        activeSessionRef.current !== active ||
+        activeSessionTokenRef.current !== token
+      ) {
+        return { ok: false };
+      }
+      return { ok: true, identity: { userId, accessToken: token, epoch } };
+    },
+    [],
+  );
+
+  const verifyCopyIdentityCurrent = useCallback(
+    async (identity: { userId: string; accessToken: string; epoch: number }): Promise<boolean> => {
+      if (!isCopyIdentityCurrent(identity)) {
+        return false;
+      }
+      const stored = await readClientSession(supabaseRef.current);
+      return Boolean(
+        stored &&
+          stored.user?.id === identity.userId &&
+          stored.access_token === identity.accessToken &&
+          !isSessionExpired(stored) &&
+          isCopyIdentityCurrent(identity),
+      );
+    },
+    [isCopyIdentityCurrent],
+  );
+
   const resumePendingCopy = useCallback(async () => {
     const current = quotaStateRef.current;
     const pending = current.pending;
     if (!pending || !current.authenticated) {
       return;
     }
-    const epochAtStart = authEpochRef.current;
-    const userIdAtStart = current.userId;
     await copyGuardRef.current.run(`resume:${pending.effectSlug}:${pending.copyKind}`, async () => {
+      // Auto-copy is strictly bound to a verified userId + authEpoch + profileReady + live
+      // active/stored token. Recovery/switch/not-ready states simply leave pending armed.
+      const verified = await resolveCopyIdentity();
+      if (!verified.ok) {
+        return;
+      }
+      const { identity } = verified;
       const result = await executeQuotaCopy(quotaStateRef.current, pending, {
         client: supabaseRef.current as unknown as SupabaseRpcLike | null,
         writeClipboard: writeClipboardText,
         isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
+        accessToken: identity.accessToken,
+        verifyIdentity: () => verifyCopyIdentityCurrent(identity),
       });
-      if (authEpochRef.current !== epochAtStart || quotaStateRef.current.userId !== userIdAtStart) {
+      if (!isCopyIdentityCurrent(identity)) {
         return;
       }
       applyCopyResult(result, pending);
@@ -752,7 +873,7 @@ export function App() {
         handleAuthDialogCloseRef.current();
       }
     });
-  }, [applyCopyResult]);
+  }, [applyCopyResult, isCopyIdentityCurrent, resolveCopyIdentity, verifyCopyIdentityCurrent]);
 
   const syncAuthSession = useCallback(
     async (session: Session | null, options?: { attemptId?: number }): Promise<boolean> => {
@@ -911,6 +1032,140 @@ export function App() {
     [commitQuotaState],
   );
 
+  const discardStoredSessionIfMatches = useCallback(
+    async (
+      client: SupabaseClient | null,
+      matches: (stored: Session) => boolean,
+      canClear: () => boolean,
+    ): Promise<boolean> => {
+      if (!client || !canClear()) {
+        return false;
+      }
+      const stored = await readClientSession(client);
+      if (!stored || !matches(stored) || !canClear()) {
+        return false;
+      }
+      authRecoverySigningOutRef.current = true;
+      try {
+        await withTimeout(client.auth.signOut({ scope: "local" }), 1500);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        authRecoverySigningOutRef.current = false;
+      }
+    },
+    [],
+  );
+
+  const failClosedActiveIdentity = useCallback(
+    async (
+      client: SupabaseClient | null,
+      expectedActive: Session | null,
+      expectedEpoch: number | null,
+      extraTokens: Iterable<string> = [],
+    ): Promise<void> => {
+      if (expectedActive) {
+        if (
+          activeSessionRef.current !== expectedActive ||
+          (expectedEpoch !== null && authEpochRef.current !== expectedEpoch)
+        ) {
+          return;
+        }
+      }
+      const ownedTokens = new Set<string>();
+      if (expectedActive?.access_token) ownedTokens.add(expectedActive.access_token);
+      for (const token of extraTokens) {
+        if (token) ownedTokens.add(token);
+      }
+      clearAuthIdentityState();
+      await discardStoredSessionIfMatches(
+        client,
+        (stored) => ownedTokens.size === 0 || ownedTokens.has(stored.access_token ?? ""),
+        () => activeSessionRef.current === null && authRecoveryRef.current === null,
+      );
+      pushStatusToast("info", "登录状态已失效", "请重新登录后再继续");
+    },
+    [clearAuthIdentityState, discardStoredSessionIfMatches, pushStatusToast],
+  );
+
+  const reassertActiveSessionStrict = useCallback(
+    async (client: SupabaseClient, active: Session, expectedEpoch: number): Promise<boolean> => {
+      if (
+        !active.access_token ||
+        !active.refresh_token ||
+        typeof client.auth.setSession !== "function"
+      ) {
+        return false;
+      }
+      let raw: Promise<{
+        data?: { session?: Session | null };
+        error?: unknown;
+      }> | null = null;
+      try {
+        raw = Promise.resolve(
+          client.auth.setSession({
+            access_token: active.access_token,
+            refresh_token: active.refresh_token,
+          }),
+        ) as Promise<{ data?: { session?: Session | null }; error?: unknown }>;
+      } catch {
+        return false;
+      }
+      if (!raw) {
+        return false;
+      }
+      const outcome = await withTimeoutOutcome(raw, 1500);
+      if (outcome.status === "ok") {
+        const result = outcome.value;
+        if (result?.error) {
+          return false;
+        }
+        const returned = result?.data?.session ?? null;
+        if (
+          !returned ||
+          returned.user?.id !== active.user.id ||
+          returned.access_token !== active.access_token ||
+          isSessionExpired(returned)
+        ) {
+          return false;
+        }
+        const stored = await readClientSession(client);
+        if (
+          authEpochRef.current !== expectedEpoch ||
+          activeSessionRef.current !== active ||
+          activeSessionTokenRef.current !== active.access_token
+        ) {
+          return false;
+        }
+        return (
+          stored?.user?.id === active.user.id &&
+          stored.access_token === active.access_token &&
+          !isSessionExpired(stored)
+        );
+      }
+      if (outcome.status === "timeout") {
+        const activeToken = active.access_token ?? "";
+        void raw.then(
+          (value) => {
+            const returned = value?.data?.session ?? null;
+            const tokens = new Set<string>();
+            if (activeToken) tokens.add(activeToken);
+            if (returned?.access_token) tokens.add(returned.access_token);
+            void discardStoredSessionIfMatches(
+              client,
+              (stored) => tokens.has(stored.access_token ?? ""),
+              () => authEpochRef.current !== expectedEpoch || activeSessionRef.current !== active,
+            ).catch(() => undefined);
+          },
+          () => undefined,
+        );
+      }
+      return false;
+    },
+    [discardStoredSessionIfMatches],
+  );
+
   const cleanupFailedLoginAttempt = useCallback(
     async (
       attemptId: number,
@@ -931,29 +1186,17 @@ export function App() {
       if (active && !(failedToken !== "" && activeSessionTokenRef.current === failedToken)) {
         // A legitimate active identity (for example the previous account) wins: never sign it
         // out when the failed attempt re-assertion fails, just make storage match it again.
-        let stored: Session | null = null;
-        try {
-          stored = (await client.auth.getSession())?.data?.session ?? null;
-        } catch {
-          stored = null;
-        }
+        const activeEpoch = authEpochRef.current;
+        const stored = await readClientSession(client);
         const stillActive = activeSessionRef.current;
         if (
           stillActive?.access_token &&
           stillActive.refresh_token &&
-          stored?.access_token !== stillActive.access_token &&
-          typeof client.auth.setSession === "function"
+          stored?.access_token !== stillActive.access_token
         ) {
-          try {
-            await withTimeout(
-              client.auth.setSession({
-                access_token: stillActive.access_token,
-                refresh_token: stillActive.refresh_token,
-              }),
-              1500,
-            );
-          } catch {
-            // Best-effort: the UI identity remains authoritative.
+          const restored = await reassertActiveSessionStrict(client, stillActive, activeEpoch);
+          if (!restored) {
+            await failClosedActiveIdentity(client, stillActive, activeEpoch, [failedToken]);
           }
         }
         return;
@@ -961,35 +1204,28 @@ export function App() {
       if (active && failedToken !== "" && activeSessionTokenRef.current === failedToken) {
         clearAuthIdentityState();
       }
-      let stored: Session | null = null;
-      try {
-        stored = (await client.auth.getSession())?.data?.session ?? null;
-      } catch {
-        stored = null;
-      }
+      const stored = await readClientSession(client);
       const pendingNow = authAttemptRef.current;
       if (pendingNow && pendingNow.id !== attemptId) {
         if (stored && failedToken !== "" && stored.access_token === failedToken) {
-          authRecoverySigningOutRef.current = true;
-          try {
-            await withTimeout(client.auth.signOut({ scope: "local" }), 1500);
-          } catch {
-            // Best-effort cleanup of this failed attempt only.
-          } finally {
-            authRecoverySigningOutRef.current = false;
-          }
+          await discardStoredSessionIfMatches(
+            client,
+            (candidate) => (candidate.access_token ?? "") === failedToken,
+            () => authAttemptRef.current?.id === pendingNow.id && authRecoveryRef.current === null,
+          );
         }
         return;
       }
       if (stored && !activeSessionRef.current) {
-        authRecoverySigningOutRef.current = true;
-        try {
-          await withTimeout(client.auth.signOut({ scope: "local" }), 1500);
-        } catch {
-          // Best-effort cleanup of a stale stored session after the failed attempt.
-        } finally {
-          authRecoverySigningOutRef.current = false;
-        }
+        await discardStoredSessionIfMatches(
+          client,
+          (candidate) =>
+            failedToken !== "" ? (candidate.access_token ?? "") === failedToken : true,
+          () =>
+            activeSessionRef.current === null &&
+            (!authAttemptRef.current || authAttemptRef.current.id === attemptId) &&
+            authRecoveryRef.current === null,
+        );
       }
       if (
         !activeSessionRef.current &&
@@ -998,7 +1234,12 @@ export function App() {
         clearAuthIdentityState();
       }
     },
-    [clearAuthIdentityState],
+    [
+      clearAuthIdentityState,
+      discardStoredSessionIfMatches,
+      failClosedActiveIdentity,
+      reassertActiveSessionStrict,
+    ],
   );
 
   const handleUnexpectedSession = useCallback(
@@ -1055,58 +1296,47 @@ export function App() {
               return null;
             }
           };
-          const reassertActiveSession = async (active: Session): Promise<void> => {
-            if (
-              !active.access_token ||
-              !active.refresh_token ||
-              typeof authClient.auth.setSession !== "function"
-            ) {
-              return;
-            }
-            try {
-              await withTimeout(
-                authClient.auth.setSession({
-                  access_token: active.access_token,
-                  refresh_token: active.refresh_token,
-                }),
-                1500,
-              );
-            } catch {
-              // Best-effort: never sign out a legitimate active session on a failed re-assert.
-            }
-          };
           const discardMatchingStoredSession = async (
             matches: (stored: Session) => boolean,
             canClear: () => boolean,
-          ): Promise<void> => {
-            if (!canClear()) {
-              return;
-            }
-            const stored = await readStoredSession();
-            if (!stored || !matches(stored) || !canClear()) {
-              return;
-            }
-            authRecoverySigningOutRef.current = true;
-            try {
-              await withTimeout(authClient.auth.signOut({ scope: "local" }), 1500);
-            } catch {
-              // Best-effort local clear; callers reconcile UI state separately.
-            } finally {
-              authRecoverySigningOutRef.current = false;
-            }
-          };
+          ): Promise<boolean> => discardStoredSessionIfMatches(authClient, matches, canClear);
           const reconcileSettledRestore = async (
             restored: Session | null,
             staleActualToken: string | null,
           ): Promise<void> => {
             const activeNow = activeSessionRef.current;
             if (activeNow) {
+              const activeEpoch = authEpochRef.current;
               const stored = await readStoredSession();
+              if (activeSessionRef.current !== activeNow) {
+                return;
+              }
               if (
-                activeSessionRef.current === activeNow &&
-                stored?.access_token !== activeNow.access_token
+                stored?.access_token === activeNow.access_token &&
+                stored.user?.id === activeNow.user.id &&
+                !isSessionExpired(stored)
               ) {
-                await reassertActiveSession(activeNow);
+                void resumePendingCopy();
+                return;
+              }
+              const restoredActive = await reassertActiveSessionStrict(
+                authClient,
+                activeNow,
+                activeEpoch,
+              );
+              if (restoredActive) {
+                void resumePendingCopy();
+                return;
+              }
+              if (!restoredActive) {
+                const extraTokens: string[] = [];
+                if (restored?.access_token) extraTokens.push(restored.access_token);
+                if (target?.access_token) extraTokens.push(target.access_token);
+                if (staleActualToken) extraTokens.push(staleActualToken);
+                if (stored?.access_token && stored.access_token !== activeNow.access_token) {
+                  extraTokens.push(stored.access_token);
+                }
+                await failClosedActiveIdentity(authClient, activeNow, activeEpoch, extraTokens);
               }
               return;
             }
@@ -1116,7 +1346,7 @@ export function App() {
             if (staleActualToken) ownedTokens.add(staleActualToken);
             if (authAttemptRef.current) {
               await discardMatchingStoredSession(
-                (stored) => ownedTokens.has(stored.access_token),
+                (stored) => ownedTokens.has(stored.access_token ?? ""),
                 () => activeSessionRef.current === null,
               );
               return;
@@ -1142,14 +1372,17 @@ export function App() {
             typeof authClient.auth.setSession === "function"
           ) {
             const staleActualToken = actual.access_token ?? null;
-            let rawRestore: Promise<{ data?: { session?: Session | null } }> | null = null;
+            let rawRestore: Promise<{
+              data?: { session?: Session | null };
+              error?: unknown;
+            }> | null = null;
             try {
               rawRestore = Promise.resolve(
                 authClient.auth.setSession({
                   access_token: target.access_token,
                   refresh_token: target.refresh_token,
                 }),
-              ) as Promise<{ data?: { session?: Session | null } }>;
+              ) as Promise<{ data?: { session?: Session | null }; error?: unknown }>;
             } catch {
               rawRestore = null;
             }
@@ -1175,25 +1408,71 @@ export function App() {
                 if (staleActualToken) staleTokens.add(staleActualToken);
                 if (target.access_token) staleTokens.add(target.access_token);
                 void discardMatchingStoredSession(
-                  (stored) => staleTokens.has(stored.access_token),
+                  (stored) => staleTokens.has(stored.access_token ?? ""),
                   () => activeSessionRef.current === null,
                 ).catch(() => undefined);
                 return;
               }
+              const restoreError = outcome.status === "error" || Boolean(outcome.value?.error);
               const restoredSession =
                 outcome.status === "ok" ? (outcome.value?.data?.session ?? null) : null;
               if (!recoveryStillCurrent()) {
-                await reconcileSettledRestore(restoredSession, staleActualToken);
+                await reconcileSettledRestore(
+                  restoreError ? null : restoredSession,
+                  staleActualToken,
+                );
                 return;
               }
-              if (restoredSession?.user?.id === target.user.id) {
-                actual = restoredSession;
-              } else {
-                actual = await readStoredSession();
+              if (
+                !restoreError &&
+                restoredSession?.user?.id === target.user.id &&
+                restoredSession.access_token
+              ) {
+                const stored = await readStoredSession();
                 if (!recoveryStillCurrent()) {
-                  await reconcileSettledRestore(null, staleActualToken);
+                  await reconcileSettledRestore(restoredSession, staleActualToken);
                   return;
                 }
+                const storedMatchesRestore =
+                  stored?.user?.id === target.user.id &&
+                  stored.access_token === restoredSession.access_token &&
+                  !isSessionExpired(stored) &&
+                  !isSessionExpired(restoredSession);
+                if (storedMatchesRestore) {
+                  actual = stored;
+                } else {
+                  const ownedTokens = new Set<string>();
+                  if (target.access_token) ownedTokens.add(target.access_token);
+                  if (staleActualToken) ownedTokens.add(staleActualToken);
+                  if (restoredSession.access_token) {
+                    ownedTokens.add(restoredSession.access_token);
+                  }
+                  await discardMatchingStoredSession(
+                    (candidate) => ownedTokens.has(candidate.access_token ?? ""),
+                    () => recoveryStillCurrent(),
+                  );
+                  if (recoveryStillCurrent()) {
+                    clearAuthIdentityState();
+                    pushStatusToast("info", "请重新登录", "登录会话恢复失败，请重新认证后继续");
+                  }
+                  return;
+                }
+              } else {
+                // The restore failed (error/timeout/mismatch): never trust any leftover stored
+                // session from this attempt; clear it and require fresh authentication.
+                const ownedTokens = new Set<string>();
+                if (target.access_token) ownedTokens.add(target.access_token);
+                if (staleActualToken) ownedTokens.add(staleActualToken);
+                if (restoredSession?.access_token) ownedTokens.add(restoredSession.access_token);
+                await discardMatchingStoredSession(
+                  (candidate) => ownedTokens.has(candidate.access_token ?? ""),
+                  () => recoveryStillCurrent(),
+                );
+                if (recoveryStillCurrent()) {
+                  clearAuthIdentityState();
+                  pushStatusToast("info", "请重新登录", "登录会话恢复失败，请重新认证后继续");
+                }
+                return;
               }
             }
           }
@@ -1208,14 +1487,10 @@ export function App() {
             return;
           }
           if (actual?.user?.id) {
-            authRecoverySigningOutRef.current = true;
-            try {
-              await withTimeout(authClient.auth.signOut({ scope: "local" }), 1500);
-            } catch {
-              // Best-effort local clear; UI state is still reset below.
-            } finally {
-              authRecoverySigningOutRef.current = false;
-            }
+            await discardMatchingStoredSession(
+              (stored) => (stored.access_token ?? "") === (actual?.access_token ?? ""),
+              () => recoveryStillCurrent(),
+            );
           }
           if (recoveryStillCurrent()) {
             clearAuthIdentityState();
@@ -1227,7 +1502,16 @@ export function App() {
       authRecoveryRef.current = { promise };
       return promise;
     },
-    [clearAuthIdentityState, commitQuotaState, pushStatusToast, syncAuthSession],
+    [
+      clearAuthIdentityState,
+      commitQuotaState,
+      discardStoredSessionIfMatches,
+      failClosedActiveIdentity,
+      pushStatusToast,
+      reassertActiveSessionStrict,
+      resumePendingCopy,
+      syncAuthSession,
+    ],
   );
 
   const handleStaleAuthResult = useCallback(
@@ -1243,29 +1527,20 @@ export function App() {
         return;
       }
       if (activeNow) {
-        let stored: Session | null = null;
-        try {
-          stored = (await client.auth.getSession())?.data?.session ?? null;
-        } catch {
-          stored = null;
-        }
+        const activeEpoch = authEpochRef.current;
+        const stored = await readClientSession(client);
         const stillActive = activeSessionRef.current;
-        if (
-          stillActive?.access_token &&
-          stillActive.refresh_token &&
-          stored?.access_token !== stillActive.access_token &&
-          typeof client.auth.setSession === "function"
-        ) {
-          try {
-            await withTimeout(
-              client.auth.setSession({
-                access_token: stillActive.access_token,
-                refresh_token: stillActive.refresh_token,
-              }),
-              1500,
-            );
-          } catch {
-            // Best-effort: never sign out a legitimate active session on a failed re-assert.
+        if (stillActive) {
+          if (
+            stored?.access_token === stillActive.access_token &&
+            stored.user?.id === stillActive.user.id &&
+            !isSessionExpired(stored)
+          ) {
+            return;
+          }
+          const restored = await reassertActiveSessionStrict(client, stillActive, activeEpoch);
+          if (!restored) {
+            await failClosedActiveIdentity(client, stillActive, activeEpoch, [staleToken]);
           }
         }
         return;
@@ -1274,32 +1549,14 @@ export function App() {
         // An in-flight recovery owns storage reconciliation for the active target.
         return;
       }
-      let actual: Session | null = null;
-      try {
-        actual = (await client.auth.getSession())?.data?.session ?? null;
-      } catch {
-        actual = null;
-      }
+      const actual = await readClientSession(client);
       const activeAfterRead = activeSessionRef.current;
       if (activeAfterRead || authRecoveryRef.current) {
-        if (
-          activeAfterRead &&
-          !authRecoveryRef.current &&
-          actual?.access_token === staleToken &&
-          activeAfterRead.access_token &&
-          activeAfterRead.refresh_token &&
-          typeof client.auth.setSession === "function"
-        ) {
-          try {
-            await withTimeout(
-              client.auth.setSession({
-                access_token: activeAfterRead.access_token,
-                refresh_token: activeAfterRead.refresh_token,
-              }),
-              1500,
-            );
-          } catch {
-            // Best-effort restore of the newer active identity.
+        if (activeAfterRead && !authRecoveryRef.current && actual?.access_token === staleToken) {
+          const activeEpoch = authEpochRef.current;
+          const restored = await reassertActiveSessionStrict(client, activeAfterRead, activeEpoch);
+          if (!restored) {
+            await failClosedActiveIdentity(client, activeAfterRead, activeEpoch, [staleToken]);
           }
         }
         return;
@@ -1313,19 +1570,29 @@ export function App() {
       if (!matchesStaleToken && !(!pendingNow && actual.user.id === staleUserId)) {
         return;
       }
-      authRecoverySigningOutRef.current = true;
-      try {
-        await withTimeout(client.auth.signOut({ scope: "local" }), 1500);
-      } catch {
-        // Best-effort cleanup of a canceled/stale exchange session.
-      } finally {
-        authRecoverySigningOutRef.current = false;
-      }
+      // Re-read storage immediately before local cleanup and match the exact stale token so a
+      // narrower race cannot delete a freshly written C session.
+      await discardStoredSessionIfMatches(
+        client,
+        (stored) =>
+          matchesStaleToken
+            ? (stored.access_token ?? "") === staleToken
+            : (stored.access_token ?? "") === actualToken && stored.user?.id === staleUserId,
+        () =>
+          activeSessionRef.current === null &&
+          authRecoveryRef.current === null &&
+          (matchesStaleToken || !authAttemptRef.current),
+      );
       if (!activeSessionRef.current && !authAttemptRef.current && !authRecoveryRef.current) {
         clearAuthIdentityState();
       }
     },
-    [clearAuthIdentityState],
+    [
+      clearAuthIdentityState,
+      discardStoredSessionIfMatches,
+      failClosedActiveIdentity,
+      reassertActiveSessionStrict,
+    ],
   );
 
   const beginAuthAttempt = useCallback(
@@ -1403,15 +1670,28 @@ export function App() {
         if (client) {
           void (async () => {
             try {
-              const result = await client.auth.getSession();
               if (authEpochRef.current !== canceledEpoch) {
                 return;
               }
-              const actualUserId = result?.data?.session?.user?.id ?? null;
-              if (!actualUserId || profileReadyRef.current || activeSessionRef.current) {
+              if (profileReadyRef.current || activeSessionRef.current || authAttemptRef.current) {
                 return;
               }
-              await client.auth.signOut({ scope: "local" });
+              const stored = await readClientSession(client);
+              const actualUserId = stored?.user?.id ?? null;
+              if (!actualUserId) {
+                return;
+              }
+              await discardStoredSessionIfMatches(
+                client,
+                (candidate) =>
+                  (candidate.access_token ?? "") === (stored?.access_token ?? "") &&
+                  candidate.user?.id === actualUserId,
+                () =>
+                  authEpochRef.current === canceledEpoch &&
+                  !profileReadyRef.current &&
+                  !activeSessionRef.current &&
+                  !authAttemptRef.current,
+              );
             } catch {
               // Best-effort cleanup of a canceled login session.
             }
@@ -1424,7 +1704,7 @@ export function App() {
       }
     }
     setAuthDialogOpen(false);
-  }, [clearAuthIdentityState]);
+  }, [clearAuthIdentityState, discardStoredSessionIfMatches]);
   handleAuthDialogCloseRef.current = handleAuthDialogClose;
 
   const handleCopyRequest = useCallback(
@@ -1437,27 +1717,40 @@ export function App() {
         return;
       }
       const pending = gate.pending;
-      const epochAtStart = authEpochRef.current;
-      const userIdAtStart = quotaStateRef.current.userId;
       await copyGuardRef.current.run(
         `copy:${pending.effectSlug}:${pending.copyKind}:${pending.content.length}`,
         async () => {
+          const verified = await resolveCopyIdentity();
+          if (!verified.ok) {
+            commitQuotaState((prev) =>
+              prev.authenticated && prev.userId ? { ...prev, pending } : prev,
+            );
+            pushStatusToast("info", "登录状态正在确认", "请稍候后再复制，当前参数已暂存");
+            return;
+          }
+          const { identity } = verified;
           const result = await executeQuotaCopy(quotaStateRef.current, pending, {
             client: supabaseRef.current as unknown as SupabaseRpcLike | null,
             writeClipboard: writeClipboardText,
             isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
+            accessToken: identity.accessToken,
+            verifyIdentity: () => verifyCopyIdentityCurrent(identity),
           });
-          if (
-            authEpochRef.current !== epochAtStart ||
-            quotaStateRef.current.userId !== userIdAtStart
-          ) {
+          if (!isCopyIdentityCurrent(identity)) {
             return;
           }
           applyCopyResult(result, pending);
         },
       );
     },
-    [applyCopyResult, commitQuotaState, pushStatusToast],
+    [
+      applyCopyResult,
+      commitQuotaState,
+      isCopyIdentityCurrent,
+      pushStatusToast,
+      resolveCopyIdentity,
+      verifyCopyIdentityCurrent,
+    ],
   );
 
   const handleSendEmailOtp = useCallback(async (email: string): Promise<AuthActionResult> => {
@@ -1483,9 +1776,16 @@ export function App() {
         if (authAttemptRef.current?.id === attemptId) {
           authAttemptRef.current = null;
         }
+        if (
+          authAttemptsInFlightRef.current.size === 0 &&
+          !authAttemptRef.current &&
+          !authRecoveryRef.current
+        ) {
+          void resumePendingCopy();
+        }
       }
     },
-    [beginAuthAttempt, completeAuthAttempt],
+    [beginAuthAttempt, completeAuthAttempt, resumePendingCopy],
   );
 
   const handlePasswordSignIn = useCallback(
@@ -1503,9 +1803,16 @@ export function App() {
         if (authAttemptRef.current?.id === attemptId) {
           authAttemptRef.current = null;
         }
+        if (
+          authAttemptsInFlightRef.current.size === 0 &&
+          !authAttemptRef.current &&
+          !authRecoveryRef.current
+        ) {
+          void resumePendingCopy();
+        }
       }
     },
-    [beginAuthAttempt, completeAuthAttempt],
+    [beginAuthAttempt, completeAuthAttempt, resumePendingCopy],
   );
 
   const handlePasswordSignUp = useCallback(
@@ -1523,9 +1830,16 @@ export function App() {
         if (authAttemptRef.current?.id === attemptId) {
           authAttemptRef.current = null;
         }
+        if (
+          authAttemptsInFlightRef.current.size === 0 &&
+          !authAttemptRef.current &&
+          !authRecoveryRef.current
+        ) {
+          void resumePendingCopy();
+        }
       }
     },
-    [beginAuthAttempt, completeAuthAttempt],
+    [beginAuthAttempt, completeAuthAttempt, resumePendingCopy],
   );
 
   const handleGitHubSignIn = useCallback(async (): Promise<AuthActionResult> => {
@@ -1545,8 +1859,15 @@ export function App() {
       if (authAttemptRef.current?.id === attemptId) {
         authAttemptRef.current = null;
       }
+      if (
+        authAttemptsInFlightRef.current.size === 0 &&
+        !authAttemptRef.current &&
+        !authRecoveryRef.current
+      ) {
+        void resumePendingCopy();
+      }
     }
-  }, [beginAuthAttempt, completeAuthAttempt]);
+  }, [beginAuthAttempt, completeAuthAttempt, resumePendingCopy]);
 
   const handleCancelGitHub = useCallback(async () => {
     const pending = authAttemptRef.current;

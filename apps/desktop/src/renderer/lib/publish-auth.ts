@@ -12,7 +12,7 @@ interface HeaderSettable<T> {
   setHeader?: (name: string, value: string) => T;
 }
 
-export function pinPublishAuthHeader<T>(request: T, accessToken?: string): T {
+export function pinVerifiedAuthHeader<T>(request: T, accessToken?: string): T {
   if (accessToken === undefined) {
     return request;
   }
@@ -26,3 +26,5 @@ export function pinPublishAuthHeader<T>(request: T, accessToken?: string): T {
   }
   return builder.setHeader("Authorization", `Bearer ${token}`);
 }
+
+export const pinPublishAuthHeader = pinVerifiedAuthHeader;

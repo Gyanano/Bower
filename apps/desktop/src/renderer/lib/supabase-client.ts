@@ -104,6 +104,45 @@ function resolveWindowBridge(): Pick<BowerHostBridge, "auth"> | null {
   return window.bowerBridge ?? null;
 }
 
+function isPkceStorageKey(key: string): boolean {
+  return key.includes("code-verifier");
+}
+
+export interface PkceSafeStorage {
+  storage: SupportedStorage;
+  beginLocalSignOut: () => void;
+  endLocalSignOut: () => void;
+}
+
+/**
+ * Local session teardown (stale/canceled login cleanup) must remove only the persisted
+ * session, never the PKCE verifier slots of another in-flight OAuth attempt. supabase-js
+ * `signOut({scope:"local"})` removes every PKCE verifier through the same storage
+ * `removeItem` calls, so suppress those removals only for the duration of our wrapped
+ * local signOut while still clearing the session key and in-memory auth state.
+ */
+export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorage {
+  let preservePkce = 0;
+  return {
+    storage: {
+      getItem: (key) => storage.getItem(key),
+      setItem: (key, value) => storage.setItem(key, value),
+      removeItem: async (key) => {
+        if (preservePkce > 0 && isPkceStorageKey(key)) {
+          return;
+        }
+        await storage.removeItem(key);
+      },
+    },
+    beginLocalSignOut: () => {
+      preservePkce += 1;
+    },
+    endLocalSignOut: () => {
+      preservePkce = Math.max(0, preservePkce - 1);
+    },
+  };
+}
+
 export function createRendererSupabaseClient(options?: {
   config?: SupabaseRuntimeConfig | null;
   storage?: SupportedStorage;
@@ -114,18 +153,19 @@ export function createRendererSupabaseClient(options?: {
   if (!config) {
     return null;
   }
-  const storage =
+  const baseStorage =
     options?.storage ??
     createPreloadStorageAdapter(
       options?.bridge === undefined ? resolveWindowBridge() : options.bridge,
     );
-  return createClient(config.url, config.publishableKey, {
+  const pkceSafe = createPkceSafeStorage(baseStorage);
+  const client = createClient(config.url, config.publishableKey, {
     auth: {
       flowType: "pkce",
       detectSessionInUrl: false,
       persistSession: true,
       autoRefreshToken: true,
-      storage,
+      storage: pkceSafe.storage,
     },
     ...(options?.fetch
       ? {
@@ -135,4 +175,19 @@ export function createRendererSupabaseClient(options?: {
         }
       : {}),
   });
+  const originalSignOut = client.auth.signOut.bind(client.auth);
+  client.auth.signOut = async (
+    signOutOptions?: Parameters<SupabaseClient["auth"]["signOut"]>[0],
+  ) => {
+    if (signOutOptions?.scope === "local") {
+      pkceSafe.beginLocalSignOut();
+      try {
+        return await originalSignOut(signOutOptions);
+      } finally {
+        pkceSafe.endLocalSignOut();
+      }
+    }
+    return originalSignOut(signOutOptions);
+  };
+  return client;
 }
