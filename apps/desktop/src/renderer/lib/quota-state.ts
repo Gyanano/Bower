@@ -78,9 +78,10 @@ export const PUBLISH_QUOTA_RULES = {
   firstOrder: "5:1",
   steady: "10:1",
   featuredBonus: 2,
-  perComponentMonthlyCap: 10,
-  monthlySoftCap: 15,
-  summary: "首单破冰 5:1 → 稳态 10:1 · 编辑精选 +2 · 单件 10 次/月 · 月 15 次软上限",
+  perComponentDailyCap: 10,
+  dailySoftCap: 15,
+  summary: "首单破冰 5:1 → 稳态 10:1 · 编辑精选 +2 · 单件 10 次/天 · 每日 15 次软上限",
+  dailyReset: "每日 0 点重置",
   creditsNeverExpire: true,
   summaryNote: "创作者组件所得次数永不清零、不过期，Pro 过期后仍可用",
 } as const;

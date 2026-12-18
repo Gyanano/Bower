@@ -41,6 +41,7 @@ import {
   executeQuotaCopy,
   gateCopyRequest,
   getQuotaCostCopy,
+  PUBLISH_QUOTA_RULES,
   quotaStateFromProfile,
   quotaWallet,
   type SupabaseRpcLike,
@@ -682,6 +683,17 @@ describe("Fable 5.2 quota economy rules", () => {
     expect(quotaHtml).toContain("了解早鸟 Pro");
     expect(quotaHtml).toContain("去组件工坊");
     expect(quotaHtml).toContain("Pro 过期后仍可用");
+    expect(quotaHtml).toContain("单件 10 次/天");
+    expect(quotaHtml).toContain("每个账号每日最多获 15 次");
+    expect(quotaHtml).toContain("每日 0 点重置");
+    expect(quotaHtml).not.toContain("次/月");
+    expect(quotaHtml).not.toContain("月 15");
+    expect(PUBLISH_QUOTA_RULES.summary).toBe(
+      "首单破冰 5:1 → 稳态 10:1 · 编辑精选 +2 · 单件 10 次/天 · 每日 15 次软上限",
+    );
+    expect(PUBLISH_QUOTA_RULES.perComponentDailyCap).toBe(10);
+    expect(PUBLISH_QUOTA_RULES.dailySoftCap).toBe(15);
+    expect(PUBLISH_QUOTA_RULES.dailyReset).toBe("每日 0 点重置");
 
     const authHtml = renderToStaticMarkup(
       React.createElement(AuthDialog, {

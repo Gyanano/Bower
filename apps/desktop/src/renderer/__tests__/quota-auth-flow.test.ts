@@ -183,6 +183,11 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(html).toContain('data-testid="zero-open-publish"');
     expect(html).toContain("Pro 订阅");
     expect(html).toContain("发布组件换次");
+    expect(html).toContain("单件 10");
+    expect(html).toContain("每个账号每日最多获 15 次");
+    expect(html).toContain("每日 0 点重置");
+    expect(html).not.toContain("次 / 月");
+    expect(html).not.toContain("月 15");
     expect(html).toContain("不会伪造或直接修改配额");
     expect(html).not.toContain(["模拟", "开通"].join(""));
     expect(onUpgradePro).not.toHaveBeenCalled();
