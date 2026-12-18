@@ -33,6 +33,7 @@ import { StudioAiPanel, useStudioAi } from "@/components/studio/StudioAiPanel";
 import type { StudioAiBridgeLike } from "@/components/studio/studio-ai";
 import type { InspirationViewItem } from "@/lib/host-bridge-adapter";
 import { getOrComputePaletteHex } from "@/lib/host-bridge-adapter";
+import { useStudioSplit } from "./StudioSplitter";
 
 export interface FableStudioPageProps {
   tastes: readonly TasteManifest[];
@@ -237,6 +238,11 @@ export function FableStudioPage({
   sessionRef.current = session;
   const activeTasteSlugRef = React.useRef(activeTasteSlug);
   activeTasteSlugRef.current = activeTasteSlug;
+  const layoutRef = React.useRef<HTMLDivElement>(null);
+  const lowerRef = React.useRef<HTMLDivElement>(null);
+  // Subtract the toolbar (60), the two gutters (8 each) and bottom padding (8).
+  const upper = useStudioSplit("horizontal", useSize(layoutRef).h - 84);
+  const lower = useStudioSplit("vertical", useSize(lowerRef).w - 8);
   const stageRef = React.useRef<HTMLDivElement>(null);
   const { w: stageW, h: stageH } = useSize(stageRef);
   const editorRef = React.useRef<HTMLTextAreaElement>(null);
@@ -789,8 +795,14 @@ export function FableStudioPage({
   );
 
   return (
-    <div className={cx("studio", className)} data-mode={mode} data-testid="fable-studio-page">
-      <section className="well bench" aria-label="参考">
+    <div
+      ref={layoutRef}
+      style={{ "--preview-height": upper.track } as React.CSSProperties}
+      className={cx("studio", className)}
+      data-mode={mode}
+      data-testid="fable-studio-page"
+    >
+      <section id={upper.id} className="well bench" aria-label="参考">
         <div className="bar">
           <h1 className="bar__title">参考</h1>
           {referencePicker}
@@ -949,6 +961,7 @@ export function FableStudioPage({
         </div>
       </section>
 
+      {upper.splitter}
       <div className="studio__time">
         <div className="transport__keys">
           <IconButton
@@ -1072,140 +1085,146 @@ export function FableStudioPage({
         />
       </div>
 
-      <section className="well readings" aria-label="对照读数">
-        <div className="bar">
-          <h2 className="bar__title">对照读数</h2>
-          <span className="bar__count">
-            {judged.length > 0
-              ? `${okCount} / ${judged.length} 项一致`
-              : `${readings.length} 项实时读数`}
-          </span>
-          <span className="bar__space" />
-          {onOpenAiKeyDrawer && (
-            <IconButton
-              icon="dna"
-              label="AI 复刻与微调"
-              onClick={() => setAiOpen(true)}
-              data-testid="fstudio-ai-open"
-            />
-          )}
-        </div>
-        <div className="readings__scroll">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">项目</th>
-                <th scope="col">参考</th>
-                <th scope="col">你的</th>
-                <th scope="col">
-                  <span className="sr">操作</span>
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {readings.map((row) => (
-                <tr key={row.id} className={cx(row.ok === false && "is-off")}>
-                  <th scope="row">{row.label}</th>
-                  <td>
-                    {"color" in row && row.color ? (
-                      <>
-                        <i
-                          className="dot"
-                          style={{
-                            background: row.ref && row.ref !== "—" ? row.ref : "transparent",
-                          }}
-                        />
-                        {row.ref}
-                      </>
-                    ) : (
-                      (row.ref ?? "—")
-                    )}
-                  </td>
-                  <td>
-                    {"color" in row && row.color ? (
-                      <>
-                        <i className="dot" style={{ background: row.mine }} />
-                        {row.mine}
-                      </>
-                    ) : (
-                      row.mine
-                    )}
-                  </td>
-                  <td>
-                    {row.ok === true ? (
-                      <Icon name="check" size={14} />
-                    ) : row.ok === false ? (
-                      <span className="fstudio__dot-bad" aria-hidden="true" />
-                    ) : null}
-                  </td>
+      <div
+        className="studio-lower"
+        ref={lowerRef}
+        style={{ "--readings-width": lower.track } as React.CSSProperties}
+      >
+        <section id={lower.id} className="well readings" aria-label="对照读数">
+          <div className="bar">
+            <h2 className="bar__title">对照读数</h2>
+            <span className="bar__count">
+              {judged.length > 0
+                ? `${okCount} / ${judged.length} 项一致`
+                : `${readings.length} 项实时读数`}
+            </span>
+            <span className="bar__space" />
+            {onOpenAiKeyDrawer && (
+              <IconButton
+                icon="dna"
+                label="AI 复刻与微调"
+                onClick={() => setAiOpen(true)}
+                data-testid="fstudio-ai-open"
+              />
+            )}
+          </div>
+          <div className="readings__scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">项目</th>
+                  <th scope="col">参考</th>
+                  <th scope="col">你的</th>
+                  <th scope="col">
+                    <span className="sr">操作</span>
+                  </th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
+              </thead>
+              <tbody>
+                {readings.map((row) => (
+                  <tr key={row.id} className={cx(row.ok === false && "is-off")}>
+                    <th scope="row">{row.label}</th>
+                    <td>
+                      {"color" in row && row.color ? (
+                        <>
+                          <i
+                            className="dot"
+                            style={{
+                              background: row.ref && row.ref !== "—" ? row.ref : "transparent",
+                            }}
+                          />
+                          {row.ref}
+                        </>
+                      ) : (
+                        (row.ref ?? "—")
+                      )}
+                    </td>
+                    <td>
+                      {"color" in row && row.color ? (
+                        <>
+                          <i className="dot" style={{ background: row.mine }} />
+                          {row.mine}
+                        </>
+                      ) : (
+                        row.mine
+                      )}
+                    </td>
+                    <td>
+                      {row.ok === true ? (
+                        <Icon name="check" size={14} />
+                      ) : row.ok === false ? (
+                        <span className="fstudio__dot-bad" aria-hidden="true" />
+                      ) : null}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
 
-      <section className="well editor" aria-label="代码">
-        <div className="bar">
-          <h2 className="bar__title">{sourceName}.jsx</h2>
-          <span className="bar__count editor__note">
-            <span>React 和 Tailwind</span>
-            <span>Tab 缩进，按 Esc 离开编辑区</span>
-          </span>
-          <span className="bar__space" />
-          {detail && (
-            <button
-              type="button"
-              className="textbtn"
-              onClick={() => {
-                draftDirtyRef.current = false;
-                setDraftCode(detail.code);
-                setSaveError(null);
-              }}
-            >
-              还原
-            </button>
+        {lower.splitter}
+        <section className="well editor" aria-label="代码">
+          <div className="bar">
+            <h2 className="bar__title">{sourceName}.jsx</h2>
+            <span className="bar__count editor__note">
+              <span>React 和 Tailwind</span>
+              <span>Tab 缩进，按 Esc 离开编辑区</span>
+            </span>
+            <span className="bar__space" />
+            {detail && (
+              <button
+                type="button"
+                className="textbtn"
+                onClick={() => {
+                  draftDirtyRef.current = false;
+                  setDraftCode(detail.code);
+                  setSaveError(null);
+                }}
+              >
+                还原
+              </button>
+            )}
+            <IconButton icon="code" label="组件资料" onClick={() => setInfoOpen(true)} />
+            <IconButton icon="copy" label="复制代码" onClick={() => void handleCopyCode()} />
+          </div>
+          <div className="editor__body">
+            <div className="editor__gutter" ref={gutterRef} aria-hidden="true">
+              {gutterLines.map((line) => (
+                <span key={line.id}>{line.index + 1}</span>
+              ))}
+            </div>
+            <div className="editor__text">
+              <pre ref={highlightRef} aria-hidden="true">
+                {highlightedLines.map((line) => (
+                  <React.Fragment key={line.id}>
+                    {highlightLine(line.line)}
+                    {line.index < codeLines.length - 1 ? "\n" : ""}
+                  </React.Fragment>
+                ))}
+              </pre>
+              <textarea
+                ref={editorRef}
+                aria-label="组件代码"
+                data-testid="fstudio-code-editor"
+                spellCheck={false}
+                autoCapitalize="off"
+                autoCorrect="off"
+                wrap="off"
+                value={draftCode}
+                onChange={(event) => updateCode(event.target.value)}
+                onScroll={syncEditorScroll}
+                onKeyDown={onEditorKeyDown}
+              />
+            </div>
+          </div>
+          {compileError && (
+            <p className="editor__error" role="alert">
+              {compileError}
+            </p>
           )}
-          <IconButton icon="code" label="组件资料" onClick={() => setInfoOpen(true)} />
-          <IconButton icon="copy" label="复制代码" onClick={() => void handleCopyCode()} />
-        </div>
-        <div className="editor__body">
-          <div className="editor__gutter" ref={gutterRef} aria-hidden="true">
-            {gutterLines.map((line) => (
-              <span key={line.id}>{line.index + 1}</span>
-            ))}
-          </div>
-          <div className="editor__text">
-            <pre ref={highlightRef} aria-hidden="true">
-              {highlightedLines.map((line) => (
-                <React.Fragment key={line.id}>
-                  {highlightLine(line.line)}
-                  {line.index < codeLines.length - 1 ? "\n" : ""}
-                </React.Fragment>
-              ))}
-            </pre>
-            <textarea
-              ref={editorRef}
-              aria-label="组件代码"
-              data-testid="fstudio-code-editor"
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-              wrap="off"
-              value={draftCode}
-              onChange={(event) => updateCode(event.target.value)}
-              onScroll={syncEditorScroll}
-              onKeyDown={onEditorKeyDown}
-            />
-          </div>
-        </div>
-        {compileError && (
-          <p className="editor__error" role="alert">
-            {compileError}
-          </p>
-        )}
-      </section>
-
+        </section>
+      </div>
       {infoOpen && detail && (
         <Dialog title="组件资料" className="fstudio-meta" onClose={() => setInfoOpen(false)}>
           <h2>组件资料</h2>

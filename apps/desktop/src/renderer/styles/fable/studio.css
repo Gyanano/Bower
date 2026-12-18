@@ -1,7 +1,17 @@
 
 /* ---------- 组件工坊：十字对照台 ---------- */
-.studio { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: minmax(0, 47fr) 60px minmax(0, 53fr); gap: 8px; height: 100%; padding: 0 8px 8px; }
-.studio .well { margin: 0; }
+.studio { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: var(--preview-height, minmax(0, 47fr)) 8px 60px minmax(0, 1fr); column-gap: 8px; min-height: 464px; height: 100%; padding: 0 8px 8px; }
+.studio .well { margin: 0; min-height: 0; min-width: 0; }
+.studio-lower { display: grid; grid-column: 1 / -1; grid-template-columns: var(--readings-width, minmax(0,1fr)) 8px minmax(0,1fr); margin-top: 8px; min-height: 0; }
+.studio-split { display: grid; place-items: center; touch-action: none; user-select: none; position: relative; z-index: 1; cursor: col-resize; }
+.studio-split[aria-orientation="horizontal"] { grid-column: 1 / -1; cursor: row-resize; }
+.studio-split::after { content: ""; width: 2px; height: 28px; border-radius: 2px; background: var(--line-strong); }
+.studio-split[aria-orientation="horizontal"]::after { width: 28px; height: 2px; }
+.studio-split:is(:hover,:focus-visible,[data-dragging="true"])::after { background: var(--ink); }
+.studio-split[aria-disabled="true"] { cursor: default; visibility: hidden; }
+.studio:has(.studio-split[data-dragging="true"]) iframe { pointer-events: none; }
+.studio-lower .editor .bar { overflow: hidden; }
+.studio-lower .editor__note { min-width:0; overflow:hidden; white-space:nowrap; }
 .studio .bar { height: 42px; padding: 0 8px 0 10px; gap: 8px; }
 .studio .bar__title { margin-left: 2px; }
 .bench__stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
@@ -106,7 +116,7 @@
 .fstudio__sheet-body .bg-\[var\(--bower-host-danger-soft\)\] { background: color-mix(in srgb, var(--live) 16%, var(--body)) !important; }
 .fstudio__sheet-body .text-\[var\(--bower-host-danger\)\] { color: var(--live) !important; }
 @media (max-width: 1280px) {
-  .studio { gap: 6px; padding: 0 6px 6px; }
+  .studio { column-gap: 6px; padding: 0 6px 8px; }
   .studio .bar { height: 40px; padding: 0 6px 0 8px; gap: 5px; }
   .studio .bar__title { font: var(--text-label); }
   .studio .bar .btn { padding: 0 8px; }
