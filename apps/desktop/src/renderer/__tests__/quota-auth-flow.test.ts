@@ -37,6 +37,7 @@ import {
   type PendingCopyAction,
   quotaStateFromProfile,
   SUPABASE_GENERIC_MESSAGE,
+  SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE,
   SUPABASE_MIGRATION_MESSAGE,
   SUPABASE_OFFLINE_MESSAGE,
   SUPABASE_UNCONFIGURED_MESSAGE,
@@ -1414,14 +1415,73 @@ describe("Stage 5A real auth & atomic quota flow", () => {
   });
 });
 
-it("keeps 42501 permission and upgrade hints visible instead of swallowing them as generic errors", async () => {
+it("maps only the recognized legacy publish-disabled 42501 error to a fixed safe upgrade hint", async () => {
+  for (const raw of [
+    "旧版发布通道已停用，请升级到最新版 Bower 后再发布组件。",
+    "旧版发布通道已停用，请升级到最新版 Bower 后再发布组件",
+  ]) {
+    const normalized = normalizeSupabaseError({ code: "42501", message: raw });
+    expect(normalized).toEqual({
+      kind: "unknown",
+      code: "42501",
+      message: SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE,
+    });
+    expect(normalized.message).not.toBe(SUPABASE_GENERIC_MESSAGE);
+    expect(normalized.message).toContain("升级");
+    expect(normalized.message).toContain("最新版 Bower");
+  }
+
+  const state = makeProfileState({ pending: SAMPLE_PENDING });
+  const writeClipboard = vi.fn(async () => true);
+  const rpc = vi.fn(async () => ({
+    data: null,
+    error: {
+      code: "42501",
+      message: "旧版发布通道已停用，请升级到最新版 Bower 后再发布组件。",
+    },
+  }));
+  const result = await executeQuotaCopy(state, SAMPLE_PENDING, {
+    client: makeClient(rpc),
+    writeClipboard,
+  });
+  expect(result.outcome).toBe("error");
+  expect(result.message).toBe(SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE);
+  expect(result.error).toEqual({
+    kind: "unknown",
+    code: "42501",
+    message: SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE,
+  });
+  expect(writeClipboard).not.toHaveBeenCalled();
+});
+
+it("does not expose other 42501 or unknown errors and falls back to generic messages", async () => {
   for (const raw of [
     "community_effects protected moderation fields cannot be changed by client sessions",
     "permission denied for function consume_copy_quota",
+    "permission denied for table community_effects",
+    "new row violates row-level security policy for table community_effects",
+    "unexpected internal database failure",
   ]) {
     const normalized = normalizeSupabaseError({ code: "42501", message: raw });
-    expect(normalized).toEqual({ kind: "unknown", code: "42501", message: raw });
-    expect(normalized.message).not.toBe(SUPABASE_GENERIC_MESSAGE);
+    expect(normalized).toEqual({
+      kind: "unknown",
+      code: "42501",
+      message: SUPABASE_GENERIC_MESSAGE,
+    });
+    expect(normalized.message).not.toContain(raw);
+  }
+
+  for (const raw of [
+    "旧版发布通道已停用，请升级到最新版 Bower 后再发布组件。",
+    "unexpected internal database failure",
+  ]) {
+    const normalized = normalizeSupabaseError({ code: "XX000", message: raw });
+    expect(normalized).toEqual({
+      kind: "unknown",
+      code: "XX000",
+      message: SUPABASE_GENERIC_MESSAGE,
+    });
+    expect(normalized.message).not.toContain(raw);
   }
 
   const state = makeProfileState({ pending: SAMPLE_PENDING });
@@ -1441,10 +1501,10 @@ it("keeps 42501 permission and upgrade hints visible instead of swallowing them 
   expect(result.error).toEqual({
     kind: "unknown",
     code: "42501",
-    message: "permission denied for function consume_copy_quota",
+    message: SUPABASE_GENERIC_MESSAGE,
   });
-  expect(result.message).toBe("permission denied for function consume_copy_quota");
-  expect(result.message).not.toBe(SUPABASE_GENERIC_MESSAGE);
+  expect(result.message).toBe(SUPABASE_GENERIC_MESSAGE);
+  expect(result.message).not.toContain("permission denied");
   expect(result.state.quota).toBe(state.quota);
   expect(result.state.pending).toEqual(SAMPLE_PENDING);
   expect(result.wroteClipboard).toBe(false);

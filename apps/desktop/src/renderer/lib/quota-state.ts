@@ -64,6 +64,8 @@ export const SUPABASE_OFFLINE_MESSAGE = "当前离线或无法连接账号服务
 export const SUPABASE_MIGRATION_MESSAGE = "账号服务尚未就绪，请稍后重试";
 export const SUPABASE_UNCONFIGURED_MESSAGE = "暂时无法登录，请稍后重试";
 export const SUPABASE_GENERIC_MESSAGE = "账号服务暂不可用，请稍后重试";
+export const SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE =
+  "旧版发布通道已停用，请升级到最新版 Bower 后再发布组件。";
 
 export const PRO_PRICING = {
   monthlyUsd: 5,
@@ -398,6 +400,12 @@ function isMigrationMissingText(text: string): boolean {
   );
 }
 
+function isLegacyPublishDisabledError(rawCode: string, rawMessage: string): boolean {
+  if (rawCode !== "42501") return false;
+  if (rawMessage.includes("旧版发布通道已停用")) return true;
+  return /旧版/.test(rawMessage) && /升级/.test(rawMessage) && /Bower|发布/i.test(rawMessage);
+}
+
 function translateAuthMessage(rawMessage: string): string {
   const lower = rawMessage.toLowerCase();
   if (/invalid login credentials|invalid credentials/.test(lower)) {
@@ -461,12 +469,17 @@ export function normalizeSupabaseError(error: unknown): NormalizedSupabaseError 
       };
     }
   }
+  if (isLegacyPublishDisabledError(rawCode, rawMessage)) {
+    return {
+      kind: "unknown",
+      code: rawCode,
+      message: SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE,
+    };
+  }
   return {
     kind: "unknown",
     code: rawCode || "SUPABASE_ERROR",
-    // Keep the backend's actionable error text visible (e.g. 42501 permission/upgrade hints)
-    // instead of swallowing it behind a generic message.
-    message: rawMessage || SUPABASE_GENERIC_MESSAGE,
+    message: SUPABASE_GENERIC_MESSAGE,
   };
 }
 
