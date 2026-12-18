@@ -182,8 +182,8 @@ export const PUBLISH_REJECT_MESSAGES: Readonly<Record<PublishRejectCode, string>
   NOT_FOUND: "未找到对应的作品或记录。",
   NOT_APPEALABLE: "该处理结果当前不可申诉。",
   ALREADY_APPEALING: "该作品已有申诉正在处理中，请等待结果。",
-  NOT_EDITABLE: "仅草稿或待审核作品可以修改标题、分类和简介。",
-  STATE_CHANGED: "记录状态已变化，请刷新后重试",
+  NOT_EDITABLE: "只有草稿或待审核组件可以修改元信息，已公开/已下架稿件需走审核或申诉。",
+  STATE_CHANGED: "记录状态已变化，请刷新后重试。",
   UNKNOWN: "操作失败，请稍后重试。",
 };
 
@@ -205,8 +205,10 @@ export const COMMUNITY_MODERATION_MIGRATION_MESSAGE =
 
 export const SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE = "账号服务暂不可用，无法提交审核";
 
-export const PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE =
-  "显式源码投稿必须同时提供与源码匹配的 Prompt 模板，不能回退旧特效示例。";
+export const PUBLISH_INVALID_CATEGORY_MESSAGE =
+  "请选择有效分类（按钮、文字、数字与进度、卡片、导航、反馈与控件、背景与画面）。";
+
+export const PUBLISH_EMPTY_CODE_MESSAGE = "请填写组件源码。";
 
 export interface PublishFormContract {
   title: string;
@@ -277,7 +279,7 @@ export function validatePublishFormContract(form: {
       ok: false,
       field: "category",
       code: PublishRejectCode.INVALID_INPUT,
-      message: PUBLISH_REJECT_MESSAGES.INVALID_INPUT,
+      message: PUBLISH_INVALID_CATEGORY_MESSAGE,
     };
   }
   if (form.rightsDeclared !== true) {
@@ -310,6 +312,31 @@ export function validatePublishFormContract(form: {
 
 export const COMMUNITY_MODERATION_CONTRACT = {
   version: "p0",
+  submitRpc: "submit_community_effect",
+  updateRpc: "update_my_community_effect",
+  reportRpc: "report_community_effect",
+  appealRpc: "appeal_community_effect",
+  noticesTable: "moderation_notices",
+  communityEffectsTable: "community_effects",
+  inputFields: {
+    codeTsx:
+      "string? (explicit source snapshot; never falls back to old effect generation when set)",
+    promptTemplate:
+      "string? (optional for explicit code: missing/blank => '', explicit non-empty sent raw as-is)",
+    category: "PublishCategory (7 values, required; missing/invalid rejected before RPC)",
+    rightsDeclared: "boolean",
+    sourceKind: "PublishSourceKind",
+    sourceRef: "string",
+    sourceCredit: "string",
+    coverSha256: "string | null",
+    coverPhash: "string | null",
+  },
+  recommendedUsage: {
+    workshopExplicit:
+      "{ codeTsx, promptTemplate? }: explicit workshop snapshot; promptTemplate is optional and defaults to ''",
+    legacyEffect:
+      "{ effectId, params, accentHex? }: old effect entry keeps buildReactSnippet + buildAiPrompt generation",
+  },
   rpcNames: [
     "submit_community_effect",
     "update_my_community_effect",
@@ -339,8 +366,10 @@ export const COMMUNITY_MODERATION_CONTRACT = {
         p_title: "string (max 120)",
         p_category: "PublishCategory (7 values, required; missing/invalid rejected before RPC)",
         p_summary: "string (max 2000)",
-        p_code_tsx: "string",
-        p_prompt_template: "string",
+        p_code_tsx:
+          "string (explicit code raw when codeTsx provided, else generated legacy snippet)",
+        p_prompt_template:
+          "string (optional for explicit code: '' when missing/blank, raw non-empty; generated for legacy effect)",
         p_rights_declared: "boolean",
         p_source_kind: "PublishSourceKind",
         p_source_ref: "string",
@@ -349,7 +378,9 @@ export const COMMUNITY_MODERATION_CONTRACT = {
         p_cover_phash: "string | null",
       },
       explicitCodeRule:
-        "codeTsx !== undefined requires non-empty codeTsx and non-empty promptTemplate (paired snapshot); never falls back to old effect generation",
+        "codeTsx !== undefined enters the explicit workshop branch: trimmed codeTsx must be non-empty; promptTemplate is optional (missing/blank => '', explicit non-empty sent raw); explicit branch never calls buildReactSnippet/buildAiPrompt and never falls back to SEED_EFFECTS/effectId",
+      dedupeNote:
+        "前端只透传 codeTsx/promptTemplate，不因 promptTemplate 不同而跳过 RPC；后端按 code_norm_sha256 命中官方/站内/同作者重复即拒（即使 promptTemplate 不同或为空）",
       returns: {
         success: {
           ok: true,
@@ -373,6 +404,14 @@ export const COMMUNITY_MODERATION_CONTRACT = {
       name: "update_my_community_effect",
       auth: "author bound to auth.uid()",
       editableStatuses: ["draft", "pending"],
+      errors: [
+        "AUTH_REQUIRED",
+        "INVALID_INPUT",
+        "NOT_FOUND",
+        "NOT_EDITABLE",
+        "STATE_CHANGED",
+        "UNKNOWN",
+      ],
       params: {
         p_effect_id: "string",
         p_title: "string (trimmed 1..120 Unicode code points)",
@@ -489,8 +528,9 @@ export const COMMUNITY_MODERATION_CONTRACT = {
     reviewFlags: PUBLISH_REVIEW_FLAG_MESSAGES,
     reportReasons: REPORT_REASON_LABELS,
     categories: PUBLISH_CATEGORY_LABELS,
+    categoryInvalid: PUBLISH_INVALID_CATEGORY_MESSAGE,
+    emptyCode: PUBLISH_EMPTY_CODE_MESSAGE,
     migration: COMMUNITY_MODERATION_MIGRATION_MESSAGE,
-    explicitCodePromptRequired: PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE,
   },
   form: PUBLISH_FORM_CONTRACT,
 } as const;

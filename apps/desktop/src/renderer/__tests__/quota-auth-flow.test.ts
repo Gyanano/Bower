@@ -15,7 +15,8 @@ import {
 import {
   COMMUNITY_MODERATION_MIGRATION_MESSAGE,
   PUBLISH_CATEGORIES,
-  PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE,
+  PUBLISH_EMPTY_CODE_MESSAGE,
+  PUBLISH_INVALID_CATEGORY_MESSAGE,
   PUBLISH_PENDING_NOTICE,
   PUBLISH_REJECT_CODES,
   PUBLISH_REJECT_MESSAGES,
@@ -534,11 +535,14 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.code).toBe(PublishRejectCode.INVALID_INPUT);
-        expect(result.message).toBe(PUBLISH_REJECT_MESSAGES.INVALID_INPUT);
+        expect(result.message).toBe(PUBLISH_INVALID_CATEGORY_MESSAGE);
+        expect(result.message).toBe(
+          "请选择有效分类（按钮、文字、数字与进度、卡片、导航、反馈与控件、背景与画面）。",
+        );
         expect(result.error).toEqual({
           kind: "rejected",
           code: PublishRejectCode.INVALID_INPUT,
-          message: PUBLISH_REJECT_MESSAGES.INVALID_INPUT,
+          message: PUBLISH_INVALID_CATEGORY_MESSAGE,
         });
       }
       expect(rpc).not.toHaveBeenCalled();
@@ -575,7 +579,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     }
   });
 
-  it("rejects explicit codeTsx without a matching promptTemplate and never falls back to old effect generation", async () => {
+  it("accepts explicit codeTsx with optional promptTemplate, defaults blank to empty string, and never falls back to old generation", async () => {
     const baseInput = {
       userId: "user-1",
       name: "Workshop Card",
@@ -584,50 +588,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       category: "card" as const,
       rightsDeclared: true,
     };
-    for (const variant of [
-      baseInput,
-      { ...baseInput, effectId: "optical-prism-card", params: { tilt: 12 } },
-    ]) {
-      const rpc = vi.fn();
-      const missingPrompt = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
-        ...variant,
-        codeTsx: "export function WorkshopCard() { return null; }",
-      });
-      expect(missingPrompt.ok).toBe(false);
-      expect(rpc).not.toHaveBeenCalled();
-      if (!missingPrompt.ok) {
-        expect(missingPrompt.code).toBe(PublishRejectCode.INVALID_INPUT);
-        expect(missingPrompt.message).toBe(PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE);
-        expect(missingPrompt.message).toBe(
-          "显式源码投稿必须同时提供与源码匹配的 Prompt 模板，不能回退旧特效示例。",
-        );
-        expect(missingPrompt.error).toEqual({
-          kind: "rejected",
-          code: PublishRejectCode.INVALID_INPUT,
-          message: PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE,
-        });
-      }
-      const whitespacePrompt = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
-        ...variant,
-        codeTsx: "export function WorkshopCard() { return null; }",
-        promptTemplate: "   ",
-      });
-      expect(whitespacePrompt.ok).toBe(false);
-      expect(rpc).not.toHaveBeenCalled();
-    }
-
-    const blankRpc = vi.fn();
-    const blankCode = await submitCommunityEffect({ rpc: blankRpc } as unknown as SupabaseClient, {
-      ...baseInput,
-      codeTsx: "   ",
-      promptTemplate: "custom prompt",
-    });
-    expect(blankCode.ok).toBe(false);
-    expect(blankRpc).not.toHaveBeenCalled();
-    if (!blankCode.ok) {
-      expect(blankCode.code).toBe(PublishRejectCode.INVALID_INPUT);
-    }
-
+    const explicitCode = "export function WorkshopCard() { return <div />; }";
     const rpc = vi.fn(
       async (
         _name: string,
@@ -646,26 +607,126 @@ describe("Stage 5A real auth & atomic quota flow", () => {
         error: null,
       }),
     );
-    const explicitCode = "  export function WorkshopCard() { return <div />; }  ";
-    const explicitPrompt = "  Workshop-only prompt snapshot  ";
-    const result = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+    const client = { rpc } as unknown as SupabaseClient;
+    const variants = [
+      baseInput,
+      {
+        ...baseInput,
+        effectId: "optical-prism-card",
+        params: { tilt: 12 },
+        accentHex: "#ffffff",
+      },
+    ];
+    for (const variant of variants) {
+      for (const promptTemplate of [undefined, "", "   "] as const) {
+        rpc.mockClear();
+        const result = await submitCommunityEffect(client, {
+          ...variant,
+          codeTsx: explicitCode,
+          ...(promptTemplate !== undefined ? { promptTemplate } : {}),
+        });
+        expect(result.ok).toBe(true);
+        expect(rpc).toHaveBeenCalledTimes(1);
+        const args = rpc.mock.calls[0]?.[1] ?? {};
+        expect(args.p_code_tsx).toBe(explicitCode);
+        expect(args.p_prompt_template).toBe("");
+        expect(args.p_code_tsx).not.toBe(
+          buildReactSnippet("optical-prism-card", { tilt: 12 }, { vaultAccentHex: "#ffffff" }),
+        );
+        expect(args.p_prompt_template).not.toBe(
+          buildAiPrompt("optical-prism-card", { tilt: 12 }, { vaultAccentHex: "#ffffff" }),
+        );
+      }
+    }
+
+    const rawExplicitCode = "  export function WorkshopCard() { return <div />; }  ";
+    const rawExplicitPrompt = "  Workshop-only prompt snapshot\n  ";
+    rpc.mockClear();
+    const rawResult = await submitCommunityEffect(client, {
       ...baseInput,
       effectId: "optical-prism-card",
       params: { tilt: 99 },
       accentHex: "#ffffff",
-      codeTsx: explicitCode,
-      promptTemplate: explicitPrompt,
+      codeTsx: rawExplicitCode,
+      promptTemplate: rawExplicitPrompt,
     });
-    expect(result.ok).toBe(true);
-    const args = rpc.mock.calls[0]?.[1] ?? {};
-    expect(args.p_code_tsx).toBe(explicitCode);
-    expect(args.p_prompt_template).toBe(explicitPrompt);
-    expect(args.p_code_tsx).not.toBe(
+    expect(rawResult.ok).toBe(true);
+    const rawArgs = rpc.mock.calls[0]?.[1] ?? {};
+    expect(rawArgs.p_code_tsx).toBe(rawExplicitCode);
+    expect(rawArgs.p_prompt_template).toBe(rawExplicitPrompt);
+    expect(rawArgs.p_code_tsx).not.toBe(
       buildReactSnippet("optical-prism-card", { tilt: 99 }, { vaultAccentHex: "#ffffff" }),
     );
-    expect(args.p_prompt_template).not.toBe(
+    expect(rawArgs.p_prompt_template).not.toBe(
       buildAiPrompt("optical-prism-card", { tilt: 99 }, { vaultAccentHex: "#ffffff" }),
     );
+
+    // Same explicit code with different/empty prompts still calls RPC; dedupe is decided by backend code_norm_sha256.
+    rpc.mockClear();
+    await submitCommunityEffect(client, {
+      ...baseInput,
+      codeTsx: explicitCode,
+      promptTemplate: "prompt A",
+    });
+    await submitCommunityEffect(client, {
+      ...baseInput,
+      codeTsx: explicitCode,
+      promptTemplate: "prompt B",
+    });
+    await submitCommunityEffect(client, {
+      ...baseInput,
+      codeTsx: explicitCode,
+      promptTemplate: "   ",
+    });
+    expect(rpc).toHaveBeenCalledTimes(3);
+    expect(rpc.mock.calls.map((call) => call[1]?.p_code_tsx)).toEqual([
+      explicitCode,
+      explicitCode,
+      explicitCode,
+    ]);
+    expect(rpc.mock.calls.map((call) => call[1]?.p_prompt_template)).toEqual([
+      "prompt A",
+      "prompt B",
+      "",
+    ]);
+  });
+
+  it("rejects blank explicit codeTsx before RPC with the empty-code guidance", async () => {
+    const baseInput = {
+      userId: "user-1",
+      name: "Workshop Card",
+      summary: "Workshop summary",
+      tags: [],
+      category: "card" as const,
+      rightsDeclared: true,
+    };
+    for (const variant of [
+      baseInput,
+      { ...baseInput, effectId: "optical-prism-card", params: { tilt: 12 } },
+    ]) {
+      for (const codeTsx of ["", "   \n\t "]) {
+        for (const promptTemplate of [undefined, "custom prompt"]) {
+          const rpc = vi.fn();
+          const result = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+            ...variant,
+            codeTsx,
+            ...(promptTemplate !== undefined ? { promptTemplate } : {}),
+          });
+          expect(result.ok).toBe(false);
+          expect(rpc).not.toHaveBeenCalled();
+          if (!result.ok) {
+            expect(result.code).toBe(PublishRejectCode.INVALID_INPUT);
+            expect(result.message).toBe(PUBLISH_EMPTY_CODE_MESSAGE);
+            expect(result.message).toBe("请填写组件源码。");
+            expect(result.error).toEqual({
+              kind: "rejected",
+              code: PublishRejectCode.INVALID_INPUT,
+              message: PUBLISH_EMPTY_CODE_MESSAGE,
+            });
+          }
+        }
+      }
+    }
   });
 
   it("keeps generated snippet/prompt fallback for legacy effects and lets explicit prompt override only the prompt", async () => {

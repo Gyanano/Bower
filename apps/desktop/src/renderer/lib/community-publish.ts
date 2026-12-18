@@ -4,7 +4,8 @@ import {
   isPublishRejectCode,
   isPublishReviewFlag,
   normalizeCommunityRpcError,
-  PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE,
+  PUBLISH_EMPTY_CODE_MESSAGE,
+  PUBLISH_INVALID_CATEGORY_MESSAGE,
   PUBLISH_REJECT_MESSAGES,
   type PublishCategory,
   PublishRejectCode,
@@ -40,7 +41,7 @@ export interface PublishCommunityEffectInput {
   sourceCredit?: string;
   coverSha256?: string | null;
   coverPhash?: string | null;
-  /** Explicit workshop snapshot; when set, promptTemplate is required and no old-effect generation runs. */
+  /** Explicit workshop snapshot; promptTemplate is optional (defaults to ""), no old-effect generation runs. */
   codeTsx?: string;
   promptTemplate?: string;
 }
@@ -118,27 +119,20 @@ export async function submitCommunityEffect(
     };
   }
   const explicitCode = input.codeTsx;
-  if (explicitCode !== undefined) {
-    if (explicitCode.trim().length === 0) {
-      return rejectPublish(PublishRejectCode.INVALID_INPUT, PUBLISH_REJECT_MESSAGES.INVALID_INPUT);
-    }
-    if (!input.promptTemplate || input.promptTemplate.trim().length === 0) {
-      return rejectPublish(
-        PublishRejectCode.INVALID_INPUT,
-        PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE,
-      );
-    }
+  if (explicitCode !== undefined && explicitCode.trim().length === 0) {
+    return rejectPublish(PublishRejectCode.INVALID_INPUT, PUBLISH_EMPTY_CODE_MESSAGE);
   }
   const category = input.category;
   if (!isPublishCategory(category)) {
-    return rejectPublish(PublishRejectCode.INVALID_INPUT, PUBLISH_REJECT_MESSAGES.INVALID_INPUT);
+    return rejectPublish(PublishRejectCode.INVALID_INPUT, PUBLISH_INVALID_CATEGORY_MESSAGE);
   }
   let codeTsx: string;
   let promptTemplate: string;
   if (explicitCode !== undefined) {
-    // Paired workshop snapshot: send both strings untouched, never touch old effect generation.
+    // Explicit workshop snapshot: raw code, prompt optional and defaults to "", never touch old generation.
     codeTsx = explicitCode;
-    promptTemplate = input.promptTemplate ?? "";
+    promptTemplate =
+      input.promptTemplate && input.promptTemplate.trim().length > 0 ? input.promptTemplate : "";
   } else {
     const requestedEffectId = input.effectId?.trim() || "";
     const effectId = getEffectById(requestedEffectId)

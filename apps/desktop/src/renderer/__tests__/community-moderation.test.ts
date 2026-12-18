@@ -11,8 +11,9 @@ import {
   mapCommunityPublishError,
   PUBLISH_CATEGORIES,
   PUBLISH_CATEGORY_LABELS,
-  PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE,
+  PUBLISH_EMPTY_CODE_MESSAGE,
   PUBLISH_FORM_CONTRACT,
+  PUBLISH_INVALID_CATEGORY_MESSAGE,
   PUBLISH_REJECT_CODES,
   PUBLISH_REJECT_MESSAGES,
   PUBLISH_REVIEW_FLAGS,
@@ -110,8 +111,14 @@ describe("community moderation P0 contract", () => {
       ]),
     );
     expect(Object.keys(PUBLISH_REJECT_MESSAGES).sort()).toEqual([...PUBLISH_REJECT_CODES].sort());
-    expect(PUBLISH_REJECT_MESSAGES.STATE_CHANGED).toBe("记录状态已变化，请刷新后重试");
-    expect(PUBLISH_REJECT_MESSAGES.NOT_EDITABLE).toContain("草稿");
+    expect(PUBLISH_REJECT_MESSAGES.STATE_CHANGED).toBe("记录状态已变化，请刷新后重试。");
+    expect(PUBLISH_REJECT_MESSAGES.NOT_EDITABLE).toBe(
+      "只有草稿或待审核组件可以修改元信息，已公开/已下架稿件需走审核或申诉。",
+    );
+    expect(PUBLISH_EMPTY_CODE_MESSAGE).toBe("请填写组件源码。");
+    expect(PUBLISH_INVALID_CATEGORY_MESSAGE).toBe(
+      "请选择有效分类（按钮、文字、数字与进度、卡片、导航、反馈与控件、背景与画面）。",
+    );
     expect(PUBLISH_REJECT_MESSAGES.DECLARATION_REQUIRED).toBe(
       "发布前请确认原创或授权声明（不含付费库源码、保留第三方 OSS 署名）。",
     );
@@ -135,6 +142,34 @@ describe("community moderation P0 contract", () => {
       "moderate_community_effect",
       "set_author_restriction",
     ]);
+    expect(COMMUNITY_MODERATION_CONTRACT.submitRpc).toBe("submit_community_effect");
+    expect(COMMUNITY_MODERATION_CONTRACT.updateRpc).toBe("update_my_community_effect");
+    expect(COMMUNITY_MODERATION_CONTRACT.reportRpc).toBe("report_community_effect");
+    expect(COMMUNITY_MODERATION_CONTRACT.appealRpc).toBe("appeal_community_effect");
+    expect(COMMUNITY_MODERATION_CONTRACT.noticesTable).toBe("moderation_notices");
+    expect(COMMUNITY_MODERATION_CONTRACT.communityEffectsTable).toBe("community_effects");
+    expect(Object.keys(COMMUNITY_MODERATION_CONTRACT.inputFields)).toEqual([
+      "codeTsx",
+      "promptTemplate",
+      "category",
+      "rightsDeclared",
+      "sourceKind",
+      "sourceRef",
+      "sourceCredit",
+      "coverSha256",
+      "coverPhash",
+    ]);
+    expect(COMMUNITY_MODERATION_CONTRACT.recommendedUsage.workshopExplicit).toContain(
+      "promptTemplate?",
+    );
+    expect(COMMUNITY_MODERATION_CONTRACT.recommendedUsage.workshopExplicit).toContain("''");
+    expect(COMMUNITY_MODERATION_CONTRACT.recommendedUsage.legacyEffect).toContain("effectId");
+    expect(COMMUNITY_MODERATION_CONTRACT.rpc.submitCommunityEffect.explicitCodeRule).toContain(
+      "promptTemplate is optional",
+    );
+    expect(COMMUNITY_MODERATION_CONTRACT.rpc.submitCommunityEffect.dedupeNote).toContain(
+      "code_norm_sha256",
+    );
     expect(COMMUNITY_MODERATION_CONTRACT.rpc.submitCommunityEffect.name).toBe(
       "submit_community_effect",
     );
@@ -216,9 +251,10 @@ describe("community moderation P0 contract", () => {
     expect(COMMUNITY_MODERATION_CONTRACT.messages.pending).toBe(
       "已提交人工审核，审核通过后公开，结果见通知",
     );
-    expect(COMMUNITY_MODERATION_CONTRACT.messages.explicitCodePromptRequired).toBe(
-      PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE,
+    expect(COMMUNITY_MODERATION_CONTRACT.messages.categoryInvalid).toBe(
+      PUBLISH_INVALID_CATEGORY_MESSAGE,
     );
+    expect(COMMUNITY_MODERATION_CONTRACT.messages.emptyCode).toBe(PUBLISH_EMPTY_CODE_MESSAGE);
     expect(COMMUNITY_MODERATION_CONTRACT.enums.publishCategories).toEqual(PUBLISH_CATEGORIES);
     expect(PUBLISH_FORM_CONTRACT.category.required).toBe(true);
     expect(PUBLISH_FORM_CONTRACT.category.enum).toEqual(PUBLISH_CATEGORIES);
@@ -322,7 +358,12 @@ describe("community moderation P0 contract", () => {
           rightsDeclared: true,
           sourceKind: "original",
         }),
-      ).toMatchObject({ ok: false, field: "category", code: "INVALID_INPUT" });
+      ).toMatchObject({
+        ok: false,
+        field: "category",
+        code: "INVALID_INPUT",
+        message: PUBLISH_INVALID_CATEGORY_MESSAGE,
+      });
     }
 
     expect(
@@ -341,7 +382,7 @@ describe("community moderation P0 contract", () => {
       PUBLISH_REJECT_MESSAGES.DECLARATION_REQUIRED,
     );
     expect(mapCommunityPublishError(PublishRejectCode.STATE_CHANGED)).toBe(
-      "记录状态已变化，请刷新后重试",
+      "记录状态已变化，请刷新后重试。",
     );
     expect(mapCommunityPublishError("UNKNOWN_CODE")).toBe(PUBLISH_REJECT_MESSAGES.UNKNOWN);
     expect(mapCommunityPublishError("UNKNOWN_CODE", "后端返回的原始提示")).toBe(
@@ -992,7 +1033,7 @@ describe("updateMyCommunityEffect", () => {
         error: { kind: "rejected", code, message: PUBLISH_REJECT_MESSAGES[code] },
       });
     }
-    expect(PUBLISH_REJECT_MESSAGES.STATE_CHANGED).toBe("记录状态已变化，请刷新后重试");
+    expect(PUBLISH_REJECT_MESSAGES.STATE_CHANGED).toBe("记录状态已变化，请刷新后重试。");
 
     const explicitRpc = vi.fn(
       async (_name: string, _args: Record<string, unknown>): Promise<RpcResponse> => ({
