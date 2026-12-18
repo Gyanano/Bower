@@ -418,7 +418,7 @@ function translateAuthMessage(rawMessage: string): string {
   if (/signup.*disabled|signups not allowed/.test(lower)) {
     return "当前账号服务暂未开放注册，请稍后再试";
   }
-  return SUPABASE_GENERIC_MESSAGE;
+  return rawMessage.trim().length > 0 ? rawMessage : SUPABASE_GENERIC_MESSAGE;
 }
 
 export function normalizeSupabaseError(error: unknown): NormalizedSupabaseError {

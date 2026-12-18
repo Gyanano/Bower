@@ -581,7 +581,7 @@ export function AuthDialog({
       )}
 
       <p className="m-0 text-[11px] leading-relaxed" style={{ color: BN_TOKENS.dim }}>
-        可用邮箱验证码、密码或 GitHub 登录。 登录信息不会写入素材库。
+        可用邮箱验证码、密码或 GitHub 登录。登录信息不会写入素材库。
       </p>
     </ModalShell>
   );
