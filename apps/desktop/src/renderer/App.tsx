@@ -51,6 +51,7 @@ import {
   restoreStudioSelection,
 } from "@/components/fable/studio-selection";
 import { EffectLabView } from "@/components/lab/EffectLabView";
+import type { PublicationContext, PublicationSource } from "@/components/lab/publication-source";
 import { AuthDialog, ZeroQuotaDialog } from "@/components/lab/QuotaDialogs";
 import { BowerNextShell, type BowerNextView } from "@/components/shell";
 import type { QuickLookItem } from "@/components/smoothui/quick-look-modal";
@@ -93,7 +94,11 @@ import {
   shouldIgnoreGlobalPasteEvent,
   shouldResetScopeOnVaultTransition,
 } from "@/lib/capture-routing";
-import { submitCommunityEffect } from "@/lib/community-publish";
+import {
+  listMyCommunityEffects,
+  submitCommunityEffect,
+  updateMyCommunityEffect,
+} from "@/lib/community-publish";
 import {
   attachDeepLinkLifecycle,
   requestAndCopyPairingCode,
@@ -307,12 +312,8 @@ export function App() {
     selection: VaultSelection;
     nonce: number;
   } | null>(null);
-  const [publishDrawerOpen, setPublishDrawerOpen] = useState(false);
-  const [publishDefaults, setPublishDefaults] = useState<{
-    defaultName?: string;
-    effectId?: string;
-    accentHex?: string | null;
-  }>({});
+  const publicationSourceRef = useRef<PublicationSource | null>(null);
+  const [publishRequest, setPublishRequest] = useState<PublicationContext | null>(null);
   const [accountPopoverOpen, setAccountPopoverOpen] = useState(false);
   const [supabase] = useState<SupabaseClient | null>(() => {
     try {
@@ -3247,13 +3248,46 @@ export function App() {
     setActiveView("lab");
   }, []);
 
-  const openPublishDrawer = useCallback(
-    (defaults?: { defaultName?: string; effectId?: string; accentHex?: string | null }) => {
-      setPublishDefaults(defaults ?? {});
-      setPublishDrawerOpen(true);
-    },
-    [],
-  );
+  const getPublicationContext = useCallback((): PublicationContext => {
+    const slug = selectedComponentSlugRef.current;
+    const meta = componentsRef.current.find((entry) => entry.slug === slug);
+    return {
+      source: publicationSourceRef.current,
+      userId: quotaStateRef.current.authenticated ? quotaStateRef.current.userId : null,
+      session: sessionRef.current,
+      slug,
+      version: meta?.version ?? 0,
+      instanceUid: meta?.instanceUid,
+    };
+  }, []);
+  const openPublishDrawer = useCallback(() => {
+    const current = getPublicationContext();
+    if (!current.source) {
+      pushStatusToast("info", "请先打开本地组件或特效", "内置开关请先另存为新组件");
+      return;
+    }
+    setPublishRequest(current);
+  }, [getPublicationContext, pushStatusToast]);
+  useEffect(() => {
+    if (
+      publishRequest &&
+      (publishRequest.userId !== quotaState.userId ||
+        publishRequest.session?.vaultInstanceKey !== currentSession?.vaultInstanceKey ||
+        publishRequest.session?.vaultEpoch !== currentSession?.vaultEpoch ||
+        (publishRequest.source?.kind === "workshop" &&
+          (publishRequest.slug !== selectedComponentSlug ||
+            publishRequest.version !== selectedComponentVersion ||
+            publishRequest.instanceUid !== selectedInstance)))
+    )
+      setPublishRequest(null);
+  }, [
+    publishRequest,
+    quotaState.userId,
+    currentSession,
+    selectedComponentSlug,
+    selectedComponentVersion,
+    selectedInstance,
+  ]);
 
   const shellAccount = useMemo(() => {
     const identity = quotaState.displayName ?? quotaState.email ?? undefined;
@@ -3327,11 +3361,8 @@ export function App() {
       setAuthDialogOpen(true);
       return;
     }
-    openPublishDrawer({
-      effectId: activeEffectId,
-      accentHex: labAccentOverride ?? vaultAccentHex,
-    });
-  }, [activeEffectId, labAccentOverride, openPublishDrawer, vaultAccentHex]);
+    openPublishDrawer();
+  }, [openPublishDrawer]);
 
   const vaultItems = useMemo(() => {
     if (supplementalItemsById.size === 0) return allInspirations;
@@ -4064,12 +4095,7 @@ export function App() {
               setAuthDialogOpen(true);
             }
           }}
-          onPublishComponent={() =>
-            openPublishDrawer({
-              effectId: activeEffectId,
-              accentHex: labAccentOverride ?? vaultAccentHex,
-            })
-          }
+          onPublishComponent={openPublishDrawer}
           onOpenVault={() => setSettingsDrawerOpen(true)}
           onOpenSettings={() => setSettingsDrawerOpen(true)}
           paletteOpen={paletteOpen}
@@ -4183,6 +4209,7 @@ export function App() {
               <ExploreView onOpenEffect={handleOpenEffect} className="h-full" />
             ) : activeView === "lab" ? (
               <EffectLabView
+                publicationSourceRef={publicationSourceRef}
                 effectId={activeEffectId}
                 vaultAccentHex={labAccentOverride ?? vaultAccentHex}
                 tasteSummary={labTasteSummaryOverride ?? vaultTasteSummary}
@@ -4231,9 +4258,8 @@ export function App() {
                         session={currentSession}
                         prefillSourceId={replicateSeedSourceId}
                         initialReferenceInspiration={studioReference}
-                        onOpenPublishDrawer={(defaultName) =>
-                          openPublishDrawer({ defaultName, accentHex: vaultAccentHex })
-                        }
+                        publicationSourceRef={publicationSourceRef}
+                        onOpenPublishDrawer={openPublishDrawer}
                       />
                     </Suspense>
                   </PanelErrorBoundary>
@@ -4489,9 +4515,8 @@ export function App() {
                 session={currentSession}
                 prefillSourceId={replicateSeedSourceId}
                 initialReferenceInspiration={studioReference}
-                onOpenPublishDrawer={(defaultName) =>
-                  openPublishDrawer({ defaultName, accentHex: vaultAccentHex })
-                }
+                publicationSourceRef={publicationSourceRef}
+                onOpenPublishDrawer={openPublishDrawer}
                 getThumbUrl={getThumbForSize}
                 getBlobUrl={getBlobUrl}
                 onOpenAsset={(id) => {
@@ -4891,47 +4916,28 @@ export function App() {
       )}
 
       {/* Community Publish Drawer */}
-      {publishDrawerOpen && (
+      {publishRequest && (
         <PanelErrorBoundary
           panelName="发布组件"
           variant="overlay"
-          onClose={() => setPublishDrawerOpen(false)}
+          onClose={() => setPublishRequest(null)}
         >
           <Suspense fallback={null}>
             <PublishComponentDrawer
-              open={publishDrawerOpen}
-              defaultName={publishDefaults.defaultName}
-              effectId={publishDefaults.effectId}
-              accentHex={publishDefaults.accentHex ?? vaultAccentHex}
+              open
+              request={publishRequest}
+              current={getPublicationContext}
+              onList={() =>
+                listMyCommunityEffects(supabaseRef.current, publishRequest.userId ?? "")
+              }
+              onSubmit={(payload) =>
+                payload.kind === "edit"
+                  ? updateMyCommunityEffect(supabaseRef.current, payload.input)
+                  : submitCommunityEffect(supabaseRef.current, payload.input)
+              }
               accountMode={quotaState.mode}
               offline={quotaState.offline}
-              onClose={() => setPublishDrawerOpen(false)}
-              onToast={pushStatusToast}
-              onPublish={async (payload) => {
-                const current = quotaStateRef.current;
-                if (!current.authenticated || !current.userId) {
-                  throw new Error("请先登录账号后再提交发布");
-                }
-                if (current.offline) {
-                  throw new Error("当前离线或无法连接账号服务，请联网后重试");
-                }
-                const client = supabaseRef.current;
-                if (!client) {
-                  throw new Error(SUPABASE_UNCONFIGURED_MESSAGE);
-                }
-                const result = await submitCommunityEffect(client, {
-                  userId: current.userId,
-                  effectId: publishDefaults.effectId ?? payload.effectId,
-                  name: payload.name,
-                  summary: payload.summary,
-                  tags: payload.tags,
-                  params: payload.params,
-                  accentHex: payload.accentHex,
-                });
-                if (!result.ok) {
-                  throw new Error(result.error.message);
-                }
-              }}
+              onClose={() => setPublishRequest(null)}
             />
           </Suspense>
         </PanelErrorBoundary>

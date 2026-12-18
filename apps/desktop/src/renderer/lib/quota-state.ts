@@ -464,7 +464,9 @@ export function normalizeSupabaseError(error: unknown): NormalizedSupabaseError 
   return {
     kind: "unknown",
     code: rawCode || "SUPABASE_ERROR",
-    message: SUPABASE_GENERIC_MESSAGE,
+    // Keep the backend's actionable error text visible (e.g. 42501 permission/upgrade hints)
+    // instead of swallowing it behind a generic message.
+    message: rawMessage || SUPABASE_GENERIC_MESSAGE,
   };
 }
 

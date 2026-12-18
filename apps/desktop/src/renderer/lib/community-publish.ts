@@ -4,6 +4,7 @@ import {
   isPublishRejectCode,
   isPublishReviewFlag,
   normalizeCommunityRpcError,
+  normalizePublishSource,
   PUBLISH_EMPTY_CODE_MESSAGE,
   PUBLISH_INVALID_CATEGORY_MESSAGE,
   PUBLISH_INVALID_SUMMARY_MESSAGE,
@@ -12,7 +13,7 @@ import {
   type PublishCategory,
   PublishRejectCode,
   type PublishReviewFlag,
-  PublishSourceKind,
+  type PublishSourceKind,
   parseRpcJson,
   SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE,
   unicodeCodePointLength,
@@ -138,6 +139,13 @@ export async function submitCommunityEffect(
   if (unicodeCodePointLength(summary) > 2000) {
     return rejectPublish(PublishRejectCode.INVALID_INPUT, PUBLISH_INVALID_SUMMARY_MESSAGE);
   }
+  if (input.rightsDeclared !== true) {
+    return rejectPublish(PublishRejectCode.INVALID_INPUT, PUBLISH_REJECT_MESSAGES.INVALID_INPUT);
+  }
+  const source = normalizePublishSource(input);
+  if (!source.ok) {
+    return rejectPublish(source.code, source.message);
+  }
   let codeTsx: string;
   let promptTemplate: string;
   if (explicitCode !== undefined) {
@@ -170,10 +178,10 @@ export async function submitCommunityEffect(
       p_summary: summary,
       p_code_tsx: codeTsx,
       p_prompt_template: promptTemplate,
-      p_rights_declared: Boolean(input.rightsDeclared),
-      p_source_kind: input.sourceKind ?? PublishSourceKind.original,
-      p_source_ref: input.sourceRef ?? "",
-      p_source_credit: input.sourceCredit ?? "",
+      p_rights_declared: true,
+      p_source_kind: source.sourceKind,
+      p_source_ref: source.sourceRef,
+      p_source_credit: source.sourceCredit,
       p_cover_sha256: input.coverSha256 ?? null,
       p_cover_phash: input.coverPhash ?? null,
     });

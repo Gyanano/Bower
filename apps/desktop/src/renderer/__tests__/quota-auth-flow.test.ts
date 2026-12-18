@@ -36,6 +36,7 @@ import {
   OFFLINE_BLOCKED_MESSAGE,
   type PendingCopyAction,
   quotaStateFromProfile,
+  SUPABASE_GENERIC_MESSAGE,
   SUPABASE_MIGRATION_MESSAGE,
   SUPABASE_OFFLINE_MESSAGE,
   SUPABASE_UNCONFIGURED_MESSAGE,
@@ -482,7 +483,34 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     });
   });
 
-  it("uses backward-compatible source/declaration defaults and parses JSON-string pending responses with review flags", async () => {
+  it("rejects missing or false rights declaration before RPC with Chinese INVALID_INPUT", async () => {
+    for (const rightsDeclared of [undefined, false, "true" as never]) {
+      const rpc = vi.fn();
+      const result = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+        userId: "user-1",
+        effectId: "optical-prism-card",
+        name: "Undeclared Card",
+        summary: "Undeclared summary",
+        tags: [],
+        category: "text",
+        ...(rightsDeclared === undefined ? {} : { rightsDeclared }),
+      });
+      expect(rpc).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        ok: false,
+        code: PublishRejectCode.INVALID_INPUT,
+        message: PUBLISH_REJECT_MESSAGES.INVALID_INPUT,
+        error: {
+          kind: "rejected",
+          code: PublishRejectCode.INVALID_INPUT,
+          message: PUBLISH_REJECT_MESSAGES.INVALID_INPUT,
+        },
+      });
+      expect(!result.ok ? result.message : "").toMatch(/[\u4e00-\u9fff]/);
+    }
+  });
+
+  it("accepts JSON-string pending responses with explicit declaration and review flags", async () => {
     const rpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
       data: JSON.stringify({
         ok: true,
@@ -501,13 +529,14 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       summary: "Legacy summary",
       tags: [],
       category: "text",
+      rightsDeclared: true,
     });
     const args = rpc.mock.calls[0]?.[1] ?? {};
     expect(args).toMatchObject({
       p_title: "Legacy Card",
       p_category: "text",
       p_summary: "Legacy summary",
-      p_rights_declared: false,
+      p_rights_declared: true,
       p_source_kind: "original",
       p_source_ref: "",
       p_source_credit: "",
@@ -524,6 +553,54 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(PUBLISH_PENDING_NOTICE).toBe("已提交人工审核，审核通过后公开，结果见通知");
   });
 
+  it("rejects blank remix provenance before RPC and trims source metadata consistently", async () => {
+    for (const sourceRef of [undefined, "", "   \n\t "]) {
+      const rpc = vi.fn();
+      const result = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+        userId: "user-1",
+        name: "Remix Card",
+        summary: "Remix summary",
+        tags: [],
+        category: "card",
+        rightsDeclared: true,
+        sourceKind: "remix",
+        ...(sourceRef === undefined ? {} : { sourceRef }),
+      });
+      expect(rpc).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        ok: false,
+        code: PublishRejectCode.REMIX_SOURCE_REQUIRED,
+        message: PUBLISH_REJECT_MESSAGES.REMIX_SOURCE_REQUIRED,
+        error: {
+          kind: "rejected",
+          code: PublishRejectCode.REMIX_SOURCE_REQUIRED,
+          message: PUBLISH_REJECT_MESSAGES.REMIX_SOURCE_REQUIRED,
+        },
+      });
+    }
+    const rpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
+      data: { ok: true, id: "remix-id", slug: "remix-card", status: "published", reviewFlags: [] },
+      error: null,
+    }));
+    const accepted = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+      userId: "user-1",
+      name: "Remix Card",
+      summary: "Remix summary",
+      tags: [],
+      category: "card",
+      rightsDeclared: true,
+      sourceKind: "remix",
+      sourceRef: "  component:glass-card-01  ",
+      sourceCredit: "  Glass UI OSS (MIT)  ",
+    });
+    expect(accepted.ok).toBe(true);
+    expect(rpc.mock.calls[0]?.[1]).toMatchObject({
+      p_source_kind: "remix",
+      p_source_ref: "component:glass-card-01",
+      p_source_credit: "Glass UI OSS (MIT)",
+    });
+  });
+
   it("rejects missing or non-whitelisted publish categories before RPC and accepts all seven categories", async () => {
     for (const category of [undefined, "", "micro-interaction", "data-display"] as const) {
       const rpc = vi.fn();
@@ -533,6 +610,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
         summary: "Category summary",
         tags: [],
         category: category as never,
+        rightsDeclared: true,
       });
       expect(result.ok).toBe(false);
       if (!result.ok) {
@@ -574,6 +652,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
         summary: "Category summary",
         tags: [],
         category,
+        rightsDeclared: true,
       });
       expect(result.ok).toBe(true);
       expect(rpc).toHaveBeenCalledTimes(1);
@@ -971,6 +1050,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       category: "button",
       params,
       accentHex: "#71cfb7",
+      rightsDeclared: true,
     });
     const firstArgs = rpc.mock.calls[0]?.[1] ?? {};
     expect(firstArgs.p_code_tsx).toBe(
@@ -989,6 +1069,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       category: "button",
       params,
       accentHex: "#71cfb7",
+      rightsDeclared: true,
       promptTemplate: "  explicit prompt override  ",
     });
     const secondArgs = rpc.mock.calls[1]?.[1] ?? {};
@@ -1006,6 +1087,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       category: "button",
       params,
       accentHex: "#71cfb7",
+      rightsDeclared: true,
       promptTemplate: "   ",
     });
     const thirdArgs = rpc.mock.calls[2]?.[1] ?? {};
@@ -1135,6 +1217,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
         summary: "Needs migration",
         tags: [],
         category: "feedback",
+        rightsDeclared: true,
       });
       expect(result.ok).toBe(false);
       if (!result.ok) {
@@ -1155,6 +1238,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       summary: "Offline summary",
       tags: [],
       category: "number",
+      rightsDeclared: true,
     });
     expect(offline.ok).toBe(false);
     if (!offline.ok) {
@@ -1175,6 +1259,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
         summary: "Malformed summary",
         tags: [],
         category: "text",
+        rightsDeclared: true,
       },
     );
     expect(malformed.ok).toBe(false);
@@ -1188,6 +1273,8 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       name: "No Client Card",
       summary: "No client summary",
       tags: [],
+      category: "text",
+      rightsDeclared: true,
     });
     expect(unconfigured.ok).toBe(false);
     if (!unconfigured.ok) {
@@ -1325,6 +1412,43 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(unconfiguredHtml).toContain('data-testid="auth-send-otp-button"');
     expect(unconfiguredHtml).not.toMatch(/<button[^>]* disabled=/);
   });
+});
+
+it("keeps 42501 permission and upgrade hints visible instead of swallowing them as generic errors", async () => {
+  for (const raw of [
+    "community_effects protected moderation fields cannot be changed by client sessions",
+    "permission denied for function consume_copy_quota",
+  ]) {
+    const normalized = normalizeSupabaseError({ code: "42501", message: raw });
+    expect(normalized).toEqual({ kind: "unknown", code: "42501", message: raw });
+    expect(normalized.message).not.toBe(SUPABASE_GENERIC_MESSAGE);
+  }
+
+  const state = makeProfileState({ pending: SAMPLE_PENDING });
+  const writeClipboard = vi.fn(async () => true);
+  const rpc = vi.fn(async () => ({
+    data: null,
+    error: {
+      code: "42501",
+      message: "permission denied for function consume_copy_quota",
+    },
+  }));
+  const result = await executeQuotaCopy(state, SAMPLE_PENDING, {
+    client: makeClient(rpc),
+    writeClipboard,
+  });
+  expect(result.outcome).toBe("error");
+  expect(result.error).toEqual({
+    kind: "unknown",
+    code: "42501",
+    message: "permission denied for function consume_copy_quota",
+  });
+  expect(result.message).toBe("permission denied for function consume_copy_quota");
+  expect(result.message).not.toBe(SUPABASE_GENERIC_MESSAGE);
+  expect(result.state.quota).toBe(state.quota);
+  expect(result.state.pending).toEqual(SAMPLE_PENDING);
+  expect(result.wroteClipboard).toBe(false);
+  expect(writeClipboard).not.toHaveBeenCalled();
 });
 
 it("keeps unknown provider errors intact for callers but never exposes them to the dialog", () => {

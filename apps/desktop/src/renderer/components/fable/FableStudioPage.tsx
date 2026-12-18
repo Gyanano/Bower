@@ -22,6 +22,7 @@ import {
   Segmented,
   useSize,
 } from "@/components/fable/fable-ui";
+import { type PublicationSourceRef, useWorkshopSource } from "@/components/lab/publication-source";
 import {
   buildComponentUpsertInput,
   DEFAULT_PREVIEW_PARAMS,
@@ -61,7 +62,8 @@ export interface FableStudioPageProps {
   session?: VaultSessionRef | null;
   prefillSourceId?: string | null;
   initialReferenceInspiration?: InspirationMeta | null;
-  onOpenPublishDrawer?: (defaultName?: string) => void;
+  publicationSourceRef?: PublicationSourceRef;
+  onOpenPublishDrawer?: () => void;
   getThumbUrl: (sha256: string, size?: 96 | 240 | 480 | 960) => string;
   getBlobUrl: (sha256: string) => string;
   onOpenAsset?: (id: string) => void;
@@ -198,6 +200,7 @@ export function FableStudioPage({
   session = null,
   prefillSourceId = null,
   initialReferenceInspiration = null,
+  publicationSourceRef,
   onOpenPublishDrawer,
   getThumbUrl,
   getBlobUrl,
@@ -534,6 +537,16 @@ export function FableStudioPage({
   };
 
   const detail = savedDetail;
+  useWorkshopSource(
+    publicationSourceRef,
+    session,
+    builtin ? null : vaultComponent,
+    detail,
+    editGenerationRef.current,
+    draftCode,
+    draftName,
+    draftSummary,
+  );
   const referenceItem = React.useMemo<InspirationViewItem | null>(() => {
     const direct = referenceId ? inspirations.find((item) => item.id === referenceId) : null;
     if (direct) return direct;
@@ -942,7 +955,7 @@ export function FableStudioPage({
               icon="upload"
               size="s"
               disabled={Boolean(compileError) || saving}
-              onClick={() => onOpenPublishDrawer(draftName.trim() || detail.meta.name)}
+              onClick={onOpenPublishDrawer}
               data-testid="fstudio-publish"
             >
               发布换次数

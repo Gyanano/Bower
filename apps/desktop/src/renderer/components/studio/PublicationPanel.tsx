@@ -8,6 +8,7 @@ import * as React from "react";
 import { SegmentedControl } from "@/components/ui";
 
 export interface PublicationPanelProps {
+  onOpenPublishDrawer?: () => void;
   publication: ComponentPublication | undefined;
   readonly componentSlug: string;
   onChange: (next: ComponentPublication) => void;
@@ -48,6 +49,7 @@ export function parseFreeCopyQuotaInput(raw: string): number | undefined | null 
 
 export function PublicationPanel({
   publication,
+  onOpenPublishDrawer,
   componentSlug,
   onChange,
   disabled = false,
@@ -78,6 +80,16 @@ export function PublicationPanel({
         <h4 className="text-[12px] font-semibold text-[var(--bower-host-ink)]">
           公开准备（仅保存到本地）
         </h4>
+        {onOpenPublishDrawer && (
+          <button
+            type="button"
+            className="ml-auto text-xs underline"
+            disabled={disabled}
+            onClick={onOpenPublishDrawer}
+          >
+            投稿或编辑已有稿件
+          </button>
+        )}
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="flex flex-col gap-1.5 text-[11px] text-[var(--bower-host-ink-2)]">

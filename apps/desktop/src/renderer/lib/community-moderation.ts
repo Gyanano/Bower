@@ -252,6 +252,38 @@ export type PublishFormField =
 export type PublishFormValidationResult =
   { ok: true } | { ok: false; field: PublishFormField; code: PublishRejectCode; message: string };
 
+export type PublishSourceValidationResult =
+  | { ok: true; sourceKind: PublishSourceKind; sourceRef: string; sourceCredit: string }
+  | { ok: false; field: "sourceKind" | "sourceRef"; code: PublishRejectCode; message: string };
+
+/** Shared source-kind / remix provenance validation used by form and submit paths. */
+export function normalizePublishSource(input: {
+  sourceKind?: PublishSourceKind;
+  sourceRef?: string;
+  sourceCredit?: string;
+}): PublishSourceValidationResult {
+  const sourceKind = input.sourceKind ?? PublishSourceKind.original;
+  if (!PUBLISH_SOURCE_KINDS.includes(sourceKind)) {
+    return {
+      ok: false,
+      field: "sourceKind",
+      code: PublishRejectCode.INVALID_SOURCE,
+      message: PUBLISH_REJECT_MESSAGES.INVALID_SOURCE,
+    };
+  }
+  const sourceRef = (input.sourceRef ?? "").trim();
+  const sourceCredit = (input.sourceCredit ?? "").trim();
+  if (sourceKind === PublishSourceKind.remix && !sourceRef) {
+    return {
+      ok: false,
+      field: "sourceRef",
+      code: PublishRejectCode.REMIX_SOURCE_REQUIRED,
+      message: PUBLISH_REJECT_MESSAGES.REMIX_SOURCE_REQUIRED,
+    };
+  }
+  return { ok: true, sourceKind, sourceRef, sourceCredit };
+}
+
 /** Runtime companion to PublishFormContract for UI-side validation before submit. */
 export function validatePublishFormContract(form: {
   title?: string;
@@ -298,23 +330,8 @@ export function validatePublishFormContract(form: {
       message: PUBLISH_REJECT_MESSAGES.DECLARATION_REQUIRED,
     };
   }
-  const sourceKind = form.sourceKind;
-  if (!sourceKind || !PUBLISH_SOURCE_KINDS.includes(sourceKind)) {
-    return {
-      ok: false,
-      field: "sourceKind",
-      code: PublishRejectCode.INVALID_SOURCE,
-      message: PUBLISH_REJECT_MESSAGES.INVALID_SOURCE,
-    };
-  }
-  if (sourceKind === PublishSourceKind.remix && !form.sourceRef?.trim()) {
-    return {
-      ok: false,
-      field: "sourceRef",
-      code: PublishRejectCode.REMIX_SOURCE_REQUIRED,
-      message: PUBLISH_REJECT_MESSAGES.REMIX_SOURCE_REQUIRED,
-    };
-  }
+  const source = normalizePublishSource(form);
+  if (!source.ok) return source;
   return { ok: true };
 }
 
@@ -517,7 +534,8 @@ export const COMMUNITY_MODERATION_CONTRACT = {
       rls: "SELECT 仅本人（user_id = auth.uid()）",
       fields: {
         id: "string",
-        effect_id: "string",
+        // moderation_notices.effect_id is nullable for account/case-level notices.
+        effect_id: "string | null",
         case_id: "string | null",
         kind: "ModerationNoticeKind",
         message: "string",

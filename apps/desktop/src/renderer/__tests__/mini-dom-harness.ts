@@ -162,7 +162,19 @@ export class MiniElement extends MiniNode {
   readonly tagName: string;
   readonly namespaceURI = "http://www.w3.org/1999/xhtml";
   private readonly attrs = new Map<string, string>();
-  readonly style: Record<string, string> = {};
+  readonly style: Record<string, string> = Object.assign(Object.create(null), {
+    setProperty(this: Record<string, string>, name: string, value: string) {
+      this[name] = String(value);
+    },
+    removeProperty(this: Record<string, string>, name: string) {
+      const previous = this[name] ?? "";
+      delete this[name];
+      return previous;
+    },
+    getPropertyValue(this: Record<string, string>, name: string) {
+      return this[name] ?? "";
+    },
+  });
   readonly srcHistory: string[] = [];
   private _value = "";
   private _defaultValue = "";
@@ -184,6 +196,14 @@ export class MiniElement extends MiniNode {
   }
 
   load(): void {}
+
+  showModal(): void {}
+
+  close(): void {}
+
+  focus(): void {}
+
+  scrollIntoView(): void {}
 
   get defaultValue(): string {
     return this._defaultValue;

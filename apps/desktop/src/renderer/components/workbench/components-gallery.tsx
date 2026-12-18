@@ -8,6 +8,7 @@ import type {
 } from "@bower/shared";
 import { Boxes, Plus, Sparkles } from "lucide-react";
 import * as React from "react";
+import type { PublicationSourceRef } from "@/components/lab/publication-source";
 import { CopyPromptButton } from "@/components/smoothui/copy-prompt-button";
 import { ComponentStudio } from "@/components/studio/ComponentStudio";
 import { buildManualComponentDraftInput } from "@/components/studio/manual-draft";
@@ -40,7 +41,8 @@ export interface ComponentsGalleryProps {
   session?: VaultSessionRef | null;
   prefillSourceId?: string | null;
   initialReferenceInspiration?: InspirationMeta | null;
-  onOpenPublishDrawer?: (defaultName?: string) => void;
+  publicationSourceRef?: PublicationSourceRef;
+  onOpenPublishDrawer?: () => void;
 }
 
 export const ComponentsGallery = React.memo(function ComponentsGallery({
@@ -62,6 +64,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
   session = null,
   prefillSourceId = null,
   initialReferenceInspiration = null,
+  publicationSourceRef,
   onOpenPublishDrawer,
 }: ComponentsGalleryProps) {
   const [reviewBg, setReviewBg] = React.useState<"light" | "dark">(hostTheme);
@@ -243,6 +246,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
               session={session}
               prefillSourceId={prefillSourceId}
               initialReferenceInspiration={initialReferenceInspiration}
+              publicationSourceRef={publicationSourceRef}
               onOpenPublishDrawer={onOpenPublishDrawer}
             />
           </div>
@@ -311,6 +315,7 @@ export const ComponentsGallery = React.memo(function ComponentsGallery({
                 session={session}
                 prefillSourceId={prefillSourceId}
                 initialReferenceInspiration={initialReferenceInspiration}
+                publicationSourceRef={publicationSourceRef}
                 onOpenPublishDrawer={onOpenPublishDrawer}
               />
             </div>

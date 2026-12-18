@@ -254,6 +254,12 @@ describe("community moderation P0 contract", () => {
       "id,effect_id,case_id,kind,message,created_at,read_at",
     );
     expect(COMMUNITY_MODERATION_CONTRACT.tables.moderationNotices.order).toBe("created_at desc");
+    expect(COMMUNITY_MODERATION_CONTRACT.tables.moderationNotices.fields.effect_id).toBe(
+      "string | null",
+    );
+    expect(COMMUNITY_MODERATION_CONTRACT.tables.moderationNotices.fields.case_id).toBe(
+      "string | null",
+    );
     expect(COMMUNITY_MODERATION_CONTRACT.tables.myCommunityEffects.select).toBe(
       "id, slug, title, category, summary, status, updated_at",
     );
@@ -731,6 +737,15 @@ describe("community moderation RPC wrappers", () => {
         created_at: "2026-12-18T10:00:00.000Z",
         read_at: "2026-12-18T11:00:00.000Z",
       },
+      {
+        id: "notice-3",
+        effect_id: null,
+        case_id: null,
+        kind: "strike",
+        message: "账号级通知不绑定具体组件",
+        created_at: "2026-12-17T10:00:00.000Z",
+        read_at: null,
+      },
     ];
     const m = makeNoticesClient({ data: rows, error: null });
     const result = await listMyModerationNotices(m.client);
@@ -758,6 +773,15 @@ describe("community moderation RPC wrappers", () => {
           message: "未知通知类型降级为 info",
           createdAt: "2026-12-18T10:00:00.000Z",
           readAt: "2026-12-18T11:00:00.000Z",
+        },
+        {
+          id: "notice-3",
+          effectId: null,
+          caseId: null,
+          kind: "strike",
+          message: "账号级通知不绑定具体组件",
+          createdAt: "2026-12-17T10:00:00.000Z",
+          readAt: null,
         },
       ],
     });
