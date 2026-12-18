@@ -28,6 +28,8 @@ import {
   type SupabaseRpcLike,
 } from "@/lib/quota-state";
 import { createRendererSupabaseClient, resolveSupabaseConfig } from "@/lib/supabase-client";
+import { authFeedback } from "../components/lab/QuotaDialogs";
+import { normalizeSupabaseError } from "../lib/quota-state";
 
 function makeClient(rpcImpl: SupabaseRpcLike["rpc"]): SupabaseRpcLike {
   return { rpc: rpcImpl };
@@ -532,7 +534,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(html).toMatch(/data-testid="publish-next-button"[^>]*disabled/);
   });
 
-  it("renders AuthDialog with pending copy summary, unconfigured and memory-only warnings", () => {
+  it("preserves pending copy details without preemptive errors in the login dialog", () => {
     const baseProps = {
       open: true,
       pending: SAMPLE_PENDING,
@@ -557,7 +559,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(html).toContain('data-testid="login-stashed-summary"');
     expect(html).toContain("光幕裁切位置 0.63");
     expect(html).toContain("双相暗房对比光幕");
-    expect(html).toContain('data-testid="auth-memory-storage-warning"');
+    expect(html).not.toContain("登录信息不会写入素材库");
     expect(html).toContain("使用 GitHub 登录");
     expect(html).not.toMatch(/Supabase|PKCE|VITE_/i);
     expect(html).toContain("邮箱验证码");
@@ -570,7 +572,20 @@ describe("Stage 5A real auth & atomic quota flow", () => {
         configured: false,
       }),
     );
-    expect(unconfiguredHtml).toContain('data-testid="auth-unconfigured-warning"');
-    expect(unconfiguredHtml).toContain("暂时无法登录");
+    expect(unconfiguredHtml).not.toMatch(
+      /auth-unconfigured-warning|暂时无法登录|自动恢复当前参数|Pro 订阅|登录信息不会写入素材库|role="alert"/,
+    );
+    expect(unconfiguredHtml).toContain('data-testid="auth-send-otp-button"');
+    expect(unconfiguredHtml).not.toMatch(/<button[^>]* disabled=/);
   });
+});
+
+it("keeps unknown provider errors intact for callers but never exposes them to the dialog", () => {
+  const raw = "unexpected token in callback?code=private-data";
+  const result = normalizeSupabaseError({ name: "AuthApiError", code: "AUTH_799", message: raw });
+  expect(result).toEqual({ kind: "auth", code: "AUTH_799", message: raw });
+  expect(authFeedback({ ok: false, message: result.message })).toBe("暂时无法登录，请稍后重试");
+  expect(authFeedback({ ok: false, message: "验证码不正确或已过期，请重新获取" })).toBe(
+    "验证码不正确或已过期，请重新获取",
+  );
 });

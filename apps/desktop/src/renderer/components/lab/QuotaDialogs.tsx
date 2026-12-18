@@ -6,12 +6,10 @@ import { getFableEffect } from "@/components/fable/fable-effects";
 import { getEffectById, summarizeEffectParams } from "@/lib/effect-registry";
 import {
   type AuthStorageMode,
-  FREE_INITIAL_QUOTA,
   type PendingCopyAction,
   PRO_PRICING,
   PUBLISH_QUOTA_RULES,
   QUALIFIED_USE_RULES,
-  SUPABASE_UNCONFIGURED_MESSAGE,
 } from "@/lib/quota-state";
 
 function ModalShell({
@@ -117,11 +115,33 @@ const primaryButtonClassName =
 const secondaryButtonClassName =
   "flex h-[40px] w-full cursor-pointer items-center justify-center gap-2 rounded-[8px] text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-45";
 
+// Only fixed copy may cross the account-service boundary into this dialog.
+// Never log user input, callback URLs, provider errors or credentials.
+const AUTH_HINTS = new Set([
+  "请输入有效的邮箱地址",
+  "请输入 6 位数字验证码",
+  "请输入密码",
+  "密码至少需要 6 位",
+  "邮箱或密码不正确",
+  "请先完成邮箱验证，或使用 6 位邮箱验证码登录",
+  "该邮箱已注册，请直接登录或使用验证码登录",
+  "验证码不正确或已过期，请重新获取",
+  "请求过于频繁，请稍后再试",
+  "当前账号服务暂未开放注册，请稍后再试",
+  "当前离线或无法连接账号服务，请联网后重试",
+  "已取消 GitHub 登录",
+]);
+const RETRY_LOGIN = "暂时无法登录，请稍后重试";
+export function authFeedback(result: AuthActionResultLike) {
+  if (result.requiresEmailConfirmation) return "请查收验证邮件，完成验证后再登录";
+  if (result.ok) return "操作成功";
+  return AUTH_HINTS.has(result.message) ? result.message : RETRY_LOGIN;
+}
+
 export function AuthDialog({
   open,
   pending,
   configured,
-  storageMode = "encrypted",
   offline = false,
   onClose,
   onSendEmailOtp,
@@ -173,30 +193,47 @@ export function AuthDialog({
       pendingFableParams ||
       "已保留当前全部调参、画布比例与暗房主色。"
     : null;
-  const disabled = !configured || offline || busyAction !== null;
+  const disabled = busyAction !== null;
+  const reported = React.useRef(new Set<string>());
+  const report = React.useCallback(
+    (reason: "configuration-missing" | "service-error" | "request-failed") => {
+      if (reported.current.has(reason)) return;
+      reported.current.add(reason);
+      console.warn("[Bower] auth", reason);
+    },
+    [],
+  );
+  const unavailable = () => {
+    if (configured && !offline) return false;
+    if (!configured) report("configuration-missing");
+    setMessage({ tone: "error", text: offline ? "请联网后重试" : RETRY_LOGIN });
+    return true;
+  };
 
   const applyResult = React.useCallback(
     (result: AuthActionResultLike) => {
       setMessage({
         tone: result.ok ? "success" : result.requiresEmailConfirmation ? "info" : "error",
-        text: result.message,
+        text: authFeedback(result),
       });
+      if (authFeedback(result) === RETRY_LOGIN) report("service-error");
       if (result.ok) {
         onClose();
       }
     },
-    [onClose],
+    [onClose, report],
   );
 
   const runAction = async (actionName: string, task: () => Promise<AuthActionResultLike>) => {
-    if (busyAction !== null) return;
+    if (busyAction !== null || unavailable()) return;
     setBusyAction(actionName);
     setMessage(null);
     try {
       const result = await task();
       applyResult(result);
     } catch {
-      setMessage({ tone: "error", text: "账号服务暂不可用，请稍后重试" });
+      report("request-failed");
+      setMessage({ tone: "error", text: RETRY_LOGIN });
     } finally {
       setBusyAction(null);
     }
@@ -226,7 +263,7 @@ export function AuthDialog({
   };
 
   const handleGitHub = () => {
-    if (busyAction !== null) return;
+    if (busyAction !== null || unavailable()) return;
     const attempt = ++oauthAttemptRef.current;
     setBusyAction("github");
     setMessage(null);
@@ -237,6 +274,7 @@ export function AuthDialog({
       })
       .catch(() => {
         if (attempt !== oauthAttemptRef.current) return;
+        report("request-failed");
         setMessage({ tone: "error", text: "GitHub 登录失败，请重试" });
       })
       .finally(() => {
@@ -269,12 +307,6 @@ export function AuthDialog({
       width={480}
       testId="quota-login-dialog"
     >
-      <p className="m-0 text-[13px] leading-relaxed" style={{ color: BN_TOKENS.dim }}>
-        登录后自动恢复当前参数并继续刚才的复制。新账号有 {FREE_INITIAL_QUOTA} 次一次性免费复制；早鸟
-        Pro 订阅后复制不再扣次，剩余免费次数不结转，创作者组件所得次数永久保留。
-        浏览与调参始终无需登录。
-      </p>
-
       {pending && (
         <div
           className="rounded-[10px] p-4"
@@ -297,43 +329,6 @@ export function AuthDialog({
         </div>
       )}
 
-      {!configured && (
-        <div
-          role="alert"
-          data-testid="auth-unconfigured-warning"
-          className="rounded-[8px] px-3 py-2 text-[12px] leading-relaxed"
-          style={{ background: "rgba(255,120,120,0.12)", color: "#FFB4B4" }}
-        >
-          {SUPABASE_UNCONFIGURED_MESSAGE}
-        </div>
-      )}
-
-      {configured && storageMode === "memory-only" && (
-        <div
-          role="status"
-          data-testid="auth-memory-storage-warning"
-          className="rounded-[8px] px-3 py-2 text-[11.5px] leading-relaxed"
-          style={{
-            background: "rgba(226,232,240,0.08)",
-            color: BN_TOKENS.dim,
-            border: `1px solid ${BN_TOKENS.line}`,
-          }}
-        >
-          系统加密存储不可用：本次会话仅保存在内存中，退出应用后需要重新登录。
-        </div>
-      )}
-
-      {offline && (
-        <div
-          role="alert"
-          data-testid="auth-offline-warning"
-          className="rounded-[8px] px-3 py-2 text-[12px] leading-relaxed"
-          style={{ background: "rgba(255,120,120,0.12)", color: "#FFB4B4" }}
-        >
-          当前离线或无法连接账号服务，请联网后重试
-        </div>
-      )}
-
       <div
         className="flex gap-1 rounded-[9px] p-1"
         style={{ background: BN_TOKENS.box, border: `1px solid ${BN_TOKENS.line}` }}
@@ -345,7 +340,10 @@ export function AuthDialog({
           role="tab"
           aria-selected={tab === "otp"}
           data-testid="auth-tab-otp"
-          onClick={() => setTab("otp")}
+          onClick={() => {
+            setTab("otp");
+            setMessage(null);
+          }}
           className="inline-flex h-[32px] flex-1 cursor-pointer items-center justify-center rounded-[6px] border-0 text-[12px] font-medium"
           style={{
             background: tab === "otp" ? BN_TOKENS.hi : "transparent",
@@ -359,7 +357,10 @@ export function AuthDialog({
           role="tab"
           aria-selected={tab === "password"}
           data-testid="auth-tab-password"
-          onClick={() => setTab("password")}
+          onClick={() => {
+            setTab("password");
+            setMessage(null);
+          }}
           className="inline-flex h-[32px] flex-1 cursor-pointer items-center justify-center rounded-[6px] border-0 text-[12px] font-medium"
           style={{
             background: tab === "password" ? BN_TOKENS.hi : "transparent",
@@ -579,10 +580,6 @@ export function AuthDialog({
           {message.text}
         </div>
       )}
-
-      <p className="m-0 text-[11px] leading-relaxed" style={{ color: BN_TOKENS.dim }}>
-        可用邮箱验证码、密码或 GitHub 登录。登录信息不会写入素材库。
-      </p>
     </ModalShell>
   );
 }
