@@ -23,6 +23,37 @@ export const PUBLISH_SOURCE_KINDS: readonly PublishSourceKind[] = [
   PublishSourceKind.oss,
 ];
 
+export const PublishCategory = {
+  button: "button",
+  text: "text",
+  number: "number",
+  card: "card",
+  nav: "nav",
+  feedback: "feedback",
+  surface: "surface",
+} as const;
+export type PublishCategory = (typeof PublishCategory)[keyof typeof PublishCategory];
+
+export const PUBLISH_CATEGORIES: readonly PublishCategory[] = [
+  PublishCategory.button,
+  PublishCategory.text,
+  PublishCategory.number,
+  PublishCategory.card,
+  PublishCategory.nav,
+  PublishCategory.feedback,
+  PublishCategory.surface,
+];
+
+export const PUBLISH_CATEGORY_LABELS: Readonly<Record<PublishCategory, string>> = {
+  button: "按钮",
+  text: "文字",
+  number: "数字与进度",
+  card: "卡片",
+  nav: "导航",
+  feedback: "反馈与控件",
+  surface: "背景与画面",
+};
+
 export const PublishRejectCode = {
   AUTH_REQUIRED: "AUTH_REQUIRED",
   INVALID_INPUT: "INVALID_INPUT",
@@ -45,6 +76,8 @@ export const PublishRejectCode = {
   NOT_FOUND: "NOT_FOUND",
   NOT_APPEALABLE: "NOT_APPEALABLE",
   ALREADY_APPEALING: "ALREADY_APPEALING",
+  NOT_EDITABLE: "NOT_EDITABLE",
+  STATE_CHANGED: "STATE_CHANGED",
   UNKNOWN: "UNKNOWN",
 } as const;
 export type PublishRejectCode = (typeof PublishRejectCode)[keyof typeof PublishRejectCode];
@@ -71,6 +104,8 @@ export const PUBLISH_REJECT_CODES: readonly PublishRejectCode[] = [
   PublishRejectCode.NOT_FOUND,
   PublishRejectCode.NOT_APPEALABLE,
   PublishRejectCode.ALREADY_APPEALING,
+  PublishRejectCode.NOT_EDITABLE,
+  PublishRejectCode.STATE_CHANGED,
   PublishRejectCode.UNKNOWN,
 ];
 
@@ -147,6 +182,8 @@ export const PUBLISH_REJECT_MESSAGES: Readonly<Record<PublishRejectCode, string>
   NOT_FOUND: "未找到对应的作品或记录。",
   NOT_APPEALABLE: "该处理结果当前不可申诉。",
   ALREADY_APPEALING: "该作品已有申诉正在处理中，请等待结果。",
+  NOT_EDITABLE: "仅草稿或待审核作品可以修改标题、分类和简介。",
+  STATE_CHANGED: "记录状态已变化，请刷新后重试",
   UNKNOWN: "操作失败，请稍后重试。",
 };
 
@@ -164,14 +201,17 @@ export const REPORT_REASON_LABELS: Readonly<Record<ReportReason, string>> = {
 };
 
 export const COMMUNITY_MODERATION_MIGRATION_MESSAGE =
-  "社区审核功能需要升级数据库迁移：Supabase 迁移尚未执行，请先在 SQL Editor 运行包含社区审核 RPC 与 moderation_notices 的最新迁移后重试。";
+  "社区审核功能需要升级数据库迁移：Supabase 迁移尚未执行，请先在 SQL Editor 运行包含社区审核 RPC（submit_community_effect / update_my_community_effect / report_community_effect / appeal_community_effect）与 moderation_notices 的最新迁移后重试。";
 
 export const SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE = "Supabase 环境变量未配置，无法提交组件审核";
+
+export const PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE =
+  "显式源码投稿必须同时提供与源码匹配的 Prompt 模板，不能回退旧特效示例。";
 
 export interface PublishFormContract {
   title: string;
   summary: string;
-  category: string;
+  category: PublishCategory;
   rightsDeclared: true;
   sourceKind: PublishSourceKind;
   sourceRef?: string;
@@ -183,7 +223,7 @@ export interface PublishFormContract {
 export const PUBLISH_FORM_CONTRACT = {
   title: { required: true, maxLength: 120 },
   summary: { required: true, maxLength: 2000 },
-  category: { required: true, default: "micro-interaction" },
+  category: { required: true, enum: PUBLISH_CATEGORIES },
   rightsDeclared: { required: true, mustBe: true },
   sourceKind: {
     required: true,
@@ -214,15 +254,25 @@ export function validatePublishFormContract(form: {
   coverSha256?: string | null;
   coverPhash?: string | null;
 }): PublishFormValidationResult {
-  if (!form.title?.trim() || !form.summary?.trim()) {
+  const title = form.title?.trim() ?? "";
+  const summary = form.summary?.trim() ?? "";
+  if (!title || unicodeCodePointLength(title) > 120) {
     return {
       ok: false,
-      field: !form.title?.trim() ? "title" : "summary",
+      field: "title",
       code: PublishRejectCode.INVALID_INPUT,
       message: PUBLISH_REJECT_MESSAGES.INVALID_INPUT,
     };
   }
-  if (!form.category?.trim()) {
+  if (!summary || unicodeCodePointLength(summary) > 2000) {
+    return {
+      ok: false,
+      field: "summary",
+      code: PublishRejectCode.INVALID_INPUT,
+      message: PUBLISH_REJECT_MESSAGES.INVALID_INPUT,
+    };
+  }
+  if (!isPublishCategory(form.category)) {
     return {
       ok: false,
       field: "category",
@@ -262,13 +312,14 @@ export const COMMUNITY_MODERATION_CONTRACT = {
   version: "p0",
   rpcNames: [
     "submit_community_effect",
+    "update_my_community_effect",
     "report_community_effect",
     "appeal_community_effect",
     "moderate_community_effect",
     "set_author_restriction",
   ],
   defaults: {
-    category: "micro-interaction",
+    category: null,
     rightsDeclared: false,
     sourceKind: PublishSourceKind.original,
     sourceRef: "",
@@ -286,7 +337,7 @@ export const COMMUNITY_MODERATION_CONTRACT = {
       params: {
         p_slug: "string",
         p_title: "string (max 120)",
-        p_category: "string (default micro-interaction)",
+        p_category: "PublishCategory (7 values, required; missing/invalid rejected before RPC)",
         p_summary: "string (max 2000)",
         p_code_tsx: "string",
         p_prompt_template: "string",
@@ -297,6 +348,8 @@ export const COMMUNITY_MODERATION_CONTRACT = {
         p_cover_sha256: "string | null",
         p_cover_phash: "string | null",
       },
+      explicitCodeRule:
+        "codeTsx !== undefined requires non-empty codeTsx and non-empty promptTemplate (paired snapshot); never falls back to old effect generation",
       returns: {
         success: {
           ok: true,
@@ -312,6 +365,48 @@ export const COMMUNITY_MODERATION_CONTRACT = {
           id: "string?",
           slug: "string?",
           status: "string?",
+        },
+        encoding: "jsonb (object or JSON string)",
+      },
+    },
+    updateMyCommunityEffect: {
+      name: "update_my_community_effect",
+      auth: "author bound to auth.uid()",
+      editableStatuses: ["draft", "pending"],
+      params: {
+        p_effect_id: "string",
+        p_title: "string (trimmed 1..120 Unicode code points)",
+        p_category: "PublishCategory (7 values)",
+        p_summary: "string (trimmed <= 2000 Unicode code points; empty allowed)",
+      },
+      immutableFields: [
+        "source_kind",
+        "source_ref",
+        "source_credit",
+        "rights_declared",
+        "code_tsx",
+        "prompt_template",
+        "slug",
+        "author_user_id",
+        "status",
+        "flags",
+        "stats",
+      ],
+      note: "仅本人 draft|pending 作品可改 title/category/summary；不重投稿、不重传源码，四参数以外的字段一律不可修改",
+      returns: {
+        success: {
+          ok: true,
+          id: "string",
+          status: "draft | pending",
+          title: "string",
+          category: "PublishCategory",
+          summary: "string",
+          updatedAt: "string",
+        },
+        failure: {
+          ok: false,
+          code: "PublishRejectCode",
+          message: "string",
         },
         encoding: "jsonb (object or JSON string)",
       },
@@ -371,8 +466,17 @@ export const COMMUNITY_MODERATION_CONTRACT = {
         read_at: "string | null",
       },
     },
+    myCommunityEffects: {
+      name: "community_effects",
+      select: "id, slug, title, category, summary, status, updated_at",
+      filter: "author_user_id = userId (RLS own rows)",
+      order: "updated_at desc",
+      excludes: "code_tsx, prompt_template (never selected)",
+    },
   },
   enums: {
+    publishCategories: PUBLISH_CATEGORIES,
+    publishCategoryLabels: PUBLISH_CATEGORY_LABELS,
     publishSourceKinds: PUBLISH_SOURCE_KINDS,
     publishRejectCodes: PUBLISH_REJECT_CODES,
     publishReviewFlags: PUBLISH_REVIEW_FLAGS,
@@ -384,7 +488,9 @@ export const COMMUNITY_MODERATION_CONTRACT = {
     pending: PUBLISH_PENDING_NOTICE,
     reviewFlags: PUBLISH_REVIEW_FLAG_MESSAGES,
     reportReasons: REPORT_REASON_LABELS,
+    categories: PUBLISH_CATEGORY_LABELS,
     migration: COMMUNITY_MODERATION_MIGRATION_MESSAGE,
+    explicitCodePromptRequired: PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE,
   },
   form: PUBLISH_FORM_CONTRACT,
 } as const;
@@ -443,6 +549,47 @@ export interface ModerationNotice {
 export type ListMyModerationNoticesResult =
   { ok: true; notices: ModerationNotice[] } | { ok: false; error: NormalizedSupabaseError };
 
+export interface UpdateCommunityEffectInput {
+  effectId: string;
+  title: string;
+  category: PublishCategory;
+  summary: string;
+}
+
+export type UpdateCommunityEffectResult =
+  | {
+      ok: true;
+      id: string;
+      status: string;
+      title: string;
+      category: PublishCategory;
+      summary: string;
+      updatedAt: string;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      error: CommunityModerationError;
+    };
+
+export interface MyCommunityEffectSummary {
+  id: string;
+  slug: string;
+  title: string;
+  category: string;
+  summary: string;
+  status: string;
+  updatedAt: string;
+}
+
+export type ListMyCommunityEffectsResult =
+  { ok: true; effects: MyCommunityEffectSummary[] } | { ok: false; error: NormalizedSupabaseError };
+
+export function isPublishCategory(value: unknown): value is PublishCategory {
+  return typeof value === "string" && (PUBLISH_CATEGORIES as readonly string[]).includes(value);
+}
+
 export function isPublishRejectCode(value: unknown): value is PublishRejectCode {
   return typeof value === "string" && (PUBLISH_REJECT_CODES as readonly string[]).includes(value);
 }
@@ -461,6 +608,21 @@ export function rejectMessageForCode(code: string): string {
   return isPublishRejectCode(code)
     ? PUBLISH_REJECT_MESSAGES[code]
     : PUBLISH_REJECT_MESSAGES[PublishRejectCode.UNKNOWN];
+}
+
+export function mapCommunityPublishError(codeOrUnknown: unknown, fallback?: string): string {
+  let rawCode = "";
+  let rawMessage = "";
+  if (typeof codeOrUnknown === "string") {
+    rawCode = codeOrUnknown.trim();
+  } else if (codeOrUnknown && typeof codeOrUnknown === "object") {
+    const record = codeOrUnknown as Record<string, unknown>;
+    if (typeof record.code === "string") rawCode = record.code.trim();
+    if (typeof record.message === "string") rawMessage = record.message.trim();
+  }
+  if (isPublishRejectCode(rawCode)) return PUBLISH_REJECT_MESSAGES[rawCode];
+  const fallbackText = typeof fallback === "string" ? fallback.trim() : "";
+  return fallbackText.length > 0 ? fallbackText : rawMessage || PUBLISH_REJECT_MESSAGES.UNKNOWN;
 }
 
 export function parseRpcJson(data: unknown): Record<string, unknown> | null {
@@ -653,6 +815,153 @@ function mapModerationNotice(row: unknown): ModerationNotice {
     createdAt: typeof record.created_at === "string" ? record.created_at : "",
     readAt: typeof record.read_at === "string" ? record.read_at : null,
   };
+}
+
+export function unicodeCodePointLength(value: string): number {
+  return [...value].length;
+}
+
+function updateValidationFailure(
+  code: PublishRejectCode,
+  message: string,
+): UpdateCommunityEffectResult {
+  return {
+    ok: false,
+    code,
+    message,
+    error: { kind: "rejected", code, message },
+  };
+}
+
+export async function updateMyCommunityEffect(
+  client: SupabaseClient | null,
+  input: UpdateCommunityEffectInput,
+): Promise<UpdateCommunityEffectResult> {
+  if (!client) {
+    const unconfigured = unconfiguredModerationError("更新组件信息");
+    return {
+      ok: false,
+      code: unconfigured.code,
+      message: unconfigured.message,
+      error: unconfigured.error,
+    };
+  }
+  const effectId = typeof input.effectId === "string" ? input.effectId.trim() : "";
+  const title = typeof input.title === "string" ? input.title.trim() : "";
+  const summary = typeof input.summary === "string" ? input.summary.trim() : "";
+  const titleLength = unicodeCodePointLength(title);
+  const summaryLength = unicodeCodePointLength(summary);
+  if (
+    !effectId ||
+    titleLength < 1 ||
+    titleLength > 120 ||
+    !isPublishCategory(input.category) ||
+    summaryLength > 2000
+  ) {
+    return updateValidationFailure(
+      PublishRejectCode.INVALID_INPUT,
+      PUBLISH_REJECT_MESSAGES.INVALID_INPUT,
+    );
+  }
+  try {
+    const { data, error } = await client.rpc("update_my_community_effect", {
+      p_effect_id: effectId,
+      p_title: title,
+      p_category: input.category,
+      p_summary: summary,
+    });
+    if (error) {
+      const normalized = normalizeCommunityRpcError(error);
+      return {
+        ok: false,
+        code: normalized.code,
+        message: normalized.message,
+        error: normalized,
+      };
+    }
+    const payload = parseRpcJson(data);
+    if (!payload || typeof payload.ok !== "boolean") {
+      return { ok: false, ...malformedRpcError("更新") };
+    }
+    if (payload.ok) {
+      const responseCategory = isPublishCategory(payload.category)
+        ? payload.category
+        : input.category;
+      return {
+        ok: true,
+        id: typeof payload.id === "string" && payload.id.length > 0 ? payload.id : effectId,
+        status: typeof payload.status === "string" ? payload.status : "",
+        title: typeof payload.title === "string" ? payload.title : title,
+        category: responseCategory,
+        summary: typeof payload.summary === "string" ? payload.summary : summary,
+        updatedAt: readString(payload, "updatedAt", "updated_at") ?? "",
+      };
+    }
+    const rawCode = typeof payload.code === "string" ? payload.code.trim() : "";
+    const code: PublishRejectCode = isPublishRejectCode(rawCode)
+      ? rawCode
+      : PublishRejectCode.UNKNOWN;
+    const rawMessage = typeof payload.message === "string" ? payload.message.trim() : "";
+    const message = rawMessage.length > 0 ? rawMessage : PUBLISH_REJECT_MESSAGES[code];
+    return {
+      ok: false,
+      code,
+      message,
+      error: { kind: "rejected", code, message },
+    };
+  } catch (error) {
+    const normalized = normalizeCommunityRpcError(error);
+    return {
+      ok: false,
+      code: normalized.code,
+      message: normalized.message,
+      error: normalized,
+    };
+  }
+}
+
+function mapMyCommunityEffectSummary(row: unknown): MyCommunityEffectSummary {
+  const record = row && typeof row === "object" ? (row as Record<string, unknown>) : {};
+  return {
+    id: typeof record.id === "string" ? record.id : "",
+    slug: typeof record.slug === "string" ? record.slug : "",
+    title: typeof record.title === "string" ? record.title : "",
+    category: typeof record.category === "string" ? record.category : "",
+    summary: typeof record.summary === "string" ? record.summary : "",
+    status: typeof record.status === "string" ? record.status : "",
+    updatedAt: typeof record.updated_at === "string" ? record.updated_at : "",
+  };
+}
+
+export async function listMyCommunityEffects(
+  client: SupabaseClient | null,
+  userId: string,
+): Promise<ListMyCommunityEffectsResult> {
+  if (!client) {
+    const unconfigured = unconfiguredModerationError("读取我的社区作品");
+    return {
+      ok: false,
+      error: {
+        kind: "unconfigured",
+        code: unconfigured.code,
+        message: unconfigured.message,
+      },
+    };
+  }
+  try {
+    const { data, error } = await client
+      .from("community_effects")
+      .select("id, slug, title, category, summary, status, updated_at")
+      .eq("author_user_id", userId)
+      .order("updated_at", { ascending: false });
+    if (error) {
+      return { ok: false, error: normalizeCommunityRpcError(error) };
+    }
+    const rows = Array.isArray(data) ? data : [];
+    return { ok: true, effects: rows.map(mapMyCommunityEffectSummary) };
+  } catch (error) {
+    return { ok: false, error: normalizeCommunityRpcError(error) };
+  }
 }
 
 export async function listMyModerationNotices(

@@ -1,9 +1,12 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
+  isPublishCategory,
   isPublishRejectCode,
   isPublishReviewFlag,
   normalizeCommunityRpcError,
+  PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE,
   PUBLISH_REJECT_MESSAGES,
+  type PublishCategory,
   PublishRejectCode,
   type PublishReviewFlag,
   PublishSourceKind,
@@ -30,13 +33,16 @@ export interface PublishCommunityEffectInput {
   tags: string[];
   params?: Readonly<Record<string, EffectParamValue>>;
   accentHex?: string | null;
-  category?: string;
+  category?: PublishCategory;
   rightsDeclared?: boolean;
   sourceKind?: PublishSourceKind;
   sourceRef?: string;
   sourceCredit?: string;
   coverSha256?: string | null;
   coverPhash?: string | null;
+  /** Explicit workshop snapshot; when set, promptTemplate is required and no old-effect generation runs. */
+  codeTsx?: string;
+  promptTemplate?: string;
 }
 
 export type PublishCommunityStatus = "published" | "pending";
@@ -74,6 +80,15 @@ function failFromNormalized(error: NormalizedSupabaseError): PublishCommunityEff
   };
 }
 
+function rejectPublish(code: PublishRejectCode, message: string): PublishCommunityEffectResult {
+  return {
+    ok: false,
+    code,
+    message,
+    error: { kind: "rejected", code, message },
+  };
+}
+
 function buildCommunitySlug(name: string): string {
   const base = name
     .trim()
@@ -102,21 +117,47 @@ export async function submitCommunityEffect(
       },
     };
   }
-  const requestedEffectId = input.effectId?.trim() || "";
-  const effectId = getEffectById(requestedEffectId)
-    ? requestedEffectId
-    : (SEED_EFFECTS[0]?.id ?? "studio-light-beam");
-  const params = input.params ?? {};
-  const codeTsx = buildReactSnippet(effectId, params, {
-    vaultAccentHex: input.accentHex ?? undefined,
-  });
-  const promptTemplate = buildAiPrompt(effectId, params, {
-    vaultAccentHex: input.accentHex ?? undefined,
-  });
+  const explicitCode = input.codeTsx;
+  if (explicitCode !== undefined) {
+    if (explicitCode.trim().length === 0) {
+      return rejectPublish(PublishRejectCode.INVALID_INPUT, PUBLISH_REJECT_MESSAGES.INVALID_INPUT);
+    }
+    if (!input.promptTemplate || input.promptTemplate.trim().length === 0) {
+      return rejectPublish(
+        PublishRejectCode.INVALID_INPUT,
+        PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE,
+      );
+    }
+  }
+  const category = input.category;
+  if (!isPublishCategory(category)) {
+    return rejectPublish(PublishRejectCode.INVALID_INPUT, PUBLISH_REJECT_MESSAGES.INVALID_INPUT);
+  }
+  let codeTsx: string;
+  let promptTemplate: string;
+  if (explicitCode !== undefined) {
+    // Paired workshop snapshot: send both strings untouched, never touch old effect generation.
+    codeTsx = explicitCode;
+    promptTemplate = input.promptTemplate ?? "";
+  } else {
+    const requestedEffectId = input.effectId?.trim() || "";
+    const effectId = getEffectById(requestedEffectId)
+      ? requestedEffectId
+      : (SEED_EFFECTS[0]?.id ?? "studio-light-beam");
+    const params = input.params ?? {};
+    codeTsx = buildReactSnippet(effectId, params, {
+      vaultAccentHex: input.accentHex ?? undefined,
+    });
+    promptTemplate =
+      input.promptTemplate && input.promptTemplate.trim().length > 0
+        ? input.promptTemplate
+        : buildAiPrompt(effectId, params, {
+            vaultAccentHex: input.accentHex ?? undefined,
+          });
+  }
   const slug = buildCommunitySlug(input.name);
   const title = input.name.trim().slice(0, 120);
   const summary = input.summary.trim().slice(0, 2000);
-  const category = input.category?.trim() || "micro-interaction";
   try {
     const { data, error } = await client.rpc("submit_community_effect", {
       p_slug: slug,

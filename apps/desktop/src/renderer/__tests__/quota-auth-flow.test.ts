@@ -14,6 +14,8 @@ import {
 } from "@/lib/auth-service";
 import {
   COMMUNITY_MODERATION_MIGRATION_MESSAGE,
+  PUBLISH_CATEGORIES,
+  PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE,
   PUBLISH_PENDING_NOTICE,
   PUBLISH_REJECT_CODES,
   PUBLISH_REJECT_MESSAGES,
@@ -21,6 +23,7 @@ import {
   SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE,
   submitCommunityEffect,
 } from "@/lib/community-publish";
+import { buildAiPrompt, buildReactSnippet } from "@/lib/effect-registry";
 import {
   createInitialQuotaState,
   createSingleFlightRunner,
@@ -417,7 +420,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       tags: ["prism"],
       params: { tilt: 8 },
       accentHex: "#71cfb7",
-      category: "data-display",
+      category: "card",
       rightsDeclared: true,
       sourceKind: "remix",
       sourceRef: "component:glass-card-01",
@@ -431,7 +434,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(rpcName).toBe("submit_community_effect");
     expect(args).toMatchObject({
       p_title: "Optical Prism Card",
-      p_category: "data-display",
+      p_category: "card",
       p_summary: "Glass prism hover card",
       p_rights_declared: true,
       p_source_kind: "remix",
@@ -474,7 +477,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     });
   });
 
-  it("uses backward-compatible defaults and parses JSON-string pending responses with review flags", async () => {
+  it("uses backward-compatible source/declaration defaults and parses JSON-string pending responses with review flags", async () => {
     const rpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
       data: JSON.stringify({
         ok: true,
@@ -492,11 +495,12 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       name: "Legacy Card",
       summary: "Legacy summary",
       tags: [],
+      category: "text",
     });
     const args = rpc.mock.calls[0]?.[1] ?? {};
     expect(args).toMatchObject({
       p_title: "Legacy Card",
-      p_category: "micro-interaction",
+      p_category: "text",
       p_summary: "Legacy summary",
       p_rights_declared: false,
       p_source_kind: "original",
@@ -515,6 +519,225 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     expect(PUBLISH_PENDING_NOTICE).toBe("已提交人工审核，审核通过后公开，结果见通知");
   });
 
+  it("rejects missing or non-whitelisted publish categories before RPC and accepts all seven categories", async () => {
+    for (const category of [undefined, "", "micro-interaction", "data-display"] as const) {
+      const rpc = vi.fn();
+      const result = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+        userId: "user-1",
+        name: "Category Card",
+        summary: "Category summary",
+        tags: [],
+        category: category as never,
+      });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe(PublishRejectCode.INVALID_INPUT);
+        expect(result.message).toBe(PUBLISH_REJECT_MESSAGES.INVALID_INPUT);
+        expect(result.error).toEqual({
+          kind: "rejected",
+          code: PublishRejectCode.INVALID_INPUT,
+          message: PUBLISH_REJECT_MESSAGES.INVALID_INPUT,
+        });
+      }
+      expect(rpc).not.toHaveBeenCalled();
+    }
+    for (const category of PUBLISH_CATEGORIES) {
+      const rpc = vi.fn(
+        async (
+          _name: string,
+          _args: Record<string, unknown>,
+        ): Promise<{
+          data: unknown;
+          error: unknown;
+        }> => ({
+          data: {
+            ok: true,
+            id: "cat-id",
+            slug: "category-card",
+            status: "pending",
+            reviewFlags: [],
+          },
+          error: null,
+        }),
+      );
+      const result = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+        userId: "user-1",
+        name: "Category Card",
+        summary: "Category summary",
+        tags: [],
+        category,
+      });
+      expect(result.ok).toBe(true);
+      expect(rpc).toHaveBeenCalledTimes(1);
+      expect(rpc.mock.calls[0]?.[1]?.p_category).toBe(category);
+    }
+  });
+
+  it("rejects explicit codeTsx without a matching promptTemplate and never falls back to old effect generation", async () => {
+    const baseInput = {
+      userId: "user-1",
+      name: "Workshop Card",
+      summary: "Workshop summary",
+      tags: [],
+      category: "card" as const,
+      rightsDeclared: true,
+    };
+    for (const variant of [
+      baseInput,
+      { ...baseInput, effectId: "optical-prism-card", params: { tilt: 12 } },
+    ]) {
+      const rpc = vi.fn();
+      const missingPrompt = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+        ...variant,
+        codeTsx: "export function WorkshopCard() { return null; }",
+      });
+      expect(missingPrompt.ok).toBe(false);
+      expect(rpc).not.toHaveBeenCalled();
+      if (!missingPrompt.ok) {
+        expect(missingPrompt.code).toBe(PublishRejectCode.INVALID_INPUT);
+        expect(missingPrompt.message).toBe(PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE);
+        expect(missingPrompt.message).toBe(
+          "显式源码投稿必须同时提供与源码匹配的 Prompt 模板，不能回退旧特效示例。",
+        );
+        expect(missingPrompt.error).toEqual({
+          kind: "rejected",
+          code: PublishRejectCode.INVALID_INPUT,
+          message: PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE,
+        });
+      }
+      const whitespacePrompt = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+        ...variant,
+        codeTsx: "export function WorkshopCard() { return null; }",
+        promptTemplate: "   ",
+      });
+      expect(whitespacePrompt.ok).toBe(false);
+      expect(rpc).not.toHaveBeenCalled();
+    }
+
+    const blankRpc = vi.fn();
+    const blankCode = await submitCommunityEffect({ rpc: blankRpc } as unknown as SupabaseClient, {
+      ...baseInput,
+      codeTsx: "   ",
+      promptTemplate: "custom prompt",
+    });
+    expect(blankCode.ok).toBe(false);
+    expect(blankRpc).not.toHaveBeenCalled();
+    if (!blankCode.ok) {
+      expect(blankCode.code).toBe(PublishRejectCode.INVALID_INPUT);
+    }
+
+    const rpc = vi.fn(
+      async (
+        _name: string,
+        _args: Record<string, unknown>,
+      ): Promise<{
+        data: unknown;
+        error: unknown;
+      }> => ({
+        data: {
+          ok: true,
+          id: "explicit-id",
+          slug: "workshop-card",
+          status: "pending",
+          reviewFlags: ["KEYWORD_FLAG"],
+        },
+        error: null,
+      }),
+    );
+    const explicitCode = "  export function WorkshopCard() { return <div />; }  ";
+    const explicitPrompt = "  Workshop-only prompt snapshot  ";
+    const result = await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+      ...baseInput,
+      effectId: "optical-prism-card",
+      params: { tilt: 99 },
+      accentHex: "#ffffff",
+      codeTsx: explicitCode,
+      promptTemplate: explicitPrompt,
+    });
+    expect(result.ok).toBe(true);
+    const args = rpc.mock.calls[0]?.[1] ?? {};
+    expect(args.p_code_tsx).toBe(explicitCode);
+    expect(args.p_prompt_template).toBe(explicitPrompt);
+    expect(args.p_code_tsx).not.toBe(
+      buildReactSnippet("optical-prism-card", { tilt: 99 }, { vaultAccentHex: "#ffffff" }),
+    );
+    expect(args.p_prompt_template).not.toBe(
+      buildAiPrompt("optical-prism-card", { tilt: 99 }, { vaultAccentHex: "#ffffff" }),
+    );
+  });
+
+  it("keeps generated snippet/prompt fallback for legacy effects and lets explicit prompt override only the prompt", async () => {
+    const rpc = vi.fn(
+      async (
+        _name: string,
+        _args: Record<string, unknown>,
+      ): Promise<{
+        data: unknown;
+        error: unknown;
+      }> => ({
+        data: {
+          ok: true,
+          id: "legacy-id",
+          slug: "legacy-card",
+          status: "pending",
+          reviewFlags: [],
+        },
+        error: null,
+      }),
+    );
+    const params = { tilt: 14 };
+    await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+      userId: "user-1",
+      effectId: "optical-prism-card",
+      name: "Legacy Generated",
+      summary: "Summary",
+      tags: [],
+      category: "button",
+      params,
+      accentHex: "#71cfb7",
+    });
+    const firstArgs = rpc.mock.calls[0]?.[1] ?? {};
+    expect(firstArgs.p_code_tsx).toBe(
+      buildReactSnippet("optical-prism-card", params, { vaultAccentHex: "#71cfb7" }),
+    );
+    expect(firstArgs.p_prompt_template).toBe(
+      buildAiPrompt("optical-prism-card", params, { vaultAccentHex: "#71cfb7" }),
+    );
+
+    await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+      userId: "user-1",
+      effectId: "optical-prism-card",
+      name: "Prompt Override",
+      summary: "Summary",
+      tags: [],
+      category: "button",
+      params,
+      accentHex: "#71cfb7",
+      promptTemplate: "  explicit prompt override  ",
+    });
+    const secondArgs = rpc.mock.calls[1]?.[1] ?? {};
+    expect(secondArgs.p_prompt_template).toBe("  explicit prompt override  ");
+    expect(secondArgs.p_code_tsx).toBe(
+      buildReactSnippet("optical-prism-card", params, { vaultAccentHex: "#71cfb7" }),
+    );
+
+    await submitCommunityEffect({ rpc } as unknown as SupabaseClient, {
+      userId: "user-1",
+      effectId: "optical-prism-card",
+      name: "Blank Prompt Fallback",
+      summary: "Summary",
+      tags: [],
+      category: "button",
+      params,
+      accentHex: "#71cfb7",
+      promptTemplate: "   ",
+    });
+    const thirdArgs = rpc.mock.calls[2]?.[1] ?? {};
+    expect(thirdArgs.p_prompt_template).toBe(
+      buildAiPrompt("optical-prism-card", params, { vaultAccentHex: "#71cfb7" }),
+    );
+  });
+
   it("maps submit_community_effect rejection payloads to reject codes and Chinese guidance", async () => {
     for (const code of PUBLISH_REJECT_CODES) {
       const rpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
@@ -526,6 +749,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
         name: "Rejected Card",
         summary: "Rejected summary",
         tags: [],
+        category: "button",
         rightsDeclared: true,
       });
       expect(result.ok).toBe(false);
@@ -578,6 +802,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
         name: "Conflict Card",
         summary: "Conflict summary",
         tags: [],
+        category: "surface",
         rightsDeclared: true,
       },
     );
@@ -604,6 +829,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       name: "Unknown Reject Card",
       summary: "Unknown summary",
       tags: [],
+      category: "nav",
       rightsDeclared: true,
     });
     expect(unknown).toMatchObject({
@@ -632,6 +858,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
         name: "Migration Card",
         summary: "Needs migration",
         tags: [],
+        category: "feedback",
       });
       expect(result.ok).toBe(false);
       if (!result.ok) {
@@ -651,6 +878,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       name: "Offline Card",
       summary: "Offline summary",
       tags: [],
+      category: "number",
     });
     expect(offline.ok).toBe(false);
     if (!offline.ok) {
@@ -670,6 +898,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
         name: "Malformed Card",
         summary: "Malformed summary",
         tags: [],
+        category: "text",
       },
     );
     expect(malformed.ok).toBe(false);
