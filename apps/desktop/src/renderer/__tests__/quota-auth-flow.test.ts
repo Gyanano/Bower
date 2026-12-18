@@ -9,6 +9,7 @@ import {
   fetchAccountProfile,
   sendEmailOtp,
   signInWithGitHub,
+  signInWithPassword,
   signOutAccount,
   signUpWithPassword,
   verifyEmailOtp,
@@ -1690,7 +1691,7 @@ it("does not expose other 42501 or unknown errors and falls back to generic mess
   expect(writeClipboard).not.toHaveBeenCalled();
 });
 
-it("maps unknown AuthApiError text to generic copy so no toast or dialog can expose the raw error", () => {
+it("maps unknown AuthApiError text to generic copy so no toast or dialog can expose the raw error", async () => {
   const raw = "unexpected token in callback?code=private-data";
   const error = { name: "AuthApiError", code: "AUTH_799", message: raw };
   const result = normalizeSupabaseError(error);
@@ -1722,6 +1723,19 @@ it("maps unknown AuthApiError text to generic copy so no toast or dialog can exp
   const unknown = normalizeSupabaseError({ code: "XX000", message: raw });
   expect(unknown.message).toBe(SUPABASE_GENERIC_MESSAGE);
   expect(unknown.message).not.toContain(raw);
+
+  const failingClient = {
+    auth: {
+      signInWithPassword: async () => {
+        throw error;
+      },
+    },
+  } as unknown as SupabaseClient;
+  const serviceResult = await signInWithPassword(failingClient, "maker@example.com", "secret");
+  expect(serviceResult.ok).toBe(false);
+  expect(serviceResult.message).toBe(SUPABASE_GENERIC_MESSAGE);
+  expect(serviceResult.message).not.toContain(raw);
+  expect(authFeedback(serviceResult)).toBe("暂时无法登录，请稍后重试");
 });
 
 it("maps jwt and refresh auth keywords to fixed copy without leaking raw backend text", () => {

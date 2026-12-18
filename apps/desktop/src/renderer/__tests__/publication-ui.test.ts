@@ -457,6 +457,7 @@ class FakeSupabaseClient {
     beforeWrite?: (session: Session | null) => Promise<void> | void;
   } = {};
   mineByUser: Record<string, Array<Record<string, string>>> = {};
+  profileErrors = new Map<string, unknown>();
   private passwordGates = new Map<string, ReturnType<typeof createDeferred<Session>>>();
   private profileGates = new Map<string, ReturnType<typeof createDeferred<FakeProfileResult>>>();
   private exchangeGates: Array<ReturnType<typeof createDeferred<Session>>> = [];
@@ -543,6 +544,10 @@ class FakeSupabaseClient {
     },
   ) {
     this.setSessionErrors.push(error);
+  }
+
+  failProfile(userId: string, error: unknown) {
+    this.profileErrors.set(userId, error);
   }
 
   resolveProfile(userId: string, row: FakeProfileRow | null = this.profileRow(userId)) {
@@ -714,6 +719,9 @@ class FakeSupabaseClient {
               this.profileRequests.push(userId);
               const gate = this.profileGates.get(userId);
               if (gate) return gate.promise;
+              if (this.profileErrors.has(userId)) {
+                return { data: null, error: this.profileErrors.get(userId) };
+              }
               return { data: this.profileRow(userId), error: null };
             },
           }),
@@ -1097,6 +1105,80 @@ function findButtonByText(root: Parameters<typeof findMiniElements>[0], text: st
     (el) => el.tagName === "BUTTON" && el.textContent.trim() === text,
   )[0];
 }
+
+function installFakeClipboard() {
+  const writes: string[] = [];
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const original = globalThis.navigator;
+  const mockNavigator = {
+    userAgent: original?.userAgent ?? "node",
+    platform: original?.platform ?? "Win32",
+    onLine: true,
+    clipboard: {
+      writeText: async (text: string) => {
+        writes.push(text);
+      },
+    },
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    writable: true,
+    value: mockNavigator,
+  });
+  return {
+    writes,
+    restore() {
+      if (descriptor) {
+        Object.defineProperty(globalThis, "navigator", descriptor);
+      } else {
+        Reflect.deleteProperty(globalThis, "navigator");
+      }
+    },
+  };
+}
+
+async function openFablePromptCopyForGuest(dom: ReturnType<typeof setupMiniDom>) {
+  const effectsNav = findMiniElements(
+    dom.container,
+    (el) => el.tagName === "BUTTON" && el.textContent.trim() === "特效库",
+  )[0];
+  expect(effectsNav).toBeDefined();
+  await clickElement(effectsNav);
+  await flushApp(4);
+  await waitForMini(
+    () => byTestId(dom.container, "fable-effects-page").length > 0,
+    "fable effects page did not open",
+  );
+  const card = findMiniElements(
+    dom.container,
+    (el) => el.tagName === "BUTTON" && (el.getAttribute("aria-label") ?? "").startsWith("打开 "),
+  )[0];
+  expect(card).toBeDefined();
+  await clickElement(card);
+  await flushApp(4);
+  await waitForMini(
+    () => findButtonByText(dom.container, "复制 AI Prompt") !== undefined,
+    "copy AI prompt button did not appear",
+  );
+  await clickElement(findButtonByText(dom.container, "复制 AI Prompt"));
+  await flushApp(3);
+  await waitForMini(
+    () => byTestId(dom.container, "quota-login-dialog").length > 0,
+    "copy login dialog did not open",
+  );
+}
+
+const ALLOWED_COPY_RESPONSE: FakeRpcResponse = {
+  data: {
+    allowed: true,
+    remaining: 1,
+    free_remaining: 1,
+    bonus_remaining: 0,
+    tier: "free",
+    reason: "consumed",
+  },
+  error: null,
+};
 
 function findSelectWithOption(root: Parameters<typeof findMiniElements>[0], optionValue: string) {
   return findMiniElements(
@@ -2280,6 +2362,158 @@ it("a new attempt after closing cannot let the old slow-profile sync authenticat
     dom.restore();
   }
 });
+
+it("copy AI Prompt login canceled then GitHub retry failure never consumes quota or writes clipboard for the stale exchange account", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
+  const clipboard = installFakeClipboard();
+  const detail = makeEntryDetail({ slug: "fable-copy-retry-fail", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openFablePromptCopyForGuest(dom);
+    const firstExchange = fake.deferExchange();
+    const secondExchange = fake.deferExchange();
+    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+    await flushApp(2);
+    await waitForMini(() => fake.exchangeCodes.length === 1, "first GitHub exchange did not start");
+    await clickElement(byTestId(dom.container, "auth-cancel-oauth")[0]);
+    await flushApp(2);
+    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+    await flushApp(2);
+    await waitForMini(
+      () => fake.exchangeCodes.length === 2,
+      "second GitHub exchange did not start",
+    );
+    firstExchange.resolve(fake.createSessionForEmail("b@example.com"));
+    await flushApp(10);
+    secondExchange.reject({ code: "oauth_timeout" });
+    await flushApp(14);
+
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(fake.currentSession).toBeNull();
+    expect(clipboard.writes).toHaveLength(0);
+    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(0);
+    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
+    expect(fake.rpcCalls.filter((call) => call.name === "update_my_community_effect")).toHaveLength(
+      0,
+    );
+    expect(fake.listCalls).toHaveLength(0);
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Bob");
+    expect(dom.container.textContent).not.toContain("已复制带参");
+  } finally {
+    clipboard.restore();
+    dom.restore();
+  }
+});
+
+it("copy AI Prompt login cancel then GitHub retry success resumes once only for the new exchange account", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
+  const clipboard = installFakeClipboard();
+  const detail = makeEntryDetail({ slug: "fable-copy-retry-success", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openFablePromptCopyForGuest(dom);
+    const firstExchange = fake.deferExchange();
+    const secondExchange = fake.deferExchange();
+    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+    await flushApp(2);
+    await waitForMini(() => fake.exchangeCodes.length === 1, "first GitHub exchange did not start");
+    await clickElement(byTestId(dom.container, "auth-cancel-oauth")[0]);
+    await flushApp(2);
+    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+    await flushApp(2);
+    await waitForMini(
+      () => fake.exchangeCodes.length === 2,
+      "second GitHub exchange did not start",
+    );
+    firstExchange.resolve(fake.createSessionForEmail("b@example.com"));
+    await flushApp(10);
+    expect(fake.currentSession).toBeNull();
+    expect(clipboard.writes).toHaveLength(0);
+    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(0);
+
+    secondExchange.resolve(fake.createSessionForEmail("c@example.com"));
+    await flushApp(16);
+    await waitForAccountAuthenticated(dom, "Carol");
+    expect(fake.currentSession?.user.id).toBe("user-c");
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(fake.profileRequests).toContain("user-c");
+    const consumeCalls = fake.rpcCalls.filter((call) => call.name === "consume_copy_quota");
+    expect(consumeCalls).toHaveLength(1);
+    expect(consumeCalls[0]?.sessionUserId).toBe("user-c");
+    expect(consumeCalls[0]?.fetchedTokenUserId).toBe("user-c");
+    expect(consumeCalls[0]?.args).toMatchObject({
+      p_copy_kind: "prompt",
+      p_source_app: "desktop",
+    });
+    expect(clipboard.writes).toHaveLength(1);
+    expect(clipboard.writes[0]?.length).toBeGreaterThan(0);
+    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
+    expect(fake.rpcCalls.filter((call) => call.name === "update_my_community_effect")).toHaveLength(
+      0,
+    );
+    expect(fake.listCalls).toHaveLength(0);
+    expect(dom.container.textContent).not.toContain("Bob");
+    expect(dom.container.textContent).toContain("已复制带参");
+  } finally {
+    clipboard.restore();
+    dom.restore();
+  }
+});
+
+it("an unknown AuthApiError from profile fetch is shown as generic copy and never leaks raw text", async () => {
+  const fake = new FakeSupabaseClient();
+  const raw = "unexpected profile token?code=private-profile";
+  fake.failProfile("user-a", { name: "AuthApiError", code: "AUTH_799", message: raw });
+  const detail = makeEntryDetail({ slug: "fable-profile-auth-error", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openAuthDialog(dom);
+    await submitPasswordLogin(dom, "a@example.com", "secret-a");
+    await flushApp(12);
+    expect(fake.profileRequests).toContain("user-a");
+    expect(dom.container.textContent).toContain("读取账号资料失败");
+    expect(dom.container.textContent).toContain("账号服务暂不可用，请稍后重试");
+    expect(dom.container.textContent).not.toContain(raw);
+    expect(dom.container.textContent).not.toContain("private-profile");
+    expect(dom.container.textContent).not.toContain("unexpected profile");
+  } finally {
+    dom.restore();
+  }
+});
+
+it("a late recovery restore after timeout cannot preseed a fresh Guest login as A", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-recovery-timeout-guest", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const setGate = fake.deferSetSession();
+    await fake.activateSession(fake.createSessionForEmail("c@example.com"), "SIGNED_IN");
+    await flushApp(4);
+    await waitForRecoveryTimeout();
+    expect(fake.currentSession).toBeNull();
+
+    setGate.resolve();
+    await flushApp(12);
+    expect(fake.currentSession).toBeNull();
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Alice");
+
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    await waitForAccountAuthenticated(dom, "Alice");
+    expect(fake.currentSession?.user.id).toBe("user-a");
+    expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(2);
+  } finally {
+    dom.restore();
+  }
+}, 15000);
 
 it("wires App, both studio entries, and the drawer through the same publication source and submit handler", () => {
   const rendererRoot = path.resolve(import.meta.dirname, "..");
