@@ -49,7 +49,7 @@ export function StudioTransport({
   const [rate, setRate] = React.useState(1);
   const [failed, setFailed] = React.useState(false);
   const [step, setStep] = React.useState<number | null>(null);
-  const frame = React.useRef<number | null>(null);
+
   const drag = React.useRef<{ id: number; resume: boolean } | null>(null);
   const rightPreview = React.useMemo(() => hasPreviewMotion(code), [code]);
   const play = React.useCallback(
@@ -67,6 +67,7 @@ export function StudioTransport({
     if (!el || !videoReference) return;
     let lastFrame: VideoFrameCallbackMetadata | null = null;
     let handle = 0;
+    const intervals: number[] = [];
     const sync = () => {
       setPlaying(!el.paused && !el.ended);
       setTime(el.currentTime);
@@ -74,6 +75,7 @@ export function StudioTransport({
       const next = seekWindow(el);
       setRange((old) => (old?.min === next?.min && old?.max === next?.max ? old : next));
       if (el.seeking || el.paused) lastFrame = null;
+      if (el.error) setFailed(true);
     };
     const draw = () => {
       const canvas = overlay.current;
@@ -84,7 +86,6 @@ export function StudioTransport({
     };
     // Use the observed spacing of consecutive frames, never a nominal FPS.
     const presented: VideoFrameRequestCallback = (_, meta) => {
-      frame.current = meta.mediaTime;
       if (
         lastFrame &&
         !el.seeking &&
@@ -92,7 +93,22 @@ export function StudioTransport({
         lastFrame.presentedFrames + 1 === meta.presentedFrames
       ) {
         const delta = meta.mediaTime - lastFrame.mediaTime;
-        if (delta > 0 && delta <= 1 && el.playbackRate === 1) setStep(delta);
+        if (delta > 0 && delta <= 1) {
+          intervals.push(delta);
+          if (intervals.length > 7) intervals.shift();
+          if (intervals.length >= 3) {
+            const sorted = [...intervals].sort((a, b) => a - b);
+            const median = sorted[Math.floor(sorted.length / 2)];
+            // Only expose step controls with a repeatable cadence.
+            setStep(
+              median &&
+                intervals.filter((value) => Math.abs(value - median) < 0.001).length >=
+                  Math.ceil(intervals.length * 0.75)
+                ? median
+                : null,
+            );
+          }
+        }
       }
       lastFrame = el.seeking || el.paused ? null : meta;
       setTime(el.currentTime);
@@ -145,9 +161,10 @@ export function StudioTransport({
   };
   const advance = (direction: number) => {
     const el = video.current;
-    if (!el || !step) return;
+    if (!el || !step || !seekWindow(el)) return;
     el.pause();
-    seek((el.seeking ? el.currentTime : (frame.current ?? el.currentTime)) + direction * step);
+    // A paused frame callback can be older than the last completed seek.
+    seek(el.currentTime + direction * step);
   };
   const endDrag = (event: React.PointerEvent<HTMLInputElement>) => {
     const pending = drag.current;
