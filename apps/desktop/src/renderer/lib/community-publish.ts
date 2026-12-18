@@ -25,6 +25,7 @@ import {
   getEffectById,
   SEED_EFFECTS,
 } from "@/lib/effect-registry";
+import { type PublishRequestAuthOptions, pinPublishAuthHeader } from "@/lib/publish-auth";
 import type { NormalizedSupabaseError, NormalizedSupabaseErrorKind } from "@/lib/quota-state";
 
 export * from "@/lib/community-moderation";
@@ -109,6 +110,7 @@ function buildCommunitySlug(name: string): string {
 export async function submitCommunityEffect(
   client: SupabaseClient | null,
   input: PublishCommunityEffectInput,
+  options?: PublishRequestAuthOptions,
 ): Promise<PublishCommunityEffectResult> {
   if (!client) {
     return {
@@ -171,20 +173,24 @@ export async function submitCommunityEffect(
   }
   const slug = buildCommunitySlug(input.name);
   try {
-    const { data, error } = await client.rpc("submit_community_effect", {
-      p_slug: slug,
-      p_title: title,
-      p_category: category,
-      p_summary: summary,
-      p_code_tsx: codeTsx,
-      p_prompt_template: promptTemplate,
-      p_rights_declared: true,
-      p_source_kind: source.sourceKind,
-      p_source_ref: source.sourceRef,
-      p_source_credit: source.sourceCredit,
-      p_cover_sha256: input.coverSha256 ?? null,
-      p_cover_phash: input.coverPhash ?? null,
-    });
+    const request = pinPublishAuthHeader(
+      client.rpc("submit_community_effect", {
+        p_slug: slug,
+        p_title: title,
+        p_category: category,
+        p_summary: summary,
+        p_code_tsx: codeTsx,
+        p_prompt_template: promptTemplate,
+        p_rights_declared: true,
+        p_source_kind: source.sourceKind,
+        p_source_ref: source.sourceRef,
+        p_source_credit: source.sourceCredit,
+        p_cover_sha256: input.coverSha256 ?? null,
+        p_cover_phash: input.coverPhash ?? null,
+      }),
+      options?.accessToken,
+    );
+    const { data, error } = await request;
     if (error) {
       return failFromNormalized(normalizeCommunityRpcError(error));
     }

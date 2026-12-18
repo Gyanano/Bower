@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { type PublishRequestAuthOptions, pinPublishAuthHeader } from "@/lib/publish-auth";
 import {
   type NormalizedSupabaseError,
   type NormalizedSupabaseErrorKind,
@@ -917,6 +918,7 @@ function updateValidationFailure(
 export async function updateMyCommunityEffect(
   client: SupabaseClient | null,
   input: UpdateCommunityEffectInput,
+  options?: PublishRequestAuthOptions,
 ): Promise<UpdateCommunityEffectResult> {
   if (!client) {
     const unconfigured = unconfiguredModerationError("更新组件信息");
@@ -945,12 +947,16 @@ export async function updateMyCommunityEffect(
     );
   }
   try {
-    const { data, error } = await client.rpc("update_my_community_effect", {
-      p_effect_id: effectId,
-      p_title: title,
-      p_category: input.category,
-      p_summary: summary,
-    });
+    const request = pinPublishAuthHeader(
+      client.rpc("update_my_community_effect", {
+        p_effect_id: effectId,
+        p_title: title,
+        p_category: input.category,
+        p_summary: summary,
+      }),
+      options?.accessToken,
+    );
+    const { data, error } = await request;
     if (error) {
       const normalized = normalizeCommunityRpcError(error);
       return {
@@ -1017,6 +1023,7 @@ function mapMyCommunityEffectSummary(row: unknown): MyCommunityEffectSummary {
 export async function listMyCommunityEffects(
   client: SupabaseClient | null,
   userId: string,
+  options?: PublishRequestAuthOptions,
 ): Promise<ListMyCommunityEffectsResult> {
   if (!client) {
     const unconfigured = unconfiguredModerationError("读取我的社区作品");
@@ -1030,11 +1037,15 @@ export async function listMyCommunityEffects(
     };
   }
   try {
-    const { data, error } = await client
-      .from("community_effects")
-      .select("id, slug, title, category, summary, status, updated_at")
-      .eq("author_user_id", userId)
-      .order("updated_at", { ascending: false });
+    const request = pinPublishAuthHeader(
+      client
+        .from("community_effects")
+        .select("id, slug, title, category, summary, status, updated_at")
+        .eq("author_user_id", userId)
+        .order("updated_at", { ascending: false }),
+      options?.accessToken,
+    );
+    const { data, error } = await request;
     if (error) {
       return { ok: false, error: normalizeCommunityRpcError(error) };
     }

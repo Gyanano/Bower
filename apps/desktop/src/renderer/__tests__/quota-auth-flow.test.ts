@@ -14,6 +14,7 @@ import {
 } from "@/lib/auth-service";
 import {
   COMMUNITY_MODERATION_MIGRATION_MESSAGE,
+  listMyCommunityEffects,
   PUBLISH_CATEGORIES,
   PUBLISH_EMPTY_CODE_MESSAGE,
   PUBLISH_INVALID_CATEGORY_MESSAGE,
@@ -25,6 +26,7 @@ import {
   PublishRejectCode,
   SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE,
   submitCommunityEffect,
+  updateMyCommunityEffect,
 } from "@/lib/community-publish";
 import { buildAiPrompt, buildReactSnippet } from "@/lib/effect-registry";
 import {
@@ -482,6 +484,102 @@ describe("Stage 5A real auth & atomic quota flow", () => {
       status: "published",
       reviewFlags: ["DISCLOSED_SOURCE"],
     });
+  });
+
+  it("pins the verified Authorization header on submit, update, and list requests when accessToken is provided", async () => {
+    const headers: Array<{ request: string; name: string; value: string }> = [];
+    const createBuilder = <T>(request: string, result: T) => {
+      const builder = {
+        setHeader(name: string, value: string) {
+          headers.push({ request, name, value });
+          return builder;
+        },
+        // biome-ignore lint/suspicious/noThenProperty: mimics a PostgREST thenable query builder for await
+        then<TResult1 = T, TResult2 = never>(
+          onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
+          onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+        ) {
+          return Promise.resolve(result).then(onfulfilled ?? undefined, onrejected ?? undefined);
+        },
+      };
+      return builder;
+    };
+    const rpc = vi.fn((name: string) =>
+      createBuilder(
+        name,
+        name === "submit_community_effect"
+          ? {
+              data: {
+                ok: true,
+                id: "effect-pinned",
+                slug: "pinned",
+                status: "published",
+                reviewFlags: [],
+              },
+              error: null,
+            }
+          : {
+              data: {
+                ok: true,
+                id: "own",
+                status: "draft",
+                title: "T",
+                category: "nav",
+                summary: "",
+              },
+              error: null,
+            },
+      ),
+    );
+    const from = vi.fn(() => ({
+      select: () => ({
+        eq: () => ({
+          order: () => createBuilder("community_effects_list", { data: [], error: null }),
+        }),
+      }),
+    }));
+    const client = { rpc, from } as unknown as SupabaseClient;
+    const submitted = await submitCommunityEffect(
+      client,
+      {
+        userId: "user-1",
+        effectId: "optical-prism-card",
+        name: "Pinned",
+        summary: "",
+        tags: [],
+        category: "text",
+        rightsDeclared: true,
+      },
+      { accessToken: "verified-token-a" },
+    );
+    expect(submitted.ok).toBe(true);
+    const updated = await updateMyCommunityEffect(
+      client,
+      { effectId: "own", title: "T", category: "nav", summary: "" },
+      { accessToken: "verified-token-a" },
+    );
+    expect(updated.ok).toBe(true);
+    const listed = await listMyCommunityEffects(client, "user-1", {
+      accessToken: "verified-token-a",
+    });
+    expect(listed).toEqual({ ok: true, effects: [] });
+    expect(headers).toEqual([
+      {
+        request: "submit_community_effect",
+        name: "Authorization",
+        value: "Bearer verified-token-a",
+      },
+      {
+        request: "update_my_community_effect",
+        name: "Authorization",
+        value: "Bearer verified-token-a",
+      },
+      {
+        request: "community_effects_list",
+        name: "Authorization",
+        value: "Bearer verified-token-a",
+      },
+    ]);
   });
 
   it("rejects missing or false rights declaration before RPC with Chinese INVALID_INPUT", async () => {
@@ -1599,6 +1697,33 @@ it("keeps unknown provider errors intact for callers but never exposes them to t
   expect(authFeedback({ ok: false, message: "验证码不正确或已过期，请重新获取" })).toBe(
     "验证码不正确或已过期，请重新获取",
   );
+});
+
+it("maps jwt and refresh auth keywords to fixed copy without leaking raw backend text", () => {
+  const rawMessages = [
+    "jwt expired: secret-detail-1",
+    "invalid jwt: secret-detail-2",
+    "refresh token secret-detail-3 expired",
+  ];
+  for (const raw of rawMessages) {
+    const normalized = normalizeSupabaseError({ code: "XX000", message: raw });
+    expect(normalized).toEqual({
+      kind: "auth",
+      code: "XX000",
+      message: "登录状态已过期，请重新登录",
+    });
+    expect(normalized.message).not.toContain("secret-detail");
+    expect(normalized.message).not.toContain(raw);
+  }
+  for (const message of [
+    "Too Many Requests: retry after 12345",
+    "over_email_send_rate_limit: private-email@example.com",
+  ]) {
+    const normalized = normalizeSupabaseError({ code: "XX000", message });
+    expect(normalized.kind).toBe("auth");
+    expect(normalized.message).toBe("请求过于频繁，请稍后再试");
+    expect(normalized.message).not.toContain(message);
+  }
 });
 
 it("keeps the missing profile diagnostic code without displaying SQL instructions", async () => {

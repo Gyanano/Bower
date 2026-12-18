@@ -408,7 +408,7 @@ function isLegacyPublishDisabledError(rawCode: string, rawMessage: string): bool
 const AUTH_ERROR_MESSAGE_PATTERN =
   /invalid login credentials|invalid credentials|email not confirmed|email_not_confirmed|user already registered|already been registered|token has expired|otp.*expired|invalid.*otp|invalid.*token|rate limit|too many requests|over_email_send_rate_limit|signup.*disabled|signups not allowed|jwt expired|invalid jwt|refresh token/i;
 
-function translateAuthMessage(rawMessage: string): string {
+function translateAuthMessage(rawMessage: string, matchedAuthMessagePattern: boolean): string {
   const lower = rawMessage.toLowerCase();
   if (/invalid login credentials|invalid credentials/.test(lower)) {
     return "邮箱或密码不正确";
@@ -427,6 +427,12 @@ function translateAuthMessage(rawMessage: string): string {
   }
   if (/signup.*disabled|signups not allowed/.test(lower)) {
     return "当前账号服务暂未开放注册，请稍后再试";
+  }
+  if (/jwt expired|invalid jwt|refresh token/.test(lower)) {
+    return "登录状态已过期，请重新登录";
+  }
+  if (matchedAuthMessagePattern) {
+    return SUPABASE_GENERIC_MESSAGE;
   }
   return rawMessage.trim().length > 0 ? rawMessage : SUPABASE_GENERIC_MESSAGE;
 }
@@ -470,15 +476,14 @@ export function normalizeSupabaseError(error: unknown): NormalizedSupabaseError 
     };
   }
   if (rawCode.startsWith("PGRST") || rawMessage.length > 0) {
+    const matchedAuthMessagePattern = AUTH_ERROR_MESSAGE_PATTERN.test(rawMessage);
     const looksLikeAuth =
-      AUTH_ERROR_MESSAGE_PATTERN.test(rawMessage) ||
-      /auth/i.test(name ?? "") ||
-      /auth/i.test(rawCode);
+      matchedAuthMessagePattern || /auth/i.test(name ?? "") || /auth/i.test(rawCode);
     if (looksLikeAuth) {
       return {
         kind: "auth",
         code: rawCode || "AUTH_ERROR",
-        message: translateAuthMessage(rawMessage),
+        message: translateAuthMessage(rawMessage, matchedAuthMessagePattern),
       };
     }
   }

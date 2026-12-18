@@ -407,18 +407,56 @@ interface FakeRpcResponse {
   error: unknown;
 }
 
+class FakeRequestBuilder<T> implements PromiseLike<T> {
+  private readonly headers = new Map<string, string>();
+
+  constructor(private readonly execute: (headers: Map<string, string>) => Promise<T>) {}
+
+  setHeader(name: string, value: string): this {
+    this.headers.set(name.toLowerCase(), value);
+    return this;
+  }
+
+  // biome-ignore lint/suspicious/noThenProperty: mimics a PostgREST thenable query builder for await
+  then<TResult1 = T, TResult2 = never>(
+    onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+  ): Promise<TResult1 | TResult2> {
+    return this.execute(this.headers).then(onfulfilled ?? undefined, onrejected ?? undefined);
+  }
+}
+
 class FakeSupabaseClient {
   currentSession: Session | null = null;
   profileRequests: string[] = [];
   listRequests: string[] = [];
+  listCalls: Array<{
+    userId: string;
+    sessionUserId: string | null;
+    authHeader?: string;
+    fetchedTokenUserId: string | null;
+  }> = [];
   passwordStarts: string[] = [];
+  exchangeCodes: string[] = [];
+  signOutCalls = 0;
+  setSessionCalls: Array<{ access_token: string; refresh_token: string }> = [];
   rpcCalls: Array<{
     name: string;
     args: Record<string, unknown>;
     sessionUserId: string | null;
+    authHeader?: string;
+    fetchedTokenUserId?: string | null;
   }> = [];
   rpcResponses = new Map<string, FakeRpcResponse>();
   rpcGate: ReturnType<typeof createDeferred<void>> | null = null;
+  setSessionGate: ReturnType<typeof createDeferred<void>> | null = null;
+  exchangeGate: ReturnType<typeof createDeferred<Session>> | null = null;
+  beforeRequestTokenFetch: (() => Promise<void> | void) | null = null;
+  storageHooks: {
+    beforeRead?: () => Promise<void> | void;
+    beforeWrite?: (session: Session | null) => Promise<void> | void;
+  } = {};
+  mineByUser: Record<string, Array<Record<string, string>>> = {};
   private passwordGates = new Map<string, ReturnType<typeof createDeferred<Session>>>();
   private profileGates = new Map<string, ReturnType<typeof createDeferred<FakeProfileResult>>>();
   private sessionsByToken = new Map<string, Session>();
@@ -457,6 +495,20 @@ class FakeSupabaseClient {
     return session;
   }
 
+  private userIdForAccessToken(token: string | null): string | null {
+    if (!token) return null;
+    const known = this.sessionsByToken.get(token);
+    if (known) return known.user.id;
+    const match = /^(user-[^-]+)-token-/.exec(token);
+    return match?.[1] ?? null;
+  }
+
+  private userIdForAuthHeader(header: string | undefined): string | null {
+    if (!header) return null;
+    const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+    return this.userIdForAccessToken(match?.[1] ?? header.trim());
+  }
+
   deferPassword(email: string) {
     const gate = createDeferred<Session>();
     this.passwordGates.set(email.trim().toLowerCase(), gate);
@@ -466,6 +518,18 @@ class FakeSupabaseClient {
   deferProfile(userId: string) {
     const gate = createDeferred<FakeProfileResult>();
     this.profileGates.set(userId, gate);
+    return gate;
+  }
+
+  deferSetSession() {
+    const gate = createDeferred<void>();
+    this.setSessionGate = gate;
+    return gate;
+  }
+
+  deferExchange() {
+    const gate = createDeferred<Session>();
+    this.exchangeGate = gate;
     return gate;
   }
 
@@ -490,12 +554,31 @@ class FakeSupabaseClient {
     };
   }
 
-  async activateSession(session: Session, event = "SIGNED_IN") {
+  private async persistSession(session: Session | null) {
+    if (this.storageHooks.beforeWrite) {
+      await this.storageHooks.beforeWrite(session);
+    }
     this.currentSession = session;
-    this.sessionsByToken.set(session.access_token, session);
+    if (session) {
+      this.sessionsByToken.set(session.access_token, session);
+    }
+  }
+
+  private async notify(event: string, session: Session | null) {
     for (const listener of [...this.listeners]) {
       await listener(event, session);
     }
+  }
+
+  emitAuthEvent(event: string, session: Session | null) {
+    for (const listener of [...this.listeners]) {
+      listener(event, session);
+    }
+  }
+
+  async activateSession(session: Session, event = "SIGNED_IN") {
+    await this.persistSession(session);
+    await this.notify(event, session);
   }
 
   setCurrentSessionSilently(session: Session | null) {
@@ -529,20 +612,43 @@ class FakeSupabaseClient {
       await this.activateSession(session, "SIGNED_IN");
       return { data: { user: session.user, session }, error: null };
     },
-    signInWithOAuth: async () => ({ data: { url: "https://example.test/oauth" }, error: null }),
-    exchangeCodeForSession: async () => ({
-      data: { user: null, session: null },
-      error: { message: "not supported" },
+    signInWithOAuth: async () => ({
+      data: { url: "https://example.test/oauth" },
+      error: null,
     }),
-    signOut: async () => {
-      this.currentSession = null;
-      for (const listener of [...this.listeners]) {
-        await listener("SIGNED_OUT", null);
+    exchangeCodeForSession: async (code: string) => {
+      this.exchangeCodes.push(code);
+      const gate = this.exchangeGate;
+      if (!gate) {
+        return {
+          data: { user: null, session: null },
+          error: { message: "not supported" },
+        };
       }
+      this.exchangeGate = null;
+      const session = await gate.promise;
+      await this.activateSession(session, "SIGNED_IN");
+      return { data: { user: session.user, session }, error: null };
+    },
+    signOut: async (_options?: { scope?: string }) => {
+      this.signOutCalls += 1;
+      await this.persistSession(null);
+      await this.notify("SIGNED_OUT", null);
       return { error: null };
     },
-    getSession: async () => ({ data: { session: this.currentSession }, error: null }),
+    getSession: async () => {
+      if (this.storageHooks.beforeRead) {
+        await this.storageHooks.beforeRead();
+      }
+      return { data: { session: this.currentSession }, error: null };
+    },
     setSession: async (input: { access_token: string; refresh_token: string }) => {
+      this.setSessionCalls.push(input);
+      if (this.setSessionGate) {
+        const gate = this.setSessionGate;
+        this.setSessionGate = null;
+        await gate.promise;
+      }
       const session = this.sessionsByToken.get(input.access_token) ?? null;
       if (!session) {
         return {
@@ -567,6 +673,21 @@ class FakeSupabaseClient {
     },
   };
 
+  private async resolveRequestIdentity(headers: Map<string, string>) {
+    if (this.beforeRequestTokenFetch) {
+      await this.beforeRequestTokenFetch();
+    }
+    const { data } = await this.auth.getSession();
+    const fetchedToken = data.session?.access_token ?? null;
+    const explicitAuthHeader = headers.get("authorization");
+    const authHeader = explicitAuthHeader ?? (fetchedToken ? `Bearer ${fetchedToken}` : undefined);
+    return {
+      authHeader,
+      fetchedTokenUserId: this.userIdForAccessToken(fetchedToken),
+      sessionUserId: this.userIdForAuthHeader(authHeader),
+    };
+  }
+
   readonly from = (table: string) => {
     if (table === "profiles") {
       return {
@@ -583,15 +704,31 @@ class FakeSupabaseClient {
       };
     }
     if (table === "community_effects") {
+      let filterUserId = "";
+      const createBuilder = () =>
+        new FakeRequestBuilder<{ data: unknown; error: unknown }>(async (headers) => {
+          const identity = await this.resolveRequestIdentity(headers);
+          this.listRequests.push(filterUserId);
+          this.listCalls.push({ userId: filterUserId, ...identity });
+          return { data: this.mineByUser[filterUserId] ?? [], error: null };
+        });
+      let builder = createBuilder();
+      const chain = {
+        select: (_columns: string) => chain,
+        eq: (_column: string, userId: string) => {
+          filterUserId = userId;
+          return chain;
+        },
+        order: (_column: string, _options?: unknown) => {
+          builder = createBuilder();
+          return builder;
+        },
+      };
       return {
-        select: (_columns: string) => ({
-          eq: (_column: string, userId: string) => ({
-            order: async (_column: string, _options?: unknown) => {
-              this.listRequests.push(userId);
-              return { data: [], error: null };
-            },
-          }),
-        }),
+        select: (columns: string) => {
+          chain.select(columns);
+          return chain;
+        },
       };
     }
     return {
@@ -606,40 +743,38 @@ class FakeSupabaseClient {
     };
   };
 
-  readonly rpc = async (name: string, args: Record<string, unknown>) => {
-    this.rpcCalls.push({
-      name,
-      args,
-      sessionUserId: this.currentSession?.user.id ?? null,
-    });
-    if (this.rpcGate) await this.rpcGate.promise;
-    const configured = this.rpcResponses.get(name);
-    if (configured) return configured;
-    if (name === "update_my_community_effect") {
+  readonly rpc = (name: string, args: Record<string, unknown>) =>
+    new FakeRequestBuilder<FakeRpcResponse>(async (headers) => {
+      const identity = await this.resolveRequestIdentity(headers);
+      this.rpcCalls.push({ name, args, ...identity });
+      if (this.rpcGate) await this.rpcGate.promise;
+      const configured = this.rpcResponses.get(name);
+      if (configured) return configured;
+      if (name === "update_my_community_effect") {
+        return {
+          data: {
+            ok: true,
+            id: args.p_effect_id,
+            status: "draft",
+            title: args.p_title,
+            category: args.p_category,
+            summary: args.p_summary,
+            updated_at: "2026-12-19T00:00:00.000Z",
+          },
+          error: null,
+        };
+      }
       return {
         data: {
           ok: true,
-          id: args.p_effect_id,
-          status: "draft",
-          title: args.p_title,
-          category: args.p_category,
-          summary: args.p_summary,
-          updated_at: "2026-12-19T00:00:00.000Z",
+          id: "effect-new",
+          slug: "new-effect",
+          status: "published",
+          reviewFlags: [],
         },
         error: null,
       };
-    }
-    return {
-      data: {
-        ok: true,
-        id: "effect-new",
-        slug: "new-effect",
-        status: "published",
-        reviewFlags: [],
-      },
-      error: null,
-    };
-  };
+    });
 }
 
 function createFakeHostBridge(
@@ -932,6 +1067,35 @@ async function reconfirmAndSubmitAsA(
   return call;
 }
 
+function findButtonByText(root: Parameters<typeof findMiniElements>[0], text: string) {
+  return findMiniElements(
+    root,
+    (el) => el.tagName === "BUTTON" && el.textContent.trim() === text,
+  )[0];
+}
+
+function findSelectWithOption(root: Parameters<typeof findMiniElements>[0], optionValue: string) {
+  return findMiniElements(
+    root,
+    (el) =>
+      el.tagName === "SELECT" &&
+      el.options.some(
+        (option) => option.value === optionValue || option.getAttribute("value") === optionValue,
+      ),
+  )[0];
+}
+
+async function openAccountPopover(dom: ReturnType<typeof setupMiniDom>) {
+  const button = accountButton(dom);
+  expect(button).toBeDefined();
+  await clickElement(button);
+  await flushApp(2);
+  await waitForMini(
+    () => byTestId(dom.container, "account-quota-popover").length > 0,
+    "account popover did not open",
+  );
+}
+
 it("blocks missing snapshot, remix provenance, invalid category, and undeclared rights before RPC", async () => {
   const { confirm, rpc } = api();
   const opened = context();
@@ -1214,7 +1378,6 @@ it("blocks submit with 0 RPC when the SDK session silently changes before confir
     await openAuthDialog(dom);
     await submitPasswordLogin(dom, "a@example.com", "secret-a");
     await flushApp(2);
-    await closeAuthDialog(dom);
     await clickElement(byTestId(dom.container, "fstudio-publish")[0]);
     await flushApp(2);
     checkRights(byTestId(dom.container, "publish-rights")[0]);
@@ -1335,6 +1498,417 @@ it("shows localized rejection guidance from the submit RPC without request fallb
     expect(rpc).toHaveBeenCalledTimes(1);
     expect(dom.container.textContent).toContain(PUBLISH_REJECT_MESSAGES.G0_OFFICIAL_SOURCE);
     expect(dom.container.textContent).not.toContain("raw-source-message");
+  } finally {
+    dom.restore();
+  }
+});
+
+async function runPinnedTokenSubmitScenario(entry: "fable" | "studio") {
+  const fake = new FakeSupabaseClient();
+  fake.storageHooks.beforeRead = async () => {
+    await Promise.resolve();
+  };
+  fake.storageHooks.beforeWrite = async () => {
+    await Promise.resolve();
+  };
+  const code =
+    entry === "fable"
+      ? "export default function PinnedFableDraft() { return <div>pinned fable</div>; }\n"
+      : "export default function PinnedStudioDraft() { return <div>pinned studio</div>; }\n";
+  const detail = makeEntryDetail(
+    {
+      slug: `${entry}-pinned-draft`,
+      name: entry === "fable" ? "Fable Draft" : "Studio Draft",
+      category: "navigation",
+      summary: "  ",
+    },
+    code,
+  );
+  const { dom } = await mountRealApp({ entry, detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const aSession = fake.currentSession;
+    expect(aSession?.user.id).toBe("user-a");
+    await openPublishConfirmPage(dom, entry);
+
+    const bSession = fake.createSessionForEmail("b@example.com");
+    let switched = false;
+    // Simulates B's canceled login completing _saveSession(B) after verify's getSession
+    // read A but before fetchWithAuth performs its own getSession when sending the RPC.
+    fake.beforeRequestTokenFetch = async () => {
+      await Promise.resolve();
+      if (!switched) {
+        switched = true;
+        fake.setCurrentSessionSilently(bSession);
+      }
+    };
+
+    await clickElement(byTestId(dom.container, "publish-next-button")[0]);
+    await flushApp(8);
+
+    const submitCalls = fake.rpcCalls.filter((call) => call.name === "submit_community_effect");
+    expect(submitCalls).toHaveLength(1);
+    const call = submitCalls[0];
+    if (!call || !aSession) throw new Error("expected a pinned submit RPC call");
+    expect(call.fetchedTokenUserId).toBe("user-b");
+    expect(call.sessionUserId).toBe("user-a");
+    expect(call.authHeader).toBe(`Bearer ${aSession.access_token}`);
+    expect(call.args.p_code_tsx).toBe(code);
+    expect(fake.rpcCalls.filter((item) => item.sessionUserId === "user-b")).toHaveLength(0);
+    expect(dom.container.textContent).toContain("组件已公开。");
+  } finally {
+    dom.restore();
+  }
+}
+
+it("pins the verified A token while a late B storage write lands before fetchWithAuth token read (FableStudioPage submit)", async () => {
+  await runPinnedTokenSubmitScenario("fable");
+});
+
+it("pins the verified A token while a late B storage write lands before fetchWithAuth token read (ComponentStudio submit)", async () => {
+  await runPinnedTokenSubmitScenario("studio");
+});
+
+it("pins the verified A token on listMyCommunityEffects even if storage switches to B before token read", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.mineByUser["user-a"] = [
+    {
+      id: "own",
+      slug: "old-draft",
+      title: "旧稿",
+      category: "nav",
+      summary: "已有简介",
+      status: "draft",
+      updated_at: "2026-01-01T00:00:00.000Z",
+    },
+  ];
+  const detail = makeEntryDetail({ slug: "fable-list-pin", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const aSession = fake.currentSession;
+    await clickElement(byTestId(dom.container, "fstudio-publish")[0]);
+    await flushApp(2);
+    const bSession = fake.createSessionForEmail("b@example.com");
+    let switched = false;
+    fake.beforeRequestTokenFetch = async () => {
+      await Promise.resolve();
+      if (!switched) {
+        switched = true;
+        fake.setCurrentSessionSilently(bSession);
+      }
+    };
+    const editButton = findButtonByText(dom.container, "编辑已有稿件");
+    expect(editButton).toBeDefined();
+    await clickElement(editButton);
+    await flushApp(8);
+    expect(fake.listCalls).toHaveLength(1);
+    const call = fake.listCalls[0];
+    if (!call || !aSession) throw new Error("expected a pinned list request");
+    expect(call.fetchedTokenUserId).toBe("user-b");
+    expect(call.sessionUserId).toBe("user-a");
+    expect(call.authHeader).toBe(`Bearer ${aSession.access_token}`);
+    expect(call.userId).toBe("user-a");
+    expect(fake.listCalls.filter((item) => item.sessionUserId === "user-b")).toHaveLength(0);
+    expect(findSelectWithOption(dom.container, "own")).toBeDefined();
+  } finally {
+    dom.restore();
+  }
+});
+
+it("pins the verified A token on updateMyCommunityEffect even if storage switches to B before token read", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.mineByUser["user-a"] = [
+    {
+      id: "own",
+      slug: "old-draft",
+      title: "旧稿",
+      category: "nav",
+      summary: "已有简介",
+      status: "draft",
+      updated_at: "2026-01-01T00:00:00.000Z",
+    },
+  ];
+  const detail = makeEntryDetail({ slug: "fable-update-pin", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const aSession = fake.currentSession;
+    await clickElement(byTestId(dom.container, "fstudio-publish")[0]);
+    await flushApp(2);
+    await clickElement(findButtonByText(dom.container, "编辑已有稿件"));
+    await flushApp(6);
+    expect(fake.listCalls).toHaveLength(1);
+    const draftSelect = findSelectWithOption(dom.container, "own");
+    expect(draftSelect).toBeDefined();
+    setSelectValue(draftSelect, "own");
+    await flushApp(2);
+    await clickElement(byTestId(dom.container, "publish-next-button")[0]);
+    await flushApp(2);
+    expect(dom.container.textContent).toContain("保存修改");
+
+    const bSession = fake.createSessionForEmail("b@example.com");
+    let switched = false;
+    fake.beforeRequestTokenFetch = async () => {
+      await Promise.resolve();
+      if (!switched) {
+        switched = true;
+        fake.setCurrentSessionSilently(bSession);
+      }
+    };
+    await clickElement(byTestId(dom.container, "publish-next-button")[0]);
+    await flushApp(8);
+
+    const updateCalls = fake.rpcCalls.filter((call) => call.name === "update_my_community_effect");
+    expect(updateCalls).toHaveLength(1);
+    const call = updateCalls[0];
+    if (!call || !aSession) throw new Error("expected a pinned update RPC call");
+    expect(call.fetchedTokenUserId).toBe("user-b");
+    expect(call.sessionUserId).toBe("user-a");
+    expect(call.authHeader).toBe(`Bearer ${aSession.access_token}`);
+    expect(call.args.p_effect_id).toBe("own");
+    expect(fake.rpcCalls.filter((item) => item.sessionUserId === "user-b")).toHaveLength(0);
+  } finally {
+    dom.restore();
+  }
+});
+
+async function runUnsettledAttemptBlockScenario(entry: "fable" | "studio") {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({
+    slug: `${entry}-unsettled-block`,
+    name: entry === "fable" ? "Fable Draft" : "Studio Draft",
+    category: "navigation",
+  });
+  const { dom } = await mountRealApp({ entry, detail, client: fake });
+  try {
+    const bGate = fake.deferPassword("b@example.com");
+    fake.deferProfile("user-b");
+    await openAuthDialog(dom);
+    await submitPasswordLogin(dom, "b@example.com", "secret-b");
+    await flushApp(1);
+    await closeAuthDialog(dom);
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+
+    const trigger =
+      entry === "fable"
+        ? byTestId(dom.container, "fstudio-publish")[0]
+        : byTestId(dom.container, "studio-open-publish")[0];
+    await clickElement(trigger);
+    await flushApp(2);
+    const editButton = findButtonByText(dom.container, "编辑已有稿件");
+    expect(editButton).toBeDefined();
+    await clickElement(editButton);
+    await flushApp(4);
+    expect(fake.listCalls).toHaveLength(0);
+    expect(fake.rpcCalls).toHaveLength(0);
+    expect(dom.container.textContent).toContain("登录状态已变化");
+    await waitForMini(
+      () => byTestId(dom.container, "publish-component-drawer").length === 0,
+      "blocked list should close the publish drawer",
+    );
+
+    await clickElement(trigger);
+    await flushApp(2);
+    checkRights(byTestId(dom.container, "publish-rights")[0]);
+    await flushApp(1);
+    await clickElement(byTestId(dom.container, "publish-next-button")[0]);
+    await flushApp(2);
+    expect(dom.container.textContent).toContain("确认投稿");
+    await clickElement(byTestId(dom.container, "publish-next-button")[0]);
+    await flushApp(4);
+    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
+    expect(dom.container.textContent).toContain("登录状态已变化");
+
+    // Let the canceled background login settle so the test leaves no pending promise behind.
+    bGate.resolve(fake.createSessionForEmail("b@example.com"));
+    await flushApp(6);
+  } finally {
+    dom.restore();
+  }
+}
+
+it("blocks FableStudioPage list and submit with 0 requests while a canceled password login is still unsettled", async () => {
+  await runUnsettledAttemptBlockScenario("fable");
+});
+
+it("blocks ComponentStudio list and submit with 0 requests while a canceled password login is still unsettled", async () => {
+  await runUnsettledAttemptBlockScenario("studio");
+});
+
+it("canceling GitHub sign-in invalidates the App attempt so a late code exchange cannot log in", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-github-cancel", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openAuthDialog(dom);
+    const exchangeGate = fake.deferExchange();
+    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+    await flushApp(2);
+    await waitForMini(() => fake.exchangeCodes.length === 1, "GitHub exchange did not start");
+    expect(byTestId(dom.container, "auth-oauth-waiting")).toHaveLength(1);
+    await clickElement(byTestId(dom.container, "auth-cancel-oauth")[0]);
+    await flushApp(2);
+    expect(dom.container.textContent).toContain("已取消 GitHub 登录");
+
+    exchangeGate.resolve(fake.createSessionForEmail("b@example.com"));
+    await flushApp(12);
+
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(fake.currentSession).toBeNull();
+    const account = accountButton(dom);
+    expect(account?.getAttribute("data-bn-account-state") ?? "").not.toBe("authenticated");
+    await waitForMini(
+      () => (accountButton(dom)?.getAttribute("data-bn-account-state") ?? "") !== "authenticated",
+      "late GitHub exchange must not authenticate",
+    );
+    expect(dom.container.textContent).not.toContain("Bob");
+  } finally {
+    dom.restore();
+  }
+});
+
+it("signing out during recovery immediately aborts the stale restore and stays signed out", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-recovery-signout", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    await openAccountPopover(dom);
+    const bSession = fake.createSessionForEmail("b@example.com");
+    fake.setCurrentSessionSilently(bSession);
+
+    // Trigger unexpected-session recovery while the account popover still exposes logout
+    // in the same tick (before React re-renders the guest popover).
+    fake.emitAuthEvent("SIGNED_IN", bSession);
+    const signout = byTestId(dom.container, "account-signout-button")[0];
+    expect(signout).toBeDefined();
+    await React.act(async () => {
+      signout?.dispatchEvent(createMiniDispatchEvent("click", { bubbles: true }));
+      await Promise.resolve();
+    });
+    await flushApp(10);
+
+    expect(fake.currentSession).toBeNull();
+    expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(1);
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Alice");
+  } finally {
+    dom.restore();
+  }
+});
+
+it("sign-out event during recovery ends the restore and does not revive the old session after setSession resolves", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-recovery-signout-gated", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const setGate = fake.deferSetSession();
+    const bSession = fake.createSessionForEmail("b@example.com");
+    await fake.activateSession(bSession, "SIGNED_IN");
+    await flushApp(4);
+    expect(fake.setSessionCalls.length).toBeGreaterThanOrEqual(1);
+
+    await fake.auth.signOut();
+    await flushApp(4);
+    setGate.resolve();
+    await flushApp(12);
+
+    expect(fake.currentSession).toBeNull();
+    expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(1);
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Alice");
+  } finally {
+    dom.restore();
+  }
+});
+
+it("a new login B started during recovery wins over the stale A restore", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-recovery-new-login", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const setGate = fake.deferSetSession();
+    const lateSession = fake.createSessionForEmail("b@example.com");
+    await fake.activateSession(lateSession, "SIGNED_IN");
+    await flushApp(4);
+    expect(fake.setSessionCalls.length).toBeGreaterThanOrEqual(1);
+
+    // Recovery already synchronously cleared authenticated state, so the guest account
+    // button opens the auth dialog and B can log in while setSession(A) is still pending.
+    await loginWithPassword(dom, "b@example.com", "secret-b", "Bob");
+    expect(fake.profileRequests).toContain("user-b");
+
+    setGate.resolve();
+    await flushApp(12);
+
+    await waitForAccountAuthenticated(dom, "Bob");
+    expect(dom.container.textContent).not.toContain("Alice");
+    expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(1);
+    expect(fake.currentSession?.user.id).toBe("user-b");
+  } finally {
+    dom.restore();
+  }
+});
+
+it("closing AuthDialog while the profile fetch is pending cancels the sync and does not log in", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.deferProfile("user-a");
+  const detail = makeEntryDetail({ slug: "fable-close-slow-profile", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openAuthDialog(dom);
+    await submitPasswordLogin(dom, "a@example.com", "secret-a");
+    await flushApp(2);
+    expect(fake.profileRequests).toContain("user-a");
+    await closeAuthDialog(dom);
+    fake.resolveProfile("user-a");
+    await flushApp(10);
+
+    expect(dom.container.textContent).not.toContain("Alice");
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(fake.currentSession).toBeNull();
+    expect(fake.rpcCalls).toHaveLength(0);
+  } finally {
+    dom.restore();
+  }
+});
+
+it("a new attempt after closing cannot let the old slow-profile sync authenticate", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.deferProfile("user-a");
+  const detail = makeEntryDetail({ slug: "fable-stale-sync", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openAuthDialog(dom);
+    await submitPasswordLogin(dom, "a@example.com", "secret-a");
+    await flushApp(2);
+    expect(fake.profileRequests).toContain("user-a");
+    await closeAuthDialog(dom);
+    await flushApp(2);
+
+    // A later failed attempt starts a newer attempt generation but never starts a new
+    // sync; the old slow-profile sync must stay canceled instead of authenticating A.
+    await openAuthDialog(dom);
+    await submitPasswordLogin(dom, "not-an-email", "secret-c");
+    await flushApp(2);
+    fake.resolveProfile("user-a");
+    await flushApp(12);
+
+    expect(dom.container.textContent).not.toContain("Alice");
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(1);
+    expect(fake.currentSession).toBeNull();
   } finally {
     dom.restore();
   }
