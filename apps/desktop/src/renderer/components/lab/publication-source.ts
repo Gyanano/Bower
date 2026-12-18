@@ -79,6 +79,8 @@ export function useWorkshopSource(
 export interface PublicationContext {
   source: PublicationSource | null;
   userId: string | null;
+  /** Auth/session generation captured when the publish context was opened. */
+  authEpoch?: number;
   session: VaultSessionRef | null;
   slug: string;
   version: number;
@@ -91,6 +93,7 @@ export function isCurrentPublication(opened: PublicationContext, current: Public
     !source ||
     source !== current.source ||
     opened.userId !== current.userId ||
+    opened.authEpoch !== current.authEpoch ||
     opened.session?.vaultEpoch !== current.session?.vaultEpoch ||
     opened.session?.vaultInstanceKey !== current.session?.vaultInstanceKey
   )

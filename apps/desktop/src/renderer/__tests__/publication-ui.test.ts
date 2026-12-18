@@ -1,11 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ComponentDetail, ComponentMeta, VaultSessionRef } from "@bower/shared";
-import type { SupabaseClient } from "@supabase/supabase-js";
+import type {
+  BowerHostBridge,
+  ComponentDetail,
+  ComponentMeta,
+  VaultSessionRef,
+} from "@bower/shared";
+import type { Session, SupabaseClient } from "@supabase/supabase-js";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
-import { FableStudioPage } from "@/components/fable/FableStudioPage";
+import { App } from "@/App";
 import { createSwitchCopy } from "@/components/fable/studio-selection";
 import { PublishComponentDrawer } from "@/components/lab/PublishComponentDrawer";
 import {
@@ -15,15 +20,9 @@ import {
   initialForm,
   safeFeedback,
 } from "@/components/lab/publication-form";
-import type {
-  PublicationContext,
-  PublicationSource,
-  PublicationSourceRef,
-} from "@/components/lab/publication-source";
-import { ComponentStudio } from "@/components/studio/ComponentStudio";
+import type { PublicationContext, PublicationSource } from "@/components/lab/publication-source";
 import { PublicationPanel } from "@/components/studio/PublicationPanel";
 import {
-  listMyCommunityEffects,
   type MyCommunityEffectSummary,
   PUBLISH_CATEGORIES,
   PUBLISH_PENDING_NOTICE,
@@ -38,6 +37,15 @@ import {
   MiniElement,
   setupMiniDom,
 } from "./mini-dom-harness";
+
+const supabaseMock = vi.hoisted(() => ({ current: null as SupabaseClient | null }));
+vi.mock("@/lib/supabase-client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/supabase-client")>();
+  return {
+    ...actual,
+    createRendererSupabaseClient: () => supabaseMock.current,
+  };
+});
 
 const session = { vaultInstanceKey: "a".repeat(64), vaultEpoch: 3 };
 const workshop = {
@@ -365,103 +373,563 @@ async function flushAct() {
   });
 }
 
-function AppPublishHarness({
-  entry,
-  detail,
-  session,
-  client,
-  userId,
-}: {
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const FAKE_USERS: Record<string, { id: string; name: string }> = {
+  "a@example.com": { id: "user-a", name: "Alice" },
+  "b@example.com": { id: "user-b", name: "Bob" },
+};
+
+interface FakeProfileRow {
+  id: string;
+  email: string;
+  display_name: string;
+  tier: "free" | "pro";
+  free_copy_quota: number;
+  bonus_quota: number;
+}
+
+interface FakeProfileResult {
+  data: FakeProfileRow | null;
+  error: unknown;
+}
+
+interface FakeRpcResponse {
+  data: unknown;
+  error: unknown;
+}
+
+class FakeSupabaseClient {
+  currentSession: Session | null = null;
+  profileRequests: string[] = [];
+  listRequests: string[] = [];
+  passwordStarts: string[] = [];
+  rpcCalls: Array<{
+    name: string;
+    args: Record<string, unknown>;
+    sessionUserId: string | null;
+  }> = [];
+  rpcResponses = new Map<string, FakeRpcResponse>();
+  rpcGate: ReturnType<typeof createDeferred<void>> | null = null;
+  private passwordGates = new Map<string, ReturnType<typeof createDeferred<Session>>>();
+  private profileGates = new Map<string, ReturnType<typeof createDeferred<FakeProfileResult>>>();
+  private sessionsByToken = new Map<string, Session>();
+  private listeners = new Set<(event: string, session: Session | null) => void>();
+  private sessionSeq = 0;
+
+  private userIdentity(email: string) {
+    const normalized = email.trim().toLowerCase();
+    const known = FAKE_USERS[normalized];
+    if (known) return known;
+    const local = normalized.split("@")[0] || "user";
+    return { id: `user-${local}`, name: local };
+  }
+
+  createSessionForEmail(email: string): Session {
+    const normalized = email.trim().toLowerCase();
+    const user = this.userIdentity(normalized);
+    this.sessionSeq += 1;
+    const session = {
+      access_token: `${user.id}-token-${this.sessionSeq}`,
+      refresh_token: `${user.id}-refresh-${this.sessionSeq}`,
+      token_type: "bearer",
+      expires_in: 3600,
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+      user: {
+        id: user.id,
+        email: normalized,
+        aud: "authenticated",
+        role: "authenticated",
+        app_metadata: {},
+        user_metadata: { full_name: user.name },
+        created_at: "2026-12-19T00:00:00.000Z",
+      },
+    } as unknown as Session;
+    this.sessionsByToken.set(session.access_token, session);
+    return session;
+  }
+
+  deferPassword(email: string) {
+    const gate = createDeferred<Session>();
+    this.passwordGates.set(email.trim().toLowerCase(), gate);
+    return gate;
+  }
+
+  deferProfile(userId: string) {
+    const gate = createDeferred<FakeProfileResult>();
+    this.profileGates.set(userId, gate);
+    return gate;
+  }
+
+  resolveProfile(userId: string, row: FakeProfileRow | null = this.profileRow(userId)) {
+    const gate = this.profileGates.get(userId);
+    if (!gate) throw new Error(`no profile gate for ${userId}`);
+    this.profileGates.delete(userId);
+    gate.resolve({ data: row, error: null });
+  }
+
+  profileRow(userId: string): FakeProfileRow {
+    const entry = Object.entries(FAKE_USERS).find(([, user]) => user.id === userId);
+    const email = entry?.[0] ?? `${userId}@example.com`;
+    const name = entry?.[1].name ?? userId;
+    return {
+      id: userId,
+      email,
+      display_name: name,
+      tier: "free",
+      free_copy_quota: 2,
+      bonus_quota: 0,
+    };
+  }
+
+  async activateSession(session: Session, event = "SIGNED_IN") {
+    this.currentSession = session;
+    this.sessionsByToken.set(session.access_token, session);
+    for (const listener of [...this.listeners]) {
+      await listener(event, session);
+    }
+  }
+
+  setCurrentSessionSilently(session: Session | null) {
+    this.currentSession = session;
+    if (session) this.sessionsByToken.set(session.access_token, session);
+  }
+
+  readonly auth = {
+    signInWithPassword: async (input: { email: string; password: string }) => {
+      const email = input.email.trim().toLowerCase();
+      this.passwordStarts.push(email);
+      const gate = this.passwordGates.get(email);
+      if (gate) {
+        this.passwordGates.delete(email);
+        const session = await gate.promise;
+        await this.activateSession(session, "SIGNED_IN");
+        return { data: { user: session.user, session }, error: null };
+      }
+      const session = this.createSessionForEmail(email);
+      await this.activateSession(session, "SIGNED_IN");
+      return { data: { user: session.user, session }, error: null };
+    },
+    signInWithOtp: async () => ({ data: {}, error: null }),
+    verifyOtp: async (input: { email: string }) => {
+      const session = this.createSessionForEmail(input.email);
+      await this.activateSession(session, "SIGNED_IN");
+      return { data: { user: session.user, session }, error: null };
+    },
+    signUp: async (input: { email: string }) => {
+      const session = this.createSessionForEmail(input.email);
+      await this.activateSession(session, "SIGNED_IN");
+      return { data: { user: session.user, session }, error: null };
+    },
+    signInWithOAuth: async () => ({ data: { url: "https://example.test/oauth" }, error: null }),
+    exchangeCodeForSession: async () => ({
+      data: { user: null, session: null },
+      error: { message: "not supported" },
+    }),
+    signOut: async () => {
+      this.currentSession = null;
+      for (const listener of [...this.listeners]) {
+        await listener("SIGNED_OUT", null);
+      }
+      return { error: null };
+    },
+    getSession: async () => ({ data: { session: this.currentSession }, error: null }),
+    setSession: async (input: { access_token: string; refresh_token: string }) => {
+      const session = this.sessionsByToken.get(input.access_token) ?? null;
+      if (!session) {
+        return {
+          data: { user: null, session: null },
+          error: { message: "session not found" },
+        };
+      }
+      await this.activateSession(session, "SIGNED_IN");
+      return { data: { user: session.user, session }, error: null };
+    },
+    onAuthStateChange: (callback: (event: string, session: Session | null) => void) => {
+      this.listeners.add(callback);
+      return {
+        data: {
+          subscription: {
+            unsubscribe: () => {
+              this.listeners.delete(callback);
+            },
+          },
+        },
+      };
+    },
+  };
+
+  readonly from = (table: string) => {
+    if (table === "profiles") {
+      return {
+        select: (_columns: string) => ({
+          eq: (_column: string, userId: string) => ({
+            maybeSingle: async (): Promise<FakeProfileResult> => {
+              this.profileRequests.push(userId);
+              const gate = this.profileGates.get(userId);
+              if (gate) return gate.promise;
+              return { data: this.profileRow(userId), error: null };
+            },
+          }),
+        }),
+      };
+    }
+    if (table === "community_effects") {
+      return {
+        select: (_columns: string) => ({
+          eq: (_column: string, userId: string) => ({
+            order: async (_column: string, _options?: unknown) => {
+              this.listRequests.push(userId);
+              return { data: [], error: null };
+            },
+          }),
+        }),
+      };
+    }
+    return {
+      select: (_columns: string) => ({
+        eq: () => ({
+          maybeSingle: async () => ({ data: null, error: null }),
+          order: async () => ({ data: [], error: null }),
+        }),
+        order: async () => ({ data: [], error: null }),
+        limit: async () => ({ data: [], error: null }),
+      }),
+    };
+  };
+
+  readonly rpc = async (name: string, args: Record<string, unknown>) => {
+    this.rpcCalls.push({
+      name,
+      args,
+      sessionUserId: this.currentSession?.user.id ?? null,
+    });
+    if (this.rpcGate) await this.rpcGate.promise;
+    const configured = this.rpcResponses.get(name);
+    if (configured) return configured;
+    if (name === "update_my_community_effect") {
+      return {
+        data: {
+          ok: true,
+          id: args.p_effect_id,
+          status: "draft",
+          title: args.p_title,
+          category: args.p_category,
+          summary: args.p_summary,
+          updated_at: "2026-12-19T00:00:00.000Z",
+        },
+        error: null,
+      };
+    }
+    return {
+      data: {
+        ok: true,
+        id: "effect-new",
+        slug: "new-effect",
+        status: "published",
+        reviewFlags: [],
+      },
+      error: null,
+    };
+  };
+}
+
+function createFakeHostBridge(
+  detail: ComponentDetail,
+  vaultSession: VaultSessionRef,
+): BowerHostBridge {
+  const status = {
+    isOpen: true,
+    vaultInstanceKey: vaultSession.vaultInstanceKey,
+    vaultEpoch: vaultSession.vaultEpoch,
+    counts: { inspirations: 0, boards: 0, tastes: 0, components: 1, trashed: 0 },
+  };
+  return {
+    app: {
+      getInfo: async () => ({
+        name: "Bower",
+        version: "3.0.0-test",
+        platform: "win32",
+        arch: "x64",
+      }),
+      getTheme: async () => null,
+      setTheme: async () => ({}),
+      onDeepLink: () => () => undefined,
+      signalDeepLinkReady: async () => undefined,
+      openExternal: async () => undefined,
+    },
+    vault: {
+      getStartupState: async () => ({ status: "ready", vault: status }),
+      getStatus: async () => status,
+      openVaultDirectory: async () => undefined,
+      openVault: async () => ({ status: "ready", vault: status }),
+      rebuildIndex: async () => ({}),
+    },
+    boards: { list: async () => [], upsert: async () => ({}), delete: async () => undefined },
+    inspirations: {
+      listPage: async () => ({ items: [], hasMore: false, total: 0 }),
+      get: async () => null,
+      search: async () => [],
+      filterByColor: async () => [],
+      update: async () => ({}),
+      trash: async () => ({}),
+      restore: async () => ({}),
+      emptyTrash: async () => undefined,
+      batchUpdateDimensions: async () => ({}),
+    },
+    tastes: {
+      list: async () => [],
+      get: async () => null,
+      upsert: async () => ({}),
+      applyAiProposal: async () => ({}),
+    },
+    components: {
+      list: async () => [detail.meta],
+      get: async (slug: string) => (slug === detail.meta.slug ? detail : null),
+      upsert: async () => detail,
+      delete: async () => undefined,
+    },
+    ai: {
+      getSettings: async () => ({ activeProvider: "openai-compatible" }),
+      listJobs: async () => [],
+      updateSettings: async () => ({}),
+      startTasteDistillation: async () => ({}),
+    },
+    secrets: {
+      getAiKeyStatus: async (provider: string) => ({
+        provider,
+        configured: false,
+        updatedAt: null,
+      }),
+      setAiApiKey: async () => ({}),
+      deleteAiApiKey: async () => ({}),
+    },
+    extensionBridge: {
+      getStatus: async () => ({ connected: false }),
+      setPort: async () => ({}),
+      rotatePairingToken: async () => ({}),
+      getPairingCode: async () => ({}),
+    },
+    events: { onVaultEvent: () => () => undefined },
+    auth: {
+      storageStatus: async () => ({ mode: "encrypted" }),
+      storageGetItem: async () => null,
+      storageSetItem: async () => undefined,
+      storageRemoveItem: async () => undefined,
+      storageClear: async () => undefined,
+      startOAuth: async () => ({ redirectUrl: "http://127.0.0.1/callback" }),
+      waitOAuthCallback: async () => ({ code: "oauth-code" }),
+      cancelOAuth: async () => undefined,
+      openExternalUrl: async () => undefined,
+    },
+  } as unknown as BowerHostBridge;
+}
+
+async function flushApp(rounds = 8) {
+  for (let round = 0; round < rounds; round += 1) {
+    await React.act(async () => {
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+}
+
+async function waitForMini(
+  predicate: () => boolean,
+  message = "timed out waiting for UI state",
+  attempts = 120,
+) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (predicate()) return;
+    await flushApp(1);
+  }
+  throw new Error(message);
+}
+
+function hasAttribute(el: MiniElement, name: string, value?: string): boolean {
+  const attr = el.getAttribute(name);
+  return value === undefined ? attr !== null : attr === value;
+}
+
+async function mountRealApp(options: {
   entry: "fable" | "studio";
   detail: ComponentDetail;
-  session: VaultSessionRef;
-  client: SupabaseClient | null;
-  userId: string | null;
+  client: FakeSupabaseClient;
 }) {
-  const publicationSourceRef: PublicationSourceRef = React.useRef<PublicationSource | null>(null);
-  const [publishRequest, setPublishRequest] = React.useState<PublicationContext | null>(null);
-  const getPublicationContext = React.useCallback(
-    (): PublicationContext => ({
-      source: publicationSourceRef.current,
-      userId,
-      session,
-      slug: detail.meta.slug,
-      version: detail.meta.version,
-      instanceUid: detail.meta.instanceUid,
-    }),
-    [detail, session, userId],
+  const dom = setupMiniDom();
+  const win = dom.doc.defaultView as Record<string, unknown>;
+  if (options.entry === "fable") {
+    const storage = win.localStorage as { setItem: (key: string, value: string) => void };
+    storage.setItem("bower:fable:prefs:v1", JSON.stringify({ view: "studio" }));
+  } else {
+    (win.location as { search: string }).search = "?legacy";
+  }
+  win.bowerBridge = createFakeHostBridge(options.detail, entrySession);
+  supabaseMock.current = options.client as unknown as SupabaseClient;
+  dom.mount(React.createElement(App));
+  await flushApp(6);
+
+  if (options.entry === "fable") {
+    const studioNav = findMiniElements(
+      dom.container,
+      (el) => el.tagName === "BUTTON" && el.textContent.trim() === "组件工坊",
+    )[0];
+    expect(studioNav).toBeDefined();
+    await clickElement(studioNav);
+    await flushApp(4);
+    await waitForMini(
+      () => byTestId(dom.container, "fstudio-publish").length > 0,
+      "fable studio publish button did not appear",
+    );
+  } else {
+    await waitForMini(
+      () =>
+        findMiniElements(dom.container, (el) => hasAttribute(el, "data-bower-view", "studio"))
+          .length > 0,
+      "legacy shell studio nav did not appear",
+    );
+    const studioNav = findMiniElements(dom.container, (el) =>
+      hasAttribute(el, "data-bower-view", "studio"),
+    )[0];
+    await clickElement(studioNav);
+    await flushApp(4);
+    await waitForMini(
+      () => byTestId(dom.container, "studio-open-publish").length > 0,
+      "component studio publish button did not appear",
+    );
+  }
+  return { dom, win };
+}
+
+function accountButton(dom: ReturnType<typeof setupMiniDom>): MiniElement | undefined {
+  return findMiniElements(
+    dom.container,
+    (el) =>
+      el.tagName === "BUTTON" &&
+      (hasAttribute(el, "data-bn-account-state") || el.className.split(/\s+/).includes("account")),
+  )[0];
+}
+
+async function waitForAccountAuthenticated(
+  dom: ReturnType<typeof setupMiniDom>,
+  displayName: string,
+) {
+  await waitForMini(() => {
+    const button = accountButton(dom);
+    if (!button) return false;
+    return (
+      button.getAttribute("data-bn-account-state") === "authenticated" ||
+      (button.getAttribute("aria-label") ?? "").includes(displayName)
+    );
+  }, `account ${displayName} did not become authenticated`);
+}
+
+async function openAuthDialog(dom: ReturnType<typeof setupMiniDom>) {
+  const button = accountButton(dom);
+  expect(button).toBeDefined();
+  await clickElement(button);
+  await flushApp(2);
+  await waitForMini(
+    () => byTestId(dom.container, "quota-login-dialog").length > 0,
+    "auth dialog did not open",
   );
-  const openPublishDrawer = React.useCallback(() => {
-    const current = getPublicationContext();
-    if (!current.source) return;
-    setPublishRequest(current);
-  }, [getPublicationContext]);
-  React.useEffect(() => {
-    if (
-      publishRequest &&
-      (publishRequest.userId !== userId ||
-        publishRequest.session?.vaultInstanceKey !== session.vaultInstanceKey ||
-        publishRequest.session?.vaultEpoch !== session.vaultEpoch ||
-        (publishRequest.source?.kind === "workshop" &&
-          (publishRequest.slug !== detail.meta.slug ||
-            publishRequest.version !== detail.meta.version ||
-            publishRequest.instanceUid !== detail.meta.instanceUid)))
-    ) {
-      setPublishRequest(null);
-    }
-  }, [detail, publishRequest, session, userId]);
-  const entryElement =
+}
+
+async function submitPasswordLogin(
+  dom: ReturnType<typeof setupMiniDom>,
+  email: string,
+  password: string,
+) {
+  await clickElement(byTestId(dom.container, "auth-tab-password")[0]);
+  setFieldValue(byTestId(dom.container, "auth-password-email-input")[0], email);
+  setFieldValue(byTestId(dom.container, "auth-password-input")[0], password);
+  await flushApp(1);
+  const submit = byTestId(dom.container, "auth-password-submit")[0];
+  expect(submit).toBeDefined();
+  const form = submit?.closest("form");
+  expect(form).toBeDefined();
+  await React.act(async () => {
+    form?.dispatchEvent(createMiniDispatchEvent("submit", { bubbles: true, cancelable: true }));
+    await Promise.resolve();
+  });
+}
+
+async function loginWithPassword(
+  dom: ReturnType<typeof setupMiniDom>,
+  email: string,
+  password: string,
+  displayName: string,
+) {
+  await openAuthDialog(dom);
+  await submitPasswordLogin(dom, email, password);
+  await flushApp(4);
+  await waitForAccountAuthenticated(dom, displayName);
+}
+
+async function closeAuthDialog(dom: ReturnType<typeof setupMiniDom>) {
+  const dialog = byTestId(dom.container, "quota-login-dialog")[0];
+  expect(dialog).toBeDefined();
+  if (!dialog) throw new Error("auth dialog missing");
+  const close = findMiniElements(dialog, (el) => el.getAttribute("aria-label") === "关闭")[0];
+  expect(close).toBeDefined();
+  await clickElement(close);
+  await flushApp(2);
+  await waitForMini(
+    () => byTestId(dom.container, "quota-login-dialog").length === 0,
+    "auth dialog did not close",
+  );
+}
+
+async function openPublishConfirmPage(
+  dom: ReturnType<typeof setupMiniDom>,
+  entry: "fable" | "studio",
+) {
+  const trigger =
     entry === "fable"
-      ? React.createElement(FableStudioPage, {
-          tastes: [],
-          activeTaste: null,
-          activeTasteSlug: "",
-          onSelectTasteSlug: () => undefined,
-          components: [detail.meta],
-          selectedComponentSlug: detail.meta.slug,
-          selectedComponent: detail,
-          onSelectComponentSlug: () => undefined,
-          onShowStatusToast: () => undefined,
-          inspirations: [],
-          session,
-          publicationSourceRef,
-          onOpenPublishDrawer: openPublishDrawer,
-          getThumbUrl: (sha: string) => `thumb:${sha}`,
-          getBlobUrl: (sha: string) => `blob:${sha}`,
-        })
-      : React.createElement(ComponentStudio, {
-          component: detail,
-          bridge: null,
-          activeTaste: null,
-          tasteOptions: [],
-          activeTasteSlug: "",
-          onSelectTasteSlug: () => undefined,
-          onShowStatusToast: () => undefined,
-          inspirations: [],
-          session,
-          publicationSourceRef,
-          onOpenPublishDrawer: openPublishDrawer,
-        });
-  return React.createElement(
-    React.Fragment,
-    null,
-    entryElement,
-    publishRequest
-      ? React.createElement(PublishComponentDrawer, {
-          open: true,
-          request: publishRequest,
-          current: getPublicationContext,
-          onList: () => listMyCommunityEffects(client, publishRequest.userId ?? ""),
-          onSubmit: (payload) =>
-            payload.kind === "edit"
-              ? updateMyCommunityEffect(client, payload.input)
-              : submitCommunityEffect(client, payload.input),
-          accountMode: "Free",
-          offline: false,
-          onClose: () => setPublishRequest(null),
-        })
-      : null,
+      ? byTestId(dom.container, "fstudio-publish")[0]
+      : byTestId(dom.container, "studio-open-publish")[0];
+  await clickElement(trigger);
+  await flushApp(2);
+  await waitForMini(
+    () => byTestId(dom.container, "publish-component-drawer").length > 0,
+    "publish drawer did not open",
   );
+  const rights = byTestId(dom.container, "publish-rights")[0];
+  checkRights(rights);
+  await flushApp(1);
+  await clickElement(byTestId(dom.container, "publish-next-button")[0]);
+  await flushApp(2);
+  expect(dom.container.textContent).toContain("确认投稿");
+}
+
+async function reconfirmAndSubmitAsA(
+  dom: ReturnType<typeof setupMiniDom>,
+  entry: "fable" | "studio",
+  expectedCode: string,
+) {
+  await openPublishConfirmPage(dom, entry);
+  await clickElement(byTestId(dom.container, "publish-next-button")[0]);
+  await flushApp(4);
+  const rpc = supabaseMock.current as unknown as FakeSupabaseClient;
+  expect(rpc.rpcCalls).toHaveLength(1);
+  const call = rpc.rpcCalls[0];
+  if (!call) throw new Error("expected submit RPC call");
+  expect(call.name).toBe("submit_community_effect");
+  expect(call?.sessionUserId).toBe("user-a");
+  expect(call?.args).toMatchObject({
+    p_title: entry === "fable" ? "Fable Draft" : "Studio Draft",
+    p_category: "nav",
+    p_code_tsx: expectedCode,
+  });
+  return call;
 }
 
 it("blocks missing snapshot, remix provenance, invalid category, and undeclared rights before RPC", async () => {
@@ -499,46 +967,37 @@ it("blocks missing snapshot, remix provenance, invalid category, and undeclared 
   expect(rpc).not.toHaveBeenCalled();
 });
 
-it("walks FableStudioPage publish entry through drawer, App handler, and RPC with published feedback", async () => {
-  const dom = setupMiniDom();
+it("walks FableStudioPage publish entry through real App auth, drawer, and RPC with published feedback", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.rpcResponses.set("submit_community_effect", {
+    data: {
+      ok: true,
+      id: "effect-fable",
+      slug: "fable-draft",
+      status: "published",
+      reviewFlags: [],
+    },
+    error: null,
+  });
+  const originalCode = "export default function EntryV1() { return <div>v1</div>; }\n";
+  const snapshot = "export default function EntryV2() { return <div>snapshot v2</div>; }\n";
+  const detail = makeEntryDetail(
+    {
+      slug: "fable-entry",
+      name: "Fable Draft",
+      category: "navigation",
+      summary: "   ",
+    },
+    originalCode,
+  );
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
   try {
-    const originalCode = "export default function EntryV1() { return <div>v1</div>; }\n";
-    const snapshot = "export default function EntryV2() { return <div>snapshot v2</div>; }\n";
-    const detail = makeEntryDetail(
-      {
-        slug: "fable-entry",
-        name: "Fable Draft",
-        category: "navigation",
-        summary: "   ",
-      },
-      originalCode,
-    );
-    const rpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
-      data: {
-        ok: true,
-        id: "effect-fable",
-        slug: "fable-draft",
-        status: "published",
-        reviewFlags: [],
-      },
-      error: null,
-    }));
-    const client = { rpc } as unknown as SupabaseClient;
-    dom.mount(
-      React.createElement(AppPublishHarness, {
-        entry: "fable",
-        detail,
-        session: entrySession,
-        client,
-        userId: "author",
-      }),
-    );
-    await flushAct();
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
     const editor = byTestId(dom.container, "fstudio-code-editor")[0];
     setFieldValue(editor, snapshot);
-    await flushAct();
+    await flushApp(2);
     await clickElement(byTestId(dom.container, "fstudio-publish")[0]);
-    await flushAct();
+    await flushApp(2);
     expect(byTestId(dom.container, "publish-component-drawer")).toHaveLength(1);
     expect(byTestId(dom.container, "publish-rights")[0]).toBeDefined();
     expect(
@@ -547,21 +1006,23 @@ it("walks FableStudioPage publish entry through drawer, App handler, and RPC wit
 
     // First click without the actively checked declaration is blocked.
     await clickElement(byTestId(dom.container, "publish-next-button")[0]);
-    await flushAct();
-    expect(rpc).not.toHaveBeenCalled();
+    await flushApp(1);
+    expect(fake.rpcCalls).toHaveLength(0);
     expect(dom.container.textContent).toContain(PUBLISH_REJECT_MESSAGES.DECLARATION_REQUIRED);
 
     checkRights(byTestId(dom.container, "publish-rights")[0]);
-    await flushAct();
+    await flushApp(1);
     await clickElement(byTestId(dom.container, "publish-next-button")[0]);
-    await flushAct();
+    await flushApp(2);
     expect(dom.container.textContent).toContain("确认投稿");
     expect(dom.container.textContent).toContain("snapshot v2");
     await clickElement(byTestId(dom.container, "publish-next-button")[0]);
-    await flushAct();
-    expect(rpc).toHaveBeenCalledTimes(1);
-    expect(rpc.mock.calls[0]?.[0]).toBe("submit_community_effect");
-    const args = rpc.mock.calls[0]?.[1] ?? {};
+    await flushApp(4);
+    expect(fake.rpcCalls).toHaveLength(1);
+    const call = fake.rpcCalls[0];
+    expect(call?.name).toBe("submit_community_effect");
+    expect(call?.sessionUserId).toBe("user-a");
+    const args = call?.args ?? {};
     expect(Object.keys(args).sort()).toEqual(
       [
         "p_category",
@@ -599,63 +1060,57 @@ it("walks FableStudioPage publish entry through drawer, App handler, and RPC wit
   }
 });
 
-it("walks ComponentStudio publish entry through drawer, App handler, and RPC with pending feedback after explicit category selection", async () => {
-  const dom = setupMiniDom();
+it("walks ComponentStudio publish entry through real App auth, drawer, and RPC with pending feedback after explicit category selection", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.rpcResponses.set("submit_community_effect", {
+    data: JSON.stringify({
+      ok: true,
+      id: "effect-studio",
+      slug: "studio-draft",
+      status: "pending",
+      reviewFlags: ["NEW_ACCOUNT", "UNKNOWN_FLAG"],
+    }),
+    error: null,
+  });
+  const code = "export default function StudioEntry() { return <div>studio snapshot</div>; }\n";
+  const detail = makeEntryDetail(
+    {
+      slug: "studio-entry",
+      name: "Studio Draft",
+      category: "micro-interaction",
+      summary: "  Studio summary  ",
+    },
+    code,
+  );
+  const { dom } = await mountRealApp({ entry: "studio", detail, client: fake });
   try {
-    const code = "export default function StudioEntry() { return <div>studio snapshot</div>; }\n";
-    const detail = makeEntryDetail(
-      {
-        slug: "studio-entry",
-        name: "Studio Draft",
-        category: "micro-interaction",
-        summary: "  Studio summary  ",
-      },
-      code,
-    );
-    const rpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
-      data: JSON.stringify({
-        ok: true,
-        id: "effect-studio",
-        slug: "studio-draft",
-        status: "pending",
-        reviewFlags: ["NEW_ACCOUNT", "UNKNOWN_FLAG"],
-      }),
-      error: null,
-    }));
-    const client = { rpc } as unknown as SupabaseClient;
-    dom.mount(
-      React.createElement(AppPublishHarness, {
-        entry: "studio",
-        detail,
-        session: entrySession,
-        client,
-        userId: "author",
-      }),
-    );
-    await flushAct();
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
     await clickElement(byTestId(dom.container, "studio-open-publish")[0]);
-    await flushAct();
+    await flushApp(2);
     expect(byTestId(dom.container, "publish-component-drawer")).toHaveLength(1);
     const categorySelect = byTestId(dom.container, "publish-category")[0];
     expect(categorySelect?.value).toBe("");
     checkRights(byTestId(dom.container, "publish-rights")[0]);
-    await flushAct();
+    await flushApp(1);
     await clickElement(byTestId(dom.container, "publish-next-button")[0]);
-    await flushAct();
-    expect(rpc).not.toHaveBeenCalled();
+    await flushApp(1);
+    expect(fake.rpcCalls).toHaveLength(0);
     expect(dom.container.textContent).toContain("请选择分类。");
 
     setSelectValue(categorySelect, "card");
-    await flushAct();
+    await flushApp(1);
     setFieldValue(byTestId(dom.container, "publish-prompt-input")[0], "   ");
-    await flushAct();
+    await flushApp(1);
     await clickElement(byTestId(dom.container, "publish-next-button")[0]);
-    await flushAct();
+    await flushApp(2);
     expect(dom.container.textContent).toContain("确认投稿");
     await clickElement(byTestId(dom.container, "publish-next-button")[0]);
-    await flushAct();
-    expect(rpc).toHaveBeenCalledTimes(1);
-    const args = rpc.mock.calls[0]?.[1] ?? {};
+    await flushApp(4);
+    expect(fake.rpcCalls).toHaveLength(1);
+    const call = fake.rpcCalls[0];
+    expect(call?.name).toBe("submit_community_effect");
+    expect(call?.sessionUserId).toBe("user-a");
+    const args = call?.args ?? {};
     expect(args).toMatchObject({
       p_title: "Studio Draft",
       p_category: "card",
@@ -668,6 +1123,181 @@ it("walks ComponentStudio publish entry through drawer, App handler, and RPC wit
       p_source_credit: "",
     });
     expect(dom.container.textContent).toContain(`${PUBLISH_PENDING_NOTICE}。`);
+  } finally {
+    dom.restore();
+  }
+});
+
+async function runOutOfOrderLoginScenario(entry: "fable" | "studio") {
+  const fake = new FakeSupabaseClient();
+  const code =
+    entry === "fable"
+      ? "export default function FableRaceDraft() { return <div>alice fable draft</div>; }\n"
+      : "export default function StudioRaceDraft() { return <div>alice studio draft</div>; }\n";
+  const detail = makeEntryDetail(
+    {
+      slug: `${entry}-race-entry`,
+      name: entry === "fable" ? "Fable Draft" : "Studio Draft",
+      category: "navigation",
+      summary: "  ",
+    },
+    code,
+  );
+  const { dom } = await mountRealApp({ entry, detail, client: fake });
+  try {
+    // Canceled B password login stays pending while A logs in and opens the confirm page.
+    const bGate = fake.deferPassword("b@example.com");
+    fake.deferProfile("user-b");
+    await openAuthDialog(dom);
+    await submitPasswordLogin(dom, "b@example.com", "secret-b");
+    await flushApp(1);
+    expect(fake.passwordStarts).toEqual(["b@example.com"]);
+    await closeAuthDialog(dom);
+
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    await openPublishConfirmPage(dom, entry);
+
+    // B's canceled login response arrives late: SDK switches to B and emits SIGNED_IN late.
+    const bSession = fake.createSessionForEmail("b@example.com");
+    bGate.resolve(bSession);
+    await flushApp(2);
+    // B profile is deliberately delayed; even if requested it must never unblock a submit.
+    expect(fake.profileRequests).not.toContain("user-b");
+
+    // The old A confirmation is invalidated; a stale click must issue 0 submit RPCs.
+    const staleNext = byTestId(dom.container, "publish-next-button")[0];
+    if (staleNext) await clickElement(staleNext);
+    await flushApp(4);
+    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
+    expect(dom.container.textContent).toContain("登录状态已变化");
+
+    // Resolve the delayed B profile if a buggy path ever requested it, then ensure A is current again.
+    fake.resolveProfile("user-b");
+    await flushApp(6);
+    await waitForAccountAuthenticated(dom, "Alice");
+
+    // A can explicitly re-confirm and submit exactly once with A identity and A draft code.
+    const call = await reconfirmAndSubmitAsA(dom, entry, code);
+    expect(call.sessionUserId).toBe("user-a");
+    expect(call.args.p_code_tsx).toBe(code);
+    expect(fake.rpcCalls.filter((item) => item.name === "submit_community_effect")).toHaveLength(1);
+  } finally {
+    dom.restore();
+  }
+}
+
+it("blocks FableStudioPage publish with 0 RPC when a canceled B login arrives late after A confirmation", async () => {
+  await runOutOfOrderLoginScenario("fable");
+});
+
+it("blocks ComponentStudio publish with 0 RPC when a canceled B login arrives late after A confirmation", async () => {
+  await runOutOfOrderLoginScenario("studio");
+});
+
+it("blocks submit with 0 RPC when the SDK session silently changes before confirmation and invalidates on sign-out", async () => {
+  const fake = new FakeSupabaseClient();
+  const code =
+    "export default function SilentSwitchDraft() { return <div>alice silent draft</div>; }\n";
+  const detail = makeEntryDetail(
+    {
+      slug: "fable-silent-switch",
+      name: "Fable Draft",
+      category: "navigation",
+      summary: "  ",
+    },
+    code,
+  );
+  fake.deferProfile("user-a");
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    // Profile not ready: session exists, but publishing must be blocked.
+    await openAuthDialog(dom);
+    await submitPasswordLogin(dom, "a@example.com", "secret-a");
+    await flushApp(2);
+    await closeAuthDialog(dom);
+    await clickElement(byTestId(dom.container, "fstudio-publish")[0]);
+    await flushApp(2);
+    checkRights(byTestId(dom.container, "publish-rights")[0]);
+    await flushApp(1);
+    await clickElement(byTestId(dom.container, "publish-next-button")[0]);
+    await flushApp(1);
+    expect(fake.rpcCalls).toHaveLength(0);
+    expect(dom.container.textContent).toContain(PUBLISH_REJECT_MESSAGES.AUTH_REQUIRED);
+
+    fake.resolveProfile("user-a");
+    await flushApp(6);
+    await waitForAccountAuthenticated(dom, "Alice");
+    await waitForMini(
+      () => byTestId(dom.container, "publish-component-drawer").length === 0,
+      "publish drawer did not close when profile became ready",
+    );
+
+    // Open confirmation as A, then silently switch the SDK session to B before clicking confirm.
+    await openPublishConfirmPage(dom, "fable");
+    fake.setCurrentSessionSilently(fake.createSessionForEmail("b@example.com"));
+    await clickElement(byTestId(dom.container, "publish-next-button")[0]);
+    await flushApp(6);
+    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
+    expect(dom.container.textContent).toContain("登录状态已变化");
+    await waitForAccountAuthenticated(dom, "Alice");
+
+    // Signing out invalidates an open confirmation page before any submit.
+    await openPublishConfirmPage(dom, "fable");
+    await fake.auth.signOut();
+    await flushApp(6);
+    await waitForMini(
+      () => byTestId(dom.container, "publish-component-drawer").length === 0,
+      "publish drawer survived sign-out",
+    );
+    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
+
+    // A fresh A login and confirmation succeeds with A identity and A draft.
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const call = await reconfirmAndSubmitAsA(dom, "fable", code);
+    expect(call.sessionUserId).toBe("user-a");
+    expect(call.args.p_code_tsx).toBe(code);
+  } finally {
+    dom.restore();
+  }
+});
+
+it("does not apply an in-flight submit response after the session changes", async () => {
+  const fake = new FakeSupabaseClient();
+  const code =
+    "export default function InFlightDraft() { return <div>alice inflight draft</div>; }\n";
+  const detail = makeEntryDetail(
+    {
+      slug: "fable-inflight",
+      name: "Fable Draft",
+      category: "navigation",
+      summary: "  ",
+    },
+    code,
+  );
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    await openPublishConfirmPage(dom, "fable");
+    const rpcGate = createDeferred<void>();
+    fake.rpcGate = rpcGate;
+    await clickElement(byTestId(dom.container, "publish-next-button")[0]);
+    await flushApp(2);
+    expect(fake.rpcCalls).toHaveLength(1);
+    expect(fake.rpcCalls[0]?.sessionUserId).toBe("user-a");
+
+    // Session changes while A's submit RPC is still in flight.
+    await fake.auth.signOut();
+    await flushApp(4);
+    expect(byTestId(dom.container, "publish-component-drawer")).toHaveLength(0);
+
+    rpcGate.resolve();
+    fake.rpcGate = null;
+    await flushApp(6);
+    expect(fake.rpcCalls).toHaveLength(1);
+    expect(dom.container.textContent).not.toContain("组件已公开。");
+    // A fresh login still works and shows a clean state for the new user.
+    await loginWithPassword(dom, "b@example.com", "secret-b", "Bob");
+    expect(byTestId(dom.container, "publish-component-drawer")).toHaveLength(0);
   } finally {
     dom.restore();
   }
@@ -740,11 +1370,13 @@ it("wires App, both studio entries, and the drawer through the same publication 
   const drawerElement = /<PublishComponentDrawer[\s\S]*?\/>/.exec(appSrc)?.[0] ?? "";
   expect(drawerElement).toContain("request={publishRequest}");
   expect(drawerElement).toContain("current={getPublicationContext}");
-  expect(drawerElement).toContain(
-    'listMyCommunityEffects(supabaseRef.current, publishRequest.userId ?? "")',
-  );
-  expect(drawerElement).toContain("updateMyCommunityEffect(supabaseRef.current, payload.input)");
-  expect(drawerElement).toContain("submitCommunityEffect(supabaseRef.current, payload.input)");
+  expect(drawerElement).toContain("onList={handlePublishList}");
+  expect(drawerElement).toContain("onSubmit={handlePublishSubmit}");
+  expect(appSrc).toContain("authEpochRef");
+  expect(appSrc).toContain("authEpoch: authEpochRef.current");
+  expect(appSrc).toContain("client.auth.getSession()");
+  expect(appSrc).toContain("profileReadyRef.current");
+  expect(appSrc).toContain("handleUnexpectedSession");
   expect(fableSrc).toMatch(/useWorkshopSource\(\s*publicationSourceRef/);
   expect(fableSrc).toContain('data-testid="fstudio-publish"');
   expect(studioSrc).toMatch(/useWorkshopSource\(\s*publicationSourceRef/);

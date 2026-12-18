@@ -51,7 +51,12 @@ import {
   restoreStudioSelection,
 } from "@/components/fable/studio-selection";
 import { EffectLabView } from "@/components/lab/EffectLabView";
-import type { PublicationContext, PublicationSource } from "@/components/lab/publication-source";
+import type { Submission } from "@/components/lab/publication-form";
+import {
+  isCurrentPublication,
+  type PublicationContext,
+  type PublicationSource,
+} from "@/components/lab/publication-source";
 import { AuthDialog, ZeroQuotaDialog } from "@/components/lab/QuotaDialogs";
 import { BowerNextShell, type BowerNextView } from "@/components/shell";
 import type { QuickLookItem } from "@/components/smoothui/quick-look-modal";
@@ -96,7 +101,11 @@ import {
 } from "@/lib/capture-routing";
 import {
   listMyCommunityEffects,
+  PUBLISH_REJECT_MESSAGES,
+  type PublishCommunityEffectResult,
+  PublishRejectCode,
   submitCommunityEffect,
+  type UpdateCommunityEffectResult,
   updateMyCommunityEffect,
 } from "@/lib/community-publish";
 import {
@@ -214,6 +223,22 @@ function readInitialTheme(): HostTheme {
 
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 async function writeClipboardText(text: string): Promise<boolean> {
@@ -340,6 +365,15 @@ export function App() {
   const copyGuardRef = useRef(createSingleFlightRunner());
   const quotaVersionRef = useRef(0);
   const syncRequestSeqRef = useRef(0);
+  const authEpochRef = useRef(0);
+  const authAttemptSeqRef = useRef(0);
+  const authAttemptRef = useRef<{ id: number; email: string | null; kind: string } | null>(null);
+  const activeSessionRef = useRef<Session | null>(null);
+  const activeSessionTokenRef = useRef("");
+  const profileReadyRef = useRef(false);
+  const syncInFlightRef = useRef<{ key: string; promise: Promise<boolean> } | null>(null);
+  const authRecoveryRef = useRef<{ promise: Promise<void> } | null>(null);
+  const recoveryTargetSessionRef = useRef<Session | null>(null);
   const [replicateSeedSourceId, setReplicateSeedSourceId] = useState<string | null>(null);
 
   // Drawers & Modals
@@ -644,12 +678,17 @@ export function App() {
     if (!pending || !current.authenticated) {
       return;
     }
+    const epochAtStart = authEpochRef.current;
+    const userIdAtStart = current.userId;
     await copyGuardRef.current.run(`resume:${pending.effectSlug}:${pending.copyKind}`, async () => {
       const result = await executeQuotaCopy(quotaStateRef.current, pending, {
         client: supabaseRef.current as unknown as SupabaseRpcLike | null,
         writeClipboard: writeClipboardText,
         isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
       });
+      if (authEpochRef.current !== epochAtStart || quotaStateRef.current.userId !== userIdAtStart) {
+        return;
+      }
       applyCopyResult(result, pending);
       if (result.outcome === "allowed" || result.outcome === "quota-exhausted") {
         setAuthDialogOpen(false);
@@ -658,10 +697,15 @@ export function App() {
   }, [applyCopyResult]);
 
   const syncAuthSession = useCallback(
-    async (session: Session | null) => {
-      const requestSeq = ++syncRequestSeqRef.current;
+    async (session: Session | null, options?: { attemptId?: number }): Promise<boolean> => {
       const user = session?.user ?? null;
       if (!user) {
+        authEpochRef.current += 1;
+        syncRequestSeqRef.current += 1;
+        profileReadyRef.current = false;
+        activeSessionRef.current = null;
+        activeSessionTokenRef.current = "";
+        setPublishRequest(null);
         setAuthStatus("unauthenticated");
         commitQuotaState((prev) =>
           createInitialQuotaState({
@@ -670,9 +714,47 @@ export function App() {
             pending: prev.pending,
           }),
         );
-        return;
+        return true;
       }
-      setAuthStatus("authenticated");
+      if (
+        options?.attemptId !== undefined &&
+        (options.attemptId !== authAttemptSeqRef.current ||
+          authAttemptRef.current?.id !== options.attemptId)
+      ) {
+        return false;
+      }
+      const token = session?.access_token ?? "";
+      const syncKey = `${user.id}:${token}`;
+      if (
+        syncInFlightRef.current?.key === syncKey &&
+        activeSessionRef.current?.user.id === user.id &&
+        activeSessionTokenRef.current === token
+      ) {
+        return syncInFlightRef.current.promise;
+      }
+      if (
+        activeSessionRef.current?.user.id === user.id &&
+        activeSessionTokenRef.current === token &&
+        profileReadyRef.current
+      ) {
+        activeSessionRef.current = session;
+        return true;
+      }
+      const requestSeq = ++syncRequestSeqRef.current;
+      const epoch = ++authEpochRef.current;
+      activeSessionRef.current = session;
+      activeSessionTokenRef.current = token;
+      profileReadyRef.current = false;
+      setPublishRequest(null);
+      setAuthStatus("loading");
+      // Immediately drop the previous identity's quota/UI state while the new profile loads.
+      commitQuotaState((prev) =>
+        createInitialQuotaState({
+          offline: prev.offline,
+          storageMode: prev.storageMode,
+          pending: prev.pending,
+        }),
+      );
       const client = supabaseRef.current;
       const metadata = user.user_metadata as Record<string, unknown> | undefined;
       const metaName =
@@ -682,42 +764,244 @@ export function App() {
         null;
       if (!client) {
         pushStatusToast("error", "无法连接账号服务", SUPABASE_UNCONFIGURED_MESSAGE);
-        return;
+        profileReadyRef.current = false;
+        setAuthStatus("unauthenticated");
+        return false;
       }
-      const versionAtStart = quotaVersionRef.current;
-      const profileResult = await fetchAccountProfile(client, user.id);
-      if (syncRequestSeqRef.current !== requestSeq || quotaVersionRef.current !== versionAtStart) {
-        // A newer sync or a local consume/sign-out mutation superseded this profile fetch.
-        return;
+      const promise = (async (): Promise<boolean> => {
+        const versionAtStart = quotaVersionRef.current;
+        const profileResult = await fetchAccountProfile(client, user.id);
+        if (
+          syncRequestSeqRef.current !== requestSeq ||
+          authEpochRef.current !== epoch ||
+          quotaVersionRef.current !== versionAtStart
+        ) {
+          // A newer sync/identity change or local mutation superseded this profile fetch.
+          return false;
+        }
+        if (!profileResult.ok) {
+          pushStatusToast("error", "读取账号资料失败", profileResult.error.message);
+          profileReadyRef.current = false;
+          commitQuotaState((prev) => ({
+            ...prev,
+            authenticated: true,
+            userId: user.id,
+            email: user.email ?? prev.email,
+            displayName: prev.displayName ?? metaName,
+            tier: "free",
+            mode: "Free",
+            freeQuota: 0,
+            bonusQuota: 0,
+            quota: 0,
+          }));
+          setAuthStatus("authenticated");
+          return true;
+        }
+        if (profileResult.profile.id !== user.id) {
+          profileReadyRef.current = false;
+          setAuthStatus("unauthenticated");
+          return false;
+        }
+        profileReadyRef.current = true;
+        commitQuotaState((prev) =>
+          quotaStateFromProfile(profileResult.profile, {
+            pending: prev.pending,
+            offline: prev.offline,
+            storageMode: prev.storageMode,
+          }),
+        );
+        setAuthStatus("authenticated");
+        if (authEpochRef.current === epoch) {
+          await resumePendingCopy();
+        }
+        return true;
+      })();
+      syncInFlightRef.current = { key: syncKey, promise };
+      try {
+        return await promise;
+      } finally {
+        if (syncInFlightRef.current?.promise === promise) {
+          syncInFlightRef.current = null;
+        }
       }
-      if (!profileResult.ok) {
-        pushStatusToast("error", "读取账号资料失败", profileResult.error.message);
-        commitQuotaState((prev) => ({
-          ...prev,
-          authenticated: true,
-          userId: user.id,
-          email: user.email ?? prev.email,
-          displayName: prev.displayName ?? metaName,
-          tier: "free",
-          mode: "Free",
-          freeQuota: 0,
-          bonusQuota: 0,
-          quota: 0,
-        }));
-        return;
-      }
-      const profile = profileResult.profile;
-      commitQuotaState((prev) =>
-        quotaStateFromProfile(profile, {
-          pending: prev.pending,
-          offline: prev.offline,
-          storageMode: prev.storageMode,
-        }),
-      );
-      await resumePendingCopy();
     },
     [commitQuotaState, pushStatusToast, resumePendingCopy],
   );
+
+  const handleUnexpectedSession = useCallback(
+    (client: SupabaseClient | null, staleUserId: string | null): Promise<void> => {
+      if (authRecoveryRef.current) {
+        return authRecoveryRef.current.promise;
+      }
+      const target =
+        activeSessionRef.current && activeSessionRef.current.user.id !== staleUserId
+          ? activeSessionRef.current
+          : null;
+      // Synchronously invalidate all identity-bound state before any async recovery.
+      const recoveryEpoch = ++authEpochRef.current;
+      syncRequestSeqRef.current += 1;
+      profileReadyRef.current = false;
+      activeSessionRef.current = null;
+      activeSessionTokenRef.current = "";
+      setPublishRequest(null);
+      setAuthStatus("loading");
+      commitQuotaState((prev) =>
+        createInitialQuotaState({
+          offline: prev.offline,
+          storageMode: prev.storageMode,
+          pending: prev.pending,
+        }),
+      );
+      pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后再提交发布");
+      recoveryTargetSessionRef.current = target;
+      const promise = (async () => {
+        try {
+          if (!client) {
+            if (authEpochRef.current === recoveryEpoch) {
+              setAuthStatus("unauthenticated");
+            }
+            return;
+          }
+          let actual: Session | null = null;
+          try {
+            const result = await client.auth.getSession();
+            actual = result?.data?.session ?? null;
+          } catch {
+            actual = null;
+          }
+          if (authEpochRef.current !== recoveryEpoch && activeSessionRef.current) {
+            return;
+          }
+          if (target && actual?.user?.id !== target.user.id) {
+            if (
+              target.access_token &&
+              target.refresh_token &&
+              typeof client.auth.setSession === "function"
+            ) {
+              try {
+                const restored = await withTimeout(
+                  client.auth.setSession({
+                    access_token: target.access_token,
+                    refresh_token: target.refresh_token,
+                  }),
+                  1500,
+                );
+                const restoredSession = restored?.data?.session ?? null;
+                if (restoredSession?.user?.id === target.user.id) {
+                  actual = restoredSession;
+                }
+              } catch {
+                // Fall back to clearing the unexpected session below.
+              }
+            }
+          }
+          if (target && actual?.user?.id === target.user.id) {
+            await syncAuthSession(actual);
+            return;
+          }
+          if (authEpochRef.current !== recoveryEpoch && activeSessionRef.current) {
+            return;
+          }
+          if (actual?.user?.id) {
+            try {
+              await withTimeout(client.auth.signOut({ scope: "local" }), 1500);
+            } catch {
+              // Best-effort local clear; UI state is still reset below.
+            }
+          }
+          if (authEpochRef.current === recoveryEpoch) {
+            activeSessionRef.current = null;
+            activeSessionTokenRef.current = "";
+            profileReadyRef.current = false;
+            authEpochRef.current += 1;
+            syncRequestSeqRef.current += 1;
+            setPublishRequest(null);
+            setAuthStatus("unauthenticated");
+            commitQuotaState((prev) =>
+              createInitialQuotaState({
+                offline: prev.offline,
+                storageMode: prev.storageMode,
+                pending: prev.pending,
+              }),
+            );
+          }
+        } finally {
+          recoveryTargetSessionRef.current = null;
+          authRecoveryRef.current = null;
+        }
+      })();
+      authRecoveryRef.current = { promise };
+      return promise;
+    },
+    [commitQuotaState, pushStatusToast, syncAuthSession],
+  );
+
+  const handleStaleAuthResult = useCallback(
+    async (client: SupabaseClient | null, result: AuthActionResult): Promise<void> => {
+      if (!client || !result.ok || !result.session?.user) {
+        return;
+      }
+      const staleUserId = result.session.user.id;
+      if (activeSessionRef.current?.user.id === staleUserId) {
+        return;
+      }
+      let actual: Session | null = null;
+      try {
+        const current = await client.auth.getSession();
+        actual = current?.data?.session ?? null;
+      } catch {
+        actual = null;
+      }
+      if (!actual?.user?.id || actual.user.id !== staleUserId) {
+        return;
+      }
+      if (activeSessionRef.current?.user.id === actual.user.id) {
+        return;
+      }
+      await handleUnexpectedSession(client, staleUserId);
+    },
+    [handleUnexpectedSession],
+  );
+
+  const beginAuthAttempt = useCallback((email: string | null, kind: string) => {
+    const id = ++authAttemptSeqRef.current;
+    authAttemptRef.current = {
+      id,
+      email: email ? email.trim().toLowerCase() : null,
+      kind,
+    };
+    return id;
+  }, []);
+
+  const completeAuthAttempt = useCallback(
+    async (
+      attemptId: number,
+      client: SupabaseClient | null,
+      result: AuthActionResult,
+    ): Promise<AuthActionResult> => {
+      if (attemptId !== authAttemptSeqRef.current || authAttemptRef.current?.id !== attemptId) {
+        if (result.ok) {
+          await handleStaleAuthResult(client, result);
+          return { ok: false, message: "登录状态已变化，请重新登录" };
+        }
+        return result;
+      }
+      if (result.ok && result.session) {
+        const synced = await syncAuthSession(result.session, { attemptId });
+        if (!synced) {
+          return { ok: false, message: "登录状态已变化，请重新登录" };
+        }
+      }
+      return result;
+    },
+    [handleStaleAuthResult, syncAuthSession],
+  );
+
+  const handleAuthDialogClose = useCallback(() => {
+    authAttemptSeqRef.current += 1;
+    authAttemptRef.current = null;
+    setAuthDialogOpen(false);
+  }, []);
 
   const handleCopyRequest = useCallback(
     async (input: CopyRequestInput) => {
@@ -729,6 +1013,8 @@ export function App() {
         return;
       }
       const pending = gate.pending;
+      const epochAtStart = authEpochRef.current;
+      const userIdAtStart = quotaStateRef.current.userId;
       await copyGuardRef.current.run(
         `copy:${pending.effectSlug}:${pending.copyKind}:${pending.content.length}`,
         async () => {
@@ -737,6 +1023,12 @@ export function App() {
             writeClipboard: writeClipboardText,
             isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
           });
+          if (
+            authEpochRef.current !== epochAtStart ||
+            quotaStateRef.current.userId !== userIdAtStart
+          ) {
+            return;
+          }
           applyCopyResult(result, pending);
         },
       );
@@ -758,13 +1050,17 @@ export function App() {
       if (!client) {
         return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
       }
-      const result = await verifyEmailOtp(client, email, token);
-      if (result.ok && result.session) {
-        await syncAuthSession(result.session);
+      const attemptId = beginAuthAttempt(email, "otp");
+      try {
+        const result = await verifyEmailOtp(client, email, token);
+        return await completeAuthAttempt(attemptId, client, result);
+      } finally {
+        if (authAttemptRef.current?.id === attemptId) {
+          authAttemptRef.current = null;
+        }
       }
-      return result;
     },
-    [syncAuthSession],
+    [beginAuthAttempt, completeAuthAttempt],
   );
 
   const handlePasswordSignIn = useCallback(
@@ -773,13 +1069,17 @@ export function App() {
       if (!client) {
         return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
       }
-      const result = await signInWithPassword(client, email, password);
-      if (result.ok && result.session) {
-        await syncAuthSession(result.session);
+      const attemptId = beginAuthAttempt(email, "password");
+      try {
+        const result = await signInWithPassword(client, email, password);
+        return await completeAuthAttempt(attemptId, client, result);
+      } finally {
+        if (authAttemptRef.current?.id === attemptId) {
+          authAttemptRef.current = null;
+        }
       }
-      return result;
     },
-    [syncAuthSession],
+    [beginAuthAttempt, completeAuthAttempt],
   );
 
   const handlePasswordSignUp = useCallback(
@@ -788,13 +1088,17 @@ export function App() {
       if (!client) {
         return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
       }
-      const result = await signUpWithPassword(client, email, password);
-      if (result.ok && result.session) {
-        await syncAuthSession(result.session);
+      const attemptId = beginAuthAttempt(email, "signup");
+      try {
+        const result = await signUpWithPassword(client, email, password);
+        return await completeAuthAttempt(attemptId, client, result);
+      } finally {
+        if (authAttemptRef.current?.id === attemptId) {
+          authAttemptRef.current = null;
+        }
       }
-      return result;
     },
-    [syncAuthSession],
+    [beginAuthAttempt, completeAuthAttempt],
   );
 
   const handleGitHubSignIn = useCallback(async (): Promise<AuthActionResult> => {
@@ -805,12 +1109,16 @@ export function App() {
     if (!hasHostBridge()) {
       return { ok: false, message: "桌面端桥接不可用，无法发起 GitHub 登录" };
     }
-    const result = await signInWithGitHub(client, getHostBridge().auth);
-    if (result.ok && result.session) {
-      await syncAuthSession(result.session);
+    const attemptId = beginAuthAttempt(null, "github");
+    try {
+      const result = await signInWithGitHub(client, getHostBridge().auth);
+      return await completeAuthAttempt(attemptId, client, result);
+    } finally {
+      if (authAttemptRef.current?.id === attemptId) {
+        authAttemptRef.current = null;
+      }
     }
-    return result;
-  }, [syncAuthSession]);
+  }, [beginAuthAttempt, completeAuthAttempt]);
 
   const handleCancelGitHub = useCallback(async () => {
     if (!hasHostBridge()) {
@@ -820,6 +1128,14 @@ export function App() {
   }, []);
 
   const handleSignOut = useCallback(async () => {
+    authAttemptSeqRef.current += 1;
+    authAttemptRef.current = null;
+    authEpochRef.current += 1;
+    syncRequestSeqRef.current += 1;
+    profileReadyRef.current = false;
+    activeSessionRef.current = null;
+    activeSessionTokenRef.current = "";
+    setPublishRequest(null);
     const client = supabaseRef.current;
     const bridge = hasHostBridge() ? getHostBridge() : null;
     await signOutAccount(client, bridge ? () => bridge.auth.storageClear() : null);
@@ -827,6 +1143,7 @@ export function App() {
     setAccountPopoverOpen(false);
     setAuthDialogOpen(false);
     setZeroQuotaOpen(false);
+    setPublishRequest(null);
     commitQuotaState((prev) =>
       createInitialQuotaState({
         offline: prev.offline,
@@ -899,6 +1216,15 @@ export function App() {
           return;
         }
         if (event === "SIGNED_OUT") {
+          if (authRecoveryRef.current) {
+            return;
+          }
+          authEpochRef.current += 1;
+          syncRequestSeqRef.current += 1;
+          profileReadyRef.current = false;
+          activeSessionRef.current = null;
+          activeSessionTokenRef.current = "";
+          setPublishRequest(null);
           setAuthStatus("unauthenticated");
           commitQuotaState((prev) =>
             createInitialQuotaState({
@@ -909,16 +1235,52 @@ export function App() {
           );
           return;
         }
-        if (session?.user) {
+        const user = session?.user;
+        if (!user) {
+          return;
+        }
+        const active = activeSessionRef.current;
+        if (active && active.user.id === user.id) {
+          const token = session.access_token ?? "";
+          const tokenChanged = activeSessionTokenRef.current !== token;
           if (
-            event === "TOKEN_REFRESHED" &&
-            quotaStateRef.current.authenticated &&
-            quotaStateRef.current.userId === session.user.id
+            event === "TOKEN_REFRESHED" ||
+            event === "USER_UPDATED" ||
+            (event === "SIGNED_IN" && tokenChanged)
           ) {
+            if (profileReadyRef.current) {
+              authEpochRef.current += 1;
+              setPublishRequest(null);
+            }
+            activeSessionRef.current = session;
+            activeSessionTokenRef.current = token;
+          }
+          return;
+        }
+        const pending = authAttemptRef.current;
+        if (
+          pending &&
+          (pending.email === null || (user.email ?? "").trim().toLowerCase() === pending.email)
+        ) {
+          void syncAuthSession(session, { attemptId: pending.id });
+          return;
+        }
+        if (authRecoveryRef.current) {
+          if (recoveryTargetSessionRef.current?.user.id === user.id) {
+            return;
+          }
+          return;
+        }
+        if (event === "INITIAL_SESSION") {
+          if (activeSessionRef.current || quotaStateRef.current.authenticated) {
+            void handleUnexpectedSession(client, user.id);
             return;
           }
           void syncAuthSession(session);
+          return;
         }
+        // A late/canceled login or external session event not initiated by the active attempt.
+        void handleUnexpectedSession(client, user.id);
       });
       unsubscribe = () => {
         subscription.subscription.unsubscribe();
@@ -931,7 +1293,7 @@ export function App() {
       window.removeEventListener("online", updateOnlineState);
       window.removeEventListener("offline", updateOnlineState);
     };
-  }, [commitQuotaState, pushStatusToast, syncAuthSession]);
+  }, [commitQuotaState, handleUnexpectedSession, pushStatusToast, syncAuthSession]);
 
   // Hydrate authoritative host theme (Electron main settings.json) on mount before writing back
   useEffect(() => {
@@ -3251,9 +3613,12 @@ export function App() {
   const getPublicationContext = useCallback((): PublicationContext => {
     const slug = selectedComponentSlugRef.current;
     const meta = componentsRef.current.find((entry) => entry.slug === slug);
+    const quota = quotaStateRef.current;
+    const publishIdentityReady = quota.authenticated && profileReadyRef.current;
     return {
       source: publicationSourceRef.current,
-      userId: quotaStateRef.current.authenticated ? quotaStateRef.current.userId : null,
+      userId: publishIdentityReady ? quota.userId : null,
+      authEpoch: authEpochRef.current,
       session: sessionRef.current,
       slug,
       version: meta?.version ?? 0,
@@ -3271,7 +3636,8 @@ export function App() {
   useEffect(() => {
     if (
       publishRequest &&
-      (publishRequest.userId !== quotaState.userId ||
+      (publishRequest.userId !==
+        (quotaState.authenticated && profileReadyRef.current ? quotaState.userId : null) ||
         publishRequest.session?.vaultInstanceKey !== currentSession?.vaultInstanceKey ||
         publishRequest.session?.vaultEpoch !== currentSession?.vaultEpoch ||
         (publishRequest.source?.kind === "workshop" &&
@@ -3282,12 +3648,193 @@ export function App() {
       setPublishRequest(null);
   }, [
     publishRequest,
+    quotaState.authenticated,
     quotaState.userId,
     currentSession,
     selectedComponentSlug,
     selectedComponentVersion,
     selectedInstance,
   ]);
+
+  const verifyPublishIdentity = useCallback(
+    async (
+      expectedUserId: string,
+      expectedEpoch: number | undefined,
+      client: SupabaseClient,
+    ): Promise<{ ok: true } | { ok: false; actualUserId: string | null }> => {
+      const state = quotaStateRef.current;
+      if (
+        !state.authenticated ||
+        state.userId !== expectedUserId ||
+        expectedEpoch !== authEpochRef.current ||
+        !profileReadyRef.current
+      ) {
+        return { ok: false, actualUserId: state.userId };
+      }
+      let actualUserId: string | null = null;
+      try {
+        const result = await client.auth.getSession();
+        actualUserId = result?.data?.session?.user?.id ?? null;
+      } catch {
+        actualUserId = null;
+      }
+      const after = quotaStateRef.current;
+      if (
+        actualUserId !== expectedUserId ||
+        expectedEpoch !== authEpochRef.current ||
+        !profileReadyRef.current ||
+        !after.authenticated ||
+        after.userId !== expectedUserId
+      ) {
+        return { ok: false, actualUserId };
+      }
+      return { ok: true };
+    },
+    [],
+  );
+
+  const handlePublishList = useCallback(async () => {
+    const request = publishRequest;
+    const client = supabaseRef.current;
+    if (!request?.userId || !client) {
+      return {
+        ok: false as const,
+        error: {
+          kind: "unknown" as const,
+          code: "SUPABASE_UNCONFIGURED",
+          message: "账号服务暂不可用，无法读取我的社区作品",
+        },
+      };
+    }
+    if (!isCurrentPublication(request, getPublicationContext())) {
+      setPublishRequest(null);
+      pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后再读取稿件");
+      return {
+        ok: false as const,
+        error: {
+          kind: "unknown" as const,
+          code: PublishRejectCode.STATE_CHANGED,
+          message: PUBLISH_REJECT_MESSAGES[PublishRejectCode.STATE_CHANGED],
+        },
+      };
+    }
+    const check = await verifyPublishIdentity(request.userId, request.authEpoch, client);
+    if (!check.ok) {
+      setPublishRequest(null);
+      if (check.actualUserId !== request.userId) {
+        void handleUnexpectedSession(client, check.actualUserId);
+      } else {
+        pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后再读取稿件");
+      }
+      return {
+        ok: false as const,
+        error: {
+          kind: "unknown" as const,
+          code: PublishRejectCode.STATE_CHANGED,
+          message: PUBLISH_REJECT_MESSAGES[PublishRejectCode.STATE_CHANGED],
+        },
+      };
+    }
+    return listMyCommunityEffects(client, request.userId);
+  }, [
+    getPublicationContext,
+    handleUnexpectedSession,
+    publishRequest,
+    pushStatusToast,
+    verifyPublishIdentity,
+  ]);
+
+  const handlePublishSubmit = useCallback(
+    async (
+      payload: Exclude<Submission, { kind: "error" }>,
+    ): Promise<PublishCommunityEffectResult | UpdateCommunityEffectResult> => {
+      const rejected = (code: PublishRejectCode) => {
+        const message = PUBLISH_REJECT_MESSAGES[code];
+        return {
+          ok: false as const,
+          code,
+          message,
+          error: { kind: "rejected" as const, code, message },
+        };
+      };
+      const request = publishRequest;
+      const client = supabaseRef.current;
+      if (!request?.userId) {
+        return rejected(PublishRejectCode.AUTH_REQUIRED);
+      }
+      if (!client) {
+        setPublishRequest(null);
+        return {
+          ok: false as const,
+          code: "SUPABASE_UNCONFIGURED",
+          message: "账号服务暂不可用，无法发布",
+          error: {
+            kind: "unconfigured" as const,
+            code: "SUPABASE_UNCONFIGURED",
+            message: "账号服务暂不可用，无法发布",
+          },
+        };
+      }
+      if (!isCurrentPublication(request, getPublicationContext())) {
+        setPublishRequest(null);
+        pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后再提交发布");
+        return rejected(PublishRejectCode.STATE_CHANGED);
+      }
+      const check = await verifyPublishIdentity(request.userId, request.authEpoch, client);
+      if (!check.ok) {
+        setPublishRequest(null);
+        if (check.actualUserId !== request.userId) {
+          void handleUnexpectedSession(client, check.actualUserId);
+        } else {
+          pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后再提交发布");
+        }
+        return rejected(PublishRejectCode.STATE_CHANGED);
+      }
+      // Re-check the full publication snapshot after the async session verification.
+      if (!isCurrentPublication(request, getPublicationContext())) {
+        setPublishRequest(null);
+        pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后再提交发布");
+        return rejected(PublishRejectCode.STATE_CHANGED);
+      }
+      const expectedUserId = request.userId;
+      const expectedEpoch = authEpochRef.current;
+      let result: PublishCommunityEffectResult | UpdateCommunityEffectResult;
+      try {
+        result =
+          payload.kind === "edit"
+            ? await updateMyCommunityEffect(client, payload.input)
+            : await submitCommunityEffect(client, payload.input);
+      } catch {
+        if (
+          authEpochRef.current !== expectedEpoch ||
+          quotaStateRef.current.userId !== expectedUserId ||
+          !profileReadyRef.current
+        ) {
+          setPublishRequest(null);
+          return rejected(PublishRejectCode.STATE_CHANGED);
+        }
+        return rejected(PublishRejectCode.UNKNOWN);
+      }
+      if (
+        authEpochRef.current !== expectedEpoch ||
+        quotaStateRef.current.userId !== expectedUserId ||
+        !profileReadyRef.current
+      ) {
+        // Never apply an old identity's in-flight submit response to a new session.
+        setPublishRequest(null);
+        pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后查看投稿结果");
+        return rejected(PublishRejectCode.INVALID_RESPONSE);
+      }
+      return result;
+    },
+    [
+      getPublicationContext,
+      handleUnexpectedSession,
+      publishRequest,
+      pushStatusToast,
+      verifyPublishIdentity,
+    ],
+  );
 
   const shellAccount = useMemo(() => {
     const identity = quotaState.displayName ?? quotaState.email ?? undefined;
@@ -4927,14 +5474,8 @@ export function App() {
               open
               request={publishRequest}
               current={getPublicationContext}
-              onList={() =>
-                listMyCommunityEffects(supabaseRef.current, publishRequest.userId ?? "")
-              }
-              onSubmit={(payload) =>
-                payload.kind === "edit"
-                  ? updateMyCommunityEffect(supabaseRef.current, payload.input)
-                  : submitCommunityEffect(supabaseRef.current, payload.input)
-              }
+              onList={handlePublishList}
+              onSubmit={handlePublishSubmit}
               accountMode={quotaState.mode}
               offline={quotaState.offline}
               onClose={() => setPublishRequest(null)}
@@ -4949,7 +5490,7 @@ export function App() {
         configured={supabase !== null}
         storageMode={quotaState.storageMode}
         offline={quotaState.offline}
-        onClose={() => setAuthDialogOpen(false)}
+        onClose={handleAuthDialogClose}
         onSendEmailOtp={handleSendEmailOtp}
         onVerifyEmailOtp={handleVerifyEmailOtp}
         onSignInWithPassword={handlePasswordSignIn}

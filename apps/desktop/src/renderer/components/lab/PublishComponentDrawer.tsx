@@ -96,6 +96,11 @@ function PublicationDialog({
   const serial = React.useRef(0);
   const pending = React.useRef(false);
   const logged = React.useRef(false);
+  const confirmedIdentity = React.useRef<{
+    request: PublicationContext;
+    userId: string;
+    authEpoch?: number;
+  } | null>(null);
   React.useLayoutEffect(() => {
     const el = dialog.current;
     el?.showModal();
@@ -164,6 +169,7 @@ function PublicationDialog({
       setRecords(response.effects.filter(editable));
       setEditing("");
       setConfirming(false);
+      confirmedIdentity.current = null;
       setForm(blank());
     });
   const next = () => {
@@ -175,14 +181,35 @@ function PublicationDialog({
       setError(safeFeedback("AUTH_REQUIRED"));
       return;
     }
-    const submission = buildSubmission(request, current(), form, editing, records);
+    const currentNow = current();
+    const submission = buildSubmission(request, currentNow, form, editing, records);
     if (submission.kind === "error") {
       setError(submission.message);
       return;
     }
     if (!confirming) {
+      confirmedIdentity.current = {
+        request,
+        userId: request.userId,
+        authEpoch: request.authEpoch,
+      };
       setError("");
       setConfirming(true);
+      return;
+    }
+    const confirmed = confirmedIdentity.current;
+    if (
+      !confirmed ||
+      confirmed.request !== request ||
+      confirmed.userId !== request.userId ||
+      confirmed.authEpoch !== request.authEpoch ||
+      request.userId !== currentNow.userId ||
+      request.authEpoch !== currentNow.authEpoch ||
+      !isCurrentPublication(request, currentNow)
+    ) {
+      confirmedIdentity.current = null;
+      setConfirming(false);
+      setError(unavailable);
       return;
     }
     void run(async (id) => {
@@ -302,6 +329,8 @@ function PublicationDialog({
                     if (edit) {
                       setEditing(null);
                       setForm(blank());
+                      setConfirming(false);
+                      confirmedIdentity.current = null;
                       setError("");
                     } else void loadMine();
                   }}
@@ -472,6 +501,7 @@ function PublicationDialog({
               className="shrink-0 rounded-lg border px-5 text-center"
               disabled={busy}
               onClick={() => {
+                confirmedIdentity.current = null;
                 setConfirming(false);
                 setError("");
               }}

@@ -402,9 +402,11 @@ function isMigrationMissingText(text: string): boolean {
 
 function isLegacyPublishDisabledError(rawCode: string, rawMessage: string): boolean {
   if (rawCode !== "42501") return false;
-  if (rawMessage.includes("旧版发布通道已停用")) return true;
-  return /旧版/.test(rawMessage) && /升级/.test(rawMessage) && /Bower|发布/i.test(rawMessage);
+  return rawMessage === SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE;
 }
+
+const AUTH_ERROR_MESSAGE_PATTERN =
+  /invalid login credentials|invalid credentials|email not confirmed|email_not_confirmed|user already registered|already been registered|token has expired|otp.*expired|invalid.*otp|invalid.*token|rate limit|too many requests|over_email_send_rate_limit|signup.*disabled|signups not allowed|jwt expired|invalid jwt|refresh token/i;
 
 function translateAuthMessage(rawMessage: string): string {
   const lower = rawMessage.toLowerCase();
@@ -456,9 +458,20 @@ export function normalizeSupabaseError(error: unknown): NormalizedSupabaseError 
       message: SUPABASE_OFFLINE_MESSAGE,
     };
   }
+  // Permission errors are handled before auth heuristics so ordinary table/RLS
+  // failures (for example on user_profiles) can never leak raw SQL text into UI.
+  if (rawCode === "42501") {
+    return {
+      kind: "unknown",
+      code: rawCode,
+      message: isLegacyPublishDisabledError(rawCode, rawMessage)
+        ? SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE
+        : SUPABASE_GENERIC_MESSAGE,
+    };
+  }
   if (rawCode.startsWith("PGRST") || rawMessage.length > 0) {
     const looksLikeAuth =
-      /invalid|credentials|email|password|otp|token|signup|rate limit|user/i.test(rawMessage) ||
+      AUTH_ERROR_MESSAGE_PATTERN.test(rawMessage) ||
       /auth/i.test(name ?? "") ||
       /auth/i.test(rawCode);
     if (looksLikeAuth) {
@@ -468,13 +481,6 @@ export function normalizeSupabaseError(error: unknown): NormalizedSupabaseError 
         message: translateAuthMessage(rawMessage),
       };
     }
-  }
-  if (isLegacyPublishDisabledError(rawCode, rawMessage)) {
-    return {
-      kind: "unknown",
-      code: rawCode,
-      message: SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE,
-    };
   }
   return {
     kind: "unknown",

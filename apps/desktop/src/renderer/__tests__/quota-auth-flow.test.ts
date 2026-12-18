@@ -1415,20 +1415,33 @@ describe("Stage 5A real auth & atomic quota flow", () => {
   });
 });
 
-it("maps only the recognized legacy publish-disabled 42501 error to a fixed safe upgrade hint", async () => {
-  for (const raw of [
-    "旧版发布通道已停用，请升级到最新版 Bower 后再发布组件。",
+it("maps only the exact legacy publish-disabled 42501 copy to a fixed safe upgrade hint", async () => {
+  const normalized = normalizeSupabaseError({
+    code: "42501",
+    message: SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE,
+  });
+  expect(normalized).toEqual({
+    kind: "unknown",
+    code: "42501",
+    message: SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE,
+  });
+  expect(normalized.message).not.toBe(SUPABASE_GENERIC_MESSAGE);
+  expect(normalized.message).toContain("升级");
+  expect(normalized.message).toContain("最新版 Bower");
+
+  for (const nearMiss of [
     "旧版发布通道已停用，请升级到最新版 Bower 后再发布组件",
+    "permission denied: 旧版发布通道已停用，请升级到最新版 Bower 后再发布组件。",
+    "旧版 Bower 升级后仍无 user_profiles 读取权限",
+    "permission denied for user_profiles; 旧版发布通道已停用，请升级到最新版 Bower 后再发布组件。",
   ]) {
-    const normalized = normalizeSupabaseError({ code: "42501", message: raw });
-    expect(normalized).toEqual({
+    const near = normalizeSupabaseError({ code: "42501", message: nearMiss });
+    expect(near).toEqual({
       kind: "unknown",
       code: "42501",
-      message: SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE,
+      message: SUPABASE_GENERIC_MESSAGE,
     });
-    expect(normalized.message).not.toBe(SUPABASE_GENERIC_MESSAGE);
-    expect(normalized.message).toContain("升级");
-    expect(normalized.message).toContain("最新版 Bower");
+    expect(near.message).not.toContain(nearMiss);
   }
 
   const state = makeProfileState({ pending: SAMPLE_PENDING });
@@ -1437,7 +1450,7 @@ it("maps only the recognized legacy publish-disabled 42501 error to a fixed safe
     data: null,
     error: {
       code: "42501",
-      message: "旧版发布通道已停用，请升级到最新版 Bower 后再发布组件。",
+      message: SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE,
     },
   }));
   const result = await executeQuotaCopy(state, SAMPLE_PENDING, {
@@ -1454,11 +1467,77 @@ it("maps only the recognized legacy publish-disabled 42501 error to a fixed safe
   expect(writeClipboard).not.toHaveBeenCalled();
 });
 
+it("classifies ordinary 42501 permission errors as generic without raw auth-style passthrough", async () => {
+  for (const entry of [
+    {
+      error: { code: "42501", message: "permission denied for table user_profiles" },
+      code: "42501",
+    },
+    {
+      error: {
+        code: "42501",
+        message: "new row violates row-level security policy for table user_profiles",
+      },
+      code: "42501",
+    },
+    {
+      error: {
+        code: "42501",
+        message:
+          "permission denied for table user_profiles: 旧版 Bower 升级后需要重新发布组件并升级 Bower",
+      },
+      code: "42501",
+    },
+    {
+      error: { code: "42501", message: "旧版发布通道已停用，请升级到最新版 Bower 后再发布组件" },
+      code: "42501",
+    },
+  ]) {
+    const normalized = normalizeSupabaseError(entry.error);
+    expect(normalized).toEqual({
+      kind: "unknown",
+      code: entry.code,
+      message: SUPABASE_GENERIC_MESSAGE,
+    });
+    expect(normalized.kind).not.toBe("auth");
+    expect(normalized.message).not.toContain(entry.error.message);
+    expect(normalized.message).not.toContain("user_profiles");
+    expect(normalized.message).not.toContain("升级");
+  }
+
+  const missingProfileClient = {
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: async () => ({
+            data: null,
+            error: { code: "42501", message: "permission denied for table user_profiles" },
+          }),
+        }),
+      }),
+    }),
+  } as unknown as SupabaseClient;
+  const profileResult = await fetchAccountProfile(missingProfileClient, "user-1");
+  expect(profileResult).toEqual({
+    ok: false,
+    error: {
+      kind: "unknown",
+      code: "42501",
+      message: SUPABASE_GENERIC_MESSAGE,
+    },
+  });
+  if (!profileResult.ok) {
+    expect(profileResult.error.message).not.toContain("user_profiles");
+    expect(profileResult.error.message).not.toContain("permission denied");
+  }
+});
+
 it("does not expose other 42501 or unknown errors and falls back to generic messages", async () => {
   for (const raw of [
     "community_effects protected moderation fields cannot be changed by client sessions",
     "permission denied for function consume_copy_quota",
     "permission denied for table community_effects",
+    "permission denied for table user_profiles",
     "new row violates row-level security policy for table community_effects",
     "unexpected internal database failure",
   ]) {
@@ -1473,6 +1552,7 @@ it("does not expose other 42501 or unknown errors and falls back to generic mess
 
   for (const raw of [
     "旧版发布通道已停用，请升级到最新版 Bower 后再发布组件。",
+    "permission denied for user_profiles",
     "unexpected internal database failure",
   ]) {
     const normalized = normalizeSupabaseError({ code: "XX000", message: raw });
