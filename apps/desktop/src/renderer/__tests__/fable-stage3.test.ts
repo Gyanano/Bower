@@ -14,6 +14,7 @@ import { FableAccountPopover } from "@/components/fable/FableOverlays";
 import { FableStudioPage } from "@/components/fable/FableStudioPage";
 import type { InspirationViewItem } from "@/lib/host-bridge-adapter";
 import { createInitialQuotaState, quotaStateFromProfile } from "@/lib/quota-state";
+import { splitBounds } from "../components/fable/StudioSplitter";
 
 const RENDERER_ROOT = path.resolve(import.meta.dirname, "..");
 const SESSION = { vaultInstanceKey: "vault-stage3", vaultEpoch: 1 };
@@ -221,6 +222,8 @@ describe("Fable 5.2 Stage 3 Component Studio 50/50", () => {
     expect(html).toContain("发布换次数");
     expect(html).toContain("fstudio__ruler");
     expect(html).toContain("对照读数");
+    expect(html).toContain('aria-label="预览高度"');
+    expect(html).toContain('aria-label="对照读数宽度"');
     expect(html).toContain("React + Tailwind");
     expect(html).toContain("DemoMetricCard.jsx");
     expect(html).toContain("React 和 Tailwind");
@@ -237,7 +240,9 @@ describe("Fable 5.2 Stage 3 Component Studio 50/50", () => {
     expect(index).toContain('@import "./overlays.css";');
     const studioCss = fs.readFileSync(path.join(RENDERER_ROOT, "styles/fable/studio.css"), "utf8");
     expect(studioCss).toContain("grid-template-columns: minmax(0, 1fr) minmax(0, 1fr)");
-    expect(studioCss).toContain("grid-template-rows: minmax(0, 47fr) 60px minmax(0, 53fr)");
+    expect(studioCss).toContain(
+      "grid-template-rows: var(--preview-height, minmax(0, 47fr)) 8px 60px",
+    );
     expect(studioCss).toContain(".fstudio__ruler");
     const dnaCss = fs.readFileSync(path.join(RENDERER_ROOT, "styles/fable/dna.css"), "utf8");
     expect(dnaCss).toContain(".frame--dna");
@@ -309,4 +314,12 @@ describe("Fable 5.2 Stage 3 Fable account overlay", () => {
     expect(guestHtml).toContain("Supabase 邮箱验证码");
     expect(guestHtml).not.toContain(["模", "拟", "登", "录"].join(""));
   });
+});
+
+it("clamps each studio pane independently and restores default proportions", () => {
+  expect(splitBounds("horizontal", 800, null)).toMatchObject({ min: 200, max: 620, current: 376 });
+  expect(splitBounds("vertical", 960, null)).toMatchObject({ min: 260, max: 600, current: 480 });
+  expect(splitBounds("vertical", 950, 1).current).toBe(590);
+  expect(splitBounds("horizontal", 490, 0).current).toBe(200);
+  expect(splitBounds("vertical", 600, 1)).toMatchObject({ min: 240, max: 240, current: 240 });
 });
