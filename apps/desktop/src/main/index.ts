@@ -13,7 +13,7 @@ import {
 } from "@bower/shared";
 import { app, BrowserWindow, Menu, nativeTheme, safeStorage, session } from "electron";
 import { AiJobManager } from "./ai-job-manager.js";
-import { configureApplicationMenu } from "./application-menu.js";
+import { bindWindowZoom, configureApplicationMenu } from "./application-menu.js";
 import {
   extractAuthCallbackUrlsFromArgv,
   OAuthLoopbackManager,
@@ -178,6 +178,7 @@ function createMainWindow(): BrowserWindow {
       spellcheck: false,
     },
   });
+  bindWindowZoom(process.platform, win.webContents);
   perfTracker.markWindowCreated();
 
   let revealed = false;
