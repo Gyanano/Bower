@@ -671,7 +671,7 @@ describe("community moderation RPC wrappers", () => {
       expect(unconfigured.error.code).toBe("SUPABASE_UNCONFIGURED");
       expect(unconfigured.error.message).toContain("无法读取审核通知");
     }
-    expect(SUPABASE_UNCONFIGURED_MESSAGE).toContain("VITE_SUPABASE_URL");
+    expect(SUPABASE_UNCONFIGURED_MESSAGE).not.toContain("VITE_SUPABASE_URL");
   });
 
   it("keeps submitCommunityEffect free of direct community_effects table access", async () => {

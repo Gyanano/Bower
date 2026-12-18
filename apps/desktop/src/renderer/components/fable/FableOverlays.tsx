@@ -107,7 +107,7 @@ export function FableAccountPopover({
               <p>
                 {quotaState.offline
                   ? "当前离线或无法连接账号服务，请联网后重试。"
-                  : "使用真实 Supabase 邮箱验证码、邮箱密码或 GitHub PKCE 登录，云端配额自动同步。"}
+                  : "用邮箱验证码、密码或 GitHub 登录，复制次数会自动同步。"}
               </p>
               {onOpenQuota && (
                 <p>

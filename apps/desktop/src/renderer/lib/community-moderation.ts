@@ -203,7 +203,7 @@ export const REPORT_REASON_LABELS: Readonly<Record<ReportReason, string>> = {
 export const COMMUNITY_MODERATION_MIGRATION_MESSAGE =
   "社区审核功能需要升级数据库迁移：Supabase 迁移尚未执行，请先在 SQL Editor 运行包含社区审核 RPC（submit_community_effect / update_my_community_effect / report_community_effect / appeal_community_effect）与 moderation_notices 的最新迁移后重试。";
 
-export const SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE = "Supabase 环境变量未配置，无法提交组件审核";
+export const SUBMIT_PUBLISH_UNCONFIGURED_MESSAGE = "账号服务暂不可用，无法提交审核";
 
 export const PUBLISH_EXPLICIT_CODE_PROMPT_REQUIRED_MESSAGE =
   "显式源码投稿必须同时提供与源码匹配的 Prompt 模板，不能回退旧特效示例。";
@@ -669,7 +669,7 @@ function unconfiguredModerationError(action: string): {
   message: string;
   error: CommunityModerationError;
 } {
-  const message = `Supabase 环境变量未配置，无法${action}`;
+  const message = `账号服务暂不可用，无法${action}`;
   return {
     code: "SUPABASE_UNCONFIGURED",
     message,

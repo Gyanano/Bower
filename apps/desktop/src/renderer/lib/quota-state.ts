@@ -61,10 +61,8 @@ export const QUOTA_STORAGE_KEY = "bower.effect-lab.quota.v1";
 export const FREE_INITIAL_QUOTA = 2;
 export const OFFLINE_BLOCKED_MESSAGE = "离线中 · 云端操作暂停，暗房仍可使用";
 export const SUPABASE_OFFLINE_MESSAGE = "当前离线或无法连接账号服务，请联网后重试";
-export const SUPABASE_MIGRATION_MESSAGE =
-  "Supabase 迁移尚未执行，请先在 SQL Editor 运行 `supabase/migrations/20261216_001_bower_auth_and_quota.sql` 与 `supabase/migrations/20261217_001_fable_quota_economy.sql`";
-export const SUPABASE_UNCONFIGURED_MESSAGE =
-  "Supabase 环境变量未配置，请在 apps/desktop/.env.local 中填写 VITE_SUPABASE_URL 与 VITE_SUPABASE_PUBLISHABLE_KEY 后重试";
+export const SUPABASE_MIGRATION_MESSAGE = "账号服务尚未就绪，请稍后重试";
+export const SUPABASE_UNCONFIGURED_MESSAGE = "暂时无法登录，请稍后重试";
 export const SUPABASE_GENERIC_MESSAGE = "账号服务暂不可用，请稍后重试";
 
 export const PRO_PRICING = {
@@ -703,7 +701,7 @@ export async function executeQuotaCopy(
       message:
         data.reason === "unauthenticated"
           ? "登录状态已失效，请重新登录后继续"
-          : "未找到账号资料，请确认已完成 Supabase 迁移后重新登录",
+          : "未找到账号资料，请稍后重新登录",
       wroteClipboard: false,
       data,
       reason: data.reason,
