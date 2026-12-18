@@ -46,6 +46,10 @@ import { FableVault, type FableVaultRequest } from "@/components/fable/FableVaul
 import { FABLE_EFFECTS, resolveFableCategoryName } from "@/components/fable/fable-effects";
 import { KIND, resolveFableKind } from "@/components/fable/fable-model";
 import { readFableView, writeFableView } from "@/components/fable/fable-persistence";
+import {
+  rememberStudioSelection,
+  restoreStudioSelection,
+} from "@/components/fable/studio-selection";
 import { EffectLabView } from "@/components/lab/EffectLabView";
 import { AuthDialog, ZeroQuotaDialog } from "@/components/lab/QuotaDialogs";
 import { BowerNextShell, type BowerNextView } from "@/components/shell";
@@ -1228,12 +1232,19 @@ export function App() {
         setActiveTasteSlug(nextTasteSlug);
         setActiveTasteRecord(nextTasteRecord);
 
-        setSelectedComponentSlug((prev) => {
-          if (prev && compList.some((c) => c.slug === prev)) {
-            return prev;
-          }
-          return compList[0]?.slug ?? "";
-        });
+        if (legacyShell) {
+          setSelectedComponentSlug((prev) =>
+            prev && compList.some((c) => c.slug === prev) ? prev : (compList[0]?.slug ?? ""),
+          );
+        } else {
+          const restored = restoreStudioSelection(
+            batchSession?.vaultInstanceKey ?? "",
+            Boolean(status.createdThisSession),
+            compList,
+          );
+          selectedComponentSlugRef.current = restored;
+          setSelectedComponentSlug(restored);
+        }
         setWorkspaceReady(true);
 
         if (
@@ -1254,7 +1265,7 @@ export function App() {
         }
       }
     },
-    [pushStatusToast, refreshKeyStatuses],
+    [legacyShell, pushStatusToast, refreshKeyStatuses],
   );
   refreshWorkspaceDataRef.current = refreshWorkspaceData;
 
@@ -1661,8 +1672,9 @@ export function App() {
   }, [activeTasteInstanceUid, activeTasteSlug, activeTasteVersion, currentSession]);
 
   // Keep selectedComponentDetail loaded only while the component workspace is on stage
-  const selectedComponentVersion =
-    components.find((c) => c.slug === selectedComponentSlug)?.version ?? 0;
+  const selectedMeta = components.find((c) => c.slug === selectedComponentSlug);
+  const selectedComponentVersion = selectedMeta?.version ?? 0;
+  const selectedInstance = selectedMeta?.instanceUid;
   useEffect(() => {
     if (
       activeView !== "studio" ||
@@ -1677,6 +1689,7 @@ export function App() {
     if (
       existingDetail &&
       existingDetail.meta.slug === selectedComponentSlug &&
+      existingDetail.meta.instanceUid === selectedInstance &&
       existingDetail.meta.version === selectedComponentVersion
     ) {
       return;
@@ -1710,7 +1723,13 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeView, selectedComponentSlug, selectedComponentVersion, currentSession]);
+  }, [
+    activeView,
+    selectedComponentSlug,
+    selectedComponentVersion,
+    selectedInstance,
+    currentSession,
+  ]);
 
   // Search + color filter sync (depends ONLY on primitive scope values, not object ref)
   const scopeKind = scope.kind;
@@ -1892,6 +1911,11 @@ export function App() {
         case "view-components":
           setActiveView("studio");
           if (action.slug) {
+            if (!legacyShell) {
+              const target = componentsRef.current.find((item) => item.slug === action.slug);
+              if (target)
+                rememberStudioSelection(sessionRef.current?.vaultInstanceKey ?? "", target);
+            }
             setSelectedComponentSlug(action.slug);
           }
           break;
@@ -1923,7 +1947,7 @@ export function App() {
           break;
       }
     });
-  }, []);
+  }, [legacyShell]);
 
   // Epoch-guarded incremental VaultEvent subscription (0 double full-refreshes)
   useEffect(() => {
@@ -3102,10 +3126,17 @@ export function App() {
     motionHasMore,
   ]);
 
-  const handleSelectComponentSlug = useCallback((slug: string) => {
-    selectedComponentSlugRef.current = slug;
-    setSelectedComponentSlug(slug);
-  }, []);
+  const handleSelectComponentSlug = useCallback(
+    (slug: string) => {
+      const meta = componentsRef.current.find((item) => item.slug === slug);
+      if (slug && !meta) return;
+      if (!legacyShell)
+        rememberStudioSelection(sessionRef.current?.vaultInstanceKey ?? "", meta ?? null);
+      selectedComponentSlugRef.current = slug;
+      setSelectedComponentSlug(slug);
+    },
+    [legacyShell],
+  );
 
   const handleComponentListUpdated = useCallback(
     (
@@ -3145,12 +3176,14 @@ export function App() {
         componentsRef.current = next;
         return next;
       });
+      if (!legacyShell)
+        rememberStudioSelection(sessionRef.current?.vaultInstanceKey ?? "", detail.meta);
       selectedComponentSlugRef.current = detail.meta.slug;
       selectedComponentDetailRef.current = detail;
       setSelectedComponentSlug(detail.meta.slug);
       setSelectedComponentDetail(detail);
     },
-    [],
+    [legacyShell],
   );
 
   const handleCreateManualComponent = useCallback(
@@ -4419,6 +4452,13 @@ export function App() {
               />
             ) : (
               <FableStudioPage
+                key={JSON.stringify([
+                  currentSession?.vaultInstanceKey,
+                  currentSession?.vaultEpoch,
+                  selectedComponentSlug,
+                  selectedInstance,
+                ])}
+                builtin={selectedComponentSlug === ""}
                 tastes={tastes}
                 activeTaste={activeTasteDetail}
                 activeTasteSlug={activeTasteSlug}
@@ -4426,7 +4466,8 @@ export function App() {
                 components={components}
                 selectedComponentSlug={selectedComponentSlug}
                 selectedComponent={
-                  selectedComponentDetail?.meta.slug === selectedComponentSlug
+                  selectedComponentDetail?.meta.slug === selectedComponentSlug &&
+                  selectedComponentDetail?.meta.instanceUid === selectedInstance
                     ? selectedComponentDetail
                     : null
                 }
