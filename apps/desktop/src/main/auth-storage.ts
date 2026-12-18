@@ -6,6 +6,9 @@ export const AUTH_STORAGE_FILENAME = "auth-session.enc.json";
 export const MAX_AUTH_STORAGE_KEY_CHARS = 200;
 export const MAX_AUTH_STORAGE_VALUE_BYTES = 64 * 1024;
 
+// Only Supabase auth session slots may be removed through the compare-and-remove IPC.
+const GUARDABLE_AUTH_SESSION_KEY_PATTERN = /^sb-[A-Za-z0-9._-]+-auth-token(?:-user)?$/;
+
 export interface SafeStorageLike {
   isEncryptionAvailable(): boolean;
   encryptString(plainText: string): Buffer;
@@ -25,6 +28,17 @@ export function validateAuthStorageKey(key: unknown): asserts key is string {
     throw new RangeError(
       `Invalid auth storage key: expected 1-${MAX_AUTH_STORAGE_KEY_CHARS} characters`,
     );
+  }
+}
+
+/**
+ * Stricter key whitelist for the atomic compare-and-remove IPC: only the Supabase
+ * session slot (`sb-<ref>-auth-token`) and its legacy `-user` companion are allowed.
+ */
+export function validateAuthSessionStorageKey(key: unknown): asserts key is string {
+  validateAuthStorageKey(key);
+  if (key.length > MAX_AUTH_STORAGE_KEY_CHARS || !GUARDABLE_AUTH_SESSION_KEY_PATTERN.test(key)) {
+    throw new RangeError("Invalid auth session storage key");
   }
 }
 

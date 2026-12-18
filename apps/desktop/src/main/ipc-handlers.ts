@@ -18,6 +18,7 @@ import {
   AuthOpenExternalInputSchema,
   AuthStorageGetInputSchema,
   AuthStorageRemoveInputSchema,
+  AuthStorageRemoveSessionIfMatchesInputSchema,
   AuthStorageSetInputSchema,
   BatchUpdateInspirationDimensionsInputSchema,
   BowerError,
@@ -33,11 +34,13 @@ import {
   deriveTasteTokens,
   ExportComponentBundleInputSchema,
   type ExtensionBridgeStatus,
+  evaluateAuthStorageRemoval,
   FilterInspirationsByColorInputSchema,
   GetAiKeyStatusInputSchema,
   GetComponentInputSchema,
   GetInspirationInputSchema,
   GetTasteInputSchema,
+  hasAuthSessionRemovalCriteria,
   ImportImageInputSchema,
   ImportMediaInputSchema,
   InspirationListPageInputSchema,
@@ -88,6 +91,7 @@ import {
 } from "./auth-oauth.js";
 import {
   type AuthStorage,
+  validateAuthSessionStorageKey,
   validateAuthStorageKey,
   validateAuthStorageValue,
 } from "./auth-storage.js";
@@ -1110,6 +1114,31 @@ export function registerIpcHandlers(deps: {
       }
       throw error;
     }
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.auth.storageRemoveSessionIfMatches, async (_event, rawInput) => {
+    const { key, match } = AuthStorageRemoveSessionIfMatchesInputSchema.parse(rawInput);
+    const storage = requireAuthStorage();
+    try {
+      validateAuthSessionStorageKey(key);
+    } catch (error) {
+      if (error instanceof RangeError) {
+        throw new BowerError("VALIDATION_ERROR", error.message);
+      }
+      throw error;
+    }
+    if (!hasAuthSessionRemovalCriteria(match)) {
+      throw new BowerError("VALIDATION_ERROR", "Session removal match criteria required");
+    }
+    // Synchronous compare-and-remove critical section: read, compare and delete must not
+    // contain any await, so no other IPC handler or renderer write can interleave here.
+    const raw = storage.getItem(key);
+    const outcome = evaluateAuthStorageRemoval(key, raw, match);
+    if (outcome === "removed") {
+      storage.removeItem(key);
+      return { removed: true, outcome } as const;
+    }
+    return { removed: false, outcome } as const;
   });
 
   registerTrackedIpc(IPC_CHANNELS.auth.storageClear, async () => {

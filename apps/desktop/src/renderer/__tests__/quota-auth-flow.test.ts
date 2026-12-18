@@ -1,3 +1,9 @@
+import {
+  type AuthSessionRemovalMatch,
+  type BowerHostBridge,
+  createAuthSessionRemovalMatch,
+  evaluateAuthStorageRemoval,
+} from "@bower/shared";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -49,8 +55,10 @@ import {
 } from "@/lib/quota-state";
 import {
   createPkceSafeStorage,
+  createPreloadStorageAdapter,
   createRendererSupabaseClient,
   resolveSupabaseConfig,
+  signOutLocalSessionIfSessionMatches,
 } from "@/lib/supabase-client";
 import { authFeedback } from "../components/lab/QuotaDialogs";
 import { normalizeSupabaseError } from "../lib/quota-state";
@@ -1994,6 +2002,277 @@ it("token-guarded local signOut deletes only the actual expected session and pre
   expect(pkceSafe.didPreserveDifferentSession()).toBe(false);
   pkceSafe.endLocalSignOut();
   expect(store.get(verifierKey)).toBe("pkce-verifier");
+});
+
+const TEST_SUPABASE_CONFIG = {
+  url: "https://test.supabase.co",
+  origin: "https://test.supabase.co",
+  publishableKey: "sb_publishable_test",
+};
+
+function makeSessionJwt(payload: Record<string, unknown>, suffix = "sig"): string {
+  const encode = (value: unknown) =>
+    Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+  return `${encode({ alg: "HS256", typ: "JWT" })}.${encode(payload)}.${suffix}`;
+}
+
+function makeStoredSession(userId: string, sessionId: string, label: string) {
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    access_token: makeSessionJwt({ sub: userId, session_id: sessionId, exp: now + 3600 }, label),
+    refresh_token: `${userId}-refresh-${label}`,
+    token_type: "bearer",
+    expires_in: 3600,
+    expires_at: now + 3600,
+    user: {
+      id: userId,
+      email: `${userId}@example.com`,
+      aud: "authenticated",
+      role: "authenticated",
+      app_metadata: {},
+      user_metadata: {},
+      created_at: "2026-12-19T00:00:00.000Z",
+    },
+  };
+}
+
+const okAuthFetch = (async (input: RequestInfo | URL) => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (url.includes("/token")) {
+    return new Response(
+      JSON.stringify({
+        access_token: "c-token",
+        token_type: "bearer",
+        expires_in: 3600,
+        refresh_token: "c-refresh",
+        user: {
+          id: "user-c",
+          aud: "authenticated",
+          role: "authenticated",
+          email: "c@example.com",
+          app_metadata: {},
+          user_metadata: {},
+          created_at: "2026-12-19T00:00:00.000Z",
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }
+  return new Response("{}", {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}) as typeof fetch;
+
+/**
+ * Fake main-process auth storage bridge. `storageRemoveSessionIfMatches` models the real
+ * synchronous compare-and-remove critical section; `storageRemoveItem` is the legacy blind
+ * delete and records calls so tests can prove the guarded path never falls back to it.
+ */
+function createAtomicBridgeHarness(options?: {
+  onGetItem?: (key: string, value: string | null, callIndex: number) => Promise<void> | void;
+  beforeAtomicRemove?: (key: string, match: AuthSessionRemovalMatch) => Promise<void> | void;
+  delayMs?: number;
+}) {
+  const store = new Map<string, string>();
+  const getCalls: string[] = [];
+  const legacyRemoveCalls: string[] = [];
+  const atomicCalls: Array<{ key: string; match: AuthSessionRemovalMatch }> = [];
+  const wait = async () => {
+    if (options?.delayMs) {
+      await new Promise((resolve) => setTimeout(resolve, options.delayMs));
+    }
+  };
+  const auth = {
+    storageStatus: async () => ({ available: true, mode: "encrypted" }),
+    storageGetItem: async (key: string) => {
+      const value = store.get(key) ?? null;
+      getCalls.push(key);
+      await options?.onGetItem?.(key, value, getCalls.length);
+      await wait();
+      return value;
+    },
+    storageSetItem: async (key: string, value: string) => {
+      store.set(key, value);
+    },
+    storageRemoveItem: async (key: string) => {
+      legacyRemoveCalls.push(key);
+      store.delete(key);
+    },
+    storageRemoveSessionIfMatches: async (key: string, match: AuthSessionRemovalMatch) => {
+      atomicCalls.push({ key, match });
+      await options?.beforeAtomicRemove?.(key, match);
+      await wait();
+      // Main handler critical section: synchronous read -> compare -> delete.
+      const outcome = evaluateAuthStorageRemoval(key, store.get(key) ?? null, match);
+      if (outcome === "removed") {
+        store.delete(key);
+        return { removed: true, outcome };
+      }
+      return { removed: false, outcome };
+    },
+    storageClear: async () => {
+      store.clear();
+    },
+  };
+  return {
+    bridge: { auth } as unknown as Pick<BowerHostBridge, "auth">,
+    store,
+    getCalls,
+    legacyRemoveCalls,
+    atomicCalls,
+  };
+}
+
+function buildTestRendererClient(bridge: Pick<BowerHostBridge, "auth">): SupabaseClient {
+  const client = createRendererSupabaseClient({
+    config: TEST_SUPABASE_CONFIG,
+    bridge,
+    fetch: okAuthFetch,
+  });
+  if (!client) {
+    throw new Error("expected renderer client");
+  }
+  return client;
+}
+
+it("production adapter atomic removal preserves C written after async getItem read and before delete (B1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  const sessionC = makeStoredSession("user-c", "sess-c", "c");
+  let cWritten = false;
+  const harness = createAtomicBridgeHarness({
+    delayMs: 5,
+    beforeAtomicRemove: async (key) => {
+      if (key === sessionKey && !cWritten) {
+        // C lands after the renderer's last storage read (the SDK getItem that returned A)
+        // and before the main-process atomic compare-and-remove executes.
+        harness.store.set(sessionKey, JSON.stringify(sessionC));
+        cWritten = true;
+      }
+    },
+  });
+  harness.store.set(sessionKey, JSON.stringify(storedA));
+  const client = buildTestRendererClient(harness.bridge);
+
+  const result = await signOutLocalSessionIfSessionMatches(
+    client,
+    createAuthSessionRemovalMatch({ sessions: [storedA] }),
+  );
+  expect(cWritten).toBe(true);
+  expect(result.preservedDifferentSession).toBe(true);
+  expect(harness.store.get(sessionKey)).toBe(JSON.stringify(sessionC));
+  expect(harness.atomicCalls.some((call) => call.key === sessionKey)).toBe(true);
+  expect(harness.legacyRemoveCalls).not.toContain(sessionKey);
+});
+
+it("preload adapter + pkce-safe storage keep C written after the getItem that returned A and before removeItem (B1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  const sessionC = makeStoredSession("user-c", "sess-c", "c");
+  let cWritten = false;
+  const harness = createAtomicBridgeHarness({
+    delayMs: 5,
+    onGetItem: async (key) => {
+      if (key !== sessionKey || cWritten) {
+        return;
+      }
+      // The bridge captured A as the getItem result; C is written to the slot before the
+      // promise resolves, i.e. after the read and before a (legacy) removeItem could run.
+      harness.store.set(sessionKey, JSON.stringify(sessionC));
+      cWritten = true;
+    },
+    beforeAtomicRemove: async (key) => {
+      if (key === sessionKey && !cWritten) {
+        harness.store.set(sessionKey, JSON.stringify(sessionC));
+        cWritten = true;
+      }
+    },
+  });
+  harness.store.set(sessionKey, JSON.stringify(storedA));
+  const pkceSafe = createPkceSafeStorage(createPreloadStorageAdapter(harness.bridge));
+  const context = pkceSafe.beginLocalSignOut(
+    createAuthSessionRemovalMatch({ sessions: [storedA] }),
+  );
+  try {
+    await pkceSafe.storage.removeItem(sessionKey);
+    expect(context.preservedDifferentSession).toBe(true);
+    expect(harness.store.get(sessionKey)).toBe(JSON.stringify(sessionC));
+    expect(harness.atomicCalls.some((call) => call.key === sessionKey)).toBe(true);
+    expect(harness.legacyRemoveCalls).not.toContain(sessionKey);
+  } finally {
+    pkceSafe.endLocalSignOut();
+  }
+});
+
+it("production adapter cleanup fails closed on non-JSON and unknown session formats (M1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const sessionA = makeStoredSession("user-a", "sess-a", "a");
+  const matchA = createAuthSessionRemovalMatch({ sessions: [sessionA] });
+  for (const raw of [
+    "opaque-token-c",
+    JSON.stringify({ foo: "bar" }),
+    JSON.stringify({ access_token: 42 }),
+    "[]",
+  ]) {
+    const harness = createAtomicBridgeHarness();
+    harness.store.set(sessionKey, raw);
+    const client = buildTestRendererClient(harness.bridge);
+    const result = await signOutLocalSessionIfSessionMatches(client, matchA);
+    expect(result.preservedUnparseableSession).toBe(true);
+    expect(result.preservedDifferentSession).toBe(true);
+    expect(harness.store.get(sessionKey)).toBe(raw);
+    expect(harness.legacyRemoveCalls).not.toContain(sessionKey);
+  }
+});
+
+it("production adapter removes same-lineage rotated A' but preserves same-account new login C (M2)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const sessionA = makeStoredSession("user-a", "sess-a", "a");
+  const rotatedA = makeStoredSession("user-a", "sess-a", "a-rotated");
+  const newLoginC = makeStoredSession("user-a", "sess-c", "c-new-login");
+  const staleMatch = createAuthSessionRemovalMatch({ sessions: [sessionA] });
+
+  // A' carries new access/refresh tokens but the same userId + session_id lineage.
+  const rotatedHarness = createAtomicBridgeHarness();
+  rotatedHarness.store.set(sessionKey, JSON.stringify(rotatedA));
+  const rotatedClient = buildTestRendererClient(rotatedHarness.bridge);
+  await signOutLocalSessionIfSessionMatches(rotatedClient, staleMatch);
+  expect(rotatedHarness.store.get(sessionKey)).toBeUndefined();
+
+  // Same account, fresh login: new session_id must not be deleted by the old cleanup.
+  const newLoginHarness = createAtomicBridgeHarness();
+  newLoginHarness.store.set(sessionKey, JSON.stringify(newLoginC));
+  const newLoginClient = buildTestRendererClient(newLoginHarness.bridge);
+  const preserved = await signOutLocalSessionIfSessionMatches(newLoginClient, staleMatch);
+  expect(preserved.preservedDifferentSession).toBe(true);
+  expect(newLoginHarness.store.get(sessionKey)).toBe(JSON.stringify(newLoginC));
+  expect(newLoginHarness.legacyRemoveCalls).not.toContain(sessionKey);
+});
+
+it("production adapter serializes concurrent local sign-outs so each keeps its own match context (N1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const sessionA = makeStoredSession("user-a", "sess-a", "a");
+  const sessionC = makeStoredSession("user-c", "sess-c", "c");
+  const harness = createAtomicBridgeHarness({ delayMs: 5 });
+  harness.store.set(sessionKey, JSON.stringify(sessionA));
+  const client = buildTestRendererClient(harness.bridge);
+  const matchC = createAuthSessionRemovalMatch({ sessions: [sessionC] });
+  const matchA = createAuthSessionRemovalMatch({ sessions: [sessionA] });
+
+  const [first, second] = await Promise.all([
+    signOutLocalSessionIfSessionMatches(client, matchC),
+    signOutLocalSessionIfSessionMatches(client, matchA),
+  ]);
+  // The first call keeps its own (mismatching) expected session and preserves A; only the
+  // second call, with A's own match, removes it. Without serialization the shared context
+  // stack would let the first call borrow A's match and report a wrong result.
+  expect(first.preservedDifferentSession).toBe(true);
+  expect(second.attempted).toBe(true);
+  expect(harness.store.get(sessionKey)).toBeUndefined();
+  expect(harness.atomicCalls.length).toBeGreaterThanOrEqual(2);
+  expect(harness.atomicCalls[0]?.match.accessTokens).toEqual([sessionC.access_token]);
+  expect(harness.atomicCalls[1]?.match.accessTokens).toEqual([sessionA.access_token]);
 });
 
 it("keeps the missing profile diagnostic code without displaying SQL instructions", async () => {

@@ -161,6 +161,7 @@ export const IPC_CHANNELS = {
     storageGetItem: "bower:auth:storageGetItem",
     storageSetItem: "bower:auth:storageSetItem",
     storageRemoveItem: "bower:auth:storageRemoveItem",
+    storageRemoveSessionIfMatches: "bower:auth:storageRemoveSessionIfMatches",
     storageClear: "bower:auth:storageClear",
     storageStatus: "bower:auth:storageStatus",
     startOAuth: "bower:auth:startOAuth",

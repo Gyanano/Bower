@@ -6,15 +6,19 @@ import {
   AiSettingsSchema,
   type AppInfo,
   type ApplyTasteAiProposalInput,
+  type AuthSessionRemovalMatch,
   type BoardEntity,
   type BowerDeepLink,
   type ColorFilteredInspirationItem,
   type ComponentDetail,
   type ComponentMeta,
+  createAuthSessionRemovalMatch,
   type DimensionTag,
+  doesSessionMatchRemoval,
   type ExtensionBridgeStatus,
   formatMediaSessionKey,
   GEMINI_API_ORIGIN,
+  hasAuthSessionRemovalCriteria,
   type InspirationMeta,
   normalizeHttpOrigin,
   type TasteDetail,
@@ -154,7 +158,7 @@ import {
 } from "@/lib/quota-state";
 import {
   createRendererSupabaseClient,
-  signOutLocalSessionIfTokenMatches,
+  signOutLocalSessionIfSessionMatches,
 } from "@/lib/supabase-client";
 import {
   aggregateCorpusPalette,
@@ -305,6 +309,19 @@ async function readClientSession(client: SupabaseClient | null): Promise<Session
   }
 }
 
+function buildSessionRemovalMatch(
+  sessions: Array<Session | null | undefined>,
+  tokens: Array<string | null | undefined> = [],
+): AuthSessionRemovalMatch {
+  return createAuthSessionRemovalMatch({ sessions, tokens });
+}
+
+function readPendingActionOrder(pending: PendingCopyAction | undefined): number | null {
+  const match = /^copy-(\d+)-/.exec(pending?.actionId ?? "");
+  const order = match ? Number(match[1]) : null;
+  return order !== null && Number.isFinite(order) ? order : null;
+}
+
 async function writeClipboardText(text: string): Promise<boolean> {
   try {
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -427,9 +444,16 @@ export function App() {
   const [authDialogOpen, setAuthDialogOpen] = useState(false);
   const [zeroQuotaOpen, setZeroQuotaOpen] = useState(false);
   const copyGuardRef = useRef(createSingleFlightRunner());
-  // Per-copy-action dispatch ledger. It deliberately lives outside quota UI state and is
-  // never reset by authEpoch clears/sign-out/identity switches: once a user copy action has
-  // sent consume_copy_quota it can never be auto-sent again by any later login/recovery.
+  // Set when a resume/manual copy dispatch arrives while the single-flight guard is busy.
+  // The guard's current owner retries the current pending action after releasing it.
+  const copyResumeQueuedRef = useRef(false);
+  const resumePendingCopyRef = useRef<() => Promise<void>>(async () => undefined);
+  // Per-copy-action dispatch ledger. Together with state.pending this is mount-local memory
+  // only (never persisted); remounting/refreshing cannot auto-replay a copy because the
+  // pending action itself is not restored from storage. Once a user copy action has sent
+  // consume_copy_quota it can never be auto-sent again by any later login/recovery within
+  // this mount. Settled entries are pruned past a small bound (N2) so the map cannot grow
+  // without limit; dispatched/in-flight and current-pending entries are always kept.
   const copyActionLedgerRef = useRef<Map<string, "dispatched" | "settled">>(new Map());
   const quotaVersionRef = useRef(0);
   const syncRequestSeqRef = useRef(0);
@@ -718,11 +742,55 @@ export function App() {
     [commitQuotaState],
   );
 
+  const markCopyActionDispatched = useCallback((actionId: string) => {
+    if (!copyActionLedgerRef.current.has(actionId)) {
+      copyActionLedgerRef.current.set(actionId, "dispatched");
+    }
+  }, []);
+
+  const markCopyActionSettled = useCallback((actionId: string) => {
+    const ledger = copyActionLedgerRef.current;
+    ledger.set(actionId, "settled");
+    const settledLimit = 32;
+    if (ledger.size <= settledLimit * 2) {
+      return;
+    }
+    const protectedPendingId = quotaStateRef.current.pending?.actionId;
+    for (const [entryId, status] of ledger) {
+      if (ledger.size <= settledLimit) {
+        break;
+      }
+      if (status === "settled" && entryId !== actionId && entryId !== protectedPendingId) {
+        ledger.delete(entryId);
+      }
+    }
+  }, []);
+
   const mergeCopyResultState = useCallback(
-    (prev: QuotaState, resultState: QuotaState, actionId: string): QuotaState => {
-      // A newer pending action must never be erased by an older copy response.
-      if (prev.pending && prev.pending.actionId !== actionId && resultState.pending === null) {
-        return { ...resultState, pending: prev.pending };
+    (prev: QuotaState, resultState: QuotaState, requestPending?: PendingCopyAction): QuotaState => {
+      const actionId = requestPending?.actionId ?? "";
+      if (!prev.pending || !actionId || prev.pending.actionId === actionId) {
+        return resultState;
+      }
+      const prevOrder = readPendingActionOrder(prev.pending);
+      const currentOrder = readPendingActionOrder(requestPending);
+      const prevPendingIsNewer =
+        prevOrder !== null && currentOrder !== null ? prevOrder > currentOrder : false;
+      // Only a genuinely newer un-dispatched pending action survives an older response.
+      // A valid terminal result for a newer action never resurrects (or retains) an older
+      // un-dispatched pending action: it is cleared/invalidated instead.
+      if (resultState.pending === null) {
+        return prevPendingIsNewer ? { ...resultState, pending: prev.pending } : resultState;
+      }
+      if (prevPendingIsNewer) {
+        const resultOrder = readPendingActionOrder(resultState.pending);
+        if (
+          resultState.pending.actionId === actionId ||
+          resultOrder === null ||
+          (prevOrder !== null && resultOrder < prevOrder)
+        ) {
+          return { ...resultState, pending: prev.pending };
+        }
       }
       return resultState;
     },
@@ -731,9 +799,8 @@ export function App() {
 
   const applyCopyResult = useCallback(
     (result: QuotaCopyExecutionResult, requestPending?: PendingCopyAction) => {
-      const actionId = requestPending?.actionId ?? "";
       const applyState = () => {
-        commitQuotaState((prev) => mergeCopyResultState(prev, result.state, actionId));
+        commitQuotaState((prev) => mergeCopyResultState(prev, result.state, requestPending));
       };
       if (result.outcome === "allowed") {
         applyState();
@@ -754,7 +821,7 @@ export function App() {
       }
       if (result.outcome === "auth-required") {
         commitQuotaState((prev) => ({
-          ...mergeCopyResultState(prev, result.state, actionId),
+          ...mergeCopyResultState(prev, result.state, requestPending),
           authenticated: false,
           mode: "Guest",
           pending: requestPending ?? prev.pending,
@@ -887,7 +954,7 @@ export function App() {
     ) => {
       const wasDispatched = copyActionLedgerRef.current.has(pending.actionId);
       if (wasDispatched) {
-        copyActionLedgerRef.current.set(pending.actionId, "settled");
+        markCopyActionSettled(pending.actionId);
       }
       if (!isCopyIdentityCurrent(identity)) {
         // Identity changed while the response was in flight (or recovery failed): discard
@@ -903,7 +970,36 @@ export function App() {
         handleAuthDialogCloseRef.current();
       }
     },
-    [applyCopyResult, clearPendingCopyForAction, isCopyIdentityCurrent],
+    [applyCopyResult, clearPendingCopyForAction, isCopyIdentityCurrent, markCopyActionSettled],
+  );
+
+  const runCopyGuarded = useCallback(
+    async (key: string, task: () => Promise<void>): Promise<boolean> => {
+      const drainQueuedCopy = () => {
+        if (copyResumeQueuedRef.current) {
+          copyResumeQueuedRef.current = false;
+          void resumePendingCopyRef.current();
+        }
+      };
+      let outcome: { ran: boolean };
+      try {
+        outcome = await copyGuardRef.current.run(key, task);
+      } catch (error) {
+        // The guard is released in its finally; never lose a queued continuation.
+        drainQueuedCopy();
+        throw error;
+      }
+      if (!outcome.ran) {
+        // Single-flight busy must never silently drop an auto-resume or manual copy
+        // request. The guard's current owner drains this flag after releasing the guard;
+        // the action ledger still prevents re-sending any already-dispatched actionId.
+        copyResumeQueuedRef.current = true;
+        return false;
+      }
+      drainQueuedCopy();
+      return true;
+    },
+    [],
   );
 
   const resumePendingCopy = useCallback(async () => {
@@ -924,7 +1020,7 @@ export function App() {
     if (authRecoveryRef.current || authAttemptsInFlightRef.current.size > 0) {
       return;
     }
-    await copyGuardRef.current.run(`resume:${pending.actionId}`, async () => {
+    await runCopyGuarded(`resume:${pending.actionId}`, async () => {
       const live = quotaStateRef.current;
       const activePending = live.pending;
       if (!activePending || activePending.actionId !== pending.actionId || !live.authenticated) {
@@ -955,9 +1051,7 @@ export function App() {
         accessToken: identity.accessToken,
         verifyIdentity: () => verifyCopyIdentityCurrent(identity),
         beforeConsume: () => {
-          if (!copyActionLedgerRef.current.has(pending.actionId)) {
-            copyActionLedgerRef.current.set(pending.actionId, "dispatched");
-          }
+          markCopyActionDispatched(pending.actionId);
         },
       });
       finalizeCopyResult(pending, identity, result);
@@ -965,9 +1059,12 @@ export function App() {
   }, [
     clearPendingCopyForAction,
     finalizeCopyResult,
+    markCopyActionDispatched,
     resolveCopyIdentity,
+    runCopyGuarded,
     verifyCopyIdentityCurrent,
   ]);
+  resumePendingCopyRef.current = resumePendingCopy;
 
   const syncAuthSession = useCallback(
     async (session: Session | null, options?: { attemptId?: number }): Promise<boolean> => {
@@ -1129,50 +1226,64 @@ export function App() {
   const discardStoredSessionIfMatches = useCallback(
     async (
       client: SupabaseClient | null,
-      matches: (stored: Session) => boolean,
+      match: AuthSessionRemovalMatch | null,
       canClear: () => boolean,
     ): Promise<boolean> => {
       if (!client || !canClear()) {
         return false;
       }
+      const isStaleSession = (stored: Session): boolean => {
+        if (match === null) {
+          return true;
+        }
+        return doesSessionMatchRemoval(stored, match);
+      };
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (!canClear()) {
           return false;
         }
         const stored = await readClientSession(client);
-        if (!stored || !matches(stored)) {
+        if (!stored || !isStaleSession(stored)) {
           return attempt > 0;
         }
         if (!canClear()) {
           return false;
         }
-        const expectedTokens = new Set<string>();
-        if (stored.access_token) {
-          expectedTokens.add(stored.access_token);
-        }
-        if (expectedTokens.size === 0) {
+        // Session-lineage guarded atomic removal: production storage routes the session
+        // key through main's compare-and-remove IPC, matching userId + JWT session_id
+        // (rotated tokens stay in the same lineage) and exact tokens. A newer login
+        // (including the same account with a new session_id) is preserved. `null` means
+        // "any observed session" (abandoned recovery), so derive the match from this read.
+        const removalMatch = match ?? buildSessionRemovalMatch([stored]);
+        if (!hasAuthSessionRemovalCriteria(removalMatch)) {
           return false;
         }
         authRecoverySigningOutRef.current = true;
         try {
-          // Token-guarded atomic removal: the storage adapter re-reads the persisted slot
-          // and refuses to delete if a newer/different session (for example C) landed after
-          // the read above. This must work even while a recovery lock is held.
-          await withTimeout(signOutLocalSessionIfTokenMatches(client, expectedTokens), 1500);
+          // This must work even while a recovery lock is held.
+          const signOutResult = await withTimeout(
+            signOutLocalSessionIfSessionMatches(client, removalMatch),
+            1500,
+          );
+          if (signOutResult?.preservedUnparseableSession) {
+            // Fail-closed: malformed/unknown storage was preserved for inspection, never
+            // silently deleted. Readback below decides whether a usable stale session remains.
+            console.warn("[auth] preserved unreadable stored session during cleanup");
+          }
         } catch {
           // Verify storage below even if the SDK signOut wrapper timed out.
         } finally {
           authRecoverySigningOutRef.current = false;
         }
         const after = await readClientSession(client);
-        if (!after || !matches(after)) {
+        if (!after || !isStaleSession(after)) {
           // Confirm cleanup by re-reading: null or a legitimately newer session is fine;
-          // a persisted session matching the stale predicate is not.
+          // a persisted session matching the stale lineage is not.
           return true;
         }
       }
       const residual = await readClientSession(client);
-      return !residual || !matches(residual);
+      return !residual || !isStaleSession(residual);
     },
     [],
   );
@@ -1192,19 +1303,18 @@ export function App() {
           return;
         }
       }
-      const ownedTokens = new Set<string>();
-      if (expectedActive?.access_token) ownedTokens.add(expectedActive.access_token);
-      for (const token of extraTokens) {
-        if (token) ownedTokens.add(token);
-      }
+      const ownedMatch = buildSessionRemovalMatch(expectedActive ? [expectedActive] : [], [
+        ...extraTokens,
+      ]);
+      const removalTarget = hasAuthSessionRemovalCriteria(ownedMatch) ? ownedMatch : null;
       clearAuthIdentityState();
       const clearedEpoch = authEpochRef.current;
       await discardStoredSessionIfMatches(
         client,
-        (stored) => ownedTokens.size === 0 || ownedTokens.has(stored.access_token ?? ""),
+        removalTarget,
         // Cleanup must not be blocked by authRecoveryRef: a recovery continuation that
         // settles late can call failClosed while still inside the recovery lock. Generation
-        // + token guards keep a newer login/session from being deleted.
+        // + session-lineage/token guards keep a newer login/session from being deleted.
         () => activeSessionRef.current === null && authEpochRef.current === clearedEpoch,
       );
       pushStatusToast("info", "登录状态已失效", "请重新登录后再继续");
@@ -1272,12 +1382,13 @@ export function App() {
         void raw.then(
           (value) => {
             const returned = value?.data?.session ?? null;
-            const tokens = new Set<string>();
-            if (activeToken) tokens.add(activeToken);
-            if (returned?.access_token) tokens.add(returned.access_token);
+            const timeoutMatch = buildSessionRemovalMatch(
+              [active, returned],
+              [activeToken, returned?.access_token],
+            );
             void discardStoredSessionIfMatches(
               client,
-              (stored) => tokens.has(stored.access_token ?? ""),
+              timeoutMatch,
               () => authEpochRef.current !== expectedEpoch || activeSessionRef.current !== active,
             ).catch(() => undefined);
           },
@@ -1305,6 +1416,10 @@ export function App() {
         return;
       }
       const failedToken = failedSession?.access_token ?? "";
+      const failedRemovalMatch = buildSessionRemovalMatch(
+        failedSession ? [failedSession] : [],
+        failedToken ? [failedToken] : [],
+      );
       const active = activeSessionRef.current;
       if (active && !(failedToken !== "" && activeSessionTokenRef.current === failedToken)) {
         // A legitimate active identity (for example the previous account) wins: never sign it
@@ -1333,7 +1448,7 @@ export function App() {
         if (stored && failedToken !== "" && stored.access_token === failedToken) {
           await discardStoredSessionIfMatches(
             client,
-            (candidate) => (candidate.access_token ?? "") === failedToken,
+            failedRemovalMatch,
             () => authAttemptRef.current?.id === pendingNow.id,
           );
         }
@@ -1342,8 +1457,7 @@ export function App() {
       if (stored && !activeSessionRef.current) {
         await discardStoredSessionIfMatches(
           client,
-          (candidate) =>
-            failedToken !== "" ? (candidate.access_token ?? "") === failedToken : true,
+          failedToken !== "" ? failedRemovalMatch : null,
           () =>
             activeSessionRef.current === null &&
             (!authAttemptRef.current || authAttemptRef.current.id === attemptId),
@@ -1419,9 +1533,9 @@ export function App() {
             }
           };
           const discardMatchingStoredSession = async (
-            matches: (stored: Session) => boolean,
+            match: AuthSessionRemovalMatch | null,
             canClear: () => boolean,
-          ): Promise<boolean> => discardStoredSessionIfMatches(authClient, matches, canClear);
+          ): Promise<boolean> => discardStoredSessionIfMatches(authClient, match, canClear);
           const reconcileSettledRestore = async (
             restored: Session | null,
             staleActualToken: string | null,
@@ -1462,21 +1576,20 @@ export function App() {
               }
               return;
             }
-            const ownedTokens = new Set<string>();
-            if (restored?.access_token) ownedTokens.add(restored.access_token);
-            if (target?.access_token) ownedTokens.add(target.access_token);
-            if (staleActualToken) ownedTokens.add(staleActualToken);
+            const ownedMatch = buildSessionRemovalMatch([restored, target], [staleActualToken]);
             if (authAttemptRef.current) {
-              await discardMatchingStoredSession(
-                (stored) => ownedTokens.has(stored.access_token ?? ""),
-                () => activeSessionRef.current === null,
-              );
+              if (hasAuthSessionRemovalCriteria(ownedMatch)) {
+                await discardMatchingStoredSession(
+                  ownedMatch,
+                  () => activeSessionRef.current === null,
+                );
+              }
               return;
             }
             // Recovery was interrupted or abandoned with no active identity and no pending
             // login: no stored session from this restore may survive to auto-login later.
             await discardMatchingStoredSession(
-              () => true,
+              null,
               () => activeSessionRef.current === null && authAttemptRef.current === null,
             );
           };
@@ -1526,11 +1639,12 @@ export function App() {
                   // clears the late restored target or re-asserts a newer active login.
                   clearAuthIdentityState();
                 }
-                const staleTokens = new Set<string>();
-                if (staleActualToken) staleTokens.add(staleActualToken);
-                if (target.access_token) staleTokens.add(target.access_token);
+                const staleMatch = buildSessionRemovalMatch(
+                  [target],
+                  [staleActualToken, target.access_token],
+                );
                 void discardMatchingStoredSession(
-                  (stored) => staleTokens.has(stored.access_token ?? ""),
+                  staleMatch,
                   () => activeSessionRef.current === null,
                 ).catch(() => undefined);
                 return;
@@ -1563,16 +1677,11 @@ export function App() {
                 if (storedMatchesRestore) {
                   actual = stored;
                 } else {
-                  const ownedTokens = new Set<string>();
-                  if (target.access_token) ownedTokens.add(target.access_token);
-                  if (staleActualToken) ownedTokens.add(staleActualToken);
-                  if (restoredSession.access_token) {
-                    ownedTokens.add(restoredSession.access_token);
-                  }
-                  await discardMatchingStoredSession(
-                    (candidate) => ownedTokens.has(candidate.access_token ?? ""),
-                    () => recoveryStillCurrent(),
+                  const ownedMatch = buildSessionRemovalMatch(
+                    [target, restoredSession],
+                    [staleActualToken],
                   );
+                  await discardMatchingStoredSession(ownedMatch, () => recoveryStillCurrent());
                   if (recoveryStillCurrent()) {
                     clearAuthIdentityState();
                     pushStatusToast("info", "请重新登录", "登录会话恢复失败，请重新认证后继续");
@@ -1582,14 +1691,11 @@ export function App() {
               } else {
                 // The restore failed (error/timeout/mismatch): never trust any leftover stored
                 // session from this attempt; clear it and require fresh authentication.
-                const ownedTokens = new Set<string>();
-                if (target.access_token) ownedTokens.add(target.access_token);
-                if (staleActualToken) ownedTokens.add(staleActualToken);
-                if (restoredSession?.access_token) ownedTokens.add(restoredSession.access_token);
-                await discardMatchingStoredSession(
-                  (candidate) => ownedTokens.has(candidate.access_token ?? ""),
-                  () => recoveryStillCurrent(),
+                const ownedMatch = buildSessionRemovalMatch(
+                  [target, restoredSession],
+                  [staleActualToken],
                 );
+                await discardMatchingStoredSession(ownedMatch, () => recoveryStillCurrent());
                 if (recoveryStillCurrent()) {
                   clearAuthIdentityState();
                   pushStatusToast("info", "请重新登录", "登录会话恢复失败，请重新认证后继续");
@@ -1609,9 +1715,8 @@ export function App() {
             return;
           }
           if (actual?.user?.id) {
-            await discardMatchingStoredSession(
-              (stored) => (stored.access_token ?? "") === (actual?.access_token ?? ""),
-              () => recoveryStillCurrent(),
+            await discardMatchingStoredSession(buildSessionRemovalMatch([actual]), () =>
+              recoveryStillCurrent(),
             );
           }
           if (recoveryStillCurrent()) {
@@ -1702,14 +1807,15 @@ export function App() {
         return;
       }
       const cleanupEpoch = authEpochRef.current;
-      // Re-read storage immediately before local cleanup and match the exact stale token so a
-      // narrower race cannot delete a freshly written C session.
+      // Re-read storage immediately before local cleanup and match the exact stale session
+      // lineage (userId + JWT session_id / tokens) so a narrower race cannot delete a freshly
+      // written C login, while a same-login rotation of the stale session is still cleared.
+      const cleanupMatch = matchesStaleToken
+        ? buildSessionRemovalMatch([staleSession], [staleToken])
+        : buildSessionRemovalMatch([actual], [actualToken]);
       await discardStoredSessionIfMatches(
         client,
-        (stored) =>
-          matchesStaleToken
-            ? (stored.access_token ?? "") === staleToken
-            : (stored.access_token ?? "") === actualToken && stored.user?.id === staleUserId,
+        cleanupMatch,
         () =>
           activeSessionRef.current === null &&
           authEpochRef.current === cleanupEpoch &&
@@ -1821,9 +1927,7 @@ export function App() {
               }
               await discardStoredSessionIfMatches(
                 client,
-                (candidate) =>
-                  (candidate.access_token ?? "") === (stored?.access_token ?? "") &&
-                  candidate.user?.id === actualUserId,
+                buildSessionRemovalMatch([stored]),
                 () =>
                   authEpochRef.current === canceledEpoch &&
                   !profileReadyRef.current &&
@@ -1855,7 +1959,14 @@ export function App() {
         return;
       }
       const pending = gate.pending;
-      await copyGuardRef.current.run(`copy:${pending.actionId}`, async () => {
+      // A manual authenticated copy becomes the current pending action immediately: it
+      // supersedes any older un-dispatched pending action (so a later resume cannot replay
+      // the old one) and lets a single-flight-busy request drain after the current owner.
+      commitQuotaState(
+        (prev) => (prev.pending?.actionId === pending.actionId ? prev : { ...prev, pending }),
+        { bumpVersion: false },
+      );
+      await runCopyGuarded(`copy:${pending.actionId}`, async () => {
         if (copyActionLedgerRef.current.has(pending.actionId)) {
           return;
         }
@@ -1875,9 +1986,7 @@ export function App() {
           accessToken: identity.accessToken,
           verifyIdentity: () => verifyCopyIdentityCurrent(identity),
           beforeConsume: () => {
-            if (!copyActionLedgerRef.current.has(pending.actionId)) {
-              copyActionLedgerRef.current.set(pending.actionId, "dispatched");
-            }
+            markCopyActionDispatched(pending.actionId);
           },
         });
         finalizeCopyResult(pending, identity, result);
@@ -1886,8 +1995,10 @@ export function App() {
     [
       commitQuotaState,
       finalizeCopyResult,
+      markCopyActionDispatched,
       pushStatusToast,
       resolveCopyIdentity,
+      runCopyGuarded,
       verifyCopyIdentityCurrent,
     ],
   );

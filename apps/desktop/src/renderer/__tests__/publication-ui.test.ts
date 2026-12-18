@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import type {
-  BowerHostBridge,
-  ComponentDetail,
-  ComponentMeta,
-  VaultSessionRef,
+import {
+  type AuthSessionRemovalMatch,
+  type BowerHostBridge,
+  type ComponentDetail,
+  type ComponentMeta,
+  doesSessionMatchRemoval,
+  type VaultSessionRef,
 } from "@bower/shared";
 import type { Session, SupabaseClient } from "@supabase/supabase-js";
 import * as React from "react";
@@ -39,6 +41,12 @@ import {
 } from "./mini-dom-harness";
 
 const supabaseMock = vi.hoisted(() => ({ current: null as SupabaseClient | null }));
+
+function makeFakeSessionJwt(payload: Record<string, unknown>, suffix: string): string {
+  const encode = (value: unknown) =>
+    Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+  return `${encode({ alg: "HS256", typ: "JWT" })}.${encode(payload)}.${suffix}`;
+}
 vi.mock("@/lib/supabase-client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/supabase-client")>();
   return {
@@ -467,6 +475,12 @@ class FakeSupabaseClient {
   private sessionsByToken = new Map<string, Session>();
   private listeners = new Set<(event: string, session: Session | null) => void>();
   private sessionSeq = 0;
+  private jwtLineageByEmail = new Map<string, string>();
+
+  /** Makes subsequent password/otp sessions for this email carry a JWT session_id claim. */
+  useJwtLineage(email: string, sessionId: string) {
+    this.jwtLineageByEmail.set(email.trim().toLowerCase(), sessionId);
+  }
 
   private userIdentity(email: string) {
     const normalized = email.trim().toLowerCase();
@@ -480,9 +494,23 @@ class FakeSupabaseClient {
     const normalized = email.trim().toLowerCase();
     const user = this.userIdentity(normalized);
     this.sessionSeq += 1;
+    const lineage = this.jwtLineageByEmail.get(normalized);
+    const accessToken = lineage
+      ? makeFakeSessionJwt(
+          {
+            sub: user.id,
+            session_id: lineage,
+            exp: Math.floor(Date.now() / 1000) + 3600,
+          },
+          `sig-${this.sessionSeq}`,
+        )
+      : `${user.id}-token-${this.sessionSeq}`;
+    const refreshToken = lineage
+      ? `${user.id}-refresh-${lineage}-${this.sessionSeq}`
+      : `${user.id}-refresh-${this.sessionSeq}`;
     const session = {
-      access_token: `${user.id}-token-${this.sessionSeq}`,
-      refresh_token: `${user.id}-refresh-${this.sessionSeq}`,
+      access_token: accessToken,
+      refresh_token: refreshToken,
       token_type: "bearer",
       expires_in: 3600,
       expires_at: Math.floor(Date.now() / 1000) + 3600,
@@ -498,6 +526,48 @@ class FakeSupabaseClient {
     } as unknown as Session;
     this.sessionsByToken.set(session.access_token, session);
     return session;
+  }
+
+  /**
+   * Session whose access token is an unsigned JWT carrying Supabase's `sub` + `session_id`
+   * claims. A refresh rotation keeps `session_id`; a new login gets a new one.
+   */
+  createJwtSessionForEmail(email: string, sessionId: string): Session {
+    const normalized = email.trim().toLowerCase();
+    const user = this.userIdentity(normalized);
+    this.sessionSeq += 1;
+    const accessToken = makeFakeSessionJwt(
+      {
+        sub: user.id,
+        session_id: sessionId,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      },
+      `sig-${this.sessionSeq}`,
+    );
+    const session = {
+      access_token: accessToken,
+      refresh_token: `${user.id}-refresh-${sessionId}-${this.sessionSeq}`,
+      token_type: "bearer",
+      expires_in: 3600,
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+      user: {
+        id: user.id,
+        email: normalized,
+        aud: "authenticated",
+        role: "authenticated",
+        app_metadata: {},
+        user_metadata: { full_name: user.name },
+        created_at: "2026-12-19T00:00:00.000Z",
+      },
+    } as unknown as Session;
+    this.sessionsByToken.set(session.access_token, session);
+    return session;
+  }
+
+  /** Simulates a token refresh rotation: new access/refresh tokens, same session_id. */
+  rotateSessionLineage(session: Session, sessionId: string): Session {
+    const rotated = this.createJwtSessionForEmail(session.user.email ?? "a@example.com", sessionId);
+    return rotated;
   }
 
   private userIdForAccessToken(token: string | null): string | null {
@@ -657,6 +727,24 @@ class FakeSupabaseClient {
       await this.persistSession(null);
       await this.notify("SIGNED_OUT", null);
       return { error: null };
+    },
+    signOutLocalIfSessionMatches: async (match: AuthSessionRemovalMatch) => {
+      if (this.beforeGuardedSignOutLocal) {
+        const hook = this.beforeGuardedSignOutLocal;
+        this.beforeGuardedSignOutLocal = null;
+        await hook();
+      }
+      const current = this.currentSession;
+      if (!current) {
+        return { attempted: false, preservedDifferentSession: false };
+      }
+      if (!doesSessionMatchRemoval(current, match)) {
+        return { attempted: false, preservedDifferentSession: true };
+      }
+      this.signOutCalls += 1;
+      await this.persistSession(null);
+      await this.notify("SIGNED_OUT", null);
+      return { attempted: true, preservedDifferentSession: false };
     },
     signOutLocalIfTokenMatches: async (expectedAccessTokens: ReadonlySet<string>) => {
       if (this.beforeGuardedSignOutLocal) {
@@ -915,6 +1003,7 @@ function createFakeHostBridge(
       storageGetItem: async () => null,
       storageSetItem: async () => undefined,
       storageRemoveItem: async () => undefined,
+      storageRemoveSessionIfMatches: async () => ({ removed: false, outcome: "absent" }),
       storageClear: async () => undefined,
       startOAuth: async () => ({ redirectUrl: "http://127.0.0.1/callback" }),
       waitOAuthCallback: async () => ({ code: "oauth-code" }),
@@ -1197,6 +1286,36 @@ async function openFablePromptCopyForGuest(dom: ReturnType<typeof setupMiniDom>)
     () => byTestId(dom.container, "quota-login-dialog").length > 0,
     "copy login dialog did not open",
   );
+}
+
+async function openFablePromptCopyButton(dom: ReturnType<typeof setupMiniDom>) {
+  const effectsNav = findMiniElements(
+    dom.container,
+    (el) => el.tagName === "BUTTON" && el.textContent.trim() === "特效库",
+  )[0];
+  if (effectsNav) {
+    await clickElement(effectsNav);
+    await flushApp(4);
+  }
+  await waitForMini(
+    () => byTestId(dom.container, "fable-effects-page").length > 0,
+    "fable effects page did not open",
+  );
+  const card = findMiniElements(
+    dom.container,
+    (el) => el.tagName === "BUTTON" && (el.getAttribute("aria-label") ?? "").startsWith("打开 "),
+  )[0];
+  if (card) {
+    await clickElement(card);
+    await flushApp(4);
+  }
+  await waitForMini(
+    () => findButtonByText(dom.container, "复制 AI Prompt") !== undefined,
+    "copy AI prompt button did not appear",
+  );
+  const button = findButtonByText(dom.container, "复制 AI Prompt");
+  if (!button) throw new Error("copy button missing");
+  return button;
 }
 
 const ALLOWED_COPY_RESPONSE: FakeRpcResponse = {
@@ -3041,6 +3160,195 @@ it("token-guarded cleanup preserves a newer C session written after the last rea
     mounted.dom.restore();
   }
 }, 15000);
+
+it("cleanup removes a same-lineage rotated session A' so remount stays Guest (M2)", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.useJwtLineage("a@example.com", "sess-a");
+  const detail = makeEntryDetail({ slug: "fable-m2-rotated-cleanup", name: "Fable Draft" });
+  let mounted = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(mounted.dom, "a@example.com", "secret-a", "Alice");
+    const setGate = fake.deferSetSession();
+    await fake.activateSession(fake.createSessionForEmail("c@example.com"), "SIGNED_IN");
+    await flushApp(4);
+    await loginWithPassword(mounted.dom, "c@example.com", "secret-c", "Carol");
+    const cSession = fake.currentSession;
+    if (!cSession) throw new Error("expected C session");
+    fake.failSetSessionForToken(cSession.access_token, {
+      name: "AuthApiError",
+      code: "AUTH_SESSION_ERROR",
+      message: "reassert C failed",
+    });
+    // The stale session is rotated by SDK refresh during cleanup: new access/refresh
+    // tokens, same userId + session_id lineage as old A.
+    const rotatedA = fake.createJwtSessionForEmail("a@example.com", "sess-a");
+    fake.beforeGuardedSignOutLocal = () => {
+      fake.setCurrentSessionSilently(rotatedA);
+    };
+    await React.act(async () => {
+      setGate.resolve();
+      await Promise.resolve();
+    });
+    await flushApp(16);
+
+    expect(fake.currentSession).toBeNull();
+    expect(accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(mounted.dom.container.textContent).not.toContain("Alice");
+
+    mounted.dom.restore();
+    mounted = await mountRealApp({ entry: "fable", detail, client: fake });
+    await flushApp(10);
+    expect(fake.currentSession).toBeNull();
+    expect(accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(mounted.dom.container.textContent).not.toContain("Alice");
+  } finally {
+    mounted.dom.restore();
+  }
+}, 15000);
+
+it("cleanup preserves a same-account fresh login C with a new session_id and remounts as C (M2)", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.useJwtLineage("a@example.com", "sess-a");
+  const detail = makeEntryDetail({ slug: "fable-m2-same-account-relogin", name: "Fable Draft" });
+  let mounted = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(mounted.dom, "a@example.com", "secret-a", "Alice");
+    const setGate = fake.deferSetSession();
+    await fake.activateSession(fake.createSessionForEmail("c@example.com"), "SIGNED_IN");
+    await flushApp(4);
+    await loginWithPassword(mounted.dom, "c@example.com", "secret-c", "Carol");
+    const cSession = fake.currentSession;
+    if (!cSession) throw new Error("expected C session");
+    fake.failSetSessionForToken(cSession.access_token, {
+      name: "AuthApiError",
+      code: "AUTH_SESSION_ERROR",
+      message: "reassert C failed",
+    });
+    // Fresh login for the old account: same userId as A but a brand-new session_id.
+    const freshSameAccountLogin = fake.createJwtSessionForEmail("a@example.com", "sess-c-new");
+    fake.beforeGuardedSignOutLocal = () => {
+      fake.setCurrentSessionSilently(freshSameAccountLogin);
+    };
+    await React.act(async () => {
+      setGate.resolve();
+      await Promise.resolve();
+    });
+    await flushApp(16);
+
+    // The old cleanup (C failed + stale A) must not delete the fresh same-account login.
+    expect(fake.currentSession?.access_token).toBe(freshSameAccountLogin.access_token);
+
+    mounted.dom.restore();
+    mounted = await mountRealApp({ entry: "fable", detail, client: fake });
+    await flushApp(12);
+    await waitForAccountAuthenticated(mounted.dom, "Alice");
+    expect(fake.currentSession?.access_token).toBe(freshSameAccountLogin.access_token);
+    expect(fake.currentSession?.user.id).toBe("user-a");
+  } finally {
+    mounted.dom.restore();
+  }
+}, 15000);
+
+it("single-flight busy resume is queued and a manual copy after old A fails does not double-consume (M3)", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
+  const clipboard = installFakeClipboard();
+  const detail = makeEntryDetail({ slug: "fable-m3-guard-busy", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const copyButtonA = await openFablePromptCopyButton(dom);
+    const rpcGateA = createDeferred<void>();
+    fake.rpcGate = rpcGateA;
+    await clickElement(copyButtonA);
+    await flushApp(4);
+    await waitForMini(
+      () => fake.rpcCalls.filter((call) => call.name === "consume_copy_quota").length === 1,
+      "stale A consume did not start",
+    );
+    expect(
+      fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")[0]?.sessionUserId,
+    ).toBe("user-a");
+
+    // Switch to Guest while A's consume still owns the single-flight copy guard.
+    await openAccountPopover(dom);
+    const signout = byTestId(dom.container, "account-signout-button")[0];
+    expect(signout).toBeDefined();
+    await clickElement(signout);
+    await flushApp(10);
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+
+    // Guest clicks copy (P1 pending), then C logs in while the guard is still busy.
+    const guestCopyButton = findButtonByText(dom.container, "复制 AI Prompt");
+    expect(guestCopyButton).toBeDefined();
+    await clickElement(guestCopyButton);
+    await flushApp(3);
+    await waitForMini(
+      () => byTestId(dom.container, "quota-login-dialog").length > 0,
+      "copy login dialog did not open",
+    );
+    await submitPasswordLogin(dom, "c@example.com", "secret-c");
+    await flushApp(8);
+    await waitForAccountAuthenticated(dom, "Carol");
+    expect(clipboard.writes).toHaveLength(0);
+    expect(
+      fake.rpcCalls.filter(
+        (call) => call.name === "consume_copy_quota" && call.sessionUserId === "user-c",
+      ),
+    ).toHaveLength(0);
+
+    // Release A and click copy manually once before the queued resume can dispatch P1.
+    const manualCopyButton = findButtonByText(dom.container, "复制 AI Prompt");
+    expect(manualCopyButton).toBeDefined();
+    fake.rpcGate = null;
+    await React.act(async () => {
+      rpcGateA.resolve();
+      manualCopyButton?.dispatchEvent(
+        createMiniDispatchEvent("click", { bubbles: true, cancelable: true }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await flushApp(16);
+    await waitForMini(
+      () => clipboard.writes.length === 1,
+      "manual copy after guard release did not write the clipboard once",
+    );
+
+    const cConsumeCalls = () =>
+      fake.rpcCalls.filter(
+        (call) =>
+          call.name === "consume_copy_quota" &&
+          (call.sessionUserId === "user-c" || call.fetchedTokenUserId === "user-c"),
+      );
+    expect(cConsumeCalls()).toHaveLength(1);
+    expect(clipboard.writes).toHaveLength(1);
+    const consumesAfterManual = fake.rpcCalls.filter(
+      (call) => call.name === "consume_copy_quota",
+    ).length;
+    expect(consumesAfterManual).toBe(2); // stale A (discarded) + one C consume
+
+    // Further login/recovery triggers must never re-dispatch the old pending P1.
+    await fake.auth.signOut();
+    await flushApp(8);
+    await loginWithPassword(dom, "c@example.com", "secret-c", "Carol");
+    await flushApp(12);
+    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(
+      consumesAfterManual,
+    );
+    expect(cConsumeCalls()).toHaveLength(1);
+    expect(clipboard.writes).toHaveLength(1);
+  } finally {
+    clipboard.restore();
+    dom.restore();
+  }
+}, 20000);
 
 it("wires App, both studio entries, and the drawer through the same publication source and submit handler", () => {
   const rendererRoot = path.resolve(import.meta.dirname, "..");

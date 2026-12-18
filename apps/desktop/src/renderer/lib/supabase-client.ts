@@ -1,4 +1,12 @@
-import type { BowerHostBridge } from "@bower/shared";
+import {
+  type AuthSessionRemovalMatch,
+  type AuthStorageRemovalResult,
+  type BowerHostBridge,
+  createAuthSessionRemovalMatch,
+  doesSessionMatchRemoval,
+  evaluateAuthStorageRemoval,
+  hasAuthSessionRemovalCriteria,
+} from "@bower/shared";
 import { createClient, type SupabaseClient, type SupportedStorage } from "@supabase/supabase-js";
 
 export interface SupabaseEnvLike {
@@ -52,7 +60,18 @@ export function resolveSupabaseConfig(
   };
 }
 
-export function createMemoryStorageAdapter(): SupportedStorage {
+export interface AtomicSessionRemovalStorage extends SupportedStorage {
+  /**
+   * Synchronous compare-and-remove primitive. In production this is an atomic main-process
+   * IPC handler; the in-memory adapter implements the same fail-closed evaluation.
+   */
+  removeSessionIfMatches?: (
+    key: string,
+    match: AuthSessionRemovalMatch,
+  ) => Promise<AuthStorageRemovalResult> | AuthStorageRemovalResult;
+}
+
+export function createMemoryStorageAdapter(): AtomicSessionRemovalStorage {
   const store = new Map<string, string>();
   return {
     getItem: (key) => store.get(key) ?? null,
@@ -62,17 +81,25 @@ export function createMemoryStorageAdapter(): SupportedStorage {
     removeItem: (key) => {
       store.delete(key);
     },
+    removeSessionIfMatches: (key, match) => {
+      const outcome = evaluateAuthStorageRemoval(key, store.get(key) ?? null, match);
+      if (outcome === "removed") {
+        store.delete(key);
+        return { removed: true, outcome };
+      }
+      return { removed: false, outcome };
+    },
   };
 }
 
 export function createPreloadStorageAdapter(
   bridge?: Pick<BowerHostBridge, "auth"> | null,
-): SupportedStorage {
+): AtomicSessionRemovalStorage {
   const auth = bridge?.auth;
   if (!auth) {
     return createMemoryStorageAdapter();
   }
-  return {
+  const adapter: AtomicSessionRemovalStorage = {
     getItem: async (key) => {
       try {
         return await auth.storageGetItem(key);
@@ -95,6 +122,25 @@ export function createPreloadStorageAdapter(
       }
     },
   };
+  const removeIfMatches = (
+    auth as {
+      storageRemoveSessionIfMatches?: (
+        key: string,
+        match: AuthSessionRemovalMatch,
+      ) => Promise<AuthStorageRemovalResult>;
+    }
+  ).storageRemoveSessionIfMatches;
+  if (typeof removeIfMatches === "function") {
+    adapter.removeSessionIfMatches = async (key, match) => {
+      try {
+        return await removeIfMatches.call(auth, key, match);
+      } catch {
+        // Fail closed on bridge/IPC errors: preserve the slot and report it as unverified.
+        return { removed: false, outcome: "unparseable" };
+      }
+    };
+  }
+  return adapter;
 }
 
 function resolveWindowBridge(): Pick<BowerHostBridge, "auth"> | null {
@@ -109,36 +155,63 @@ function isPkceStorageKey(key: string): boolean {
 }
 
 export interface LocalSignOutContext {
-  expectedAccessTokens: ReadonlySet<string> | null;
+  match: AuthSessionRemovalMatch | null;
   preservedDifferentSession: boolean;
+  preservedUnparseableSession: boolean;
 }
 
 export interface PkceSafeStorage {
   storage: SupportedStorage;
-  beginLocalSignOut: (expectedAccessTokens?: Iterable<string>) => LocalSignOutContext;
+  beginLocalSignOut: (match?: AuthSessionRemovalMatch | Iterable<string>) => LocalSignOutContext;
   endLocalSignOut: () => void;
   didPreserveDifferentSession: () => boolean;
+  didPreserveUnparseableSession: () => boolean;
 }
 
-function extractStoredAccessToken(raw: string | null): string | null {
-  if (!raw) {
+function sanitizeRemovalMatch(
+  match: AuthSessionRemovalMatch | null | undefined,
+): AuthSessionRemovalMatch | null {
+  if (!match) {
     return null;
   }
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed) &&
-      typeof (parsed as { access_token?: unknown }).access_token === "string"
-    ) {
-      const token = (parsed as { access_token: string }).access_token;
-      return token.trim().length > 0 ? token : null;
-    }
-  } catch {
-    // Non-JSON storage values are handled by the normal remove path.
+  const accessTokens = (match.accessTokens ?? []).filter(
+    (token): token is string => typeof token === "string" && token.trim().length > 0,
+  );
+  const refreshTokens = (match.refreshTokens ?? []).filter(
+    (token): token is string => typeof token === "string" && token.trim().length > 0,
+  );
+  const userIds = (match.userIds ?? []).filter(
+    (id): id is string => typeof id === "string" && id.trim().length > 0,
+  );
+  const sessionOwners = (match.sessionOwners ?? []).filter(
+    (owner) =>
+      owner &&
+      typeof owner.userId === "string" &&
+      owner.userId.trim().length > 0 &&
+      typeof owner.sessionId === "string" &&
+      owner.sessionId.trim().length > 0,
+  );
+  const out: AuthSessionRemovalMatch = {};
+  if (accessTokens.length > 0) out.accessTokens = accessTokens;
+  if (refreshTokens.length > 0) out.refreshTokens = refreshTokens;
+  if (userIds.length > 0) out.userIds = userIds;
+  if (sessionOwners.length > 0) out.sessionOwners = sessionOwners;
+  return hasAuthSessionRemovalCriteria(out) ? out : null;
+}
+
+function normalizeLocalSignOutMatch(
+  input?: AuthSessionRemovalMatch | Iterable<string>,
+): AuthSessionRemovalMatch | null {
+  if (!input) {
+    return null;
   }
-  return null;
+  const maybeIterable = input as { [Symbol.iterator]?: unknown };
+  if (typeof maybeIterable[Symbol.iterator] === "function") {
+    return sanitizeRemovalMatch(
+      createAuthSessionRemovalMatch({ tokens: [...(input as Iterable<string>)] }),
+    );
+  }
+  return sanitizeRemovalMatch(input as AuthSessionRemovalMatch);
 }
 
 /**
@@ -148,43 +221,94 @@ function extractStoredAccessToken(raw: string | null): string | null {
  * `removeItem` calls, so suppress those removals only for the duration of our wrapped
  * local signOut while still clearing the session key and in-memory auth state.
  *
- * Cleanup is also token-guarded: when callers know which actual session token(s) they
- * intend to discard, a newer session write that lands after the last read must survive.
- * The storage adapter re-reads the raw slot at removal time and skips deletion when a
- * different access token is present.
+ * Cleanup is also session-guarded: callers describe which exact session identity(ies)
+ * they intend to discard (access/refresh tokens plus userId + JWT session_id lineage).
+ * Deletion is delegated to the storage's atomic `removeSessionIfMatches` primitive when
+ * available (production main-process IPC). A rotated token from the same login keeps the
+ * same JWT `session_id` and is still removed; a different login (even the same userId)
+ * has a new `session_id` and is preserved. Malformed/unknown storage formats fail closed
+ * (preserved, never silently deleted).
  */
 export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorage {
   const contexts: LocalSignOutContext[] = [];
+  const activeContext = (): LocalSignOutContext | null => contexts[contexts.length - 1] ?? null;
+
+  const guardedRemove = async (context: LocalSignOutContext, key: string): Promise<void> => {
+    if (context.preservedDifferentSession) {
+      return;
+    }
+    const match = context.match;
+    if (!match) {
+      await storage.removeItem(key);
+      return;
+    }
+    const atomic = (storage as AtomicSessionRemovalStorage).removeSessionIfMatches;
+    if (typeof atomic === "function") {
+      let result: AuthStorageRemovalResult;
+      try {
+        result = await atomic.call(storage, key, match);
+      } catch {
+        // Fail closed: an unverified removal must not fall back to a blind delete.
+        context.preservedDifferentSession = true;
+        return;
+      }
+      if (result.outcome === "preserved") {
+        context.preservedDifferentSession = true;
+        return;
+      }
+      if (result.outcome === "unparseable") {
+        context.preservedUnparseableSession = true;
+        context.preservedDifferentSession = true;
+        return;
+      }
+      // "removed" (already deleted by the primitive) or "absent" (nothing stored).
+      return;
+    }
+    // Fallback for plain SupportedStorage doubles without an atomic primitive: evaluate the
+    // exact raw slot immediately before deletion with the same fail-closed matcher.
+    let raw: string | null;
+    try {
+      raw = await storage.getItem(key);
+    } catch {
+      context.preservedDifferentSession = true;
+      return;
+    }
+    const outcome = evaluateAuthStorageRemoval(key, raw, match);
+    if (outcome === "preserved") {
+      context.preservedDifferentSession = true;
+      return;
+    }
+    if (outcome === "unparseable") {
+      context.preservedUnparseableSession = true;
+      context.preservedDifferentSession = true;
+      return;
+    }
+    if (outcome === "removed") {
+      await storage.removeItem(key);
+    }
+  };
+
   return {
     storage: {
       getItem: (key) => storage.getItem(key),
       setItem: (key, value) => storage.setItem(key, value),
       removeItem: async (key) => {
-        const context = contexts[contexts.length - 1] ?? null;
+        const context = activeContext();
         if (context && isPkceStorageKey(key)) {
           return;
         }
-        if (context?.expectedAccessTokens && context.expectedAccessTokens.size > 0) {
-          if (context.preservedDifferentSession) {
-            return;
-          }
-          if (!isPkceStorageKey(key)) {
-            const raw = await storage.getItem(key);
-            const token = extractStoredAccessToken(raw);
-            if (token && !context.expectedAccessTokens.has(token)) {
-              context.preservedDifferentSession = true;
-              return;
-            }
-          }
+        if (context?.match) {
+          await guardedRemove(context, key);
+          return;
         }
         await storage.removeItem(key);
       },
     },
-    beginLocalSignOut: (expectedAccessTokens?: Iterable<string>) => {
-      const tokens = expectedAccessTokens ? new Set(expectedAccessTokens) : null;
+    beginLocalSignOut: (input?: AuthSessionRemovalMatch | Iterable<string>) => {
       const context: LocalSignOutContext = {
-        expectedAccessTokens: tokens,
+        match: normalizeLocalSignOutMatch(input),
         preservedDifferentSession: false,
+        preservedUnparseableSession: false,
       };
       contexts.push(context);
       return context;
@@ -192,27 +316,66 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
     endLocalSignOut: () => {
       contexts.pop();
     },
-    didPreserveDifferentSession: () =>
-      contexts[contexts.length - 1]?.preservedDifferentSession ?? false,
+    didPreserveDifferentSession: () => activeContext()?.preservedDifferentSession ?? false,
+    didPreserveUnparseableSession: () => activeContext()?.preservedUnparseableSession ?? false,
   };
 }
 
 export interface TokenGuardedLocalSignOutResult {
   attempted: boolean;
   preservedDifferentSession: boolean;
+  preservedUnparseableSession?: boolean;
 }
 
 type GuardedAuthClient = {
   signOutLocalIfTokenMatches?: (
     expectedAccessTokens: ReadonlySet<string>,
   ) => Promise<TokenGuardedLocalSignOutResult>;
+  signOutLocalIfSessionMatches?: (
+    match: AuthSessionRemovalMatch,
+  ) => Promise<TokenGuardedLocalSignOutResult>;
 };
 
 /**
- * Clears the locally persisted session only when its actual stored access token still
- * matches one of the tokens the caller observed. A newer session that lands in storage
- * after the last read is preserved rather than deleted by a blind local signOut.
+ * Clears the locally persisted session only when its actual stored session still belongs
+ * to the identity lineage the caller observed. Delegates to the client's session-guarded
+ * helper (which routes production storage through the atomic main IPC primitive).
  */
+export async function signOutLocalSessionIfSessionMatches(
+  client: SupabaseClient | null,
+  matchInput: AuthSessionRemovalMatch,
+): Promise<TokenGuardedLocalSignOutResult> {
+  const match = sanitizeRemovalMatch(matchInput);
+  if (!client || !match) {
+    return { attempted: false, preservedDifferentSession: false };
+  }
+  const auth = client.auth as unknown as GuardedAuthClient;
+  if (typeof auth.signOutLocalIfSessionMatches === "function") {
+    return auth.signOutLocalIfSessionMatches(match);
+  }
+  // Fallback for SDK doubles without the guarded helper: re-read immediately before
+  // signOut so a mismatched session fails closed without deleting it.
+  let currentSession: {
+    access_token?: string | null;
+    refresh_token?: string | null;
+    user?: { id?: string | null } | null;
+  } | null = null;
+  try {
+    const current = await client.auth.getSession();
+    currentSession = current?.data?.session ?? null;
+  } catch {
+    return { attempted: false, preservedDifferentSession: false };
+  }
+  if (!currentSession?.access_token) {
+    return { attempted: false, preservedDifferentSession: false };
+  }
+  if (!doesSessionMatchRemoval(currentSession, match)) {
+    return { attempted: false, preservedDifferentSession: true };
+  }
+  await client.auth.signOut({ scope: "local" });
+  return { attempted: true, preservedDifferentSession: false };
+}
+
 export async function signOutLocalSessionIfTokenMatches(
   client: SupabaseClient | null,
   expectedAccessTokens: Iterable<string>,
@@ -227,26 +390,19 @@ export async function signOutLocalSessionIfTokenMatches(
     return { attempted: false, preservedDifferentSession: false };
   }
   const auth = client.auth as unknown as GuardedAuthClient;
+  if (typeof auth.signOutLocalIfSessionMatches === "function") {
+    return signOutLocalSessionIfSessionMatches(
+      client,
+      createAuthSessionRemovalMatch({ tokens: [...expected] }),
+    );
+  }
   if (typeof auth.signOutLocalIfTokenMatches === "function") {
     return auth.signOutLocalIfTokenMatches(expected);
   }
-  // Fallback for SDK doubles without the guarded helper: re-read immediately before
-  // signOut so a mismatched token fails closed without deleting it.
-  let currentToken: string | null = null;
-  try {
-    const current = await client.auth.getSession();
-    currentToken = current?.data?.session?.access_token ?? null;
-  } catch {
-    return { attempted: false, preservedDifferentSession: false };
-  }
-  if (!currentToken) {
-    return { attempted: false, preservedDifferentSession: false };
-  }
-  if (!expected.has(currentToken)) {
-    return { attempted: false, preservedDifferentSession: true };
-  }
-  await client.auth.signOut({ scope: "local" });
-  return { attempted: true, preservedDifferentSession: false };
+  return signOutLocalSessionIfSessionMatches(
+    client,
+    createAuthSessionRemovalMatch({ tokens: [...expected] }),
+  );
 }
 
 export function createRendererSupabaseClient(options?: {
@@ -281,33 +437,71 @@ export function createRendererSupabaseClient(options?: {
         }
       : {}),
   });
+  // Local sign-outs share one storage adapter context; serializing them keeps each
+  // call's expected-session guard bound to its own SDK removal sequence even if two
+  // cleanup flows overlap (N1: no shared LIFO stack assumption).
+  let localSignOutChain: Promise<void> = Promise.resolve();
+  const serializeLocalSignOut = <T>(task: () => Promise<T>): Promise<T> => {
+    const run = localSignOutChain.then(task, task);
+    localSignOutChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
   const originalSignOut = client.auth.signOut.bind(client.auth);
   client.auth.signOut = async (
     signOutOptions?: Parameters<SupabaseClient["auth"]["signOut"]>[0],
   ) => {
     if (signOutOptions?.scope === "local") {
-      pkceSafe.beginLocalSignOut();
-      try {
-        return await originalSignOut(signOutOptions);
-      } finally {
-        pkceSafe.endLocalSignOut();
-      }
+      return serializeLocalSignOut(async () => {
+        pkceSafe.beginLocalSignOut();
+        try {
+          return await originalSignOut(signOutOptions);
+        } finally {
+          pkceSafe.endLocalSignOut();
+        }
+      });
     }
     return originalSignOut(signOutOptions);
   };
-  (client.auth as unknown as GuardedAuthClient).signOutLocalIfTokenMatches = async (
+  const guardedAuth = client.auth as unknown as GuardedAuthClient;
+  guardedAuth.signOutLocalIfSessionMatches = async (
+    match: AuthSessionRemovalMatch,
+  ): Promise<TokenGuardedLocalSignOutResult> => {
+    const sanitized = sanitizeRemovalMatch(match);
+    if (!sanitized) {
+      return { attempted: false, preservedDifferentSession: false };
+    }
+    return serializeLocalSignOut(async () => {
+      const context = pkceSafe.beginLocalSignOut(sanitized);
+      try {
+        const result = await originalSignOut({ scope: "local" });
+        return {
+          attempted: !result?.error,
+          preservedDifferentSession: context.preservedDifferentSession,
+          preservedUnparseableSession: context.preservedUnparseableSession,
+        };
+      } finally {
+        pkceSafe.endLocalSignOut();
+      }
+    });
+  };
+  guardedAuth.signOutLocalIfTokenMatches = async (
     expectedAccessTokens: ReadonlySet<string>,
   ): Promise<TokenGuardedLocalSignOutResult> => {
-    const context = pkceSafe.beginLocalSignOut(expectedAccessTokens);
-    try {
-      const result = await originalSignOut({ scope: "local" });
-      return {
-        attempted: !result?.error,
-        preservedDifferentSession: context.preservedDifferentSession,
-      };
-    } finally {
-      pkceSafe.endLocalSignOut();
+    const sessionMatch = sanitizeRemovalMatch(
+      createAuthSessionRemovalMatch({ tokens: [...expectedAccessTokens] }),
+    );
+    if (!sessionMatch) {
+      return { attempted: false, preservedDifferentSession: false };
     }
+    return (
+      guardedAuth.signOutLocalIfSessionMatches?.(sessionMatch) ?? {
+        attempted: false,
+        preservedDifferentSession: false,
+      }
+    );
   };
   return client;
 }
