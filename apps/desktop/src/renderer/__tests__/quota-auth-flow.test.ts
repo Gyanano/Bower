@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { PublishComponentDrawer } from "@/components/lab/PublishComponentDrawer";
 import { AuthDialog, ZeroQuotaDialog } from "@/components/lab/QuotaDialogs";
 import {
+  describeAuthError,
   fetchAccountProfile,
   sendEmailOtp,
   signInWithGitHub,
@@ -1689,14 +1690,38 @@ it("does not expose other 42501 or unknown errors and falls back to generic mess
   expect(writeClipboard).not.toHaveBeenCalled();
 });
 
-it("keeps unknown provider errors intact for callers but never exposes them to the dialog", () => {
+it("maps unknown AuthApiError text to generic copy so no toast or dialog can expose the raw error", () => {
   const raw = "unexpected token in callback?code=private-data";
-  const result = normalizeSupabaseError({ name: "AuthApiError", code: "AUTH_799", message: raw });
-  expect(result).toEqual({ kind: "auth", code: "AUTH_799", message: raw });
+  const error = { name: "AuthApiError", code: "AUTH_799", message: raw };
+  const result = normalizeSupabaseError(error);
+  expect(result).toEqual({
+    kind: "auth",
+    code: "AUTH_799",
+    message: SUPABASE_GENERIC_MESSAGE,
+  });
+  expect(result.message).not.toContain(raw);
+  expect(result.message).not.toContain("private-data");
+  expect(describeAuthError(error)).toBe(SUPABASE_GENERIC_MESSAGE);
   expect(authFeedback({ ok: false, message: result.message })).toBe("暂时无法登录，请稍后重试");
+  expect(authFeedback({ ok: false, message: describeAuthError(error) })).toBe(
+    "暂时无法登录，请稍后重试",
+  );
   expect(authFeedback({ ok: false, message: "验证码不正确或已过期，请重新获取" })).toBe(
     "验证码不正确或已过期，请重新获取",
   );
+  const authishErrors = [
+    { code: "AUTH_800", message: raw },
+    { name: "AuthRetryableFetchError", message: "unexpected auth provider body" },
+  ];
+  for (const authish of authishErrors) {
+    const normalized = normalizeSupabaseError(authish);
+    expect(normalized.kind).toBe("auth");
+    expect(normalized.message).toBe(SUPABASE_GENERIC_MESSAGE);
+    expect(normalized.message).not.toMatch(/private|unexpected auth provider/);
+  }
+  const unknown = normalizeSupabaseError({ code: "XX000", message: raw });
+  expect(unknown.message).toBe(SUPABASE_GENERIC_MESSAGE);
+  expect(unknown.message).not.toContain(raw);
 });
 
 it("maps jwt and refresh auth keywords to fixed copy without leaking raw backend text", () => {

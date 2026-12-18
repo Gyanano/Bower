@@ -408,7 +408,7 @@ function isLegacyPublishDisabledError(rawCode: string, rawMessage: string): bool
 const AUTH_ERROR_MESSAGE_PATTERN =
   /invalid login credentials|invalid credentials|email not confirmed|email_not_confirmed|user already registered|already been registered|token has expired|otp.*expired|invalid.*otp|invalid.*token|rate limit|too many requests|over_email_send_rate_limit|signup.*disabled|signups not allowed|jwt expired|invalid jwt|refresh token/i;
 
-function translateAuthMessage(rawMessage: string, matchedAuthMessagePattern: boolean): string {
+function translateAuthMessage(rawMessage: string): string {
   const lower = rawMessage.toLowerCase();
   if (/invalid login credentials|invalid credentials/.test(lower)) {
     return "邮箱或密码不正确";
@@ -431,10 +431,8 @@ function translateAuthMessage(rawMessage: string, matchedAuthMessagePattern: boo
   if (/jwt expired|invalid jwt|refresh token/.test(lower)) {
     return "登录状态已过期，请重新登录";
   }
-  if (matchedAuthMessagePattern) {
-    return SUPABASE_GENERIC_MESSAGE;
-  }
-  return rawMessage.trim().length > 0 ? rawMessage : SUPABASE_GENERIC_MESSAGE;
+  // Unknown auth/credential failures must never surface raw provider text in toasts/dialogs.
+  return SUPABASE_GENERIC_MESSAGE;
 }
 
 export function normalizeSupabaseError(error: unknown): NormalizedSupabaseError {
@@ -476,14 +474,15 @@ export function normalizeSupabaseError(error: unknown): NormalizedSupabaseError 
     };
   }
   if (rawCode.startsWith("PGRST") || rawMessage.length > 0) {
-    const matchedAuthMessagePattern = AUTH_ERROR_MESSAGE_PATTERN.test(rawMessage);
     const looksLikeAuth =
-      matchedAuthMessagePattern || /auth/i.test(name ?? "") || /auth/i.test(rawCode);
+      AUTH_ERROR_MESSAGE_PATTERN.test(rawMessage) ||
+      /auth/i.test(name ?? "") ||
+      /auth/i.test(rawCode);
     if (looksLikeAuth) {
       return {
         kind: "auth",
         code: rawCode || "AUTH_ERROR",
-        message: translateAuthMessage(rawMessage, matchedAuthMessagePattern),
+        message: translateAuthMessage(rawMessage),
       };
     }
   }

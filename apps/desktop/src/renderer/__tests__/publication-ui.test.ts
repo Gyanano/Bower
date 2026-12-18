@@ -386,6 +386,7 @@ function createDeferred<T>() {
 const FAKE_USERS: Record<string, { id: string; name: string }> = {
   "a@example.com": { id: "user-a", name: "Alice" },
   "b@example.com": { id: "user-b", name: "Bob" },
+  "c@example.com": { id: "user-c", name: "Carol" },
 };
 
 interface FakeProfileRow {
@@ -450,7 +451,6 @@ class FakeSupabaseClient {
   rpcResponses = new Map<string, FakeRpcResponse>();
   rpcGate: ReturnType<typeof createDeferred<void>> | null = null;
   setSessionGate: ReturnType<typeof createDeferred<void>> | null = null;
-  exchangeGate: ReturnType<typeof createDeferred<Session>> | null = null;
   beforeRequestTokenFetch: (() => Promise<void> | void) | null = null;
   storageHooks: {
     beforeRead?: () => Promise<void> | void;
@@ -459,6 +459,8 @@ class FakeSupabaseClient {
   mineByUser: Record<string, Array<Record<string, string>>> = {};
   private passwordGates = new Map<string, ReturnType<typeof createDeferred<Session>>>();
   private profileGates = new Map<string, ReturnType<typeof createDeferred<FakeProfileResult>>>();
+  private exchangeGates: Array<ReturnType<typeof createDeferred<Session>>> = [];
+  private setSessionErrors: unknown[] = [];
   private sessionsByToken = new Map<string, Session>();
   private listeners = new Set<(event: string, session: Session | null) => void>();
   private sessionSeq = 0;
@@ -529,8 +531,18 @@ class FakeSupabaseClient {
 
   deferExchange() {
     const gate = createDeferred<Session>();
-    this.exchangeGate = gate;
+    this.exchangeGates.push(gate);
     return gate;
+  }
+
+  failNextSetSession(
+    error: unknown = {
+      name: "AuthApiError",
+      code: "AUTH_SESSION_ERROR",
+      message: "setSession failed",
+    },
+  ) {
+    this.setSessionErrors.push(error);
   }
 
   resolveProfile(userId: string, row: FakeProfileRow | null = this.profileRow(userId)) {
@@ -618,14 +630,13 @@ class FakeSupabaseClient {
     }),
     exchangeCodeForSession: async (code: string) => {
       this.exchangeCodes.push(code);
-      const gate = this.exchangeGate;
+      const gate = this.exchangeGates.shift();
       if (!gate) {
         return {
           data: { user: null, session: null },
           error: { message: "not supported" },
         };
       }
-      this.exchangeGate = null;
       const session = await gate.promise;
       await this.activateSession(session, "SIGNED_IN");
       return { data: { user: session.user, session }, error: null };
@@ -648,6 +659,12 @@ class FakeSupabaseClient {
         const gate = this.setSessionGate;
         this.setSessionGate = null;
         await gate.promise;
+      }
+      if (this.setSessionErrors.length > 0) {
+        return {
+          data: { user: null, session: null },
+          error: this.setSessionErrors.shift(),
+        };
       }
       const session = this.sessionsByToken.get(input.access_token) ?? null;
       if (!session) {
@@ -875,6 +892,13 @@ async function flushApp(rounds = 8) {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
   }
+}
+
+async function waitForRecoveryTimeout() {
+  await React.act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 1700));
+  });
+  await flushApp(6);
 }
 
 async function waitForMini(
@@ -1703,6 +1727,7 @@ async function runUnsettledAttemptBlockScenario(entry: "fable" | "studio") {
     expect(fake.listCalls).toHaveLength(0);
     expect(fake.rpcCalls).toHaveLength(0);
     expect(dom.container.textContent).toContain("登录状态已变化");
+    expect(dom.container.textContent).toContain("正在取消旧登录");
     await waitForMini(
       () => byTestId(dom.container, "publish-component-drawer").length === 0,
       "blocked list should close the publish drawer",
@@ -1736,6 +1761,36 @@ it("blocks ComponentStudio list and submit with 0 requests while a canceled pass
   await runUnsettledAttemptBlockScenario("studio");
 });
 
+it("rejects applying a submit response when TOKEN_REFRESHED arrives after verify before the pinned RPC completes", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-refresh-boundary", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const oldSession = fake.currentSession;
+    await openPublishConfirmPage(dom, "fable");
+    const refreshed = fake.createSessionForEmail("a@example.com");
+    let refreshedOnce = false;
+    fake.beforeRequestTokenFetch = async () => {
+      if (!refreshedOnce) {
+        refreshedOnce = true;
+        await fake.activateSession(refreshed, "TOKEN_REFRESHED");
+      }
+    };
+    await clickElement(byTestId(dom.container, "publish-next-button")[0]);
+    await flushApp(10);
+    const submitCalls = fake.rpcCalls.filter((call) => call.name === "submit_community_effect");
+    expect(submitCalls).toHaveLength(1);
+    expect(submitCalls[0]?.sessionUserId).toBe("user-a");
+    expect(submitCalls[0]?.authHeader).toBe(`Bearer ${oldSession?.access_token}`);
+    expect(dom.container.textContent).not.toContain("组件已公开。");
+    expect(dom.container.textContent).toContain("登录状态已变化");
+    expect(fake.currentSession?.access_token).toBe(refreshed.access_token);
+  } finally {
+    dom.restore();
+  }
+});
+
 it("canceling GitHub sign-in invalidates the App attempt so a late code exchange cannot log in", async () => {
   const fake = new FakeSupabaseClient();
   const detail = makeEntryDetail({ slug: "fable-github-cancel", name: "Fable Draft" });
@@ -1763,6 +1818,318 @@ it("canceling GitHub sign-in invalidates the App attempt so a late code exchange
       "late GitHub exchange must not authenticate",
     );
     expect(dom.container.textContent).not.toContain("Bob");
+  } finally {
+    dom.restore();
+  }
+});
+
+it("canceling slow GitHub then starting a new GitHub attempt rejects the old exchange while the new attempt fails", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-github-cancel-refail", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openAuthDialog(dom);
+    const firstExchange = fake.deferExchange();
+    const secondExchange = fake.deferExchange();
+    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+    await flushApp(2);
+    await waitForMini(() => fake.exchangeCodes.length === 1, "first GitHub exchange did not start");
+    await clickElement(byTestId(dom.container, "auth-cancel-oauth")[0]);
+    await flushApp(2);
+    expect(dom.container.textContent).toContain("已取消 GitHub 登录");
+
+    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+    await flushApp(2);
+    await waitForMini(
+      () => fake.exchangeCodes.length === 2,
+      "second GitHub exchange did not start",
+    );
+    firstExchange.resolve(fake.createSessionForEmail("b@example.com"));
+    await flushApp(8);
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(fake.currentSession).toBeNull();
+
+    secondExchange.reject({ code: "oauth_timeout" });
+    await flushApp(12);
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(fake.currentSession).toBeNull();
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Bob");
+  } finally {
+    dom.restore();
+  }
+});
+
+it("a normal new GitHub login after canceling a slow exchange still authenticates its own session", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-github-cancel-resuccess", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openAuthDialog(dom);
+    const firstExchange = fake.deferExchange();
+    const secondExchange = fake.deferExchange();
+    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+    await flushApp(2);
+    await waitForMini(() => fake.exchangeCodes.length === 1, "first GitHub exchange did not start");
+    await clickElement(byTestId(dom.container, "auth-cancel-oauth")[0]);
+    await flushApp(2);
+    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+    await flushApp(2);
+    await waitForMini(
+      () => fake.exchangeCodes.length === 2,
+      "second GitHub exchange did not start",
+    );
+
+    firstExchange.resolve(fake.createSessionForEmail("b@example.com"));
+    await flushApp(8);
+    expect(fake.currentSession).toBeNull();
+    expect(fake.profileRequests).not.toContain("user-b");
+
+    secondExchange.resolve(fake.createSessionForEmail("c@example.com"));
+    await flushApp(12);
+    await waitForAccountAuthenticated(dom, "Carol");
+    expect(fake.currentSession?.user.id).toBe("user-c");
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(fake.profileRequests).toContain("user-c");
+    expect(dom.container.textContent).not.toContain("Bob");
+  } finally {
+    dom.restore();
+  }
+});
+
+it("a late canceled GitHub exchange arriving after a new GitHub success keeps the new account", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-github-late-after-success", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openAuthDialog(dom);
+    const firstExchange = fake.deferExchange();
+    const secondExchange = fake.deferExchange();
+    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+    await flushApp(2);
+    await waitForMini(() => fake.exchangeCodes.length === 1, "first GitHub exchange did not start");
+    await clickElement(byTestId(dom.container, "auth-cancel-oauth")[0]);
+    await flushApp(2);
+    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+    await flushApp(2);
+    await waitForMini(
+      () => fake.exchangeCodes.length === 2,
+      "second GitHub exchange did not start",
+    );
+    secondExchange.resolve(fake.createSessionForEmail("c@example.com"));
+    await flushApp(12);
+    await waitForAccountAuthenticated(dom, "Carol");
+    expect(fake.currentSession?.user.id).toBe("user-c");
+
+    firstExchange.resolve(fake.createSessionForEmail("b@example.com"));
+    await flushApp(12);
+    await waitForAccountAuthenticated(dom, "Carol");
+    expect(fake.currentSession?.user.id).toBe("user-c");
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(dom.container.textContent).not.toContain("Bob");
+  } finally {
+    dom.restore();
+  }
+});
+
+it("canceling a slow password login then starting GitHub cannot authenticate the old password session", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-password-cancel-github", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openAuthDialog(dom);
+    const passwordGate = fake.deferPassword("b@example.com");
+    await submitPasswordLogin(dom, "b@example.com", "secret-b");
+    await flushApp(2);
+    expect(fake.passwordStarts).toEqual(["b@example.com"]);
+    await closeAuthDialog(dom);
+
+    const ghExchange = fake.deferExchange();
+    await openAuthDialog(dom);
+    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+    await flushApp(2);
+    await waitForMini(() => fake.exchangeCodes.length === 1, "GitHub exchange did not start");
+    passwordGate.resolve(fake.createSessionForEmail("b@example.com"));
+    await flushApp(8);
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(fake.currentSession).toBeNull();
+
+    ghExchange.reject({ code: "oauth_timeout" });
+    await flushApp(12);
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(fake.currentSession).toBeNull();
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Bob");
+  } finally {
+    dom.restore();
+  }
+});
+
+it("recovery setSession timeout followed by a late completion leaves no stale session or auto-login", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-recovery-timeout-late", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const setGate = fake.deferSetSession();
+    const lateSession = fake.createSessionForEmail("c@example.com");
+    await fake.activateSession(lateSession, "SIGNED_IN");
+    await flushApp(4);
+    expect(fake.setSessionCalls.length).toBeGreaterThanOrEqual(1);
+
+    await waitForRecoveryTimeout();
+    expect(fake.currentSession).toBeNull();
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Alice");
+
+    setGate.resolve();
+    await flushApp(12);
+    expect(fake.currentSession).toBeNull();
+    expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(1);
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Alice");
+  } finally {
+    dom.restore();
+  }
+}, 15000);
+
+it("a setSession restore completing while a new login is pending is cleared and cannot survive its failure", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-recovery-pending-fail", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const setGate = fake.deferSetSession();
+    await fake.activateSession(fake.createSessionForEmail("c@example.com"), "SIGNED_IN");
+    await flushApp(4);
+    const bGate = fake.deferPassword("b@example.com");
+    await openAuthDialog(dom);
+    await submitPasswordLogin(dom, "b@example.com", "secret-b");
+    await flushApp(2);
+    expect(fake.passwordStarts).toContain("b@example.com");
+
+    await React.act(async () => {
+      setGate.resolve();
+      await Promise.resolve();
+    });
+    await flushApp(12);
+    expect(fake.currentSession).toBeNull();
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Bob");
+
+    bGate.reject(new Error("network down"));
+    await flushApp(12);
+    expect(fake.currentSession).toBeNull();
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Bob");
+  } finally {
+    dom.restore();
+  }
+});
+
+it("recovery timeout with a canceled pending login clears storage even when setSession resolves late", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-recovery-timeout-cancel", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const setGate = fake.deferSetSession();
+    await fake.activateSession(fake.createSessionForEmail("c@example.com"), "SIGNED_IN");
+    await flushApp(4);
+    const bGate = fake.deferPassword("b@example.com");
+    await openAuthDialog(dom);
+    await submitPasswordLogin(dom, "b@example.com", "secret-b");
+    await flushApp(2);
+
+    await waitForRecoveryTimeout();
+    expect(fake.currentSession).toBeNull();
+    await closeAuthDialog(dom);
+    bGate.reject(new Error("cancelled"));
+    await flushApp(10);
+    expect(fake.currentSession).toBeNull();
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+
+    setGate.resolve();
+    await flushApp(12);
+    expect(fake.currentSession).toBeNull();
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(1);
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Alice");
+  } finally {
+    dom.restore();
+  }
+}, 15000);
+
+it("a new login completing after recovery timeout keeps its session when the old setSession resolves late", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-recovery-timeout-success", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const setGate = fake.deferSetSession();
+    await fake.activateSession(fake.createSessionForEmail("c@example.com"), "SIGNED_IN");
+    await flushApp(4);
+    await waitForRecoveryTimeout();
+    expect(fake.currentSession).toBeNull();
+
+    await loginWithPassword(dom, "b@example.com", "secret-b", "Bob");
+    expect(fake.currentSession?.user.id).toBe("user-b");
+    const signOutsAfterB = fake.signOutCalls;
+
+    setGate.resolve();
+    await flushApp(12);
+    expect(fake.signOutCalls).toBe(signOutsAfterB);
+    await waitForAccountAuthenticated(dom, "Bob");
+    expect(fake.currentSession?.user.id).toBe("user-b");
+    expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(1);
+    expect(dom.container.textContent).not.toContain("Alice");
+  } finally {
+    dom.restore();
+  }
+}, 15000);
+
+it("a setSession restore error during recovery does not sign out a legitimate active login", async () => {
+  const fake = new FakeSupabaseClient();
+  const detail = makeEntryDetail({ slug: "fable-recovery-error-active", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const setGate = fake.deferSetSession();
+    fake.failNextSetSession();
+    await fake.activateSession(fake.createSessionForEmail("c@example.com"), "SIGNED_IN");
+    await flushApp(4);
+    expect(fake.setSessionCalls.length).toBeGreaterThanOrEqual(1);
+
+    await loginWithPassword(dom, "b@example.com", "secret-b", "Bob");
+    expect(fake.currentSession?.user.id).toBe("user-b");
+    const signOutsAfterB = fake.signOutCalls;
+
+    setGate.resolve();
+    await flushApp(12);
+    expect(fake.signOutCalls).toBe(signOutsAfterB);
+    await waitForAccountAuthenticated(dom, "Bob");
+    expect(fake.currentSession?.user.id).toBe("user-b");
+    expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(1);
+    expect(dom.container.textContent).not.toContain("Alice");
   } finally {
     dom.restore();
   }
