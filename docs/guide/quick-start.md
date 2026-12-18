@@ -4,13 +4,14 @@ Bower 不需要注册账号，也不强制配置任何 AI 密钥。从下载打�
 
 ## 第 1 步：下载与安装
 
-前往 [Bower Releases 页面](https://github.com/Gyanano/Bower/releases) 下载对应系统的桌面安装包：
+前往 [Bower Releases 页面](https://github.com/Gyanano/Bower/releases) 下载当前正式版（v3.0.0）实际提供的桌面安装包与浏览器扩展（页面同时提供 `SHA256SUMS` 校验文件）：
 
-- **Windows（64 位）**：下载 `.exe` 安装程序（或免安装 `.zip` 压缩包，请完整解压到普通文件夹后再双击 `Bower.exe`，不要在压缩包预览内直接运行）。
-- **macOS（Apple Silicon / Intel）**：下载 `.dmg` 镜像，将 **Bower** 拖入「应用程序（Applications）」文件夹。
+- **Windows x64 桌面端**：下载 `Bower-win-x64-v3.0.0.exe` 安装程序，或 `Bower-win-x64-v3.0.0.zip` 便携版（请完整解压到普通文件夹后再双击 `Bower.exe`，不要在压缩包预览内直接运行）。
+- **浏览器扩展（Chrome / Edge）**：下载 `bower-extension-v0.3.0.zip`，解压后在浏览器扩展页以「加载已解压的扩展程序」方式加载，配对步骤见 [浏览器扩展安装与配对](/guide/browser-extension)。
+- **macOS 桌面端**：当前正式版仅提供 Windows x64 桌面端与浏览器扩展，macOS 桌面端包暂未发布（暂无 macOS 发布包），暂不提供 `.dmg` 下载。
 
 ::: tip 首次打开遇到系统安全提示？
-当前开源预览版安装包尚未购买商业签名证书。Windows 若弹出 SmartScreen 提示，点击 **「更多信息 → 仍要运行」** 即可；详细说明见 [常见问题排查](/reference/faq#windows-首次启动提示或无法打开)。
+当前安装包尚未购买商业签名证书。Windows 若弹出 SmartScreen 提示，点击 **「更多信息 → 仍要运行」** 即可；详细说明见 [常见问题排查](/reference/faq#windows-首次启动提示或无法打开)。
 :::
 
 ## 第 2 步：首次打开与自动建库
