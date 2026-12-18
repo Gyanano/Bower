@@ -11,8 +11,9 @@ import {
   type VaultEvent,
   type VaultSessionRef,
 } from "@bower/shared";
-import { app, BrowserWindow, nativeTheme, safeStorage, session } from "electron";
+import { app, BrowserWindow, Menu, nativeTheme, safeStorage, session } from "electron";
 import { AiJobManager } from "./ai-job-manager.js";
+import { bindWindowZoom, configureApplicationMenu } from "./application-menu.js";
 import {
   extractAuthCallbackUrlsFromArgv,
   OAuthLoopbackManager,
@@ -177,6 +178,7 @@ function createMainWindow(): BrowserWindow {
       spellcheck: false,
     },
   });
+  bindWindowZoom(process.platform, win.webContents);
   perfTracker.markWindowCreated();
 
   let revealed = false;
@@ -403,6 +405,7 @@ if (!singleInstanceLock) {
 
   app.whenReady().then(async () => {
     perfTracker.markWhenReady();
+    configureApplicationMenu(process.platform, Menu);
     registerDeepLinkProtocol(app);
     installSecurityPolicies(ALLOWED_ENTRY);
 
