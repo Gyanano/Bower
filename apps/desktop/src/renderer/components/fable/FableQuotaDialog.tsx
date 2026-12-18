@@ -97,8 +97,9 @@ export function FableQuotaDialog({
           </div>
           <p>
             首单破冰 {PUBLISH_QUOTA_RULES.firstOrder} → 稳态 {PUBLISH_QUOTA_RULES.steady}，编辑精选
-            +{PUBLISH_QUOTA_RULES.featuredBonus}，单件 {PUBLISH_QUOTA_RULES.perComponentMonthlyCap}{" "}
-            次/月。
+            +{PUBLISH_QUOTA_RULES.featuredBonus}，单件 {PUBLISH_QUOTA_RULES.perComponentDailyCap}{" "}
+            次/天、每个账号每日最多获 {PUBLISH_QUOTA_RULES.dailySoftCap} 次（
+            {PUBLISH_QUOTA_RULES.dailyReset}）。
           </p>
           <ul>
             <li>

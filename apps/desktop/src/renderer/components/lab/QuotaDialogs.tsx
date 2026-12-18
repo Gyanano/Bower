@@ -663,8 +663,9 @@ export function ZeroQuotaDialog({
           </b>
           <p className="m-0 text-[12px] leading-relaxed" style={{ color: BN_TOKENS.dim }}>
             首单破冰 {PUBLISH_QUOTA_RULES.firstOrder} → 稳态 {PUBLISH_QUOTA_RULES.steady}，编辑精选
-            +{PUBLISH_QUOTA_RULES.featuredBonus}，单件 {PUBLISH_QUOTA_RULES.perComponentMonthlyCap}{" "}
-            次 / 月、月 {PUBLISH_QUOTA_RULES.monthlySoftCap} 次软上限。
+            +{PUBLISH_QUOTA_RULES.featuredBonus}，单件 {PUBLISH_QUOTA_RULES.perComponentDailyCap}{" "}
+            次/天、每个账号每日最多获 {PUBLISH_QUOTA_RULES.dailySoftCap} 次（
+            {PUBLISH_QUOTA_RULES.dailyReset}）。
             {PUBLISH_QUOTA_RULES.summaryNote}。
           </p>
           <button

@@ -324,8 +324,8 @@ export function PublishComponentDrawer({
                 <p className="m-0 mt-2" style={{ color: BN_TOKENS.dim }}>
                   首单 {PUBLISH_QUOTA_RULES.firstOrder} → 稳态 {PUBLISH_QUOTA_RULES.steady} ·
                   编辑精选 +{PUBLISH_QUOTA_RULES.featuredBonus} · 单件{" "}
-                  {PUBLISH_QUOTA_RULES.perComponentMonthlyCap} 次 / 月 · 月{" "}
-                  {PUBLISH_QUOTA_RULES.monthlySoftCap} 次软上限。
+                  {PUBLISH_QUOTA_RULES.perComponentDailyCap} 次/天 · 每个账号每日最多获{" "}
+                  {PUBLISH_QUOTA_RULES.dailySoftCap} 次（{PUBLISH_QUOTA_RULES.dailyReset}）。
                 </p>
                 <p className="m-0 mt-2" style={{ color: BN_TOKENS.dim }}>
                   发布后当其他创作者真实复制并使用该组件时，按 Qualified Use 规则结算次数。
