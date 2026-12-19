@@ -141,7 +141,9 @@ describe("community moderation P0 contract", () => {
     expect(PUBLISH_REJECT_MESSAGES.G0_OFFICIAL_SAMPLE).toContain("示例");
     expect(PUBLISH_REJECT_MESSAGES.G0_BLACKLIST).toContain("黑名单");
     expect(PUBLISH_REJECT_MESSAGES.G0_DUPLICATE_SITE).toContain("站内");
-    expect(PUBLISH_REJECT_MESSAGES.G0_SAME_AUTHOR_DUPLICATE).toContain("重复");
+    expect(PUBLISH_REJECT_MESSAGES.G0_SAME_AUTHOR_DUPLICATE).toBe(
+      "你已提交过相同实现的组件，请到「我发布的」查看状态。",
+    );
     expect(REPORT_REASON_LABELS[ReportReason.plagiarism]).toBe("抄袭他人作品");
 
     expect(COMMUNITY_MODERATION_CONTRACT.rpcNames).toEqual([

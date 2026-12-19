@@ -178,7 +178,7 @@ export const PUBLISH_REJECT_MESSAGES: Readonly<Record<PublishRejectCode, string>
   G0_OFFICIAL_SAMPLE: "检测到示例与官方示例重复，请调整示例后再发布。",
   G0_BLACKLIST: "内容命中黑名单或不当关键词，请修改后再发布。",
   G0_DUPLICATE_SITE: "站内已存在相同或高度相似的作品，请发布原创内容。",
-  G0_SAME_AUTHOR_DUPLICATE: "你已发布过相同或高度相似的作品，请勿重复提交。",
+  G0_SAME_AUTHOR_DUPLICATE: "你已提交过相同实现的组件，请到「我发布的」查看状态。",
   SLUG_CONFLICT: "作品链接标识冲突，请稍后重试或修改标题。",
   EFFECT_NOT_REPORTABLE: "该作品当前不可举报。",
   CANNOT_REPORT_OWN: "不能举报自己发布的作品。",
