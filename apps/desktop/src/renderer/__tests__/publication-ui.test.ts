@@ -3686,6 +3686,272 @@ it("real SDK delayed out-of-order startup keeps a valid persisted session when b
   }
 }, 15000);
 
+function makeRealSdkStoredSession(input: {
+  userId: string;
+  email: string;
+  fullName: string;
+  sessionId: string;
+  label: string;
+}): Session {
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    access_token: makeFakeSessionJwt(
+      {
+        sub: input.userId,
+        session_id: input.sessionId,
+        exp: now + 3600,
+        email: input.email,
+      },
+      input.label,
+    ),
+    refresh_token: `${input.label}-refresh`,
+    token_type: "bearer",
+    expires_in: 3600,
+    expires_at: now + 3600,
+    user: {
+      id: input.userId,
+      email: input.email,
+      aud: "authenticated",
+      role: "authenticated",
+      app_metadata: {},
+      user_metadata: { full_name: input.fullName },
+      created_at: "2026-12-19T00:00:00.000Z",
+    },
+  };
+}
+
+it("real SDK delayed initialize session stays authenticated after a transient initial readback failure (R2/NB3)", async () => {
+  const actualSupabase =
+    await vi.importActual<typeof import("@/lib/supabase-client")>("@/lib/supabase-client");
+  const sessionKey = "sb-test-auth-token";
+  const validSession = makeRealSdkStoredSession({
+    userId: "user-a",
+    email: "a@example.com",
+    fullName: "Alice",
+    sessionId: "sess-a",
+    label: "r2-nb3-transient",
+  });
+  const initialRaw = JSON.stringify(validSession);
+  const backing = new Map<string, string>([[sessionKey, initialRaw]]);
+  let sessionReads = 0;
+  const storage: SupportedStorage = {
+    getItem: async (key) => {
+      if (key === sessionKey) {
+        sessionReads += 1;
+        if (sessionReads === 1) {
+          // SDK initialize() read resolves late with the valid persisted session.
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          return backing.get(key) ?? null;
+        }
+        if (sessionReads === 2) {
+          // The App's initial readback hits a transient one-shot IPC failure.
+          throw new Error("transient auth storage IPC failure");
+        }
+      }
+      return backing.get(key) ?? null;
+    },
+    setItem: async (key, value) => {
+      backing.set(key, value);
+    },
+    removeItem: async (key) => {
+      backing.delete(key);
+    },
+  };
+  const profileRequests: string[] = [];
+  const realFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/rest/v1/profiles")) {
+      profileRequests.push(url);
+      return new Response(
+        JSON.stringify({
+          id: "user-a",
+          email: "a@example.com",
+          display_name: "Alice",
+          tier: "free",
+          free_copy_quota: 2,
+          bonus_quota: 0,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("{}", {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  const client = actualSupabase.createRendererSupabaseClient({
+    config: {
+      url: "https://test.supabase.co",
+      origin: "https://test.supabase.co",
+      publishableKey: "sb_publishable_test",
+    },
+    storage,
+    fetch: realFetch,
+  });
+  expect(client).not.toBeNull();
+  if (!client) throw new Error("expected real renderer client");
+  const events: string[] = [];
+  const { data: subscription } = client.auth.onAuthStateChange((event) => {
+    events.push(event);
+  });
+  let guardedSignOutCalls = 0;
+  const guardedAuth = client.auth as unknown as {
+    signOutLocalIfSessionMatches?: (match: AuthSessionRemovalMatch) => Promise<unknown>;
+  };
+  const originalGuardedSignOut = guardedAuth.signOutLocalIfSessionMatches;
+  if (originalGuardedSignOut) {
+    guardedAuth.signOutLocalIfSessionMatches = async (match) => {
+      guardedSignOutCalls += 1;
+      return originalGuardedSignOut(match);
+    };
+  }
+
+  const detail = makeEntryDetail({ slug: "fable-r2-transient-readback", name: "Fable Draft" });
+  const { dom } = await mountRealApp({
+    entry: "fable",
+    detail,
+    client: client as unknown as FakeSupabaseClient,
+  });
+  try {
+    await waitForAccountAuthenticated(dom, "Alice");
+    await waitForMini(() => profileRequests.length > 0, "profile request did not start");
+    await flushApp(20);
+    expect(sessionReads).toBeGreaterThanOrEqual(2);
+    expect(events).toContain("SIGNED_IN");
+    expect(events).not.toContain("SIGNED_OUT");
+    expect(guardedSignOutCalls).toBe(0);
+    expect(backing.get(sessionKey)).toBe(initialRaw);
+    expect(profileRequests.some((url) => url.includes("id=eq.user-a"))).toBe(true);
+    expect(dom.container.textContent).not.toContain("登录或注册 Bower 账号");
+  } finally {
+    subscription.subscription.unsubscribe();
+    dom.restore();
+  }
+}, 15000);
+
+it("real SDK early bootstrap active session is not overwritten by a delayed stale initial readback (R2/NB3)", async () => {
+  const actualSupabase =
+    await vi.importActual<typeof import("@/lib/supabase-client")>("@/lib/supabase-client");
+  const sessionKey = "sb-test-auth-token";
+  const activeSession = makeRealSdkStoredSession({
+    userId: "user-c",
+    email: "c@example.com",
+    fullName: "Carol",
+    sessionId: "sess-c",
+    label: "r2-nb3-active-c",
+  });
+  const staleSession = makeRealSdkStoredSession({
+    userId: "user-a",
+    email: "a@example.com",
+    fullName: "Alice",
+    sessionId: "sess-a",
+    label: "r2-nb3-stale-a",
+  });
+  const activeRaw = JSON.stringify(activeSession);
+  const staleRaw = JSON.stringify(staleSession);
+  const backing = new Map<string, string>([[sessionKey, activeRaw]]);
+  let sessionReads = 0;
+  const storage: SupportedStorage = {
+    getItem: async (key) => {
+      if (key === sessionKey) {
+        sessionReads += 1;
+        if (sessionReads === 1) {
+          // SDK initialize() reads the current persisted session C quickly.
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return backing.get(key) ?? null;
+        }
+        if (sessionReads === 2) {
+          // App initial readback resolves later with a stale/different persisted session A.
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          return staleRaw;
+        }
+      }
+      return backing.get(key) ?? null;
+    },
+    setItem: async (key, value) => {
+      backing.set(key, value);
+    },
+    removeItem: async (key) => {
+      backing.delete(key);
+    },
+  };
+  const profileRequests: string[] = [];
+  const realFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/rest/v1/profiles")) {
+      profileRequests.push(url);
+      const userId = /[?&]id=eq\.([^&]+)/.exec(url)?.[1] ?? "user-c";
+      const isCarol = userId === "user-c";
+      return new Response(
+        JSON.stringify({
+          id: userId,
+          email: isCarol ? "c@example.com" : "a@example.com",
+          display_name: isCarol ? "Carol" : "Alice",
+          tier: "free",
+          free_copy_quota: 2,
+          bonus_quota: 0,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("{}", {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  const client = actualSupabase.createRendererSupabaseClient({
+    config: {
+      url: "https://test.supabase.co",
+      origin: "https://test.supabase.co",
+      publishableKey: "sb_publishable_test",
+    },
+    storage,
+    fetch: realFetch,
+  });
+  expect(client).not.toBeNull();
+  if (!client) throw new Error("expected real renderer client");
+  const events: string[] = [];
+  const { data: subscription } = client.auth.onAuthStateChange((event) => {
+    events.push(event);
+  });
+  let guardedSignOutCalls = 0;
+  const guardedAuth = client.auth as unknown as {
+    signOutLocalIfSessionMatches?: (match: AuthSessionRemovalMatch) => Promise<unknown>;
+  };
+  const originalGuardedSignOut = guardedAuth.signOutLocalIfSessionMatches;
+  if (originalGuardedSignOut) {
+    guardedAuth.signOutLocalIfSessionMatches = async (match) => {
+      guardedSignOutCalls += 1;
+      return originalGuardedSignOut(match);
+    };
+  }
+
+  const detail = makeEntryDetail({ slug: "fable-r2-stale-readback", name: "Fable Draft" });
+  const { dom } = await mountRealApp({
+    entry: "fable",
+    detail,
+    client: client as unknown as FakeSupabaseClient,
+  });
+  try {
+    await waitForAccountAuthenticated(dom, "Carol");
+    await waitForMini(() => profileRequests.length > 0, "profile request did not start");
+    // Wait past the delayed stale readback so it has fully resolved and been ignored.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await flushApp(20);
+    expect(sessionReads).toBeGreaterThanOrEqual(2);
+    expect(events).not.toContain("SIGNED_OUT");
+    expect(guardedSignOutCalls).toBe(0);
+    expect(backing.get(sessionKey)).toBe(activeRaw);
+    expect(profileRequests.some((url) => url.includes("id=eq.user-c"))).toBe(true);
+    expect(profileRequests.some((url) => url.includes("id=eq.user-a"))).toBe(false);
+    await waitForAccountAuthenticated(dom, "Carol");
+    expect(dom.container.textContent).not.toContain("登录或注册 Bower 账号");
+  } finally {
+    subscription.subscription.unsubscribe();
+    dom.restore();
+  }
+}, 15000);
+
 it("wires App, both studio entries, and the drawer through the same publication source and submit handler", () => {
   const rendererRoot = path.resolve(import.meta.dirname, "..");
   const appSrc = fs.readFileSync(path.join(rendererRoot, "App.tsx"), "utf8");

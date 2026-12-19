@@ -161,7 +161,7 @@ import {
   createRendererSupabaseClient,
   isSessionExpired,
   readStoredAuthSession,
-  readUnmanagedClientSession,
+  readUnmanagedClientSessionWithStatus,
   signOutLocalSessionIfSessionMatches,
 } from "@/lib/supabase-client";
 import {
@@ -277,21 +277,34 @@ async function withTimeoutOutcome<T>(
   }
 }
 
-async function readClientSession(client: SupabaseClient | null): Promise<Session | null> {
+interface ClientSessionReadback {
+  session: Session | null;
+  /** False when the persisted slot could not be read/parsed authoritatively (transient IPC error). */
+  authoritative: boolean;
+}
+
+async function readClientSessionDetails(
+  client: SupabaseClient | null,
+): Promise<ClientSessionReadback> {
   if (!client) {
-    return null;
+    return { session: null, authoritative: true };
   }
   const stored = await readStoredAuthSession(client);
   if (stored.managed) {
     if (stored.readFailed || stored.unparseable) {
       // Fail-closed readback: the raw slot was preserved untouched; it is simply not a
-      // usable session for App identity/UI purposes.
+      // usable session for App identity/UI purposes, and also not an authoritative absence.
       console.warn("[auth] preserved unreadable stored session during readback");
-      return null;
+      return { session: null, authoritative: false };
     }
-    return stored.session;
+    return { session: stored.session, authoritative: true };
   }
-  return readUnmanagedClientSession(client);
+  const unmanaged = await readUnmanagedClientSessionWithStatus(client);
+  return { session: unmanaged.session, authoritative: !unmanaged.readFailed };
+}
+
+async function readClientSession(client: SupabaseClient | null): Promise<Session | null> {
+  return (await readClientSessionDetails(client)).session;
 }
 
 function buildSessionRemovalMatch(
@@ -2441,14 +2454,29 @@ export function App() {
         }
       }
       try {
-        const initialSession = await readClientSession(client);
+        const initialRead = await readClientSessionDetails(client);
         if (disposed) {
           return;
         }
-        // Initial readback is now authoritative: subsequent SIGNED_IN events (late
+        if (!initialRead.authoritative) {
+          // Transient readback failure (IPC error/unparseable slot): keep bootstrap trust
+          // open rather than marking initialization complete. A later SDK initialize()
+          // event carrying a valid persisted session is then reconciled normally instead
+          // of being treated as an unexpected late session and cleaned up.
+          if (
+            !activeSessionRef.current &&
+            !quotaStateRef.current.authenticated &&
+            !authAttemptRef.current
+          ) {
+            setAuthStatus("unauthenticated");
+          }
+          return;
+        }
+        // Authoritative initial readback is now complete: subsequent SIGNED_IN events (late
         // logins, external session switches) are reconciled through unexpected-session
         // recovery again instead of being trusted as bootstrap events.
         bootstrapComplete = true;
+        const initialSession = initialRead.session;
         if (initialSession?.user) {
           if (isSessionExpired(initialSession)) {
             // Do not sync an expired persisted session as authenticated (it must never
@@ -2463,6 +2491,25 @@ export function App() {
               clearAuthIdentityState();
             }
           } else {
+            const active = activeSessionRef.current;
+            const initialToken = initialSession.access_token ?? "";
+            if (
+              active &&
+              (active.user.id !== initialSession.user.id ||
+                activeSessionTokenRef.current !== initialToken)
+            ) {
+              // An early bootstrap auth event established a newer/different active session
+              // while this readback was in flight: never overwrite it with a stale readback.
+              return;
+            }
+            if (
+              active &&
+              active.user.id === initialSession.user.id &&
+              activeSessionTokenRef.current === initialToken
+            ) {
+              // Already synced from the same bootstrap session event; nothing to redo.
+              return;
+            }
             await syncAuthSession(initialSession);
           }
         } else if (
@@ -2476,8 +2523,16 @@ export function App() {
         }
       } catch (error) {
         if (!disposed) {
-          bootstrapComplete = true;
-          setAuthStatus("unauthenticated");
+          // Keep bootstrap trust open on failure so delayed SDK initialization events can
+          // still establish the valid persisted session.
+          bootstrapComplete = false;
+          if (
+            !activeSessionRef.current &&
+            !quotaStateRef.current.authenticated &&
+            !authAttemptRef.current
+          ) {
+            setAuthStatus("unauthenticated");
+          }
           pushStatusToast("error", "读取账号会话失败", normalizeSupabaseError(error).message);
         }
       }

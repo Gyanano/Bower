@@ -4,7 +4,7 @@ import {
   createAuthSessionRemovalMatch,
   evaluateAuthStorageRemoval,
 } from "@bower/shared";
-import type { SupabaseClient } from "@supabase/supabase-js";
+import type { SupabaseClient, SupportedStorage } from "@supabase/supabase-js";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
@@ -2837,6 +2837,165 @@ it("no-context -user cleanup preserves a companion that does not belong to the l
   await changedPkce.storage.removeItem(userKey);
   expect(changedHarness.store.get(userKey)).toBe(userRaw);
   expect(changedHarness.atomicCalls.some((call) => call.key === userKey)).toBe(false);
+});
+
+it("no-context teardown keeps other in-flight flow verifiers when concurrent slot/legacy reads span an async index read (NB1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const indexKey = `${sessionKey}-flows-code-verifier`;
+  const legacyKey = `${sessionKey}-code-verifier`;
+  const slotKey = (flowId: string) => `${sessionKey}-flow-${flowId}-code-verifier`;
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  const map = new Map<string, string>();
+  map.set(sessionKey, JSON.stringify(storedA));
+  map.set(slotKey("flowB"), JSON.stringify("verifier-B"));
+  map.set(slotKey("flowC"), JSON.stringify("verifier-C"));
+  map.set(indexKey, JSON.stringify(["flowB", "flowC"]));
+  map.set(legacyKey, JSON.stringify("verifier-C"));
+  map.set(`${sessionKey}-user`, JSON.stringify({ user: storedA.user }));
+
+  let delayIndexRead = false;
+  const backing: SupportedStorage = {
+    getItem: async (key) => {
+      if (key === indexKey && delayIndexRead) {
+        // Production preload IPC reads are async; allow concurrent flow traffic while
+        // removeAllPKCEVerifiers is awaiting the flow index.
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return map.get(key) ?? null;
+    },
+    setItem: async (key, value) => {
+      map.set(key, value);
+    },
+    removeItem: async (key) => {
+      map.delete(key);
+    },
+  };
+  const pkce = createPkceSafeStorage(backing);
+  expect(await pkce.storage.getItem(sessionKey)).toBe(JSON.stringify(storedA));
+
+  const removeSequence = (async () => {
+    // Mirrors SDK _removeSession: session key, removeAllPKCEVerifiers, trailing -user.
+    await pkce.storage.removeItem(sessionKey);
+    delayIndexRead = true;
+    const indexRaw = await pkce.storage.getItem(indexKey);
+    const ids = JSON.parse(indexRaw ?? "[]") as string[];
+    for (const id of ids) {
+      await pkce.storage.removeItem(slotKey(id));
+    }
+    await pkce.storage.removeItem(indexKey);
+    await pkce.storage.removeItem(legacyKey);
+    await pkce.storage.removeItem(`${sessionKey}-user`);
+  })();
+  const concurrentFlowReads = (async () => {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // Concurrent flow B retrieve/remove read its slot and legacy key during the teardown.
+    expect(await pkce.storage.getItem(slotKey("flowB"))).toBe(JSON.stringify("verifier-B"));
+    expect(await pkce.storage.getItem(legacyKey)).toBe(JSON.stringify("verifier-C"));
+  })();
+  await Promise.all([removeSequence, concurrentFlowReads]);
+
+  // The concurrent reads must not close the suppression window: B, C, index and legacy stay.
+  expect(map.get(slotKey("flowB"))).toBe(JSON.stringify("verifier-B"));
+  expect(map.get(slotKey("flowC"))).toBe(JSON.stringify("verifier-C"));
+  expect(map.get(indexKey)).toBe(JSON.stringify(["flowB", "flowC"]));
+  expect(map.get(legacyKey)).toBe(JSON.stringify("verifier-C"));
+  expect(map.has(`${sessionKey}-user`)).toBe(false);
+});
+
+it("bare session-key undo and empty-slot removal do not suppress same-task single-flow PKCE cleanup (NB4)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const indexKey = `${sessionKey}-flows-code-verifier`;
+  const legacyKey = `${sessionKey}-code-verifier`;
+  const slotKey = (flowId: string) => `${sessionKey}-flow-${flowId}-code-verifier`;
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+
+  const runSingleFlowCleanupAfterSessionRemove = async (seedSession: "undo" | "empty") => {
+    const map = new Map<string, string>();
+    map.set(slotKey("flowB"), JSON.stringify("verifier-B"));
+    map.set(slotKey("flowC"), JSON.stringify("verifier-C"));
+    map.set(indexKey, JSON.stringify(["flowB", "flowC"]));
+    map.set(legacyKey, JSON.stringify("verifier-B"));
+    map.set(`${sessionKey}-user`, JSON.stringify({ user: storedA.user }));
+    const backing: SupportedStorage = {
+      getItem: async (key) => map.get(key) ?? null,
+      setItem: async (key, value) => {
+        map.set(key, value);
+      },
+      removeItem: async (key) => {
+        map.delete(key);
+      },
+    };
+    const pkce = createPkceSafeStorage(backing);
+    if (seedSession === "undo") {
+      // Commit-guard undo shape: a just-saved session key is removed directly with no
+      // trailing removeAllPKCEVerifiers/-user sequence.
+      await pkce.storage.setItem(sessionKey, JSON.stringify(storedA));
+    } else {
+      expect(await pkce.storage.getItem(sessionKey)).toBeNull();
+    }
+    await pkce.storage.removeItem(sessionKey);
+    // Same task/microtask single-flow cleanup (removePKCEVerifier for flowB), no timer wait.
+    const slotRaw = await pkce.storage.getItem(slotKey("flowB"));
+    expect(slotRaw).toBe(JSON.stringify("verifier-B"));
+    await pkce.storage.removeItem(slotKey("flowB"));
+    const indexRaw = await pkce.storage.getItem(indexKey);
+    const remaining = (JSON.parse(indexRaw ?? "[]") as string[]).filter((id) => id !== "flowB");
+    expect(remaining).toEqual(["flowC"]);
+    await pkce.storage.setItem(indexKey, JSON.stringify(remaining));
+    if ((await pkce.storage.getItem(legacyKey)) === slotRaw) {
+      await pkce.storage.removeItem(legacyKey);
+    }
+    expect(map.get(slotKey("flowB"))).toBeUndefined();
+    expect(map.get(slotKey("flowC"))).toBe(JSON.stringify("verifier-C"));
+    expect(map.get(indexKey)).toBe(JSON.stringify(["flowC"]));
+    expect(map.get(legacyKey)).toBeUndefined();
+  };
+
+  await runSingleFlowCleanupAfterSessionRemove("undo");
+  await runSingleFlowCleanupAfterSessionRemove("empty");
+});
+
+it("no-context -user cleanup preserves same-user full-session and concurrent new-login companions (NB2)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  const fullRaw = JSON.stringify(storedA);
+  const newUserRaw = JSON.stringify({
+    user: { ...storedA.user, email: "new-login@example.com" },
+  });
+
+  // Legacy split-user exemption must not match a normal full session containing `user`
+  // even when the companion has the same userId and no session was removed in sequence.
+  const fullSessionHarness = createAtomicBridgeHarness();
+  fullSessionHarness.store.set(sessionKey, fullRaw);
+  fullSessionHarness.store.set(userKey, newUserRaw);
+  const fullSessionPkce = createPkceSafeStorage(
+    createPreloadStorageAdapter(fullSessionHarness.bridge),
+  );
+  expect(await fullSessionPkce.storage.getItem(sessionKey)).toBe(fullRaw);
+  await fullSessionPkce.storage.removeItem(userKey);
+  expect(fullSessionHarness.store.get(userKey)).toBe(newUserRaw);
+  expect(fullSessionHarness.atomicCalls.some((call) => call.key === userKey)).toBe(false);
+
+  // An old teardown removed session A, then a concurrent new login re-persisted a full
+  // same-user session and its `-user` companion before the trailing `-user` cleanup.
+  const concurrentHarness = createAtomicBridgeHarness();
+  concurrentHarness.store.set(sessionKey, fullRaw);
+  concurrentHarness.store.set(userKey, JSON.stringify({ user: storedA.user }));
+  const concurrentPkce = createPkceSafeStorage(
+    createPreloadStorageAdapter(concurrentHarness.bridge),
+  );
+  expect(await concurrentPkce.storage.getItem(sessionKey)).toBe(fullRaw);
+  await concurrentPkce.storage.removeItem(sessionKey);
+  expect(concurrentHarness.store.has(sessionKey)).toBe(false);
+  const storedA2 = makeStoredSession("user-a", "sess-a2", "a2");
+  const newSessionRaw = JSON.stringify(storedA2);
+  concurrentHarness.store.set(sessionKey, newSessionRaw);
+  concurrentHarness.store.set(userKey, newUserRaw);
+  await concurrentPkce.storage.removeItem(userKey);
+  expect(concurrentHarness.store.get(sessionKey)).toBe(newSessionRaw);
+  expect(concurrentHarness.store.get(userKey)).toBe(newUserRaw);
+  expect(concurrentHarness.atomicCalls.some((call) => call.key === userKey)).toBe(false);
 });
 
 it("real SDK expired persisted session reports expired and cleans up via SIGNED_OUT after rejected refresh (M2)", async () => {

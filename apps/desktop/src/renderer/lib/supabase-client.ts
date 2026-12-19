@@ -290,6 +290,26 @@ function isPkceStorageKey(key: string): boolean {
   return key.includes("code-verifier");
 }
 
+function isPkceFlowIndexKey(key: string): boolean {
+  return key.endsWith("-flows-code-verifier");
+}
+
+function isPkceFlowSlotKey(key: string): boolean {
+  return key.endsWith("-code-verifier") && key.includes("-flow-");
+}
+
+function sessionRawLacksUserField(raw: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return false;
+    }
+    return !Object.hasOwn(parsed, "user");
+  } catch {
+    return false;
+  }
+}
+
 export interface LocalSignOutContext {
   match: AuthSessionRemovalMatch | null;
   preservedDifferentSession: boolean;
@@ -384,22 +404,50 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
   // User id of the exact session removed by the current no-context teardown sequence, so the
   // trailing `-user` removal only deletes a companion that belongs to that removed session.
   let lastNoContextRemovedUserId: string | null = null;
-  // True between a no-context session-key removal and the trailing `-user` removal of the SDK
-  // `_removeSession()` sequence. Only during this short teardown window are PKCE verifier
-  // deletions suppressed (to preserve other in-flight OAuth flows). Normal single-flow PKCE
-  // cleanup (`removePKCEVerifier` after a code exchange / eviction) happens outside this
-  // window and must delete the exchanged flow's slot/index/legacy key.
-  let noContextTeardownActive = false;
-  let noContextTeardownTimer: ReturnType<typeof setTimeout> | null = null;
-  const clearNoContextTeardownTimer = (): void => {
-    if (noContextTeardownTimer !== null) {
-      clearTimeout(noContextTeardownTimer);
-      noContextTeardownTimer = null;
-    }
+  // True during a no-context SDK `_removeSession()` sequence. The wrapper identifies the
+  // sequence from storage calls rather than a timer fallback:
+  // - `pending`: the session key was just removed; the trailing `removeAllPKCEVerifiers`
+  //   step starts by reading the flow index, which arms `sweep`.
+  // - `sweep`: `removeAllPKCEVerifiers` is in progress. Its PKCE deletions must not wipe
+  //   verifiers that may belong to another in-flight OAuth flow; only the trailing `-user`
+  //   removal ends this phase. Concurrent slot/legacy `getItem` reads (retrieve/remove of
+  //   another flow) never close or advance it.
+  // Normal single-flow PKCE cleanup/start (`removePKCEVerifier`/`storePKCEVerifier`) outside
+  // this window deletes/updates its own slot/index/legacy entries as usual.
+  let noContextTeardownPhase: "idle" | "pending" | "sweep" = "idle";
+  let noContextPendingSettleSeq = 0;
+  // Set when a normal single-flow PKCE slot cleanup/write is observed during `pending`, so
+  // that cleanup's own flow-index read is not mistaken for the `removeAll` sweep index read.
+  let noContextPendingPkceActivity = false;
+  const resetNoContextTeardown = (): void => {
+    noContextPendingSettleSeq += 1;
+    noContextTeardownPhase = "idle";
+    noContextPendingPkceActivity = false;
   };
-  const closeNoContextTeardown = (): void => {
-    clearNoContextTeardownTimer();
-    noContextTeardownActive = false;
+  const schedulePendingTeardownSettle = (): void => {
+    // After an authoritative `_removeSession()` session-key removal, the SDK's
+    // `removeItemAsync` → `_removeSession` continuations call `removeAllPKCEVerifiers` and
+    // issue the index `getItem` within a few microtasks (same task, no macrotask timer).
+    // If no index read follows (e.g. the SDK commit-guard undo or a bare empty-slot delete),
+    // leave `pending` shortly after so same-task single-flow cleanup is never suppressed.
+    const seq = ++noContextPendingSettleSeq;
+    let hops = 0;
+    const step = (): void => {
+      if (seq !== noContextPendingSettleSeq) {
+        return;
+      }
+      if (noContextTeardownPhase !== "pending") {
+        return;
+      }
+      hops += 1;
+      if (hops < 3) {
+        queueMicrotask(step);
+        return;
+      }
+      noContextTeardownPhase = "idle";
+      noContextPendingPkceActivity = false;
+    };
+    queueMicrotask(step);
   };
 
   const readStorageRaw = async (
@@ -503,17 +551,21 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
   return {
     storage: {
       getItem: async (key) => {
-        if (noContextTeardownActive && isPkceStorageKey(key)) {
-          if (key.endsWith("-flows-code-verifier")) {
-            // `removeAllPKCEVerifiers` reads the flow index first: this is the verifier
-            // phase of the active teardown, keep suppressing its deletions until `-user`.
-            clearNoContextTeardownTimer();
-          } else {
-            // A flow slot/legacy read is `removePKCEVerifier` performing normal single-flow
-            // cleanup for a completed/failed exchange: end teardown suppression so the
-            // exchanged flow's own verifier state is actually deleted.
-            closeNoContextTeardown();
+        if (isPkceStorageKey(key)) {
+          if (isPkceFlowIndexKey(key) && noContextTeardownPhase === "pending") {
+            if (noContextPendingPkceActivity) {
+              // This index read belongs to a normal single-flow cleanup/start observed in
+              // the pending window, not to the trailing `removeAllPKCEVerifiers` sweep.
+              noContextPendingPkceActivity = false;
+            } else {
+              // `removeAllPKCEVerifiers` reads the flow index before deleting slots/index/
+              // legacy: arm suppression for the remainder of the teardown sequence.
+              noContextTeardownPhase = "sweep";
+            }
           }
+          // Flow slot/legacy reads never close or advance the teardown window: concurrent
+          // retrievePKCEVerifier/removePKCEVerifier reads may run while removeAll awaits
+          // async storage IPC, and must not disable suppression for other pending flows.
         }
         const raw = await storage.getItem(key);
         if (raw === null || raw === "") {
@@ -551,6 +603,11 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
           }
         } else if (isPkceStorageKey(key)) {
           noContextPreservedSession = false;
+          if (noContextTeardownPhase === "pending" && isPkceFlowSlotKey(key)) {
+            // `storePKCEVerifier` (new/rotated flow) writes its slot before reading the
+            // flow index; its following index read/write is normal flow metadata.
+            noContextPendingPkceActivity = true;
+          }
         }
         return storage.setItem(key, value);
       },
@@ -586,11 +643,18 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
         // `__loadSession`/`_removeSession` after invalid data or a dead refresh token, or from
         // normal single-flow PKCE cleanup (`removePKCEVerifier`) after a code exchange.
         if (isPkceStorageKey(key)) {
-          if (noContextTeardownActive) {
+          if (noContextTeardownPhase === "sweep") {
             // Session teardown (`_removeSession` -> `removeAllPKCEVerifiers`) must not wipe
             // PKCE verifiers that may belong to another in-flight OAuth flow (including a
-            // login started concurrently while an old session refreshes).
+            // login started concurrently while an old session refreshes). The sweep stays
+            // closed until the trailing `-user` removal of `_removeSession`.
             return;
+          }
+          if (noContextTeardownPhase === "pending" && isPkceFlowSlotKey(key)) {
+            // A single-flow slot deletion in the pending window is normal single-flow
+            // cleanup/eviction (`removePKCEVerifier`/`storePKCEVerifier`): allow it and
+            // mark its upcoming flow-index read as normal flow metadata.
+            noContextPendingPkceActivity = true;
           }
           // Normal single-flow cleanup/eviction (successful or failed code exchange) only
           // targets the exchanged/evicted flow's slot, index entry and legacy key; apply it.
@@ -600,10 +664,7 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
         if (isAuthSessionStorageKey(key)) {
           noContextPreservedSession = false;
           lastNoContextRemovedUserId = null;
-          // Opening the SDK `_removeSession()` sequence: the verifier deletions that follow
-          // belong to session teardown and must be suppressed until the trailing `-user` step.
-          noContextTeardownActive = true;
-          clearNoContextTeardownTimer();
+          resetNoContextTeardown();
           try {
             const read = await readStorageRaw(key);
             if (!read.ok) {
@@ -649,23 +710,18 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
             }
             return;
           } finally {
-            // A bare session-key removal without a trailing `_removeSession` cleanup (e.g. the
-            // SDK commit-guard undo) must not leave verifier cleanup suppressed forever. The
-            // SDK's next microtask either starts removeAllPKCEVerifiers (index getItem clears
-            // this fallback and holds the window until `-user`) or performs no PKCE work and
-            // the window closes on the next task.
-            if (noContextTeardownActive && noContextTeardownTimer === null) {
-              noContextTeardownTimer = setTimeout(() => {
-                noContextTeardownTimer = null;
-                noContextTeardownActive = false;
-              }, 0);
-            }
+            // The SDK's trailing `_removeSession` steps either read the flow index next
+            // (arming `sweep`) or this was a bare undo/empty-slot deletion with no trailing
+            // cleanup, in which case the pending window settles within the same task.
+            noContextTeardownPhase = "pending";
+            noContextPendingPkceActivity = false;
+            schedulePendingTeardownSettle();
           }
         }
         if (isAuthSessionUserStorageKey(key)) {
           // The SDK `_removeSession()` sequence ends with the `-user` removal: close the
           // teardown suppression window here regardless of whether the record is deleted.
-          closeNoContextTeardown();
+          resetNoContextTeardown();
           const removedUserId = lastNoContextRemovedUserId;
           lastNoContextRemovedUserId = null;
           if (noContextPreservedSession) {
@@ -685,12 +741,26 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
           }
           const recordUserId = match.userIds?.[0] ?? null;
           let owned = Boolean(removedUserId && recordUserId && recordUserId === removedUserId);
+          if (owned) {
+            // The companion belongs to the session this teardown just removed only while no
+            // new session was persisted in the meantime. If a concurrent login has already
+            // written a session record again (or the slot is unreadable), fail closed so the
+            // old teardown cannot delete the new login's `-user` companion.
+            const sessionKey = key.slice(0, -"-user".length);
+            if (isAuthSessionStorageKey(sessionKey)) {
+              const sessionRead = await readStorageRaw(sessionKey);
+              if (!sessionRead.ok || (sessionRead.raw !== null && sessionRead.raw !== "")) {
+                owned = false;
+              }
+            }
+          }
           if (!owned && recordUserId) {
             // Legacy split-user migration: the SDK merges a companion `-user` record into a
             // session JSON that lacks `user` (`removeItem("-user")` precedes the session
-            // rewrite). Allow atomic removal only when the companion belongs to the exact
-            // readable session the SDK loaded (snapshot still matches backing storage) and
-            // its userId matches. This preserves a newer/different login's `-user` record.
+            // rewrite). Allow atomic removal only when the session raw is that legacy
+            // split-user shape (no `user` field), still equals the exact SDK snapshot, and
+            // its userId matches. A normal full session containing `user` never takes this
+            // exemption, so a newer/different login's `-user` record is preserved.
             const sessionKey = key.slice(0, -"-user".length);
             if (isAuthSessionStorageKey(sessionKey)) {
               const sessionRead = await readStorageRaw(sessionKey);
@@ -699,6 +769,7 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
                 sessionRead.raw !== null &&
                 sessionRead.raw !== "" &&
                 isSdkReadableSessionRaw(sessionRead.raw) &&
+                sessionRawLacksUserField(sessionRead.raw) &&
                 sdkLoadedSessionRaw.get(sessionKey) === sessionRead.raw
               ) {
                 const sessionMatch = parseDerivedRemovalMatch(sessionKey, sessionRead.raw);
@@ -727,7 +798,7 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
     beginLocalSignOut: (input?: AuthSessionRemovalMatch | Iterable<string>) => {
       noContextPreservedSession = false;
       lastNoContextRemovedUserId = null;
-      closeNoContextTeardown();
+      resetNoContextTeardown();
       const context: LocalSignOutContext = {
         match: normalizeLocalSignOutMatch(input),
         preservedDifferentSession: false,
@@ -740,7 +811,7 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
     beginGlobalSignOut: () => {
       noContextPreservedSession = false;
       lastNoContextRemovedUserId = null;
-      closeNoContextTeardown();
+      resetNoContextTeardown();
       const context: LocalSignOutContext = {
         match: null,
         preservedDifferentSession: false,
@@ -753,7 +824,7 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
     endLocalSignOut: () => {
       contexts.pop();
       if (contexts.length === 0) {
-        closeNoContextTeardown();
+        resetNoContextTeardown();
         noContextPreservedSession = false;
         lastNoContextRemovedUserId = null;
       }
@@ -784,18 +855,25 @@ interface RendererClientInternals {
 const rendererClientInternals = new WeakMap<SupabaseClient, RendererClientInternals>();
 
 /** Read-only `getSession()` fallback for SDK test doubles not created by this module. */
-export async function readUnmanagedClientSession(
-  client: SupabaseClient | null,
-): Promise<Session | null> {
+export async function readUnmanagedClientSessionWithStatus(client: SupabaseClient | null): Promise<{
+  session: Session | null;
+  readFailed: boolean;
+}> {
   if (!client) {
-    return null;
+    return { session: null, readFailed: false };
   }
   try {
     const result = await client.auth.getSession();
-    return result?.data?.session ?? null;
+    return { session: result?.data?.session ?? null, readFailed: false };
   } catch {
-    return null;
+    return { session: null, readFailed: true };
   }
+}
+
+export async function readUnmanagedClientSession(
+  client: SupabaseClient | null,
+): Promise<Session | null> {
+  return (await readUnmanagedClientSessionWithStatus(client)).session;
 }
 
 /**
