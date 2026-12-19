@@ -75,13 +75,52 @@ export interface AtomicSessionRemovalStorage extends SupportedStorage {
     key: string,
     match: AuthSessionRemovalMatch,
   ) => Promise<AuthStorageRemovalResult> | AuthStorageRemovalResult;
+  /**
+   * Registers a revoked/canceled session identity with the storage owner and immediately
+   * attempts cleanup atomically. The owner must not return or accept that identity until it
+   * has been confirmed absent, even across renderer remounts/new SDK clients.
+   */
+  registerSessionRevocation?: (
+    key: string,
+    match: AuthSessionRemovalMatch,
+  ) => Promise<AuthStorageRemovalResult> | AuthStorageRemovalResult;
 }
 
 export function createMemoryStorageAdapter(): AtomicSessionRemovalStorage {
   const store = new Map<string, string>();
+  const revocations: Array<{ key: string; match: AuthSessionRemovalMatch }> = [];
+  const parentRaw = (key: string): string | null =>
+    isAuthSessionUserStorageKey(key) ? (store.get(key.slice(0, -"-user".length)) ?? null) : null;
+  const revokedOutcome = (key: string, raw: string | null): AuthStorageRemovalOutcome => {
+    if (raw === null || raw === "") {
+      return "absent";
+    }
+    let matched = false;
+    for (const record of revocations) {
+      if (record.key !== key) {
+        continue;
+      }
+      matched = true;
+      const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw(key), record.match);
+      if (outcome === "removed") {
+        return "removed";
+      }
+    }
+    return matched ? "preserved" : "absent";
+  };
   return {
-    getItem: (key) => store.get(key) ?? null,
+    getItem: (key) => {
+      const raw = store.get(key) ?? null;
+      if (raw !== null && revokedOutcome(key, raw) === "removed") {
+        store.delete(key);
+        return null;
+      }
+      return raw;
+    },
     setItem: (key, value) => {
+      if (revokedOutcome(key, value) === "removed") {
+        return;
+      }
       store.set(key, value);
     },
     removeItem: (key) => {
@@ -89,15 +128,30 @@ export function createMemoryStorageAdapter(): AtomicSessionRemovalStorage {
     },
     removeSessionIfMatches: (key, match) => {
       const raw = store.get(key) ?? null;
-      const parentRaw = isAuthSessionUserStorageKey(key)
-        ? (store.get(key.slice(0, -"-user".length)) ?? null)
-        : null;
-      const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw, match);
+      const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw(key), match);
       if (outcome === "removed") {
         store.delete(key);
         return { removed: true, outcome };
       }
       return { removed: false, outcome };
+    },
+    registerSessionRevocation: (key, match) => {
+      if (!hasAuthSessionRemovalCriteria(match)) {
+        return { removed: false, outcome: "unparseable" } as const;
+      }
+      if (!revocations.some((record) => record.key === key && record.match === match)) {
+        if (revocations.length >= 64) {
+          revocations.shift();
+        }
+        revocations.push({ key, match });
+      }
+      const raw = store.get(key) ?? null;
+      const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw(key), match);
+      if (outcome === "removed") {
+        store.delete(key);
+        return { removed: true, outcome } as const;
+      }
+      return { removed: false, outcome } as const;
     },
   };
 }
@@ -158,6 +212,26 @@ export function createPreloadStorageAdapter(
       outcome: "unparseable",
     });
   }
+  const registerRevocation = (
+    auth as {
+      storageRegisterSessionRevocation?: (
+        key: string,
+        match: AuthSessionRemovalMatch,
+      ) => Promise<AuthStorageRemovalResult>;
+    }
+  ).storageRegisterSessionRevocation;
+  adapter.registerSessionRevocation =
+    typeof registerRevocation === "function"
+      ? async (key, match) => {
+          try {
+            return await registerRevocation.call(auth, key, match);
+          } catch {
+            // The renderer-side revocation registry still rejects the identity while the
+            // main-process registration is retried on later storage operations.
+            return { removed: false, outcome: "unparseable" };
+          }
+        }
+      : async () => ({ removed: false, outcome: "unparseable" });
   return adapter;
 }
 
@@ -372,6 +446,149 @@ function normalizeLocalSignOutMatch(
   return sanitizeRemovalMatch(input as AuthSessionRemovalMatch);
 }
 
+interface SessionRevocationRule {
+  key: string;
+  match: AuthSessionRemovalMatch;
+}
+
+interface SessionRevocationRegistry {
+  rules: SessionRevocationRule[];
+}
+
+const sessionRevocationRegistries = new WeakMap<object, SessionRevocationRegistry>();
+
+function getSessionRevocationRegistry(scope: object): SessionRevocationRegistry {
+  let registry = sessionRevocationRegistries.get(scope);
+  if (!registry) {
+    registry = { rules: [] };
+    sessionRevocationRegistries.set(scope, registry);
+  }
+  return registry;
+}
+
+function addSessionRevocationRule(
+  registry: SessionRevocationRegistry,
+  key: string,
+  match: AuthSessionRemovalMatch,
+): void {
+  if (!hasAuthSessionRemovalCriteria(match)) {
+    return;
+  }
+  const serialized = JSON.stringify(match);
+  const existing = registry.rules.findIndex(
+    (rule) => rule.key === key && JSON.stringify(rule.match) === serialized,
+  );
+  if (existing >= 0) {
+    return;
+  }
+  if (registry.rules.length >= 64) {
+    registry.rules.shift();
+  }
+  registry.rules.push({ key, match });
+}
+
+function findMatchingSessionRevocation(
+  registry: SessionRevocationRegistry,
+  key: string,
+  raw: string | null,
+  parentRaw: string | null,
+): AuthSessionRemovalMatch | null {
+  if (raw === null || raw === "") {
+    return null;
+  }
+  for (const rule of registry.rules) {
+    if (rule.key !== key) {
+      continue;
+    }
+    if (evaluateAuthStorageRemovalWithParent(key, raw, parentRaw, rule.match) === "removed") {
+      return rule.match;
+    }
+  }
+  return null;
+}
+
+async function removeStorageKeyIfMatches(
+  storage: SupportedStorage,
+  key: string,
+  match: AuthSessionRemovalMatch,
+): Promise<AuthStorageRemovalOutcome | "error"> {
+  const atomic = (storage as AtomicSessionRemovalStorage).removeSessionIfMatches;
+  if (typeof atomic === "function") {
+    try {
+      const result = await atomic.call(storage, key, match);
+      if (
+        result?.outcome === "removed" ||
+        result?.outcome === "preserved" ||
+        result?.outcome === "unparseable" ||
+        result?.outcome === "absent"
+      ) {
+        return result.outcome;
+      }
+      return "unparseable";
+    } catch {
+      return "error";
+    }
+  }
+  let raw: string | null;
+  let parentRaw: string | null = null;
+  try {
+    raw = await storage.getItem(key);
+    if (isAuthSessionUserStorageKey(key)) {
+      parentRaw = await storage.getItem(key.slice(0, -"-user".length));
+    }
+  } catch {
+    return "error";
+  }
+  const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw, match);
+  if (outcome === "removed") {
+    try {
+      await storage.removeItem(key);
+    } catch {
+      return "error";
+    }
+  }
+  return outcome;
+}
+
+async function cleanupStorageKeyWithRetries(
+  storage: SupportedStorage,
+  key: string,
+  match: AuthSessionRemovalMatch,
+): Promise<AuthStorageRemovalResult> {
+  let outcome: AuthStorageRemovalOutcome | "error" = "absent";
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    outcome = await removeStorageKeyIfMatches(storage, key, match);
+    if (outcome === "removed" || outcome === "absent" || outcome === "preserved") {
+      break;
+    }
+    // One-shot transient IPC read errors are retried immediately; an unparseable slot
+    // remains fail-closed after the bounded retries.
+    await Promise.resolve();
+  }
+  return {
+    removed: outcome === "removed",
+    outcome: outcome === "error" ? "unparseable" : outcome,
+  };
+}
+
+async function registerStorageKeyRevocation(
+  storage: SupportedStorage,
+  registry: SessionRevocationRegistry,
+  key: string,
+  match: AuthSessionRemovalMatch,
+): Promise<AuthStorageRemovalResult> {
+  addSessionRevocationRule(registry, key, match);
+  const adapter = storage as AtomicSessionRemovalStorage;
+  if (typeof adapter.registerSessionRevocation === "function") {
+    try {
+      await adapter.registerSessionRevocation(key, match);
+    } catch {
+      // Keep the renderer rule; the atomic cleanup/retry below and future reads retry it.
+    }
+  }
+  return cleanupStorageKeyWithRetries(storage, key, match);
+}
+
 /**
  * Local session teardown (stale/canceled login cleanup) must remove only the persisted
  * session, never the PKCE verifier slots of another in-flight OAuth attempt. supabase-js
@@ -387,7 +604,8 @@ function normalizeLocalSignOutMatch(
  * has a new `session_id` and is preserved. Malformed/unknown storage formats fail closed
  * (preserved, never silently deleted).
  */
-export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorage {
+export function createPkceSafeStorage(storage: SupportedStorage, scope?: object): PkceSafeStorage {
+  const revocationRegistry = getSessionRevocationRegistry(scope ?? storage);
   const contexts: LocalSignOutContext[] = [];
   const activeContext = (): LocalSignOutContext | null => contexts[contexts.length - 1] ?? null;
   // Set when an SDK-internal (no explicit sign-out context) session removal was blocked
@@ -419,42 +637,53 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
   // Set when a normal single-flow PKCE slot cleanup/write is observed during `pending`, so
   // that cleanup's own flow-index read is not mistaken for the `removeAll` sweep index read.
   let noContextPendingPkceActivity = false;
-  // Per-key short-lived ownership tokens for concurrent single-flow PKCE cleanup observed
-  // during a no-context teardown sweep. The teardown's own removeAll sweep never pre-reads a
-  // slot/index/legacy key before deleting it, whereas removePKCEVerifier reads the slot (and
-  // index/legacy) immediately before its cleanup removals. Tokens are scoped per key and
-  // expire within the same task (a few microtasks) so plain concurrent reads never authorize
-  // a later teardown deletion.
-  const flowPkceCleanupTokens = new Map<string, number>();
-  let flowPkceCleanupTokenSeq = 0;
-  const markFlowPkceCleanupToken = (key: string): void => {
-    const token = ++flowPkceCleanupTokenSeq;
-    flowPkceCleanupTokens.set(key, token);
-    let hops = 0;
-    const clear = (): void => {
-      if (flowPkceCleanupTokens.get(key) !== token) {
-        return;
-      }
-      hops += 1;
-      if (hops < 4) {
-        queueMicrotask(clear);
-        return;
-      }
-      flowPkceCleanupTokens.delete(key);
-    };
-    queueMicrotask(clear);
+  // Operation-bound cleanup permissions for concurrent single-flow PKCE cleanup observed
+  // during a no-context teardown. Permissions are not timed with microtasks: they are tied
+  // to the explicit call sequence. The teardown's own removeAll sweep follows the known
+  // plan derived from its index read (slot keys, index key, legacy key); those planned
+  // blind removals are always skipped and never consume a flow permission. Only a removal
+  // outside that plan (the flow cleanup's own slot/index/legacy removal after its read)
+  // may consume the permission and delete. A plain read of the first slot can therefore
+  // never authorize the sweep to delete a verifier while leaving its index entry behind.
+  const flowPkceCleanupPermissions = new Set<string>();
+  let noContextSweepPlan: string[] = [];
+  let noContextSweepPlanIndex = 0;
+  const grantFlowPkceCleanupPermission = (key: string): void => {
+    flowPkceCleanupPermissions.add(key);
   };
-  const consumeFlowPkceCleanupToken = (key: string): boolean => {
-    if (!flowPkceCleanupTokens.has(key)) {
+  const consumeFlowPkceCleanupPermission = (key: string): boolean => {
+    if (!flowPkceCleanupPermissions.has(key)) {
       return false;
     }
-    flowPkceCleanupTokens.delete(key);
+    flowPkceCleanupPermissions.delete(key);
     return true;
+  };
+  const buildNoContextSweepPlan = (indexKey: string, raw: string | null): string[] => {
+    const sessionKey = indexKey.slice(0, -"-flows-code-verifier".length);
+    const plan: string[] = [];
+    let parsed: unknown = null;
+    try {
+      parsed = raw === null || raw === "" ? null : JSON.parse(raw);
+    } catch {
+      parsed = null;
+    }
+    if (Array.isArray(parsed)) {
+      for (const flowId of parsed) {
+        if (typeof flowId === "string" && flowId.length > 0) {
+          plan.push(`${sessionKey}-flow-${flowId}-code-verifier`);
+        }
+      }
+    }
+    plan.push(indexKey, `${sessionKey}-code-verifier`);
+    return plan;
   };
   const resetNoContextTeardown = (): void => {
     noContextPendingSettleSeq += 1;
     noContextTeardownPhase = "idle";
     noContextPendingPkceActivity = false;
+    flowPkceCleanupPermissions.clear();
+    noContextSweepPlan = [];
+    noContextSweepPlanIndex = 0;
   };
   const schedulePendingTeardownSettle = (): void => {
     // After an authoritative `_removeSession()` session-key removal, the SDK's
@@ -621,12 +850,44 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
             if (noContextTeardownPhase === "pending") {
               noContextTeardownPhase = "sweep";
               noContextPendingPkceActivity = false;
+              noContextSweepPlan = buildNoContextSweepPlan(key, raw);
+              noContextSweepPlanIndex = 0;
             }
           } else if (noContextTeardownPhase !== "idle" || noContextPreservedSession) {
             // A flow-originated PKCE read (slot/index/legacy) completed while teardown is
-            // active (or preserved fail-closed): let its imminent own cleanup removals
-            // proceed even if sweep/preservation suppression is armed.
-            markFlowPkceCleanupToken(key);
+            // active (or preserved fail-closed): bind a cleanup permission to this explicit
+            // read/cleanup call sequence. It is consumed only by a removal outside the
+            // teardown's planned sweep sequence (see removeItem below).
+            grantFlowPkceCleanupPermission(key);
+          }
+        }
+        if (raw !== null && raw !== "") {
+          if (isAuthSessionStorageKey(key)) {
+            const matchedRevocation = findMatchingSessionRevocation(
+              revocationRegistry,
+              key,
+              raw,
+              null,
+            );
+            if (matchedRevocation) {
+              await cleanupStorageKeyWithRetries(storage, key, matchedRevocation);
+              sdkLoadedSessionRaw.delete(key);
+              return null;
+            }
+          } else if (isAuthSessionUserStorageKey(key)) {
+            const parentRead = await readStorageRaw(key.slice(0, -"-user".length));
+            if (parentRead.ok) {
+              const matchedRevocation = findMatchingSessionRevocation(
+                revocationRegistry,
+                key,
+                raw,
+                parentRead.raw,
+              );
+              if (matchedRevocation) {
+                await cleanupStorageKeyWithRetries(storage, key, matchedRevocation);
+                return null;
+              }
+            }
           }
         }
         if (raw === null || raw === "") {
@@ -654,9 +915,23 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
         return raw;
       },
       setItem: (key, value) => {
+        if (isAuthSessionStorageKey(key)) {
+          const matchedRevocation = findMatchingSessionRevocation(
+            revocationRegistry,
+            key,
+            value,
+            null,
+          );
+          if (matchedRevocation) {
+            // Never accept a late write of a revoked canceled session; keep the tombstone
+            // until a different new login (different sid/token) persists cleanly.
+            void cleanupStorageKeyWithRetries(storage, key, matchedRevocation);
+            return;
+          }
+        }
         if (isPkceStorageKey(key)) {
-          // A flow-owned index/verifier write consumes any pending flow cleanup token.
-          flowPkceCleanupTokens.delete(key);
+          // A flow-owned index/verifier write completes that operation's cleanup window.
+          flowPkceCleanupPermissions.delete(key);
         }
         if (isAuthSessionStorageKey(key)) {
           noContextPreservedSession = false;
@@ -711,8 +986,12 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
           if (noContextPreservedSession) {
             // A fail-closed preserved teardown must not continue wiping PKCE verifiers as
             // part of the same sequence; only a fresh flow-owned cleanup read (e.g. exchange
-            // completion) may remove its own key.
-            if (!consumeFlowPkceCleanupToken(key)) {
+            // completion) may remove its own key, and never through a planned sweep step.
+            if (noContextSweepPlan[noContextSweepPlanIndex] === key) {
+              noContextSweepPlanIndex += 1;
+              return;
+            }
+            if (!consumeFlowPkceCleanupPermission(key)) {
               return;
             }
             await storage.removeItem(key);
@@ -721,11 +1000,15 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
           if (noContextTeardownPhase === "sweep") {
             // Session teardown (`_removeSession` -> `removeAllPKCEVerifiers`) must not wipe
             // PKCE verifiers that may belong to another in-flight OAuth flow (including a
-            // login started concurrently while an old session refreshes). The sweep stays
-            // closed until the trailing `-user` removal of `_removeSession`. Only the
-            // specific cleanup removal that immediately owns a concurrent flow read may
-            // proceed; teardown's own removeAll sweep calls removals without such a token.
-            if (!consumeFlowPkceCleanupToken(key)) {
+            // login started concurrently while an old session refreshes). Its own planned
+            // sweep removals (exact ordered slot/index/legacy sequence from the index read)
+            // are always skipped and never consume a flow cleanup permission. Only a removal
+            // outside that plan that consumes an operation permission proceeds.
+            if (noContextSweepPlan[noContextSweepPlanIndex] === key) {
+              noContextSweepPlanIndex += 1;
+              return;
+            }
+            if (!consumeFlowPkceCleanupPermission(key)) {
               return;
             }
             await storage.removeItem(key);
@@ -739,8 +1022,8 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
           }
           // Normal single-flow cleanup/eviction (successful or failed code exchange) only
           // targets the exchanged/evicted flow's slot, index entry and legacy key; apply it
-          // and consume any flow ownership token for this key.
-          flowPkceCleanupTokens.delete(key);
+          // and finish any pending flow cleanup permission for this key.
+          flowPkceCleanupPermissions.delete(key);
           await storage.removeItem(key);
           return;
         }
@@ -824,6 +1107,7 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
           }
           const recordUserId = match.userIds?.[0] ?? null;
           let owned = Boolean(removedUserId && recordUserId && recordUserId === removedUserId);
+          let removalMatch: AuthSessionRemovalMatch = match;
           if (owned) {
             // The companion belongs to the session this teardown just removed only while no
             // new session was persisted in the meantime. If a concurrent login has already
@@ -859,6 +1143,17 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
                 const sessionUserId =
                   sessionMatch?.userIds?.[0] ?? sessionMatch?.sessionOwners?.[0]?.userId ?? null;
                 owned = sessionUserId === recordUserId;
+                if (owned && sessionMatch) {
+                  // Carry the owning legacy session's exact identity (tokens/sid) into the
+                  // atomic companion check so the main process verifies the parent slot still
+                  // matches the original session (or is absent) before deleting `-user`; a
+                  // same-user new-sid split session or opaque token-only parent fails closed.
+                  removalMatch = {
+                    ...sessionMatch,
+                    ...match,
+                    userIds: match.userIds ?? sessionMatch.userIds,
+                  };
+                }
               }
             }
           }
@@ -869,7 +1164,7 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
             console.warn("[auth] preserved stored account record during cleanup");
             return;
           }
-          const outcome = await evaluateRemoval(key, match);
+          const outcome = await evaluateRemoval(key, removalMatch);
           if (outcome === "unparseable" || outcome === "error") {
             console.warn("[auth] preserved unreadable stored account record during cleanup");
           }
@@ -933,6 +1228,7 @@ export interface StoredAuthSessionRead {
 interface RendererClientInternals {
   storage: SupportedStorage;
   storageKey: string;
+  revocationRegistry: SessionRevocationRegistry;
 }
 
 const rendererClientInternals = new WeakMap<SupabaseClient, RendererClientInternals>();
@@ -997,6 +1293,29 @@ export async function readStoredAuthSession(
       readFailed: true,
     };
   }
+  if (raw !== null && raw !== "") {
+    const matchedRevocation = findMatchingSessionRevocation(
+      internals.revocationRegistry,
+      internals.storageKey,
+      raw,
+      null,
+    );
+    if (matchedRevocation) {
+      await cleanupStorageKeyWithRetries(
+        internals.storage,
+        internals.storageKey,
+        matchedRevocation,
+      );
+      return {
+        ...base,
+        raw: null,
+        session: null,
+        expired: false,
+        unparseable: false,
+        readFailed: false,
+      };
+    }
+  }
   if (raw === null || raw === "") {
     return {
       ...base,
@@ -1050,6 +1369,66 @@ export async function readStoredAuthSession(
     expired: isSessionExpired(session),
     unparseable: false,
     readFailed: false,
+  };
+}
+
+/**
+ * True when this managed client's revocation registry already records the exact session
+ * lineage/tokens as canceled/pending-cleanup. Startup/sync must reject such a session to
+ * Guest without fetching its profile, even if a read failure delayed physical cleanup.
+ */
+export function isSessionRevokedForClient(
+  client: SupabaseClient | null,
+  session: Pick<Session, "access_token" | "refresh_token" | "user"> | null | undefined,
+): boolean {
+  if (!client || !session?.access_token) {
+    return false;
+  }
+  const internals = rendererClientInternals.get(client);
+  if (!internals) {
+    return false;
+  }
+  return internals.revocationRegistry.rules.some(
+    (rule) => rule.key === internals.storageKey && doesSessionMatchRemoval(session, rule.match),
+  );
+}
+
+/**
+ * Registers a canceled/stale session identity as revoked in both the renderer registry and
+ * the main-process storage tombstone, then retries atomic cleanup independently of renderer
+ * reads. A transient read error can no longer leave the canceled session acceptable to a
+ * remounted app or fresh SDK client; a different new login C keeps a different sid/token and
+ * is preserved.
+ */
+export async function revokeStoredAuthSession(
+  client: SupabaseClient | null,
+  matchInput: AuthSessionRemovalMatch,
+): Promise<AuthStorageRemovalResult> {
+  const match = sanitizeRemovalMatch(matchInput);
+  if (!client || !match) {
+    return { removed: false, outcome: "absent" };
+  }
+  const internals = rendererClientInternals.get(client);
+  if (!internals) {
+    return { removed: false, outcome: "absent" };
+  }
+  const sessionKey = internals.storageKey;
+  const userKey = `${sessionKey}-user`;
+  const sessionResult = await registerStorageKeyRevocation(
+    internals.storage,
+    internals.revocationRegistry,
+    sessionKey,
+    match,
+  );
+  const userResult = await registerStorageKeyRevocation(
+    internals.storage,
+    internals.revocationRegistry,
+    userKey,
+    match,
+  );
+  return {
+    removed: sessionResult.removed || userResult.removed,
+    outcome: sessionResult.outcome,
   };
 }
 
@@ -1155,12 +1534,11 @@ export function createRendererSupabaseClient(options?: {
   if (!config) {
     return null;
   }
-  const baseStorage =
-    options?.storage ??
-    createPreloadStorageAdapter(
-      options?.bridge === undefined ? resolveWindowBridge() : options.bridge,
-    );
-  const pkceSafe = createPkceSafeStorage(baseStorage);
+  const resolvedBridge = options?.bridge === undefined ? resolveWindowBridge() : options.bridge;
+  const baseStorage = options?.storage ?? createPreloadStorageAdapter(resolvedBridge);
+  const revocationScope = options?.storage ?? resolvedBridge?.auth ?? baseStorage;
+  const revocationRegistry = getSessionRevocationRegistry(revocationScope);
+  const pkceSafe = createPkceSafeStorage(baseStorage, revocationScope);
   const client = createClient(config.url, config.publishableKey, {
     auth: {
       flowType: "pkce",
@@ -1182,7 +1560,11 @@ export function createRendererSupabaseClient(options?: {
     typeof clientStorageKey === "string" && clientStorageKey.length > 0
       ? clientStorageKey
       : resolveClientStorageKey(config.url);
-  rendererClientInternals.set(client, { storage: baseStorage, storageKey });
+  rendererClientInternals.set(client, {
+    storage: baseStorage,
+    storageKey,
+    revocationRegistry,
+  });
   // All sign-outs (local guarded cleanup and explicit global user sign-out) share one
   // storage adapter context chain; serializing them keeps each call's guard bound to its
   // own SDK removal sequence even when flows overlap (N1/N2: no shared LIFO stack).

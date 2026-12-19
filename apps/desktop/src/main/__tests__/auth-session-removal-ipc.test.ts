@@ -304,6 +304,133 @@ describe("auth.storageRemoveSessionIfMatches atomic IPC (B1/M1/M2)", () => {
     }
   });
 
+  it("registers session revocations, rejects late canceled writes and preserves a different new C (P1)", async () => {
+    const h = await createHarness();
+    const sessionA = makeSession("user-a", "sess-a", "a");
+    const sessionC = makeSession("user-a", "sess-c", "c");
+    const matchA = matchFrom(sessionA);
+
+    // Register both session and companion revocations before a late B write lands.
+    const registeredSession = await h.invoke<{ removed: boolean; outcome: string }>(
+      IPC_CHANNELS.auth.storageRegisterSessionRevocation,
+      { key: SESSION_KEY, match: matchA },
+    );
+    expect(registeredSession).toEqual({
+      ok: true,
+      data: { removed: false, outcome: "absent" },
+    });
+    const registeredUser = await h.invoke<{ removed: boolean; outcome: string }>(
+      IPC_CHANNELS.auth.storageRegisterSessionRevocation,
+      { key: USER_KEY, match: matchA },
+    );
+    expect(registeredUser).toEqual({
+      ok: true,
+      data: { removed: false, outcome: "absent" },
+    });
+
+    // Late canceled A write is neither accepted nor returned.
+    h.authStorage.setItem(SESSION_KEY, JSON.stringify(sessionA));
+    h.authStorage.setItem(USER_KEY, JSON.stringify({ user: sessionA.user }));
+    expect(h.authStorage.getItem(SESSION_KEY)).toBeNull();
+    expect(h.authStorage.getItem(USER_KEY)).toBeNull();
+
+    // A different new login C (same account, new sid/token) is preserved and readable.
+    h.authStorage.setItem(SESSION_KEY, JSON.stringify(sessionC));
+    expect(h.authStorage.getItem(SESSION_KEY)).toBe(JSON.stringify(sessionC));
+    const setC = await h.invoke<{ removed: boolean; outcome: string }>(
+      IPC_CHANNELS.auth.storageRemoveSessionIfMatches,
+      { key: SESSION_KEY, match: matchA },
+    );
+    expect(setC).toEqual({ ok: true, data: { removed: false, outcome: "preserved" } });
+    expect(h.authStorage.getItem(SESSION_KEY)).toBe(JSON.stringify(sessionC));
+
+    // New channel only accepts auth session keys with non-empty match criteria.
+    for (const badKey of ["bower:unrelated", "sb-test-auth-code-verifier", ""]) {
+      const rejected = await h.invoke<unknown>(IPC_CHANNELS.auth.storageRegisterSessionRevocation, {
+        key: badKey,
+        match: matchA,
+      });
+      expect(rejected).toMatchObject({ ok: false, error: { code: "VALIDATION_ERROR" } });
+    }
+    const empty = await h.invoke<unknown>(IPC_CHANNELS.auth.storageRegisterSessionRevocation, {
+      key: SESSION_KEY,
+      match: {},
+    });
+    expect(empty).toMatchObject({ ok: false, error: { code: "VALIDATION_ERROR" } });
+  });
+
+  it("atomically removes an already-persisted session when its revocation is registered (P1)", async () => {
+    const h = await createHarness();
+    const sessionA = makeSession("user-a", "sess-a", "a");
+    const matchA = matchFrom(sessionA);
+    h.authStorage.setItem(SESSION_KEY, JSON.stringify(sessionA));
+    h.authStorage.setItem(USER_KEY, JSON.stringify({ user: sessionA.user }));
+    const removedSession = await h.invoke<{ removed: boolean; outcome: string }>(
+      IPC_CHANNELS.auth.storageRegisterSessionRevocation,
+      { key: SESSION_KEY, match: matchA },
+    );
+    expect(removedSession).toEqual({ ok: true, data: { removed: true, outcome: "removed" } });
+    expect(h.authStorage.getItem(SESSION_KEY)).toBeNull();
+    const removedUser = await h.invoke<{ removed: boolean; outcome: string }>(
+      IPC_CHANNELS.auth.storageRegisterSessionRevocation,
+      { key: USER_KEY, match: matchA },
+    );
+    expect(removedUser).toEqual({ ok: true, data: { removed: true, outcome: "removed" } });
+    expect(h.authStorage.getItem(USER_KEY)).toBeNull();
+  });
+
+  it("preserves companion -user when parent is a same-user new-sid split session or opaque token-only (narrow)", async () => {
+    const h = await createHarness();
+    const oldA = makeSession("user-a", "sess-a", "a");
+    const newSameUser = makeSession("user-a", "sess-new", "new-same-user");
+    const matchOldA = matchFrom(oldA);
+    const userRaw = JSON.stringify({ user: oldA.user });
+
+    // Same-user new-sid legacy split session (no user field): new login owns its companion.
+    const newSplit = { ...newSameUser } as Record<string, unknown>;
+    delete newSplit.user;
+    h.authStorage.setItem(SESSION_KEY, JSON.stringify(newSplit));
+    h.authStorage.setItem(USER_KEY, userRaw);
+    const preservedSplit = await h.invoke<{ removed: boolean; outcome: string }>(
+      IPC_CHANNELS.auth.storageRemoveSessionIfMatches,
+      { key: USER_KEY, match: matchOldA },
+    );
+    expect(preservedSplit).toEqual({
+      ok: true,
+      data: { removed: false, outcome: "preserved" },
+    });
+    expect(h.authStorage.getItem(USER_KEY)).toBe(userRaw);
+    expect(h.authStorage.getItem(SESSION_KEY)).toBe(JSON.stringify(newSplit));
+
+    // Opaque token-only parent cannot prove lineage: fail closed and preserve the companion.
+    const tokenOnly = JSON.stringify({ access_token: "opaque-token-only" });
+    h.authStorage.setItem(SESSION_KEY, tokenOnly);
+    h.authStorage.setItem(USER_KEY, userRaw);
+    const preservedOpaque = await h.invoke<{ removed: boolean; outcome: string }>(
+      IPC_CHANNELS.auth.storageRemoveSessionIfMatches,
+      { key: USER_KEY, match: matchOldA },
+    );
+    expect(preservedOpaque).toEqual({
+      ok: true,
+      data: { removed: false, outcome: "preserved" },
+    });
+    expect(h.authStorage.getItem(USER_KEY)).toBe(userRaw);
+    expect(h.authStorage.getItem(SESSION_KEY)).toBe(tokenOnly);
+
+    // Matching original legacy split session still removes its companion cleanly.
+    const legacyOld = { ...oldA } as Record<string, unknown>;
+    delete legacyOld.user;
+    h.authStorage.setItem(SESSION_KEY, JSON.stringify(legacyOld));
+    h.authStorage.setItem(USER_KEY, userRaw);
+    const removedOld = await h.invoke<{ removed: boolean; outcome: string }>(
+      IPC_CHANNELS.auth.storageRemoveSessionIfMatches,
+      { key: USER_KEY, match: matchOldA },
+    );
+    expect(removedOld).toEqual({ ok: true, data: { removed: true, outcome: "removed" } });
+    expect(h.authStorage.getItem(USER_KEY)).toBeNull();
+    expect(h.authStorage.getItem(SESSION_KEY)).toBe(JSON.stringify(legacyOld));
+  });
+
   it("whitelists only auth session keys and rejects empty match criteria", async () => {
     const h = await createHarness();
     const sessionA = makeSession("user-a", "sess-a", "a");

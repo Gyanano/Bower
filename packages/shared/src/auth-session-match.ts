@@ -304,32 +304,19 @@ export function evaluateAuthStorageRemoval(
   return sessionRecordMatches(session, match) ? "removed" : "preserved";
 }
 
-function readUserCompanionId(raw: string): string | null {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return null;
-    }
-    const user = (parsed as Record<string, unknown>).user;
-    if (!user || typeof user !== "object" || Array.isArray(user)) {
-      return null;
-    }
-    return readStringField((user as Record<string, unknown>).id, MAX_USER_ID_CHARS);
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Evaluates a `*-user` companion removal together with the current parent session slot in
  * the same synchronous critical section. The companion may only be removed when:
  * - the parent session slot is absent (the owning session was already removed), or
- * - the parent session still positively matches the same removal criteria, or
- * - the parent is the legacy split-user session shape (SDK-readable session JSON without a
- *   `user` field) belonging to the same user during migration cleanup.
+ * - the parent session still positively matches the same removal criteria (exact token or
+ *   user + session_id lineage; for legacy split-user migration the caller must include the
+ *   owning session's identity in `match`).
  *
- * A newer login that persisted a full session (including a same-user new login) or an
- * unreadable/malformed parent slot makes the companion fail closed (`preserved`/`unparseable`).
+ * A present parent that does not positively match the removal criteria fails closed
+ * (`preserved`/`unparseable`), whether it is a newer full session or a same-user legacy
+ * split session with a new session_id, or an opaque token-only record whose lineage cannot
+ * be verified. Deleting a companion for whichever newer session occupies the parent slot
+ * would silently detach that login's user record.
  */
 export function evaluateAuthStorageRemovalWithParent(
   key: string,
@@ -366,13 +353,11 @@ export function evaluateAuthStorageRemovalWithParent(
     // a newer/concurrent login owns the companion; preserve it.
     return "preserved";
   }
-  const parentSession = parseStoredSessionRecord(parentRecord as Record<string, unknown>);
-  if (!parentSession) {
+  if (!parseStoredSessionRecord(parentRecord as Record<string, unknown>)) {
     return "unparseable";
   }
-  const companionUserId = raw === null ? null : readUserCompanionId(raw);
-  if (companionUserId && parentSession.userId && parentSession.userId !== companionUserId) {
-    return "preserved";
-  }
-  return "removed";
+  // The parent is present and was not positively matched to the removed session. A same-user
+  // new login (including the legacy split-user shape with a new sid) or an opaque token-only
+  // record cannot prove it belongs to the old session, so fail closed and keep its companion.
+  return "preserved";
 }

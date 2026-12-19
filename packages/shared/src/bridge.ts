@@ -164,6 +164,10 @@ export interface BowerHostBridge {
       key: string,
       match: AuthSessionRemovalMatch,
     ): Promise<AuthStorageRemovalResult>;
+    storageRegisterSessionRevocation(
+      key: string,
+      match: AuthSessionRemovalMatch,
+    ): Promise<AuthStorageRemovalResult>;
     storageClear(): Promise<void>;
     storageStatus(): Promise<AuthStorageStatus>;
     startOAuth(): Promise<AuthStartOAuthResult>;

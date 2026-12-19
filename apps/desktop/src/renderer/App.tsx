@@ -160,8 +160,10 @@ import {
 import {
   createRendererSupabaseClient,
   isSessionExpired,
+  isSessionRevokedForClient,
   readStoredAuthSession,
   readUnmanagedClientSessionWithStatus,
+  revokeStoredAuthSession,
   signOutLocalSessionIfSessionMatches,
 } from "@/lib/supabase-client";
 import {
@@ -1153,6 +1155,28 @@ export function App() {
         );
         return false;
       }
+      const client = supabaseRef.current;
+      if (client && isSessionRevokedForClient(client, session)) {
+        // Canceled/stale login identity pending cleanup: never accept it or fetch its profile
+        // even if a transient read error delayed physical removal. Reject to Guest and keep
+        // retrying the storage-side revocation cleanup.
+        authEpochRef.current += 1;
+        syncRequestSeqRef.current += 1;
+        profileReadyRef.current = false;
+        activeSessionRef.current = null;
+        activeSessionTokenRef.current = "";
+        setPublishRequest(null);
+        setAuthStatus("unauthenticated");
+        commitQuotaState((prev) =>
+          createInitialQuotaState({
+            offline: prev.offline,
+            storageMode: prev.storageMode,
+            pending: prev.pending,
+          }),
+        );
+        void revokeStoredAuthSession(client, buildSessionRemovalMatch([session]));
+        return false;
+      }
       if (!isAttemptStillActive()) {
         return false;
       }
@@ -1191,7 +1215,6 @@ export function App() {
           pending: prev.pending,
         }),
       );
-      const client = supabaseRef.current;
       const metadata = user.user_metadata as Record<string, unknown> | undefined;
       const metaName =
         (typeof metadata?.full_name === "string" && metadata.full_name.trim()) ||
@@ -1604,6 +1627,11 @@ export function App() {
         failedSession ? [failedSession] : [],
         failedToken ? [failedToken] : [],
       );
+      if (failedSession && hasAuthSessionRemovalCriteria(failedRemovalMatch)) {
+        // A failed/canceled login session must be revoked by identity too, not only by
+        // fragile reads, so a transient read error cannot leave it for a later remount.
+        await revokeStoredAuthSession(client, failedRemovalMatch);
+      }
       const active = activeSessionRef.current;
       if (active && !(failedToken !== "" && activeSessionTokenRef.current === failedToken)) {
         // A legitimate active identity (for example the previous account) wins: never sign it
@@ -1940,6 +1968,10 @@ export function App() {
             return;
           }
           if (actual?.user?.id) {
+            await revokeStoredAuthSession(
+              authClient,
+              buildSessionRemovalMatch([actual], [actual.access_token]),
+            );
             await discardMatchingStoredSession(buildSessionRemovalMatch([actual]), () =>
               recoveryStillCurrent(),
             );
@@ -1982,6 +2014,13 @@ export function App() {
       if (activeNow && activeSessionTokenRef.current === staleToken) {
         return;
       }
+      // Register the canceled/stale login identity immediately and retry its cleanup through
+      // the storage-layer atomic primitive/tombstone, independently of fragile renderer
+      // reads. Even a transient read error cannot let this session survive a remount/new SDK.
+      await revokeStoredAuthSession(
+        client,
+        buildSessionRemovalMatch([staleSession], staleToken ? [staleToken] : []),
+      );
       if (activeNow) {
         const activeEpoch = authEpochRef.current;
         const storedRead = await readClientSessionDetails(client);
@@ -2138,9 +2177,17 @@ export function App() {
   );
 
   const handleAuthDialogClose = useCallback(() => {
-    bootstrapEpochRef.current += 1;
     const pending = authAttemptRef.current;
-    if (pending?.syncStarted && profileReadyRef.current) {
+    if (!pending) {
+      // Merely opening/closing the auth dialog (e.g. the login-required prompt opened by a
+      // pending copy or the account button) is not a login attempt cancellation: preserve
+      // both the startup trust generation (so a valid delayed persisted session can still
+      // sync) and any pending copy action (closing the prompt is not revoking a login).
+      setAuthDialogOpen(false);
+      return;
+    }
+    bootstrapEpochRef.current += 1;
+    if (pending.syncStarted && profileReadyRef.current) {
       // The login already reached a verified profile; a forced close from resume/copy
       // must not roll back the completed session.
       setAuthDialogOpen(false);
@@ -2148,44 +2195,45 @@ export function App() {
     }
     authAttemptSeqRef.current += 1;
     authAttemptRef.current = null;
-    if (pending) {
-      if (pending.syncStarted) {
-        clearAuthIdentityState();
-        const canceledEpoch = authEpochRef.current;
-        const client = supabaseRef.current;
-        if (client) {
-          void (async () => {
-            try {
-              if (authEpochRef.current !== canceledEpoch) {
-                return;
-              }
-              if (profileReadyRef.current || activeSessionRef.current || authAttemptRef.current) {
-                return;
-              }
-              const stored = await readClientSession(client);
-              const actualUserId = stored?.user?.id ?? null;
-              if (!actualUserId) {
-                return;
-              }
-              await discardStoredSessionIfMatches(
-                client,
-                buildSessionRemovalMatch([stored]),
-                () =>
-                  authEpochRef.current === canceledEpoch &&
-                  !profileReadyRef.current &&
-                  !activeSessionRef.current &&
-                  !authAttemptRef.current,
-              );
-            } catch {
-              // Best-effort cleanup of a canceled login session.
+    if (pending.syncStarted) {
+      clearAuthIdentityState();
+      const canceledEpoch = authEpochRef.current;
+      const client = supabaseRef.current;
+      if (client) {
+        void (async () => {
+          try {
+            if (authEpochRef.current !== canceledEpoch) {
+              return;
             }
-          })();
-        }
-      } else {
-        authEpochRef.current += 1;
-        syncRequestSeqRef.current += 1;
-        setPublishRequest(null);
+            if (profileReadyRef.current || activeSessionRef.current || authAttemptRef.current) {
+              return;
+            }
+            const stored = await readClientSession(client);
+            if (!stored?.user?.id) {
+              return;
+            }
+            await revokeStoredAuthSession(
+              client,
+              buildSessionRemovalMatch([stored], [stored.access_token ?? ""]),
+            );
+            await discardStoredSessionIfMatches(
+              client,
+              buildSessionRemovalMatch([stored]),
+              () =>
+                authEpochRef.current === canceledEpoch &&
+                !profileReadyRef.current &&
+                !activeSessionRef.current &&
+                !authAttemptRef.current,
+            );
+          } catch {
+            // Best-effort cleanup of a canceled login session.
+          }
+        })();
       }
+    } else {
+      authEpochRef.current += 1;
+      syncRequestSeqRef.current += 1;
+      setPublishRequest(null);
     }
     setAuthDialogOpen(false);
   }, [clearAuthIdentityState, discardStoredSessionIfMatches]);
@@ -2266,6 +2314,9 @@ export function App() {
     if (!client) {
       return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
     }
+    // Requesting an email OTP is an explicit interactive login attempt request: it
+    // supersedes startup bootstrap trust even though no session exists until verification.
+    bootstrapEpochRef.current += 1;
     return sendEmailOtp(client, email);
   }, []);
 

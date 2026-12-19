@@ -1090,6 +1090,9 @@ export const AuthStorageRemoveSessionIfMatchesInputSchema = z.strictObject({
 export type AuthStorageRemoveSessionIfMatchesInput = z.infer<
   typeof AuthStorageRemoveSessionIfMatchesInputSchema
 >;
+export const AuthStorageRegisterSessionRevocationInputSchema =
+  AuthStorageRemoveSessionIfMatchesInputSchema;
+export type AuthStorageRegisterSessionRevocationInput = AuthStorageRemoveSessionIfMatchesInput;
 
 export const AuthStartOAuthResultSchema = z.strictObject({
   redirectUrl: z.string().min(1),

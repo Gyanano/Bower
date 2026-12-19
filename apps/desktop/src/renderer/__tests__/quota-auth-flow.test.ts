@@ -59,8 +59,10 @@ import {
   createPreloadStorageAdapter,
   createRendererSupabaseClient,
   isSessionExpired,
+  isSessionRevokedForClient,
   readStoredAuthSession,
   resolveSupabaseConfig,
+  revokeStoredAuthSession,
   signOutLocalSessionIfSessionMatches,
 } from "@/lib/supabase-client";
 import { authFeedback } from "../components/lab/QuotaDialogs";
@@ -2077,12 +2079,33 @@ function createAtomicBridgeHarness(options?: {
   beforeAtomicRemove?: (key: string, match: AuthSessionRemovalMatch) => Promise<void> | void;
   delayMs?: number;
   omitAtomicPrimitive?: boolean;
+  omitRevocationPrimitive?: boolean;
   atomicError?: unknown;
 }) {
   const store = new Map<string, string>();
   const getCalls: string[] = [];
   const legacyRemoveCalls: string[] = [];
   const atomicCalls: Array<{ key: string; match: AuthSessionRemovalMatch }> = [];
+  const revocationCalls: Array<{ key: string; match: AuthSessionRemovalMatch }> = [];
+  const revocations: Array<{ key: string; match: AuthSessionRemovalMatch }> = [];
+  const parentRawFor = (key: string) =>
+    isAuthSessionUserStorageKey(key) ? (store.get(key.slice(0, -"-user".length)) ?? null) : null;
+  const revokedOutcome = (key: string, raw: string | null) => {
+    if (raw === null || raw === "") return "absent" as const;
+    let matched = false;
+    for (const record of revocations) {
+      if (record.key !== key) continue;
+      matched = true;
+      const outcome = evaluateAuthStorageRemovalWithParent(
+        key,
+        raw,
+        parentRawFor(key),
+        record.match,
+      );
+      if (outcome === "removed") return outcome;
+    }
+    return matched ? ("preserved" as const) : ("absent" as const);
+  };
   const wait = async () => {
     if (options?.delayMs) {
       await new Promise((resolve) => setTimeout(resolve, options.delayMs));
@@ -2095,9 +2118,16 @@ function createAtomicBridgeHarness(options?: {
       getCalls.push(key);
       await options?.onGetItem?.(key, value, getCalls.length);
       await wait();
+      if (value !== null && revokedOutcome(key, value) === "removed") {
+        store.delete(key);
+        return null;
+      }
       return value;
     },
     storageSetItem: async (key: string, value: string) => {
+      if (revokedOutcome(key, value) === "removed") {
+        return;
+      }
       store.set(key, value);
     },
     storageRemoveItem: async (key: string) => {
@@ -2131,8 +2161,35 @@ function createAtomicBridgeHarness(options?: {
             return { removed: false, outcome };
           },
         }),
+    ...(options?.omitRevocationPrimitive
+      ? {}
+      : {
+          storageRegisterSessionRevocation: async (key: string, match: AuthSessionRemovalMatch) => {
+            revocationCalls.push({ key, match });
+            if (
+              !revocations.some(
+                (record) =>
+                  record.key === key && JSON.stringify(record.match) === JSON.stringify(match),
+              )
+            ) {
+              revocations.push({ key, match });
+            }
+            const outcome = evaluateAuthStorageRemovalWithParent(
+              key,
+              store.get(key) ?? null,
+              parentRawFor(key),
+              match,
+            );
+            if (outcome === "removed") {
+              store.delete(key);
+              return { removed: true, outcome };
+            }
+            return { removed: false, outcome };
+          },
+        }),
     storageClear: async () => {
       store.clear();
+      revocations.length = 0;
     },
   };
   return {
@@ -2141,6 +2198,7 @@ function createAtomicBridgeHarness(options?: {
     getCalls,
     legacyRemoveCalls,
     atomicCalls,
+    revocationCalls,
   };
 }
 
@@ -2954,12 +3012,13 @@ it("real SDK delayed PKCE index read: concurrent exchange success cleans its own
     client.auth as unknown as { _removeSession: () => Promise<void> }
   )._removeSession();
   await indexStarted;
-  const exchange = client.auth.exchangeCodeForSession("oauth-success-code", {
+  // Wait for the exchange (and its own verifier cleanup) to finish before releasing the
+  // delayed teardown index read so the old race is actually exercised on both outcomes.
+  const exchanged = await client.auth.exchangeCodeForSession("oauth-success-code", {
     flowId: firstFlow,
   });
-  // Release the delayed teardown index read while the exchange cleanup is still in flight.
   releaseIndex();
-  const [exchanged] = await Promise.all([exchange, teardown]);
+  await teardown;
   expect(exchanged.error).toBeNull();
   await new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -3032,11 +3091,11 @@ it("real SDK delayed PKCE index read: concurrent exchange failure cleans its own
     client.auth as unknown as { _removeSession: () => Promise<void> }
   )._removeSession();
   await indexStarted;
-  const exchange = client.auth.exchangeCodeForSession("oauth-failing-code", {
+  const exchanged = await client.auth.exchangeCodeForSession("oauth-failing-code", {
     flowId: firstFlow,
   });
   releaseIndex();
-  const [exchanged] = await Promise.all([exchange, teardown]);
+  await teardown;
   expect(exchanged.error).toBeTruthy();
   await new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -3045,6 +3104,79 @@ it("real SDK delayed PKCE index read: concurrent exchange failure cleans its own
   expect(harness.store.has(slotKey(secondFlow))).toBe(true);
   expect(JSON.parse(harness.store.get(indexKey) ?? "null")).toEqual([secondFlow]);
   expect(harness.store.has(legacyKey)).toBe(true);
+});
+
+it("delayed teardown index return plus a read-only first-slot read never authorizes sweep deletion (narrow)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const indexKey = `${sessionKey}-flows-code-verifier`;
+  const legacyKey = `${sessionKey}-code-verifier`;
+  const userKey = `${sessionKey}-user`;
+  const slotKey = (flowId: string) => `${sessionKey}-flow-${flowId}-code-verifier`;
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  const map = new Map<string, string>([
+    [sessionKey, JSON.stringify(storedA)],
+    [userKey, JSON.stringify({ user: storedA.user })],
+    [slotKey("flowB"), JSON.stringify("verifier-B")],
+    [slotKey("flowC"), JSON.stringify("verifier-C")],
+    [indexKey, JSON.stringify(["flowB", "flowC"])],
+    [legacyKey, JSON.stringify("verifier-C")],
+  ]);
+  let delayIndex = false;
+  let releaseIndex!: () => void;
+  const indexGate = new Promise<void>((resolve) => {
+    releaseIndex = resolve;
+  });
+  let markIndexStarted!: () => void;
+  const indexStarted = new Promise<void>((resolve) => {
+    markIndexStarted = resolve;
+  });
+  const backing: SupportedStorage = {
+    getItem: async (key) => {
+      if (key === indexKey && delayIndex) {
+        delayIndex = false;
+        markIndexStarted();
+        await indexGate;
+      }
+      return map.get(key) ?? null;
+    },
+    setItem: async (key, value) => {
+      map.set(key, value);
+    },
+    removeItem: async (key) => {
+      map.delete(key);
+    },
+  };
+  const pkce = createPkceSafeStorage(backing);
+  // Snapshot the session through the adapter, then start a no-context `_removeSession`
+  // style teardown whose index read is delayed.
+  expect(await pkce.storage.getItem(sessionKey)).toBe(JSON.stringify(storedA));
+  await pkce.storage.removeItem(sessionKey);
+  expect(map.has(sessionKey)).toBe(false);
+
+  delayIndex = true;
+  const teardown = (async () => {
+    const indexRaw = await pkce.storage.getItem(indexKey);
+    const ids = JSON.parse(indexRaw ?? "[]") as string[];
+    for (const id of ids) {
+      await pkce.storage.removeItem(slotKey(id));
+    }
+    await pkce.storage.removeItem(indexKey);
+    await pkce.storage.removeItem(legacyKey);
+    await pkce.storage.removeItem(userKey);
+  })();
+  await indexStarted;
+  releaseIndex();
+  // Within 0-3 microtasks after the delayed teardown index returns, only read the first
+  // slot (no cleanup removal by that flow). This must not authorize the sweep to delete it.
+  const readOnlySlotRead = pkce.storage.getItem(slotKey("flowB"));
+  await teardown;
+  expect(await readOnlySlotRead).toBe(JSON.stringify("verifier-B"));
+
+  expect(map.get(slotKey("flowB"))).toBe(JSON.stringify("verifier-B"));
+  expect(map.get(slotKey("flowC"))).toBe(JSON.stringify("verifier-C"));
+  expect(map.get(indexKey)).toBe(JSON.stringify(["flowB", "flowC"]));
+  expect(map.get(legacyKey)).toBe(JSON.stringify("verifier-C"));
+  expect(map.has(userKey)).toBe(false);
 });
 
 it("real SDK legacy split-user migration cleans up the companion -user record and keeps the session (N1)", async () => {
@@ -3430,6 +3562,121 @@ it("global signOut explicitly clears malformed auth slots while scope others lea
   expect(otherHarness.store.get(sessionKey)).toBe(validRaw);
   expect(otherHarness.store.get(userKey)).toBe(JSON.stringify({ user: validA.user }));
   expect(otherHarness.store.get(verifierKey)).toBe(JSON.stringify("pending-verifier"));
+});
+
+it("revocation tombstones reject late canceled B, retry through a transient read error and preserve new C (P1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const storedB = makeStoredSession("user-b", "sess-b", "canceled-b");
+  const storedC = makeStoredSession("user-a", "sess-c", "new-c-same-user");
+  const matchB = createAuthSessionRemovalMatch({ sessions: [storedB] });
+
+  // Production preload adapter path: main tombstone/atomic removal works even when a later
+  // renderer read fails; a new SDK client sharing the bridge stays Guest; new C persists.
+  const harness = createAtomicBridgeHarness();
+  harness.store.set(sessionKey, JSON.stringify(storedB));
+  harness.store.set(userKey, JSON.stringify({ user: storedB.user }));
+  const client = buildTestRendererClient(harness.bridge, okAuthFetch);
+  expect(isSessionRevokedForClient(client, storedB)).toBe(false);
+  await revokeStoredAuthSession(client, matchB);
+  expect(harness.revocationCalls.some((call) => call.key === sessionKey)).toBe(true);
+  expect(harness.store.has(sessionKey)).toBe(false);
+  expect(harness.store.has(userKey)).toBe(false);
+  expect(isSessionRevokedForClient(client, storedB)).toBe(true);
+  expect(isSessionRevokedForClient(client, storedC)).toBe(false);
+
+  // Late canceled B write is neither accepted nor returned.
+  await harness.bridge.auth.storageSetItem(sessionKey, JSON.stringify(storedB));
+  expect(harness.store.has(sessionKey)).toBe(false);
+  // A same-account new login C with a new sid/token is accepted and readable.
+  await harness.bridge.auth.storageSetItem(sessionKey, JSON.stringify(storedC));
+  expect(harness.store.get(sessionKey)).toBe(JSON.stringify(storedC));
+  const rebuilt = buildTestRendererClient(harness.bridge, okAuthFetch);
+  const rebuiltRead = await readStoredAuthSession(rebuilt);
+  expect(rebuiltRead.session?.user.id).toBe("user-a");
+  expect(rebuiltRead.session?.access_token).toBe(storedC.access_token);
+  expect(isSessionRevokedForClient(rebuilt, storedC)).toBe(false);
+
+  // Plain storage without atomic/revocation primitives still retries a one-shot read failure
+  // and filters a revoked session before confirmed cleanup (guest, no usable session).
+  const backing = new Map<string, string>();
+  let failSessionReadOnce = false;
+  let failRemoves = false;
+  const storage: SupportedStorage = {
+    getItem: async (key) => {
+      if (key === sessionKey && failSessionReadOnce) {
+        failSessionReadOnce = false;
+        throw new Error("transient raw storage read failure");
+      }
+      return backing.get(key) ?? null;
+    },
+    setItem: async (key, value) => {
+      backing.set(key, value);
+    },
+    removeItem: async (key) => {
+      if (failRemoves) {
+        throw new Error("storage remove failed");
+      }
+      backing.delete(key);
+    },
+  };
+  const rawClient = createRendererSupabaseClient({
+    config: TEST_SUPABASE_CONFIG,
+    storage,
+    bridge: null,
+    fetch: okAuthFetch,
+  });
+  if (!rawClient) throw new Error("expected raw renderer client");
+  // Let SDK initialization finish before seeding the canceled session and arming the
+  // one-shot read failure for the cleanup retry.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  backing.set(sessionKey, JSON.stringify(storedB));
+  backing.set(userKey, JSON.stringify({ user: storedB.user }));
+  failSessionReadOnce = true;
+  await revokeStoredAuthSession(rawClient, matchB);
+  expect(backing.has(sessionKey)).toBe(false);
+  expect(backing.has(userKey)).toBe(false);
+
+  // Unconfirmed cleanup: even if physical removal keeps failing, the revoked session is
+  // never accepted by a fresh SDK client/readback; a different new C write stays usable.
+  backing.set(sessionKey, JSON.stringify(storedB));
+  backing.set(userKey, JSON.stringify({ user: storedB.user }));
+  const blockedStorage: SupportedStorage = {
+    getItem: async (key) => backing.get(key) ?? null,
+    setItem: async (key, value) => {
+      backing.set(key, value);
+    },
+    removeItem: async () => {
+      throw new Error("storage remove failed");
+    },
+  };
+  const blockedClient = createRendererSupabaseClient({
+    config: TEST_SUPABASE_CONFIG,
+    storage: blockedStorage,
+    bridge: null,
+    fetch: okAuthFetch,
+  });
+  if (!blockedClient) throw new Error("expected blocked renderer client");
+  await revokeStoredAuthSession(blockedClient, matchB);
+  expect(backing.get(sessionKey)).toBe(JSON.stringify(storedB));
+  const freshClient = createRendererSupabaseClient({
+    config: TEST_SUPABASE_CONFIG,
+    storage: blockedStorage,
+    bridge: null,
+    fetch: okAuthFetch,
+  });
+  if (!freshClient) throw new Error("expected fresh renderer client");
+  const freshRead = await readStoredAuthSession(freshClient);
+  expect(freshRead.session).toBeNull();
+  expect(freshRead.raw ?? null).toBeNull();
+  const sdkSession = await freshClient.auth.getSession();
+  expect(sdkSession.data.session).toBeNull();
+  expect(isSessionRevokedForClient(freshClient, storedB)).toBe(true);
+  // New C overwrites B; the registry preserves it on read/backing even though removeItem fails.
+  backing.set(sessionKey, JSON.stringify(storedC));
+  expect((await readStoredAuthSession(freshClient)).session?.user.id).toBe("user-a");
+  failSessionReadOnce = false;
+  failRemoves = false;
 });
 
 it("keeps the missing profile diagnostic code without displaying SQL instructions", async () => {

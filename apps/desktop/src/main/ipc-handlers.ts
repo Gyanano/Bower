@@ -17,6 +17,7 @@ import {
   type AppThemeState,
   AuthOpenExternalInputSchema,
   AuthStorageGetInputSchema,
+  AuthStorageRegisterSessionRevocationInputSchema,
   AuthStorageRemoveInputSchema,
   AuthStorageRemoveSessionIfMatchesInputSchema,
   AuthStorageSetInputSchema,
@@ -1145,6 +1146,37 @@ export function registerIpcHandlers(deps: {
     }
     return { removed: false, outcome } as const;
   });
+
+  registerTrackedIpc(
+    IPC_CHANNELS.auth.storageRegisterSessionRevocation,
+    async (_event, rawInput) => {
+      const { key, match } = AuthStorageRegisterSessionRevocationInputSchema.parse(rawInput);
+      const storage = requireAuthStorage();
+      try {
+        validateAuthSessionStorageKey(key);
+      } catch (error) {
+        if (error instanceof RangeError) {
+          throw new BowerError("VALIDATION_ERROR", error.message);
+        }
+        throw error;
+      }
+      if (!hasAuthSessionRemovalCriteria(match)) {
+        throw new BowerError("VALIDATION_ERROR", "Session removal match criteria required");
+      }
+      // Register the revoked identity and immediately attempt cleanup in the same
+      // synchronous main-process critical section. The storage layer keeps the revocation
+      // tombstone so a late canceled session write is never returned or accepted, even
+      // across renderer remounts, new SDK clients and encrypted-store restarts.
+      try {
+        return storage.registerSessionRevocation(key, match);
+      } catch (error) {
+        if (error instanceof RangeError) {
+          throw new BowerError("VALIDATION_ERROR", error.message);
+        }
+        throw error;
+      }
+    },
+  );
 
   registerTrackedIpc(IPC_CHANNELS.auth.storageClear, async () => {
     requireAuthStorage().clear();

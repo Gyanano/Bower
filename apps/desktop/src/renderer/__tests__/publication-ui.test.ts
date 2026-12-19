@@ -6,6 +6,8 @@ import {
   type ComponentDetail,
   type ComponentMeta,
   doesSessionMatchRemoval,
+  evaluateAuthStorageRemovalWithParent,
+  isAuthSessionUserStorageKey,
   type VaultSessionRef,
 } from "@bower/shared";
 import type { Session, SupabaseClient, SupportedStorage } from "@supabase/supabase-js";
@@ -4068,7 +4070,7 @@ it("real SDK early bootstrap active session is not overwritten by a delayed stal
   }
 }, 15000);
 
-type P1BootstrapCondition = "bad-json" | "access-token-only" | "delayed-readback";
+type P1BootstrapCondition = "normal-start" | "bad-json" | "access-token-only" | "delayed-readback";
 
 async function runCanceledBootstrapLoginRegression(
   condition: P1BootstrapCondition,
@@ -4285,6 +4287,580 @@ for (const condition of ["bad-json", "access-token-only", "delayed-readback"] as
     await runCanceledBootstrapLoginRegression(condition, "password");
   }, 25000);
 }
+
+function createRealSdkBridgeHarness() {
+  const sessionKey = "sb-test-auth-token";
+  const backing = new Map<string, string>();
+  const revocations: Array<{ key: string; match: AuthSessionRemovalMatch }> = [];
+  const atomicCalls: Array<{ key: string; match: AuthSessionRemovalMatch }> = [];
+  const revocationCalls: Array<{ key: string; match: AuthSessionRemovalMatch }> = [];
+  const sessionReadCounts: string[] = [];
+  let failOnSessionReadNumber: number | null = null;
+  let armOnBWrite = false;
+  let readsAfterBWrite = 0;
+  let readErrorsInjected = 0;
+  const bWritten = createDeferred<void>();
+  const parentRaw = (key: string): string | null =>
+    isAuthSessionUserStorageKey(key) ? (backing.get(key.slice(0, -"-user".length)) ?? null) : null;
+  const revokedOutcome = (key: string, raw: string | null) => {
+    if (raw === null || raw === "") return "absent" as const;
+    for (const record of revocations) {
+      if (record.key !== key) continue;
+      const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw(key), record.match);
+      if (outcome === "removed") return outcome;
+    }
+    return "preserved" as const;
+  };
+  const auth = {
+    storageStatus: async () => ({ available: true, mode: "encrypted" }),
+    storageGetItem: async (key: string) => {
+      if (key === sessionKey) {
+        sessionReadCounts.push(key);
+        if (armOnBWrite) {
+          readsAfterBWrite += 1;
+          if (failOnSessionReadNumber === readsAfterBWrite) {
+            failOnSessionReadNumber = null;
+            readErrorsInjected += 1;
+            throw new Error("transient auth storage IPC read failure");
+          }
+        }
+      }
+      const raw = backing.get(key) ?? null;
+      if (raw !== null && revokedOutcome(key, raw) === "removed") {
+        backing.delete(key);
+        return null;
+      }
+      return raw;
+    },
+    storageSetItem: async (key: string, value: string) => {
+      if (key === sessionKey && !armOnBWrite) {
+        try {
+          const parsed = JSON.parse(value) as { user?: { id?: string } };
+          if (parsed.user?.id === "user-b") {
+            armOnBWrite = true;
+            readsAfterBWrite = 0;
+            failOnSessionReadNumber = 3;
+            bWritten.resolve();
+          }
+        } catch {
+          // Non-JSON writes are irrelevant to the cancellation test.
+        }
+      }
+      if (revokedOutcome(key, value) === "removed") {
+        return;
+      }
+      backing.set(key, value);
+    },
+    storageRemoveItem: async (key: string) => {
+      backing.delete(key);
+    },
+    storageRemoveSessionIfMatches: async (key: string, match: AuthSessionRemovalMatch) => {
+      atomicCalls.push({ key, match });
+      const raw = backing.get(key) ?? null;
+      const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw(key), match);
+      if (outcome === "removed") {
+        backing.delete(key);
+        return { removed: true, outcome };
+      }
+      return { removed: false, outcome };
+    },
+    storageRegisterSessionRevocation: async (key: string, match: AuthSessionRemovalMatch) => {
+      revocationCalls.push({ key, match });
+      if (
+        !revocations.some(
+          (record) => record.key === key && JSON.stringify(record.match) === JSON.stringify(match),
+        )
+      ) {
+        revocations.push({ key, match });
+      }
+      const raw = backing.get(key) ?? null;
+      const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw(key), match);
+      if (outcome === "removed") {
+        backing.delete(key);
+        return { removed: true, outcome };
+      }
+      return { removed: false, outcome };
+    },
+    storageClear: async () => {
+      backing.clear();
+      revocations.length = 0;
+    },
+  };
+  return {
+    bridge: { auth } as unknown as Pick<BowerHostBridge, "auth">,
+    backing,
+    atomicCalls,
+    revocationCalls,
+    sessionReadCounts,
+    get readErrorsInjected() {
+      return readErrorsInjected;
+    },
+    bWritten: bWritten.promise,
+  };
+}
+
+async function runCanceledBootstrapSingleReadErrorRegression(
+  condition: P1BootstrapCondition,
+  path: "github" | "password",
+) {
+  const actualSupabase =
+    await vi.importActual<typeof import("@/lib/supabase-client")>("@/lib/supabase-client");
+  const sessionKey = "sb-test-auth-token";
+  const harness = createRealSdkBridgeHarness();
+  if (condition === "bad-json") {
+    harness.backing.set(sessionKey, "{broken-json");
+  } else if (condition === "access-token-only") {
+    harness.backing.set(sessionKey, JSON.stringify({ access_token: "token-only-record" }));
+  }
+  const readbackGate = createDeferred<void>();
+  const originalBridge = harness.bridge;
+  const originalGetItem = originalBridge.auth.storageGetItem;
+  let delayedStartupReads = 0;
+  originalBridge.auth.storageGetItem = async (key: string) => {
+    if (condition === "delayed-readback" && key === sessionKey) {
+      delayedStartupReads += 1;
+      if (delayedStartupReads === 2) {
+        await readbackGate.promise;
+      }
+    }
+    return originalGetItem(key);
+  };
+  const tokenFetchStarted = createDeferred<void>();
+  const tokenGate = createDeferred<Response>();
+  const profileRequests: string[] = [];
+  const rpcCalls: Array<{ name: string }> = [];
+  let listCalls = 0;
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  const realFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/auth/v1/token")) {
+      tokenFetchStarted.resolve();
+      return await tokenGate.promise;
+    }
+    if (url.includes("/rest/v1/profiles")) {
+      profileRequests.push(url);
+      const userId = /[?&]id=eq\.([^&]+)/.exec(url)?.[1] ?? "";
+      const isBob = userId === "user-b";
+      const isCarol = userId === "user-c";
+      return json({
+        id: userId,
+        email: isBob ? "b@example.com" : isCarol ? "c@example.com" : "a@example.com",
+        display_name: isBob ? "Bob" : isCarol ? "Carol" : "Alice",
+        tier: "free",
+        free_copy_quota: 2,
+        bonus_quota: 0,
+      });
+    }
+    if (url.includes("/rest/v1/rpc/")) {
+      const name = /\/rest\/v1\/rpc\/([^?]+)/.exec(url)?.[1] ?? "";
+      rpcCalls.push({ name });
+      if (name === "consume_copy_quota") {
+        return json({
+          allowed: true,
+          remaining: 1,
+          free_remaining: 1,
+          bonus_remaining: 0,
+          tier: "free",
+          reason: "consumed",
+        });
+      }
+      return json({ ok: true, id: "effect", slug: "effect", status: "published", reviewFlags: [] });
+    }
+    if (url.includes("/rest/v1/community_effects")) {
+      listCalls += 1;
+      return json([]);
+    }
+    return json({});
+  }) as typeof fetch;
+  const makeClient = () => {
+    const client = actualSupabase.createRendererSupabaseClient({
+      config: {
+        url: "https://test.supabase.co",
+        origin: "https://test.supabase.co",
+        publishableKey: "sb_publishable_test",
+      },
+      bridge: harness.bridge,
+      fetch: realFetch,
+    });
+    if (!client) throw new Error("expected real renderer client");
+    return client;
+  };
+  const client = makeClient();
+  const detail = makeEntryDetail({
+    slug: `fable-p1-readerr-${condition}-${path}`,
+    name: "Fable Draft",
+  });
+  const clipboard = installFakeClipboard();
+  let mountedDom: ReturnType<typeof setupMiniDom> | null = null;
+  let remountedDom: ReturnType<typeof setupMiniDom> | null = null;
+  let cDom: ReturnType<typeof setupMiniDom> | null = null;
+  try {
+    const mounted = await mountRealApp({
+      entry: "fable",
+      detail,
+      client: client as unknown as FakeSupabaseClient,
+    });
+    mountedDom = mounted.dom;
+    await openFablePromptCopyForGuest(mounted.dom);
+    if (path === "github") {
+      await clickElement(byTestId(mounted.dom.container, "auth-github-button")[0]);
+      let tokenStarted = false;
+      void tokenFetchStarted.promise.then(() => {
+        tokenStarted = true;
+      });
+      await waitForMini(() => tokenStarted, "github token exchange did not start");
+      await waitForMini(
+        () => byTestId(mounted.dom.container, "auth-cancel-oauth").length > 0,
+        "github cancel control did not appear",
+      );
+      await clickElement(byTestId(mounted.dom.container, "auth-cancel-oauth")[0]);
+      await flushApp(4);
+    } else {
+      await submitPasswordLogin(mounted.dom, "b@example.com", "secret-b");
+      let tokenStarted = false;
+      void tokenFetchStarted.promise.then(() => {
+        tokenStarted = true;
+      });
+      await waitForMini(() => tokenStarted, "password token request did not start");
+      await closeAuthDialog(mounted.dom);
+    }
+
+    const bSession = makeRealSdkStoredSession({
+      userId: "user-b",
+      email: "b@example.com",
+      fullName: "Bob",
+      sessionId: "sess-b",
+      label: `p1-readerr-b-${condition}-${path}`,
+    });
+    tokenGate.resolve(
+      json({
+        access_token: bSession.access_token,
+        token_type: "bearer",
+        expires_in: 3600,
+        expires_at: bSession.expires_at,
+        refresh_token: bSession.refresh_token,
+        user: bSession.user,
+      }),
+    );
+    await harness.bWritten;
+    await flushApp(40);
+    await waitForMini(
+      () =>
+        !harness.backing.has(sessionKey) &&
+        (accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "") !==
+          "authenticated",
+      "canceled B session was not revoked/cleaned under transient read error",
+      250,
+    );
+    expect(profileRequests).toHaveLength(0);
+    expect(rpcCalls).toHaveLength(0);
+    expect(listCalls).toBe(0);
+    expect(clipboard.writes).toHaveLength(0);
+    expect(harness.backing.has(sessionKey)).toBe(false);
+    expect(harness.backing.has(`${sessionKey}-user`)).toBe(false);
+    expect(harness.readErrorsInjected).toBeGreaterThanOrEqual(1);
+    expect(accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(mounted.dom.container.textContent).not.toContain("Bob");
+    expect(mounted.dom.container.textContent).not.toContain("已复制带参");
+
+    // Release any delayed startup readback: the canceled B session must still be rejected.
+    readbackGate.resolve();
+    await flushApp(20);
+    expect(profileRequests).toHaveLength(0);
+    expect(rpcCalls).toHaveLength(0);
+    expect(listCalls).toBe(0);
+    expect(clipboard.writes).toHaveLength(0);
+    expect(harness.backing.has(sessionKey)).toBe(false);
+    expect(accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(mounted.dom.container.textContent).not.toContain("Bob");
+
+    // Rebuild the SDK client and remount: still Guest, zero requests, no B session/profile.
+    mounted.dom.restore();
+    mountedDom = null;
+    const rebuiltClient = makeClient();
+    const remounted = await mountRealApp({
+      entry: "fable",
+      detail,
+      client: rebuiltClient as unknown as FakeSupabaseClient,
+    });
+    remountedDom = remounted.dom;
+    await flushApp(16);
+    expect(profileRequests).toHaveLength(0);
+    expect(rpcCalls).toHaveLength(0);
+    expect(listCalls).toBe(0);
+    expect(clipboard.writes).toHaveLength(0);
+    expect(harness.backing.has(sessionKey)).toBe(false);
+    expect(harness.backing.has(`${sessionKey}-user`)).toBe(false);
+    expect(accountButton(remounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(remounted.dom.container.textContent).not.toContain("Bob");
+
+    // A different new login C (different sid/token) is preserved and authenticates normally.
+    const cSession = makeRealSdkStoredSession({
+      userId: "user-c",
+      email: "c@example.com",
+      fullName: "Carol",
+      sessionId: "sess-c",
+      label: `p1-readerr-c-${condition}-${path}`,
+    });
+    await harness.bridge.auth.storageSetItem(sessionKey, JSON.stringify(cSession));
+    expect(harness.backing.get(sessionKey)).toBe(JSON.stringify(cSession));
+    remounted.dom.restore();
+    remountedDom = null;
+    const cClient = makeClient();
+    const mountedC = await mountRealApp({
+      entry: "fable",
+      detail,
+      client: cClient as unknown as FakeSupabaseClient,
+    });
+    cDom = mountedC.dom;
+    await waitForAccountAuthenticated(mountedC.dom, "Carol");
+    expect(profileRequests.some((url) => url.includes("id=eq.user-c"))).toBe(true);
+    expect(profileRequests.some((url) => url.includes("id=eq.user-b"))).toBe(false);
+    expect(mountedC.dom.container.textContent).not.toContain("Bob");
+  } finally {
+    readbackGate.resolve();
+    clipboard.restore();
+    mountedDom?.restore();
+    remountedDom?.restore();
+    cDom?.restore();
+  }
+}
+
+for (const condition of [
+  "normal-start",
+  "bad-json",
+  "access-token-only",
+  "delayed-readback",
+] as const) {
+  it(`revokes canceled GitHub B after a single read error under ${condition} and keeps new C (P1)`, async () => {
+    await runCanceledBootstrapSingleReadErrorRegression(condition, "github");
+  }, 30000);
+  it(`revokes canceled password B after a single read error under ${condition} and keeps new C (P1)`, async () => {
+    await runCanceledBootstrapSingleReadErrorRegression(condition, "password");
+  }, 30000);
+}
+
+async function runDelayedStartupDialogClose(trigger: "account" | "copy") {
+  const actualSupabase =
+    await vi.importActual<typeof import("@/lib/supabase-client")>("@/lib/supabase-client");
+  const sessionKey = "sb-test-auth-token";
+  const sessionA = makeRealSdkStoredSession({
+    userId: "user-a",
+    email: "a@example.com",
+    fullName: "Alice",
+    sessionId: "sess-a",
+    label: `p2-dialog-${trigger}-a`,
+  });
+  const backing = new Map<string, string>([[sessionKey, JSON.stringify(sessionA)]]);
+  const gate = createDeferred<void>();
+  let sessionReads = 0;
+  const storage: SupportedStorage = {
+    getItem: async (key) => {
+      if (key === sessionKey) {
+        sessionReads += 1;
+        if (sessionReads <= 2) {
+          await gate.promise;
+        }
+      }
+      return backing.get(key) ?? null;
+    },
+    setItem: async (key, value) => {
+      backing.set(key, value);
+    },
+    removeItem: async (key) => {
+      backing.delete(key);
+    },
+  };
+  const profileRequests: string[] = [];
+  const rpcCalls: string[] = [];
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/auth/v1/token")) {
+      return json({ error: "unexpected token request" }, 400);
+    }
+    if (url.includes("/rest/v1/rpc/")) {
+      rpcCalls.push(url);
+      return json({
+        allowed: true,
+        remaining: 1,
+        free_remaining: 1,
+        bonus_remaining: 0,
+        tier: "free",
+      });
+    }
+    if (url.includes("/rest/v1/profiles")) {
+      profileRequests.push(url);
+      const userId = /[?&]id=eq\.([^&]+)/.exec(url)?.[1] ?? "user-a";
+      return json({
+        id: userId,
+        email: "a@example.com",
+        display_name: "Alice",
+        tier: "free",
+        free_copy_quota: 2,
+        bonus_quota: 0,
+      });
+    }
+    return json({});
+  }) as typeof fetch;
+  const client = actualSupabase.createRendererSupabaseClient({
+    config: {
+      url: "https://test.supabase.co",
+      origin: "https://test.supabase.co",
+      publishableKey: "sb_publishable_test",
+    },
+    storage,
+    fetch: fetchImpl,
+  });
+  if (!client) throw new Error("expected real renderer client");
+  const detail = makeEntryDetail({
+    slug: `fable-p2-dialog-${trigger}`,
+    name: "Fable Draft",
+  });
+  const mounted = await mountRealApp({
+    entry: "fable",
+    detail,
+    client: client as unknown as FakeSupabaseClient,
+  });
+  try {
+    if (trigger === "account") {
+      await openAuthDialog(mounted.dom);
+    } else {
+      await openFablePromptCopyForGuest(mounted.dom);
+    }
+    await closeAuthDialog(mounted.dom);
+    // Closing the auth dialog without starting any login attempt must not invalidate the
+    // startup trust generation; releasing the delayed reads authenticates valid A normally.
+    expect(sessionReads).toBeGreaterThanOrEqual(2);
+    gate.resolve();
+    await waitForAccountAuthenticated(mounted.dom, "Alice");
+    await flushApp(12);
+    expect(profileRequests.some((url) => url.includes("id=eq.user-a"))).toBe(true);
+    expect(profileRequests).toHaveLength(1);
+    expect(rpcCalls.length).toBeLessThanOrEqual(1);
+    expect(backing.get(sessionKey)).toBe(JSON.stringify(sessionA));
+    expect(accountButton(mounted.dom)?.getAttribute("aria-label") ?? "").toContain("Alice");
+  } finally {
+    gate.resolve();
+    mounted.dom.restore();
+  }
+}
+
+it("delayed valid A startup: opening and closing the account dialog without login keeps A authenticated (P2)", async () => {
+  await runDelayedStartupDialogClose("account");
+}, 20000);
+
+it("delayed valid A startup: opening and closing the copy prompt dialog without login keeps A authenticated (P2)", async () => {
+  await runDelayedStartupDialogClose("copy");
+}, 20000);
+
+it("delayed valid A startup: actually starting then canceling a login attempt still rejects A (P2)", async () => {
+  const actualSupabase =
+    await vi.importActual<typeof import("@/lib/supabase-client")>("@/lib/supabase-client");
+  const sessionKey = "sb-test-auth-token";
+  const sessionA = makeRealSdkStoredSession({
+    userId: "user-a",
+    email: "a@example.com",
+    fullName: "Alice",
+    sessionId: "sess-a",
+    label: "p2-attempt-cancel-a",
+  });
+  const backing = new Map<string, string>([[sessionKey, JSON.stringify(sessionA)]]);
+  const gate = createDeferred<void>();
+  let sessionReads = 0;
+  const storage: SupportedStorage = {
+    getItem: async (key) => {
+      if (key === sessionKey) {
+        sessionReads += 1;
+        if (sessionReads <= 2) {
+          await gate.promise;
+        }
+      }
+      return backing.get(key) ?? null;
+    },
+    setItem: async (key, value) => {
+      backing.set(key, value);
+    },
+    removeItem: async (key) => {
+      backing.delete(key);
+    },
+  };
+  const tokenStarted = createDeferred<void>();
+  const tokenGate = createDeferred<Response>();
+  const profileRequests: string[] = [];
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/auth/v1/token")) {
+      tokenStarted.resolve();
+      return await tokenGate.promise;
+    }
+    if (url.includes("/rest/v1/profiles")) {
+      profileRequests.push(url);
+      return json({
+        id: "user-a",
+        email: "a@example.com",
+        display_name: "Alice",
+        tier: "free",
+        free_copy_quota: 2,
+        bonus_quota: 0,
+      });
+    }
+    return json({});
+  }) as typeof fetch;
+  const client = actualSupabase.createRendererSupabaseClient({
+    config: {
+      url: "https://test.supabase.co",
+      origin: "https://test.supabase.co",
+      publishableKey: "sb_publishable_test",
+    },
+    storage,
+    fetch: fetchImpl,
+  });
+  if (!client) throw new Error("expected real renderer client");
+  const detail = makeEntryDetail({ slug: "fable-p2-attempt-cancel", name: "Fable Draft" });
+  const mounted = await mountRealApp({
+    entry: "fable",
+    detail,
+    client: client as unknown as FakeSupabaseClient,
+  });
+  try {
+    await openAuthDialog(mounted.dom);
+    await submitPasswordLogin(mounted.dom, "b@example.com", "secret-b");
+    await tokenStarted.promise;
+    expect(sessionReads).toBeGreaterThanOrEqual(2);
+    await closeAuthDialog(mounted.dom);
+    gate.resolve();
+    await flushApp(20);
+    expect(profileRequests).toHaveLength(0);
+    expect(accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(accountButton(mounted.dom)?.getAttribute("aria-label") ?? "").not.toContain("Alice");
+  } finally {
+    gate.resolve();
+    tokenGate.resolve(json({ error: "canceled" }, 400));
+    mounted.dom.restore();
+  }
+}, 20000);
 
 it("startup controls: bad/delayed bootstrap stays Guest and valid/refreshed persisted sessions authenticate normally", async () => {
   const actualSupabase =

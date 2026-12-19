@@ -129,6 +129,8 @@ const bowerBridge: BowerHostBridge = {
     storageRemoveItem: (key) => invokeIpc(IPC_CHANNELS.auth.storageRemoveItem, { key }),
     storageRemoveSessionIfMatches: (key, match) =>
       invokeIpc(IPC_CHANNELS.auth.storageRemoveSessionIfMatches, { key, match }),
+    storageRegisterSessionRevocation: (key, match) =>
+      invokeIpc(IPC_CHANNELS.auth.storageRegisterSessionRevocation, { key, match }),
     storageClear: () => invokeIpc(IPC_CHANNELS.auth.storageClear),
     storageStatus: () => invokeIpc(IPC_CHANNELS.auth.storageStatus),
     startOAuth: () => invokeIpc(IPC_CHANNELS.auth.startOAuth),
