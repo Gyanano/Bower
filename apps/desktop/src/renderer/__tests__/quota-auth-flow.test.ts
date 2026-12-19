@@ -2662,6 +2662,183 @@ it("real SDK readable owned session teardown still works while changed/malformed
   expect(concurrentHarness.store.get(verifierKey)).toBe(JSON.stringify("pending-verifier"));
 });
 
+it("real SDK successful PKCE code exchange clears the exchanged flow verifier state and keeps concurrent flows (R1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const indexKey = `${sessionKey}-flows-code-verifier`;
+  const legacyKey = `${sessionKey}-code-verifier`;
+  const slotKey = (flowId: string) => `${sessionKey}-flow-${flowId}-code-verifier`;
+  const harness = createAtomicBridgeHarness();
+  const client = buildTestRendererClient(harness.bridge, okAuthFetch);
+
+  const first = await client.auth.signInWithOAuth({
+    provider: "github",
+    options: { redirectTo: "http://127.0.0.1:4321/auth/callback", skipBrowserRedirect: true },
+  });
+  expect(first.error).toBeNull();
+  const firstFlowId = (first.data as { flowId?: string }).flowId;
+  expect(firstFlowId).toBeTruthy();
+  const second = await client.auth.signInWithOAuth({
+    provider: "github",
+    options: { redirectTo: "http://127.0.0.1:4321/auth/callback", skipBrowserRedirect: true },
+  });
+  expect(second.error).toBeNull();
+  const secondFlowId = (second.data as { flowId?: string }).flowId;
+  expect(secondFlowId).toBeTruthy();
+  if (!firstFlowId || !secondFlowId) throw new Error("expected flow ids");
+  expect(JSON.parse(harness.store.get(indexKey) ?? "null")).toEqual([firstFlowId, secondFlowId]);
+  expect(harness.store.has(slotKey(firstFlowId))).toBe(true);
+  expect(harness.store.has(slotKey(secondFlowId))).toBe(true);
+  const legacyBefore = harness.store.get(legacyKey);
+  expect(legacyBefore).toBeTruthy();
+
+  const exchangedFirst = await client.auth.exchangeCodeForSession("oauth-code-1", {
+    flowId: firstFlowId,
+  });
+  expect(exchangedFirst.error).toBeNull();
+  // Only the exchanged flow's slot/index entry is removed; the other pending flow stays.
+  expect(harness.store.has(slotKey(firstFlowId))).toBe(false);
+  expect(JSON.parse(harness.store.get(indexKey) ?? "null")).toEqual([secondFlowId]);
+  expect(harness.store.has(slotKey(secondFlowId))).toBe(true);
+  expect(harness.store.get(legacyKey)).toBe(legacyBefore);
+
+  const exchangedSecond = await client.auth.exchangeCodeForSession("oauth-code-2", {
+    flowId: secondFlowId,
+  });
+  expect(exchangedSecond.error).toBeNull();
+  expect(harness.store.has(slotKey(secondFlowId))).toBe(false);
+  expect(harness.store.has(indexKey)).toBe(false);
+  expect(harness.store.has(legacyKey)).toBe(false);
+  expect([...harness.store.keys()].filter((key) => key.includes("code-verifier"))).toEqual([]);
+});
+
+it("real SDK failed PKCE code exchange also clears the failed flow verifier state without touching other flows (R1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const indexKey = `${sessionKey}-flows-code-verifier`;
+  const legacyKey = `${sessionKey}-code-verifier`;
+  const slotKey = (flowId: string) => `${sessionKey}-flow-${flowId}-code-verifier`;
+  const failingExchangeFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/token")) {
+      return new Response(
+        JSON.stringify({
+          code: "invalid_grant",
+          error: "invalid_grant",
+          msg: "Invalid PKCE code verifier",
+        }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("{}", {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  const harness = createAtomicBridgeHarness();
+  const client = buildTestRendererClient(harness.bridge, failingExchangeFetch);
+  const oauth = (flow: number) =>
+    client.auth.signInWithOAuth({
+      provider: "github",
+      options: {
+        redirectTo: `http://127.0.0.1:4321/auth/callback?attempt=${flow}`,
+        skipBrowserRedirect: true,
+      },
+    });
+  const first = await oauth(1);
+  const second = await oauth(2);
+  const firstFlowId = (first.data as { flowId?: string }).flowId;
+  const secondFlowId = (second.data as { flowId?: string }).flowId;
+  expect(firstFlowId).toBeTruthy();
+  expect(secondFlowId).toBeTruthy();
+  if (!firstFlowId || !secondFlowId) throw new Error("expected flow ids");
+  expect(JSON.parse(harness.store.get(indexKey) ?? "null")).toEqual([firstFlowId, secondFlowId]);
+
+  const failedFirst = await client.auth.exchangeCodeForSession("bad-code-1", {
+    flowId: firstFlowId,
+  });
+  expect(failedFirst.error).toBeTruthy();
+  expect(harness.store.has(slotKey(firstFlowId))).toBe(false);
+  expect(JSON.parse(harness.store.get(indexKey) ?? "null")).toEqual([secondFlowId]);
+  expect(harness.store.has(slotKey(secondFlowId))).toBe(true);
+  expect(harness.store.has(legacyKey)).toBe(true);
+
+  const failedSecond = await client.auth.exchangeCodeForSession("bad-code-2", {
+    flowId: secondFlowId,
+  });
+  expect(failedSecond.error).toBeTruthy();
+  expect([...harness.store.keys()].filter((key) => key.includes("code-verifier"))).toEqual([]);
+});
+
+it("real SDK legacy split-user migration cleans up the companion -user record and keeps the session (N1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const harness = createAtomicBridgeHarness();
+  const stored = makeStoredSession("user-a", "sess-a", "legacy-split");
+  const user = stored.user;
+  const legacySession = { ...stored } as Record<string, unknown>;
+  delete legacySession.user;
+  expect(legacySession).not.toHaveProperty("user");
+  harness.store.set(sessionKey, JSON.stringify(legacySession));
+  harness.store.set(userKey, JSON.stringify({ user }));
+
+  buildTestRendererClient(harness.bridge, okAuthFetch);
+  await waitForCondition(() => {
+    if (harness.store.get(userKey) !== undefined) return false;
+    const raw = harness.store.get(sessionKey);
+    if (!raw) return false;
+    try {
+      const parsed = JSON.parse(raw) as { user?: { id?: string } };
+      return parsed.user?.id === "user-a";
+    } catch {
+      return false;
+    }
+  }, "SDK legacy split-user migration did not complete");
+
+  const migratedRaw = harness.store.get(sessionKey);
+  expect(migratedRaw).toBeTruthy();
+  const migrated = JSON.parse(migratedRaw ?? "null") as {
+    access_token?: string;
+    user?: { id?: string; email?: string };
+  };
+  expect(migrated.access_token).toBe(stored.access_token);
+  expect(migrated.user?.id).toBe("user-a");
+  expect(migrated.user?.email).toBe("user-a@example.com");
+  expect(harness.store.get(userKey)).toBeUndefined();
+  expect(harness.atomicCalls.some((call) => call.key === userKey)).toBe(true);
+  expect(harness.legacyRemoveCalls).not.toContain(userKey);
+});
+
+it("no-context -user cleanup preserves a companion that does not belong to the loaded session (N1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  const storedA2 = makeStoredSession("user-a", "sess-a2", "a-new-generation");
+
+  // Different userId: a new login C's -user record must survive a stale cleanup.
+  const otherUserHarness = createAtomicBridgeHarness();
+  const userC = { ...storedA.user, id: "user-c", email: "user-c@example.com" };
+  otherUserHarness.store.set(sessionKey, JSON.stringify(storedA));
+  otherUserHarness.store.set(userKey, JSON.stringify({ user: userC }));
+  const otherUserPkce = createPkceSafeStorage(createPreloadStorageAdapter(otherUserHarness.bridge));
+  expect(await otherUserPkce.storage.getItem(sessionKey)).toBe(JSON.stringify(storedA));
+  const otherUserRaw = JSON.stringify({ user: userC });
+  await otherUserPkce.storage.removeItem(userKey);
+  expect(otherUserHarness.store.get(userKey)).toBe(otherUserRaw);
+  expect(otherUserHarness.atomicCalls.some((call) => call.key === userKey)).toBe(false);
+
+  // Same userId but a newer login generation (session raw changed outside the SDK snapshot):
+  // fail closed and keep the companion.
+  const changedHarness = createAtomicBridgeHarness();
+  const userRaw = JSON.stringify({ user: storedA.user });
+  changedHarness.store.set(sessionKey, JSON.stringify(storedA));
+  changedHarness.store.set(userKey, userRaw);
+  const changedPkce = createPkceSafeStorage(createPreloadStorageAdapter(changedHarness.bridge));
+  expect(await changedPkce.storage.getItem(sessionKey)).toBe(JSON.stringify(storedA));
+  changedHarness.store.set(sessionKey, JSON.stringify(storedA2));
+  await changedPkce.storage.removeItem(userKey);
+  expect(changedHarness.store.get(userKey)).toBe(userRaw);
+  expect(changedHarness.atomicCalls.some((call) => call.key === userKey)).toBe(false);
+});
+
 it("real SDK expired persisted session reports expired and cleans up via SIGNED_OUT after rejected refresh (M2)", async () => {
   const sessionKey = "sb-test-auth-token";
   const userKey = `${sessionKey}-user`;

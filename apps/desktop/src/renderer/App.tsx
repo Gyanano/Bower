@@ -2338,6 +2338,12 @@ export function App() {
     // Register the auth listener before any storage readback/initial sync so SDK
     // initialization refresh/cleanup events (SIGNED_OUT, TOKEN_REFRESHED, INITIAL_SESSION)
     // are never missed while the initial read or profile sync is in flight.
+    // `bootstrapComplete` marks the end of the initial persisted-session readback. Before
+    // that boundary the real SDK's initialize() may deliver a SIGNED_IN for a valid
+    // persisted session before our readback establishes the active identity; such a
+    // bootstrap SIGNED_IN is a trusted session event (coordinated through syncAuthSession),
+    // not an unexpected late/external session that may delete the stored session.
+    let bootstrapComplete = false;
     const { data: subscription } = client.auth.onAuthStateChange((event, session) => {
       if (disposed) {
         return;
@@ -2401,13 +2407,16 @@ export function App() {
       if (authRecoveryRef.current) {
         return;
       }
-      if (event === "INITIAL_SESSION" || event === "TOKEN_REFRESHED") {
+      const bootstrapSignedIn = event === "SIGNED_IN" && !bootstrapComplete;
+      if (event === "INITIAL_SESSION" || event === "TOKEN_REFRESHED" || bootstrapSignedIn) {
         if (activeSessionRef.current || quotaStateRef.current.authenticated) {
           void handleUnexpectedSession(client, user.id);
           return;
         }
         // A successful SDK refresh (including one started from an expired persisted
-        // session at startup) establishes the refreshed session normally.
+        // session at startup) or the SDK's initialize() recovery of a valid persisted
+        // session establishes the session normally. Expired sessions are still rejected
+        // synchronously at the syncAuthSession entry.
         void syncAuthSession(session);
         return;
       }
@@ -2436,6 +2445,10 @@ export function App() {
         if (disposed) {
           return;
         }
+        // Initial readback is now authoritative: subsequent SIGNED_IN events (late
+        // logins, external session switches) are reconciled through unexpected-session
+        // recovery again instead of being trusted as bootstrap events.
+        bootstrapComplete = true;
         if (initialSession?.user) {
           if (isSessionExpired(initialSession)) {
             // Do not sync an expired persisted session as authenticated (it must never
@@ -2452,11 +2465,18 @@ export function App() {
           } else {
             await syncAuthSession(initialSession);
           }
-        } else {
+        } else if (
+          !activeSessionRef.current &&
+          !quotaStateRef.current.authenticated &&
+          !authAttemptRef.current
+        ) {
+          // A bootstrap SIGNED_IN event may already have established the validated
+          // session while this read returned nothing/stale; never clobber it.
           setAuthStatus("unauthenticated");
         }
       } catch (error) {
         if (!disposed) {
+          bootstrapComplete = true;
           setAuthStatus("unauthenticated");
           pushStatusToast("error", "读取账号会话失败", normalizeSupabaseError(error).message);
         }

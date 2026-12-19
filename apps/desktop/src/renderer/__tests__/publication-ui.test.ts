@@ -8,7 +8,7 @@ import {
   doesSessionMatchRemoval,
   type VaultSessionRef,
 } from "@bower/shared";
-import type { Session, SupabaseClient } from "@supabase/supabase-js";
+import type { Session, SupabaseClient, SupportedStorage } from "@supabase/supabase-js";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
@@ -3565,6 +3565,126 @@ it("keeps App guest for an expired persisted session and never syncs it as authe
     validMount.dom.restore();
   }
 });
+
+it("real SDK delayed out-of-order startup keeps a valid persisted session when bootstrap SIGNED_IN arrives before the initial readback (R2)", async () => {
+  const actualSupabase =
+    await vi.importActual<typeof import("@/lib/supabase-client")>("@/lib/supabase-client");
+  const sessionKey = "sb-test-auth-token";
+  const now = Math.floor(Date.now() / 1000);
+  const validSession: Session = {
+    access_token: makeFakeSessionJwt(
+      { sub: "user-a", session_id: "sess-a", exp: now + 3600, email: "a@example.com" },
+      "r2-a",
+    ),
+    refresh_token: "a-refresh",
+    token_type: "bearer",
+    expires_in: 3600,
+    expires_at: now + 3600,
+    user: {
+      id: "user-a",
+      email: "a@example.com",
+      aud: "authenticated",
+      role: "authenticated",
+      app_metadata: {},
+      user_metadata: { full_name: "Alice" },
+      created_at: "2026-12-19T00:00:00.000Z",
+    },
+  };
+  const initialRaw = JSON.stringify(validSession);
+  const backing = new Map<string, string>([[sessionKey, initialRaw]]);
+  let sessionReads = 0;
+  const delayedStorage: SupportedStorage = {
+    getItem: async (key) => {
+      if (key === sessionKey) {
+        sessionReads += 1;
+        // The SDK initialize() recovery read resolves fast; the App's initial readback
+        // (and any later read) resolves slowly so the SDK's bootstrap SIGNED_IN is
+        // delivered while the initial readback is still in flight.
+        await new Promise((resolve) => setTimeout(resolve, sessionReads === 1 ? 5 : 80));
+      }
+      return backing.get(key) ?? null;
+    },
+    setItem: async (key, value) => {
+      backing.set(key, value);
+    },
+    removeItem: async (key) => {
+      backing.delete(key);
+    },
+  };
+  const profileRequests: string[] = [];
+  const realFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/rest/v1/profiles")) {
+      profileRequests.push(url);
+      return new Response(
+        JSON.stringify({
+          id: "user-a",
+          email: "a@example.com",
+          display_name: "Alice",
+          tier: "free",
+          free_copy_quota: 2,
+          bonus_quota: 0,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("{}", {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  const client = actualSupabase.createRendererSupabaseClient({
+    config: {
+      url: "https://test.supabase.co",
+      origin: "https://test.supabase.co",
+      publishableKey: "sb_publishable_test",
+    },
+    storage: delayedStorage,
+    fetch: realFetch,
+  });
+  expect(client).not.toBeNull();
+  if (!client) throw new Error("expected real renderer client");
+  const events: string[] = [];
+  const { data: subscription } = client.auth.onAuthStateChange((event) => {
+    events.push(event);
+  });
+  let guardedSignOutCalls = 0;
+  const guardedAuth = client.auth as unknown as {
+    signOutLocalIfSessionMatches?: (match: AuthSessionRemovalMatch) => Promise<unknown>;
+  };
+  const originalGuardedSignOut = guardedAuth.signOutLocalIfSessionMatches;
+  if (originalGuardedSignOut) {
+    guardedAuth.signOutLocalIfSessionMatches = async (match) => {
+      guardedSignOutCalls += 1;
+      return originalGuardedSignOut(match);
+    };
+  }
+
+  const detail = makeEntryDetail({ slug: "fable-r2-bootstrap-race", name: "Fable Draft" });
+  const { dom } = await mountRealApp({
+    entry: "fable",
+    detail,
+    client: client as unknown as FakeSupabaseClient,
+  });
+  try {
+    await waitForAccountAuthenticated(dom, "Alice");
+    await waitForMini(() => profileRequests.length > 0, "profile request did not start");
+    expect(events[0]).toBe("SIGNED_IN");
+    expect(events).toContain("INITIAL_SESSION");
+    expect(guardedSignOutCalls).toBe(0);
+    expect(backing.get(sessionKey)).toBe(initialRaw);
+    expect(profileRequests.some((url) => url.includes("id=eq.user-a"))).toBe(true);
+    // Stay settled after the delayed initial readback: no late cleanup/sign-out or Guest flip.
+    await flushApp(20);
+    expect(guardedSignOutCalls).toBe(0);
+    expect(backing.get(sessionKey)).toBe(initialRaw);
+    expect(events).not.toContain("SIGNED_OUT");
+    expect(dom.container.textContent).not.toContain("登录或注册 Bower 账号");
+  } finally {
+    subscription.subscription.unsubscribe();
+    dom.restore();
+  }
+}, 15000);
 
 it("wires App, both studio entries, and the drawer through the same publication source and submit handler", () => {
   const rendererRoot = path.resolve(import.meta.dirname, "..");

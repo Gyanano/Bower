@@ -384,6 +384,23 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
   // User id of the exact session removed by the current no-context teardown sequence, so the
   // trailing `-user` removal only deletes a companion that belongs to that removed session.
   let lastNoContextRemovedUserId: string | null = null;
+  // True between a no-context session-key removal and the trailing `-user` removal of the SDK
+  // `_removeSession()` sequence. Only during this short teardown window are PKCE verifier
+  // deletions suppressed (to preserve other in-flight OAuth flows). Normal single-flow PKCE
+  // cleanup (`removePKCEVerifier` after a code exchange / eviction) happens outside this
+  // window and must delete the exchanged flow's slot/index/legacy key.
+  let noContextTeardownActive = false;
+  let noContextTeardownTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearNoContextTeardownTimer = (): void => {
+    if (noContextTeardownTimer !== null) {
+      clearTimeout(noContextTeardownTimer);
+      noContextTeardownTimer = null;
+    }
+  };
+  const closeNoContextTeardown = (): void => {
+    clearNoContextTeardownTimer();
+    noContextTeardownActive = false;
+  };
 
   const readStorageRaw = async (
     key: string,
@@ -486,6 +503,18 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
   return {
     storage: {
       getItem: async (key) => {
+        if (noContextTeardownActive && isPkceStorageKey(key)) {
+          if (key.endsWith("-flows-code-verifier")) {
+            // `removeAllPKCEVerifiers` reads the flow index first: this is the verifier
+            // phase of the active teardown, keep suppressing its deletions until `-user`.
+            clearNoContextTeardownTimer();
+          } else {
+            // A flow slot/legacy read is `removePKCEVerifier` performing normal single-flow
+            // cleanup for a completed/failed exchange: end teardown suppression so the
+            // exchanged flow's own verifier state is actually deleted.
+            closeNoContextTeardown();
+          }
+        }
         const raw = await storage.getItem(key);
         if (raw === null || raw === "") {
           if (isAuthSessionStorageKey(key)) {
@@ -554,59 +583,91 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
         }
 
         // No explicit sign-out context: these removals originate from SDK internals such as
-        // `__loadSession`/`_removeSession` after invalid data or a dead refresh token.
-        // PKCE verifier slots are never cleared here: they may belong to another in-flight
-        // OAuth flow (including a login started concurrently while an old session refreshes),
-        // and only explicit local/global sign-out contexts manage verifier cleanup.
+        // `__loadSession`/`_removeSession` after invalid data or a dead refresh token, or from
+        // normal single-flow PKCE cleanup (`removePKCEVerifier`) after a code exchange.
         if (isPkceStorageKey(key)) {
+          if (noContextTeardownActive) {
+            // Session teardown (`_removeSession` -> `removeAllPKCEVerifiers`) must not wipe
+            // PKCE verifiers that may belong to another in-flight OAuth flow (including a
+            // login started concurrently while an old session refreshes).
+            return;
+          }
+          // Normal single-flow cleanup/eviction (successful or failed code exchange) only
+          // targets the exchanged/evicted flow's slot, index entry and legacy key; apply it.
+          await storage.removeItem(key);
           return;
         }
         if (isAuthSessionStorageKey(key)) {
           noContextPreservedSession = false;
           lastNoContextRemovedUserId = null;
-          const read = await readStorageRaw(key);
-          if (!read.ok) {
-            noContextPreservedSession = true;
-            console.warn("[auth] preserved unreadable stored session during cleanup");
+          // Opening the SDK `_removeSession()` sequence: the verifier deletions that follow
+          // belong to session teardown and must be suppressed until the trailing `-user` step.
+          noContextTeardownActive = true;
+          clearNoContextTeardownTimer();
+          try {
+            const read = await readStorageRaw(key);
+            if (!read.ok) {
+              noContextPreservedSession = true;
+              console.warn("[auth] preserved unreadable stored session during cleanup");
+              return;
+            }
+            if (read.raw === null || read.raw === "") {
+              return;
+            }
+            // Never derive a self-match from a malformed/token-bearing record: only a fully
+            // SDK-readable session that still equals the snapshot the SDK loaded may be torn
+            // down by an internal no-context `_removeSession`.
+            if (!isSdkReadableSessionRaw(read.raw)) {
+              noContextPreservedSession = true;
+              console.warn("[auth] preserved unreadable stored session during cleanup");
+              return;
+            }
+            if (sdkLoadedSessionRaw.get(key) !== read.raw) {
+              noContextPreservedSession = true;
+              console.warn(
+                "[auth] preserved stored session changed outside the SDK during cleanup",
+              );
+              return;
+            }
+            const match = parseDerivedRemovalMatch(key, read.raw);
+            if (!match) {
+              noContextPreservedSession = true;
+              console.warn("[auth] preserved unreadable stored session during cleanup");
+              return;
+            }
+            const removedUserId = match.userIds?.[0] ?? match.sessionOwners?.[0]?.userId ?? null;
+            const outcome = await evaluateRemoval(key, match);
+            if (outcome === "removed") {
+              lastNoContextRemovedUserId = removedUserId;
+            } else if (outcome === "unparseable" || outcome === "error") {
+              noContextPreservedSession = true;
+              console.warn("[auth] preserved unreadable stored session during cleanup");
+            } else if (outcome === "preserved") {
+              // A newer/different session appeared after the read; preserve it and the rest
+              // of this teardown sequence (verifiers and `-user`).
+              noContextPreservedSession = true;
+            }
             return;
+          } finally {
+            // A bare session-key removal without a trailing `_removeSession` cleanup (e.g. the
+            // SDK commit-guard undo) must not leave verifier cleanup suppressed forever. The
+            // SDK's next microtask either starts removeAllPKCEVerifiers (index getItem clears
+            // this fallback and holds the window until `-user`) or performs no PKCE work and
+            // the window closes on the next task.
+            if (noContextTeardownActive && noContextTeardownTimer === null) {
+              noContextTeardownTimer = setTimeout(() => {
+                noContextTeardownTimer = null;
+                noContextTeardownActive = false;
+              }, 0);
+            }
           }
-          if (read.raw === null || read.raw === "") {
-            return;
-          }
-          // Never derive a self-match from a malformed/token-bearing record: only a fully
-          // SDK-readable session that still equals the snapshot the SDK loaded may be torn
-          // down by an internal no-context `_removeSession`.
-          if (!isSdkReadableSessionRaw(read.raw)) {
-            noContextPreservedSession = true;
-            console.warn("[auth] preserved unreadable stored session during cleanup");
-            return;
-          }
-          if (sdkLoadedSessionRaw.get(key) !== read.raw) {
-            noContextPreservedSession = true;
-            console.warn("[auth] preserved stored session changed outside the SDK during cleanup");
-            return;
-          }
-          const match = parseDerivedRemovalMatch(key, read.raw);
-          if (!match) {
-            noContextPreservedSession = true;
-            console.warn("[auth] preserved unreadable stored session during cleanup");
-            return;
-          }
-          const removedUserId = match.userIds?.[0] ?? match.sessionOwners?.[0]?.userId ?? null;
-          const outcome = await evaluateRemoval(key, match);
-          if (outcome === "removed") {
-            lastNoContextRemovedUserId = removedUserId;
-          } else if (outcome === "unparseable" || outcome === "error") {
-            noContextPreservedSession = true;
-            console.warn("[auth] preserved unreadable stored session during cleanup");
-          } else if (outcome === "preserved") {
-            // A newer/different session appeared after the read; preserve it and the rest
-            // of this teardown sequence (verifiers and `-user`).
-            noContextPreservedSession = true;
-          }
-          return;
         }
         if (isAuthSessionUserStorageKey(key)) {
+          // The SDK `_removeSession()` sequence ends with the `-user` removal: close the
+          // teardown suppression window here regardless of whether the record is deleted.
+          closeNoContextTeardown();
+          const removedUserId = lastNoContextRemovedUserId;
+          lastNoContextRemovedUserId = null;
           if (noContextPreservedSession) {
             return;
           }
@@ -623,13 +684,37 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
             return;
           }
           const recordUserId = match.userIds?.[0] ?? null;
-          if (!lastNoContextRemovedUserId || recordUserId !== lastNoContextRemovedUserId) {
+          let owned = Boolean(removedUserId && recordUserId && recordUserId === removedUserId);
+          if (!owned && recordUserId) {
+            // Legacy split-user migration: the SDK merges a companion `-user` record into a
+            // session JSON that lacks `user` (`removeItem("-user")` precedes the session
+            // rewrite). Allow atomic removal only when the companion belongs to the exact
+            // readable session the SDK loaded (snapshot still matches backing storage) and
+            // its userId matches. This preserves a newer/different login's `-user` record.
+            const sessionKey = key.slice(0, -"-user".length);
+            if (isAuthSessionStorageKey(sessionKey)) {
+              const sessionRead = await readStorageRaw(sessionKey);
+              if (
+                sessionRead.ok &&
+                sessionRead.raw !== null &&
+                sessionRead.raw !== "" &&
+                isSdkReadableSessionRaw(sessionRead.raw) &&
+                sdkLoadedSessionRaw.get(sessionKey) === sessionRead.raw
+              ) {
+                const sessionMatch = parseDerivedRemovalMatch(sessionKey, sessionRead.raw);
+                const sessionUserId =
+                  sessionMatch?.userIds?.[0] ?? sessionMatch?.sessionOwners?.[0]?.userId ?? null;
+                owned = sessionUserId === recordUserId;
+              }
+            }
+          }
+          if (!owned) {
             // The `-user` companion does not belong to the exact session just removed (or no
-            // readable session was removed in this sequence): fail closed and keep it.
+            // readable session was removed in this sequence and it cannot be attributed to
+            // the currently loaded session): fail closed and keep it.
             console.warn("[auth] preserved stored account record during cleanup");
             return;
           }
-          lastNoContextRemovedUserId = null;
           const outcome = await evaluateRemoval(key, match);
           if (outcome === "unparseable" || outcome === "error") {
             console.warn("[auth] preserved unreadable stored account record during cleanup");
@@ -642,6 +727,7 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
     beginLocalSignOut: (input?: AuthSessionRemovalMatch | Iterable<string>) => {
       noContextPreservedSession = false;
       lastNoContextRemovedUserId = null;
+      closeNoContextTeardown();
       const context: LocalSignOutContext = {
         match: normalizeLocalSignOutMatch(input),
         preservedDifferentSession: false,
@@ -654,6 +740,7 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
     beginGlobalSignOut: () => {
       noContextPreservedSession = false;
       lastNoContextRemovedUserId = null;
+      closeNoContextTeardown();
       const context: LocalSignOutContext = {
         match: null,
         preservedDifferentSession: false,
@@ -665,6 +752,11 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
     },
     endLocalSignOut: () => {
       contexts.pop();
+      if (contexts.length === 0) {
+        closeNoContextTeardown();
+        noContextPreservedSession = false;
+        lastNoContextRemovedUserId = null;
+      }
     },
     didPreserveDifferentSession: () => activeContext()?.preservedDifferentSession ?? false,
     didPreserveUnparseableSession: () => activeContext()?.preservedUnparseableSession ?? false,
