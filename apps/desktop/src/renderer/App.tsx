@@ -329,6 +329,39 @@ function buildSessionRemovalMatch(
   return createAuthSessionRemovalMatch({ sessions, tokens });
 }
 
+function readAuthSessionLineageId(session: Session | null | undefined): string | null {
+  if (!session?.user?.id) {
+    return null;
+  }
+  const match = buildSessionRemovalMatch([session]);
+  const owner = match.sessionOwners?.find((entry) => entry.userId === session.user.id);
+  return owner?.sessionId ?? null;
+}
+
+/**
+ * True only when both same-user sessions carry a distinct JWT `session_id` lineage.
+ * Same-sid token rotation (normal refresh) and opaque token doubles without sid claims
+ * are not treated as conflicts so existing refresh behavior is preserved.
+ */
+function isDifferentAuthSessionLineage(
+  current: Session | null | undefined,
+  candidate: Session | null | undefined,
+): boolean {
+  if (!current?.user?.id || !candidate?.user?.id || current.user.id !== candidate.user.id) {
+    return false;
+  }
+  if (
+    current.access_token &&
+    candidate.access_token &&
+    current.access_token === candidate.access_token
+  ) {
+    return false;
+  }
+  const currentSid = readAuthSessionLineageId(current);
+  const candidateSid = readAuthSessionLineageId(candidate);
+  return Boolean(currentSid && candidateSid && currentSid !== candidateSid);
+}
+
 function readPendingActionOrder(pending: PendingCopyAction | undefined): number | null {
   const match = /^copy-(\d+)-/.exec(pending?.actionId ?? "");
   const order = match ? Number(match[1]) : null;
@@ -1182,6 +1215,25 @@ export function App() {
       }
       if (!isAttemptStillActive()) {
         return false;
+      }
+      const previousActive = activeSessionRef.current;
+      if (
+        attemptId !== undefined &&
+        client &&
+        previousActive &&
+        previousActive.user.id === user.id &&
+        isDifferentAuthSessionLineage(previousActive, session)
+      ) {
+        // Accepting a fresh interactive login C for the same account replaces the previous
+        // session B: register B's revocation (tokens + sid lineage) before promoting C so a
+        // late canceled/older B can never overwrite the released C UI/storage/SDK again.
+        await revokeStoredAuthSession(
+          client,
+          buildSessionRemovalMatch([previousActive], [previousActive.access_token ?? ""]),
+        );
+        if (!isAttemptStillActive()) {
+          return false;
+        }
       }
       const token = session?.access_token ?? "";
       const syncKey = `${user.id}:${token}`;
@@ -2317,10 +2369,12 @@ export function App() {
     if (!client) {
       return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
     }
-    // Requesting an email OTP is an explicit interactive login attempt request: it
-    // supersedes startup bootstrap trust even though no session exists until verification.
-    bootstrapEpochRef.current += 1;
-    return sendEmailOtp(client, email);
+    // Requesting an email OTP supersedes startup bootstrap trust only after local validation
+    // passes and an actual OTP request is about to be sent: invalid email input (zero requests)
+    // must not invalidate a delayed valid persisted session A.
+    return sendEmailOtp(client, email, () => {
+      bootstrapEpochRef.current += 1;
+    });
   }, []);
 
   const handleVerifyEmailOtp = useCallback(
@@ -2574,6 +2628,27 @@ export function App() {
         const token = session.access_token ?? "";
         const tokenChanged = activeSessionTokenRef.current !== token;
         if (
+          tokenChanged &&
+          (event === "SIGNED_IN" || event === "TOKEN_REFRESHED") &&
+          isDifferentAuthSessionLineage(active, session)
+        ) {
+          if (authAttemptRef.current) {
+            // Only completeAuthAttempt for the current login attempt may claim a new-session
+            // result; an SDK event from a superseded/canceled attempt must not overwrite the
+            // active identity while the current attempt is still settling.
+            return;
+          }
+          // A late/canceled same-account login carries a different access token/session_id
+          // lineage: register its revocation and restore the released active session C
+          // instead of swapping the UI/storage/SDK to the stale session.
+          void handleStaleAuthResult(client, {
+            ok: true,
+            message: "登录状态已变化，请重新登录",
+            session,
+          });
+          return;
+        }
+        if (
           event === "TOKEN_REFRESHED" ||
           event === "USER_UPDATED" ||
           (event === "SIGNED_IN" && tokenChanged)
@@ -2736,6 +2811,7 @@ export function App() {
   }, [
     clearAuthIdentityState,
     commitQuotaState,
+    handleStaleAuthResult,
     handleUnexpectedSession,
     pushStatusToast,
     syncAuthSession,

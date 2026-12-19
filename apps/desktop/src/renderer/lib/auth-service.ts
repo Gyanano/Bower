@@ -36,11 +36,13 @@ function normalizeEmail(raw: string): string {
 export async function sendEmailOtp(
   client: SupabaseClient,
   rawEmail: string,
+  onBeforeSend?: () => void,
 ): Promise<AuthActionResult> {
   const email = normalizeEmail(rawEmail);
   if (!isValidEmail(email)) {
     return fail("请输入有效的邮箱地址");
   }
+  onBeforeSend?.();
   try {
     const { error } = await client.auth.signInWithOtp({
       email,

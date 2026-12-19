@@ -5069,3 +5069,574 @@ it("wires App, both studio entries, and the drawer through the same publication 
   expect(studioSrc).toMatch(/useWorkshopSource\(\s*publicationSourceRef/);
   expect(studioSrc).toContain('data-testid="studio-open-publish"');
 });
+
+async function runLateCanceledSameAccountLogin(path: "github-retry" | "password-to-github") {
+  const fake = new FakeSupabaseClient();
+  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
+  const clipboard = installFakeClipboard();
+  const detail = makeEntryDetail({
+    slug: `fable-same-account-late-canceled-${path}`,
+    name: "Fable Draft",
+  });
+  let dom = (await mountRealApp({ entry: "fable", detail, client: fake })).dom;
+  try {
+    await openFablePromptCopyForGuest(dom);
+    let bGate: ReturnType<typeof createDeferred<Session>>;
+    let cGate: ReturnType<typeof createDeferred<Session>>;
+    if (path === "github-retry") {
+      bGate = fake.deferExchange();
+      cGate = fake.deferExchange();
+      await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+      await flushApp(2);
+      await waitForMini(
+        () => fake.exchangeCodes.length === 1,
+        "first GitHub exchange did not start",
+      );
+      await clickElement(byTestId(dom.container, "auth-cancel-oauth")[0]);
+      await flushApp(2);
+      await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+      await flushApp(2);
+      await waitForMini(
+        () => fake.exchangeCodes.length === 2,
+        "second GitHub exchange did not start",
+      );
+    } else {
+      bGate = fake.deferPassword("a@example.com");
+      await submitPasswordLogin(dom, "a@example.com", "secret-b");
+      await flushApp(2);
+      expect(fake.passwordStarts).toEqual(["a@example.com"]);
+      await closeAuthDialog(dom);
+      await openAuthDialog(dom);
+      cGate = fake.deferExchange();
+      await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+      await flushApp(2);
+      await waitForMini(() => fake.exchangeCodes.length === 1, "GitHub exchange did not start");
+    }
+
+    const bSession = fake.createJwtSessionForEmail("a@example.com", "sess-b");
+    const cSession = fake.createJwtSessionForEmail("a@example.com", "sess-c");
+    cGate.resolve(cSession);
+    await flushApp(16);
+    await waitForAccountAuthenticated(dom, "Alice");
+    expect(fake.currentSession?.access_token).toBe(cSession.access_token);
+    // Canceled B is still in flight, so the pending copy stays paused (zero consume).
+    expect(clipboard.writes).toHaveLength(0);
+    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(0);
+
+    // Late canceled B (same account, different sid/token) must never replace released C.
+    bGate.resolve(bSession);
+    await flushApp(20);
+    expect(fake.currentSession?.access_token).toBe(cSession.access_token);
+    expect(fake.currentSession?.access_token).not.toBe(bSession.access_token);
+    await waitForAccountAuthenticated(dom, "Alice");
+    // Once late B settles/rejects, the paused pending copy resumes exactly once for C.
+    await waitForMini(() => clipboard.writes.length === 1, "pending copy did not resume for C");
+    expect(fake.currentSession?.access_token).toBe(cSession.access_token);
+    const resumeConsume = fake.rpcCalls.filter((call) => call.name === "consume_copy_quota");
+    expect(resumeConsume).toHaveLength(1);
+    expect(resumeConsume[0]?.authHeader).toBe(`Bearer ${cSession.access_token}`);
+    expect(resumeConsume[0]?.sessionUserId).toBe("user-a");
+    expect(resumeConsume[0]?.fetchedTokenUserId).toBe("user-a");
+    await flushApp(12);
+    expect(fake.currentSession?.access_token).toBe(cSession.access_token);
+
+    // A later write action is pinned to C, never to the canceled B.
+    const copyButton = findButtonByText(dom.container, "复制 AI Prompt");
+    expect(copyButton).toBeDefined();
+    await clickElement(copyButton);
+    await flushApp(16);
+    await waitForMini(() => clipboard.writes.length === 2, "second copy did not write clipboard");
+    const consumeCalls = fake.rpcCalls.filter((call) => call.name === "consume_copy_quota");
+    expect(consumeCalls).toHaveLength(2);
+    for (const call of consumeCalls) {
+      expect(call.authHeader).toBe(`Bearer ${cSession.access_token}`);
+      expect(call.sessionUserId).toBe("user-a");
+      expect(call.fetchedTokenUserId).toBe("user-a");
+    }
+    expect(
+      fake.rpcCalls.filter((call) => call.authHeader === `Bearer ${bSession.access_token}`),
+    ).toHaveLength(0);
+
+    // Remount stays authenticated as C (no B residue).
+    dom.restore();
+    dom = (await mountRealApp({ entry: "fable", detail, client: fake })).dom;
+    await waitForAccountAuthenticated(dom, "Alice");
+    await flushApp(8);
+    expect(fake.currentSession?.access_token).toBe(cSession.access_token);
+
+    // Account isolation: signing out C and logging into a different account works normally.
+    const account = accountButton(dom);
+    expect(account).toBeDefined();
+    await clickElement(account);
+    await flushApp(2);
+    const signOutButton = byTestId(dom.container, "account-signout-button")[0];
+    expect(signOutButton).toBeDefined();
+    await clickElement(signOutButton);
+    await flushApp(4);
+    expect(fake.currentSession).toBeNull();
+    await loginWithPassword(dom, "b@example.com", "secret-bob", "Bob");
+    expect(fake.currentSession?.user.id).toBe("user-b");
+    expect(fake.currentSession?.access_token).not.toBe(cSession.access_token);
+    await flushApp(8);
+    expect(fake.profileRequests).toContain("user-b");
+  } finally {
+    clipboard.restore();
+    dom.restore();
+  }
+}
+
+it("late canceled same-account GitHub B (different sid) after retry C never overwrites C, writes stay C, remount stays C (P1)", async () => {
+  await runLateCanceledSameAccountLogin("github-retry");
+}, 20000);
+
+it("late canceled same-account password B (different sid) after dialog close and GitHub C never overwrites C (P1)", async () => {
+  await runLateCanceledSameAccountLogin("password-to-github");
+}, 20000);
+
+async function runDelayedStartupInvalidEmailOtp() {
+  const actualSupabase =
+    await vi.importActual<typeof import("@/lib/supabase-client")>("@/lib/supabase-client");
+  const sessionKey = "sb-test-auth-token";
+  const sessionA = makeRealSdkStoredSession({
+    userId: "user-a",
+    email: "a@example.com",
+    fullName: "Alice",
+    sessionId: "sess-a",
+    label: "p2-invalid-email-a",
+  });
+  const backing = new Map<string, string>([[sessionKey, JSON.stringify(sessionA)]]);
+  const gate = createDeferred<void>();
+  let sessionReads = 0;
+  const storage: SupportedStorage = {
+    getItem: async (key) => {
+      if (key === sessionKey) {
+        sessionReads += 1;
+        if (sessionReads <= 2) {
+          await gate.promise;
+        }
+      }
+      return backing.get(key) ?? null;
+    },
+    setItem: async (key, value) => {
+      backing.set(key, value);
+    },
+    removeItem: async (key) => {
+      backing.delete(key);
+    },
+  };
+  const tokenCalls: string[] = [];
+  const profileRequests: string[] = [];
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/auth/v1/token")) {
+      tokenCalls.push(url);
+      return json({ error: "unexpected token request" }, 400);
+    }
+    if (url.includes("/rest/v1/profiles")) {
+      profileRequests.push(url);
+      return json({
+        id: "user-a",
+        email: "a@example.com",
+        display_name: "Alice",
+        tier: "free",
+        free_copy_quota: 2,
+        bonus_quota: 0,
+      });
+    }
+    return json({});
+  }) as typeof fetch;
+  const client = actualSupabase.createRendererSupabaseClient({
+    config: {
+      url: "https://test.supabase.co",
+      origin: "https://test.supabase.co",
+      publishableKey: "sb_publishable_test",
+    },
+    storage,
+    fetch: fetchImpl,
+  });
+  if (!client) throw new Error("expected real renderer client");
+  const detail = makeEntryDetail({ slug: "fable-p2-invalid-email-otp", name: "Fable Draft" });
+  const mounted = await mountRealApp({
+    entry: "fable",
+    detail,
+    client: client as unknown as FakeSupabaseClient,
+  });
+  try {
+    await openAuthDialog(mounted.dom);
+    setFieldValue(byTestId(mounted.dom.container, "auth-email-input")[0], "bad");
+    await flushApp(1);
+    await clickElement(byTestId(mounted.dom.container, "auth-send-otp-button")[0]);
+    await flushApp(4);
+    expect(tokenCalls).toHaveLength(0);
+    expect(mounted.dom.container.textContent).toContain("请输入有效的邮箱地址");
+    await closeAuthDialog(mounted.dom);
+    gate.resolve();
+    await waitForAccountAuthenticated(mounted.dom, "Alice");
+    await flushApp(12);
+    expect(tokenCalls).toHaveLength(0);
+    expect(profileRequests.some((url) => url.includes("id=eq.user-a"))).toBe(true);
+    expect(profileRequests).toHaveLength(1);
+    expect(backing.get(sessionKey)).toBe(JSON.stringify(sessionA));
+    expect(accountButton(mounted.dom)?.getAttribute("aria-label") ?? "").toContain("Alice");
+  } finally {
+    gate.resolve();
+    mounted.dom.restore();
+  }
+}
+
+it("delayed valid A startup: invalid email OTP validation failure makes zero requests and keeps A authenticated (P2)", async () => {
+  await runDelayedStartupInvalidEmailOtp();
+}, 20000);
+
+async function runDelayedStartupValidEmailOtpStillInvalidates() {
+  const actualSupabase =
+    await vi.importActual<typeof import("@/lib/supabase-client")>("@/lib/supabase-client");
+  const sessionKey = "sb-test-auth-token";
+  const sessionA = makeRealSdkStoredSession({
+    userId: "user-a",
+    email: "a@example.com",
+    fullName: "Alice",
+    sessionId: "sess-a",
+    label: "p2-valid-email-a",
+  });
+  const backing = new Map<string, string>([[sessionKey, JSON.stringify(sessionA)]]);
+  const gate = createDeferred<void>();
+  let sessionReads = 0;
+  const storage: SupportedStorage = {
+    getItem: async (key) => {
+      if (key === sessionKey) {
+        sessionReads += 1;
+        if (sessionReads <= 2) {
+          await gate.promise;
+        }
+      }
+      return backing.get(key) ?? null;
+    },
+    setItem: async (key, value) => {
+      backing.set(key, value);
+    },
+    removeItem: async (key) => {
+      backing.delete(key);
+    },
+  };
+  const tokenCalls: string[] = [];
+  const otpCalls: string[] = [];
+  const profileRequests: string[] = [];
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/auth/v1/token")) {
+      tokenCalls.push(url);
+      return json({ error: "unexpected token request" }, 400);
+    }
+    if (url.includes("/auth/v1/otp")) {
+      otpCalls.push(url);
+      return json({});
+    }
+    if (url.includes("/rest/v1/profiles")) {
+      profileRequests.push(url);
+      return json({});
+    }
+    return json({});
+  }) as typeof fetch;
+  const client = actualSupabase.createRendererSupabaseClient({
+    config: {
+      url: "https://test.supabase.co",
+      origin: "https://test.supabase.co",
+      publishableKey: "sb_publishable_test",
+    },
+    storage,
+    fetch: fetchImpl,
+  });
+  if (!client) throw new Error("expected real renderer client");
+  const detail = makeEntryDetail({ slug: "fable-p2-valid-email-otp", name: "Fable Draft" });
+  const mounted = await mountRealApp({
+    entry: "fable",
+    detail,
+    client: client as unknown as FakeSupabaseClient,
+  });
+  try {
+    await openAuthDialog(mounted.dom);
+    setFieldValue(byTestId(mounted.dom.container, "auth-email-input")[0], "maker@example.com");
+    await flushApp(1);
+    await clickElement(byTestId(mounted.dom.container, "auth-send-otp-button")[0]);
+    await flushApp(4);
+    expect(otpCalls).toHaveLength(1);
+    expect(tokenCalls).toHaveLength(0);
+    gate.resolve();
+    await flushApp(16);
+    expect(profileRequests).toHaveLength(0);
+    expect(tokenCalls).toHaveLength(0);
+    expect(accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(mounted.dom.container.textContent).not.toContain("Alice");
+  } finally {
+    gate.resolve();
+    mounted.dom.restore();
+  }
+}
+
+it("delayed valid A startup: a valid email OTP send still invalidates startup trust exactly once (P2)", async () => {
+  await runDelayedStartupValidEmailOtpStillInvalidates();
+}, 20000);
+
+async function runRealSdkSameAccountLateCanceledLogin(path: "github-retry" | "password-to-github") {
+  const actualSupabase =
+    await vi.importActual<typeof import("@/lib/supabase-client")>("@/lib/supabase-client");
+  const sessionKey = "sb-test-auth-token";
+  const harness = createRealSdkBridgeHarness();
+  const tokenRequests: string[] = [];
+  const tokenStarted = createDeferred<void>();
+  const firstTokenGate = createDeferred<Response>();
+  let firstTokenType = "";
+  const profileRequests: string[] = [];
+  const rpcCalls: Array<{ name: string; authHeader: string | null }> = [];
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  const tokenResponse = (session: Session) =>
+    json({
+      access_token: session.access_token,
+      token_type: "bearer",
+      expires_in: 3600,
+      expires_at: session.expires_at,
+      refresh_token: session.refresh_token,
+      user: session.user,
+    });
+  const realFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/auth/v1/token")) {
+      tokenRequests.push(url);
+      if (tokenRequests.length === 1) {
+        firstTokenType = new URL(url).searchParams.get("grant_type") ?? "";
+        tokenStarted.resolve();
+        return await firstTokenGate.promise;
+      }
+      if (tokenRequests.length === 2) {
+        return tokenResponse(cSession);
+      }
+      return json({ error: "unexpected extra token request" }, 400);
+    }
+    if (url.includes("/auth/v1/signup")) {
+      return json({ error: "unexpected signup request" }, 400);
+    }
+    if (url.includes("/auth/v1/user")) {
+      const authHeader = new Headers(init?.headers).get("authorization") ?? "";
+      if (authHeader === `Bearer ${cSession.access_token}`) {
+        return json(cSession.user);
+      }
+      if (authHeader === `Bearer ${bSession.access_token}`) {
+        return json(bSession.user);
+      }
+      return json({ error: "unknown user token" }, 401);
+    }
+    if (url.includes("/rest/v1/profiles")) {
+      profileRequests.push(url);
+      return json({
+        id: "user-a",
+        email: "a@example.com",
+        display_name: "Alice",
+        tier: "free",
+        free_copy_quota: 2,
+        bonus_quota: 0,
+      });
+    }
+    if (url.includes("/rest/v1/rpc/")) {
+      const name = /\/rest\/v1\/rpc\/([^?]+)/.exec(url)?.[1] ?? "";
+      const authHeader = new Headers(init?.headers).get("authorization");
+      rpcCalls.push({ name, authHeader });
+      if (name === "consume_copy_quota") {
+        return json({
+          allowed: true,
+          remaining: 1,
+          free_remaining: 1,
+          bonus_remaining: 0,
+          tier: "free",
+          reason: "consumed",
+        });
+      }
+      return json({ ok: true, id: "effect", slug: "effect", status: "published", reviewFlags: [] });
+    }
+    if (url.includes("/rest/v1/community_effects")) {
+      return json([]);
+    }
+    return json({});
+  }) as typeof fetch;
+  const makeClient = () => {
+    const client = actualSupabase.createRendererSupabaseClient({
+      config: {
+        url: "https://test.supabase.co",
+        origin: "https://test.supabase.co",
+        publishableKey: "sb_publishable_test",
+      },
+      bridge: harness.bridge,
+      fetch: realFetch,
+    });
+    if (!client) throw new Error("expected real renderer client");
+    return client;
+  };
+  const bSession = makeRealSdkStoredSession({
+    userId: "user-a",
+    email: "a@example.com",
+    fullName: "Alice",
+    sessionId: "sess-b",
+    label: "real-same-account-b",
+  });
+  const cSession = makeRealSdkStoredSession({
+    userId: "user-a",
+    email: "a@example.com",
+    fullName: "Alice",
+    sessionId: "sess-c",
+    label: "real-same-account-c",
+  });
+  const client = makeClient();
+  const detail = makeEntryDetail({
+    slug: `fable-real-same-account-late-${path}`,
+    name: "Fable Draft",
+  });
+  const clipboard = installFakeClipboard();
+  let dom: ReturnType<typeof setupMiniDom> | null = null;
+  let remountedDom: ReturnType<typeof setupMiniDom> | null = null;
+  try {
+    const mounted = await mountRealApp({
+      entry: "fable",
+      detail,
+      client: client as unknown as FakeSupabaseClient,
+    });
+    const appDom = mounted.dom;
+    dom = appDom;
+    await openFablePromptCopyForGuest(appDom);
+    if (path === "github-retry") {
+      await clickElement(byTestId(appDom.container, "auth-github-button")[0]);
+      await waitForMini(
+        () => tokenRequests.length >= 1,
+        "first GitHub token exchange did not start",
+      );
+      await flushApp(2);
+      await waitForMini(
+        () => byTestId(appDom.container, "auth-cancel-oauth").length > 0,
+        "GitHub cancel control did not appear",
+      );
+      await clickElement(byTestId(appDom.container, "auth-cancel-oauth")[0]);
+      await flushApp(2);
+      await clickElement(byTestId(appDom.container, "auth-github-button")[0]);
+      await waitForMini(() => tokenRequests.length >= 2, "second GitHub exchange did not start");
+    } else {
+      await submitPasswordLogin(appDom, "a@example.com", "secret-b");
+      await waitForMini(() => tokenRequests.length >= 1, "password token request did not start");
+      await closeAuthDialog(appDom);
+      await openAuthDialog(appDom);
+      await clickElement(byTestId(appDom.container, "auth-github-button")[0]);
+      await waitForMini(() => tokenRequests.length >= 2, "GitHub exchange did not start");
+    }
+    await flushApp(16);
+    await waitForAccountAuthenticated(appDom, "Alice");
+    await waitForMini(() => {
+      const raw = harness.backing.get(sessionKey);
+      if (!raw) return false;
+      return JSON.parse(raw).access_token === cSession.access_token;
+    }, "released C session was not persisted");
+    expect(clipboard.writes).toHaveLength(0);
+    expect(rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(0);
+
+    // Release late canceled same-account B: it must be revoked and C restored in storage/SDK.
+    firstTokenGate.resolve(tokenResponse(bSession));
+    await flushApp(30);
+    await waitForMini(
+      () => {
+        const raw = harness.backing.get(sessionKey);
+        if (!raw) return false;
+        return JSON.parse(raw).access_token === cSession.access_token;
+      },
+      "late canceled B overwrote C in real storage",
+      200,
+    );
+    await waitForAccountAuthenticated(appDom, "Alice");
+    await waitForMini(
+      () => clipboard.writes.length === 1,
+      "pending copy did not resume once for C after late B cleanup",
+    );
+    const rawAfterB = harness.backing.get(sessionKey);
+    expect(rawAfterB).toBeDefined();
+    expect(JSON.parse(rawAfterB ?? "{}").access_token).toBe(cSession.access_token);
+    for (const value of harness.backing.values()) {
+      expect(value).not.toContain(bSession.access_token);
+      expect(value).not.toContain(bSession.refresh_token);
+    }
+    expect(
+      Array.from(harness.backing.keys()).some((key) =>
+        (harness.backing.get(key) ?? "").includes("sess-b"),
+      ),
+    ).toBe(false);
+    const consumeCalls = rpcCalls.filter((call) => call.name === "consume_copy_quota");
+    expect(consumeCalls).toHaveLength(1);
+    expect(consumeCalls[0]?.authHeader).toBe(`Bearer ${cSession.access_token}`);
+    expect(profileRequests.some((url) => url.includes("id=eq.user-a"))).toBe(true);
+    expect(firstTokenType).not.toBe("");
+    await flushApp(12);
+    const rawStillC = harness.backing.get(sessionKey);
+    expect(JSON.parse(rawStillC ?? "{}").access_token).toBe(cSession.access_token);
+
+    // Rebuild storage client/SDK and remount: stays C, no B residue, and a fresh write uses C.
+    dom.restore();
+    dom = null;
+    const rebuilt = makeClient();
+    const remounted = await mountRealApp({
+      entry: "fable",
+      detail,
+      client: rebuilt as unknown as FakeSupabaseClient,
+    });
+    remountedDom = remounted.dom;
+    await waitForAccountAuthenticated(remountedDom, "Alice");
+    await flushApp(8);
+    expect(JSON.parse(harness.backing.get(sessionKey) ?? "{}").access_token).toBe(
+      cSession.access_token,
+    );
+    // The rebuilt SDK keeps the restored C session usable after the late B exchange.
+    const rebuiltSession = await rebuilt.auth.getSession();
+    expect(rebuiltSession.data.session?.access_token).toBe(cSession.access_token);
+    expect(rebuiltSession.data.session?.user.id).toBe("user-a");
+
+    // Isolation: B's same-account revocation does not block a later different-account D.
+    const dSession = makeRealSdkStoredSession({
+      userId: "user-d",
+      email: "d@example.com",
+      fullName: "Dana",
+      sessionId: "sess-d",
+      label: "real-same-account-d",
+    });
+    await harness.bridge.auth.storageSetItem(sessionKey, JSON.stringify(dSession));
+    expect(harness.backing.get(sessionKey)).toBe(JSON.stringify(dSession));
+    const freshD = makeClient();
+    const readD = await actualSupabase.readStoredAuthSession(freshD);
+    expect(readD.session?.user.id).toBe("user-d");
+    expect(readD.session?.access_token).toBe(dSession.access_token);
+    expect(actualSupabase.isSessionRevokedForClient(freshD, dSession)).toBe(false);
+    expect(actualSupabase.isSessionRevokedForClient(freshD, cSession)).toBe(false);
+  } finally {
+    firstTokenGate.resolve(tokenResponse(bSession));
+    clipboard.restore();
+    dom?.restore();
+    remountedDom?.restore();
+  }
+}
+
+it("real SDK late canceled same-account GitHub B (different sid) is revoked before restoring released C; remount and writes stay C (P1)", async () => {
+  await runRealSdkSameAccountLateCanceledLogin("github-retry");
+}, 30000);
+
+it("real SDK late canceled same-account password B (different sid) after dialog close is revoked and released GitHub C survives remount/write (P1)", async () => {
+  await runRealSdkSameAccountLateCanceledLogin("password-to-github");
+}, 30000);
