@@ -57,6 +57,7 @@ import {
   createPkceSafeStorage,
   createPreloadStorageAdapter,
   createRendererSupabaseClient,
+  readStoredAuthSession,
   resolveSupabaseConfig,
   signOutLocalSessionIfSessionMatches,
 } from "@/lib/supabase-client";
@@ -2073,6 +2074,8 @@ function createAtomicBridgeHarness(options?: {
   onGetItem?: (key: string, value: string | null, callIndex: number) => Promise<void> | void;
   beforeAtomicRemove?: (key: string, match: AuthSessionRemovalMatch) => Promise<void> | void;
   delayMs?: number;
+  omitAtomicPrimitive?: boolean;
+  atomicError?: unknown;
 }) {
   const store = new Map<string, string>();
   const getCalls: string[] = [];
@@ -2099,18 +2102,25 @@ function createAtomicBridgeHarness(options?: {
       legacyRemoveCalls.push(key);
       store.delete(key);
     },
-    storageRemoveSessionIfMatches: async (key: string, match: AuthSessionRemovalMatch) => {
-      atomicCalls.push({ key, match });
-      await options?.beforeAtomicRemove?.(key, match);
-      await wait();
-      // Main handler critical section: synchronous read -> compare -> delete.
-      const outcome = evaluateAuthStorageRemoval(key, store.get(key) ?? null, match);
-      if (outcome === "removed") {
-        store.delete(key);
-        return { removed: true, outcome };
-      }
-      return { removed: false, outcome };
-    },
+    ...(options?.omitAtomicPrimitive
+      ? {}
+      : {
+          storageRemoveSessionIfMatches: async (key: string, match: AuthSessionRemovalMatch) => {
+            atomicCalls.push({ key, match });
+            if (options?.atomicError !== undefined) {
+              throw options.atomicError;
+            }
+            await options?.beforeAtomicRemove?.(key, match);
+            await wait();
+            // Main handler critical section: synchronous read -> compare -> delete.
+            const outcome = evaluateAuthStorageRemoval(key, store.get(key) ?? null, match);
+            if (outcome === "removed") {
+              store.delete(key);
+              return { removed: true, outcome };
+            }
+            return { removed: false, outcome };
+          },
+        }),
     storageClear: async () => {
       store.clear();
     },
@@ -2273,6 +2283,192 @@ it("production adapter serializes concurrent local sign-outs so each keeps its o
   expect(harness.atomicCalls.length).toBeGreaterThanOrEqual(2);
   expect(harness.atomicCalls[0]?.match.accessTokens).toEqual([sessionC.access_token]);
   expect(harness.atomicCalls[1]?.match.accessTokens).toEqual([sessionA.access_token]);
+});
+
+it("real SDK readback preserves malformed JSON/non-JSON slots and PKCE verifiers without self-cleaning (M1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const verifierKeys = [
+    `${sessionKey}-code-verifier`,
+    `${sessionKey}-flows-code-verifier`,
+    `${sessionKey}-flow-abc12345-code-verifier`,
+  ];
+  const sessionA = makeStoredSession("user-a", "sess-a", "a");
+  const matchA = createAuthSessionRemovalMatch({ sessions: [sessionA] });
+  const malformedRawValues = [
+    "opaque-token-c",
+    "{broken-json",
+    JSON.stringify({ foo: "bar" }),
+    "[]",
+    JSON.stringify({ access_token: 42 }),
+    JSON.stringify({ access_token: "" }),
+    JSON.stringify({ access_token: "token-missing-fields" }),
+    "",
+  ];
+  for (const raw of malformedRawValues) {
+    const harness = createAtomicBridgeHarness();
+    const userRaw = JSON.stringify({ user: { id: "user-a" } });
+    harness.store.set(sessionKey, raw);
+    harness.store.set(userKey, userRaw);
+    for (const [index, key] of verifierKeys.entries()) {
+      harness.store.set(key, JSON.stringify(`verifier-${index}`));
+    }
+    const client = buildTestRendererClient(harness.bridge);
+    // Let SDK auto-initialization settle; malformed storage must never be self-cleaned.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const read = await readStoredAuthSession(client);
+    expect(read.managed).toBe(true);
+    expect(read.raw).toBe(raw);
+    expect(read.session).toBeNull();
+    expect(read.unparseable).toBe(raw !== "");
+
+    // Even a direct SDK getSession() read (the old App readback path) must not trigger
+    // `_removeSession` on the malformed slot or wipe PKCE verifier / `-user` companions.
+    const sdkSession = await client.auth.getSession();
+    expect(sdkSession.data.session).toBeNull();
+    expect(harness.store.get(sessionKey)).toBe(raw);
+    expect(harness.store.get(userKey)).toBe(userRaw);
+
+    // Guarded local cleanup also fails closed and preserves the raw slot + companions.
+    const signOutResult = await signOutLocalSessionIfSessionMatches(client, matchA);
+    if (raw !== "") {
+      expect(signOutResult.preservedDifferentSession).toBe(true);
+      expect(harness.store.get(userKey)).toBe(userRaw);
+    }
+    expect(harness.store.get(sessionKey)).toBe(raw);
+    for (const [index, key] of verifierKeys.entries()) {
+      expect(harness.store.get(key)).toBe(JSON.stringify(`verifier-${index}`));
+    }
+    expect(harness.legacyRemoveCalls).toEqual([]);
+  }
+
+  // A valid owned stale session still deletes normally while keeping pending PKCE verifiers.
+  const validHarness = createAtomicBridgeHarness();
+  const verifierKey = `${sessionKey}-code-verifier`;
+  validHarness.store.set(sessionKey, JSON.stringify(sessionA));
+  validHarness.store.set(userKey, JSON.stringify({ user: sessionA.user }));
+  validHarness.store.set(verifierKey, JSON.stringify("pending-verifier"));
+  const validClient = buildTestRendererClient(validHarness.bridge);
+  const removed = await signOutLocalSessionIfSessionMatches(validClient, matchA);
+  expect(removed.attempted).toBe(true);
+  expect(removed.preservedDifferentSession).toBe(false);
+  expect(validHarness.store.get(sessionKey)).toBeUndefined();
+  expect(validHarness.store.get(userKey)).toBeUndefined();
+  expect(validHarness.store.get(verifierKey)).toBe(JSON.stringify("pending-verifier"));
+  expect(validHarness.legacyRemoveCalls).not.toContain(sessionKey);
+});
+
+it("preload adapter without the atomic primitive fails closed instead of non-atomic delete (N1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  const sessionC = makeStoredSession("user-c", "sess-c", "c");
+  const matchA = createAuthSessionRemovalMatch({ sessions: [storedA] });
+  let cWritten = false;
+  const harness = createAtomicBridgeHarness({
+    omitAtomicPrimitive: true,
+    onGetItem: (key) => {
+      if (key === sessionKey && !cWritten) {
+        // A newer C lands after the getItem snapshot that returned A.
+        harness.store.set(sessionKey, JSON.stringify(sessionC));
+        cWritten = true;
+      }
+    },
+  });
+  harness.store.set(sessionKey, JSON.stringify(storedA));
+  const adapter = createPreloadStorageAdapter(harness.bridge);
+  expect(typeof adapter.removeSessionIfMatches).toBe("function");
+  expect(await adapter.removeSessionIfMatches?.(sessionKey, matchA)).toEqual({
+    removed: false,
+    outcome: "unparseable",
+  });
+  const pkceSafe = createPkceSafeStorage(adapter);
+  const context = pkceSafe.beginLocalSignOut(matchA);
+  try {
+    const raw = await pkceSafe.storage.getItem(sessionKey);
+    expect(raw).toBe(JSON.stringify(storedA));
+    expect(cWritten).toBe(true);
+    await pkceSafe.storage.removeItem(sessionKey);
+    expect(context.preservedUnparseableSession).toBe(true);
+    expect(context.preservedDifferentSession).toBe(true);
+    expect(harness.store.get(sessionKey)).toBe(JSON.stringify(sessionC));
+    expect(harness.legacyRemoveCalls).not.toContain(sessionKey);
+  } finally {
+    pkceSafe.endLocalSignOut();
+  }
+});
+
+it("atomic removal IPC errors fail closed and preserve the stored session (N1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const verifierKey = `${sessionKey}-code-verifier`;
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  const matchA = createAuthSessionRemovalMatch({ sessions: [storedA] });
+  const harness = createAtomicBridgeHarness({ atomicError: new Error("ipc unavailable") });
+  harness.store.set(sessionKey, JSON.stringify(storedA));
+  harness.store.set(userKey, JSON.stringify({ user: storedA.user }));
+  harness.store.set(verifierKey, JSON.stringify("pending-verifier"));
+  const client = buildTestRendererClient(harness.bridge);
+  const result = await signOutLocalSessionIfSessionMatches(client, matchA);
+  expect(result.preservedDifferentSession).toBe(true);
+  expect(result.preservedUnparseableSession).toBe(true);
+  expect(harness.store.get(sessionKey)).toBe(JSON.stringify(storedA));
+  expect(harness.store.get(userKey)).toBe(JSON.stringify({ user: storedA.user }));
+  expect(harness.store.get(verifierKey)).toBe(JSON.stringify("pending-verifier"));
+  expect(harness.legacyRemoveCalls).not.toContain(sessionKey);
+});
+
+it("global signOut is serialized with guarded local cleanup and clears all own auth slots (N2)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const verifierKey = `${sessionKey}-code-verifier`;
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  const sessionC = makeStoredSession("user-c", "sess-c", "c");
+  const matchC = createAuthSessionRemovalMatch({ sessions: [sessionC] });
+  let signalStarted!: () => void;
+  let releaseGate!: () => void;
+  const started = new Promise<void>((resolve) => {
+    signalStarted = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  let intercepted = false;
+  const harness = createAtomicBridgeHarness({
+    beforeAtomicRemove: async (key) => {
+      if (key === sessionKey && !intercepted) {
+        intercepted = true;
+        signalStarted();
+        await gate;
+      }
+    },
+  });
+  harness.store.set(sessionKey, JSON.stringify(storedA));
+  harness.store.set(userKey, JSON.stringify({ user: storedA.user }));
+  harness.store.set(verifierKey, JSON.stringify("pending-verifier"));
+  const client = buildTestRendererClient(harness.bridge);
+
+  // Local guarded cleanup (mismatching matchC) holds the shared sign-out chain on A.
+  const localPromise = signOutLocalSessionIfSessionMatches(client, matchC);
+  await started;
+  let globalSettled = false;
+  const globalPromise = client.auth.signOut().then((result) => {
+    globalSettled = true;
+    return result;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  // Global signOut must wait for the active local context instead of racing under it.
+  expect(globalSettled).toBe(false);
+  expect(harness.store.get(sessionKey)).toBe(JSON.stringify(storedA));
+  releaseGate();
+
+  const [localResult, globalResult] = await Promise.all([localPromise, globalPromise]);
+  expect(localResult.preservedDifferentSession).toBe(true);
+  expect(globalResult.error).toBeNull();
+  // Explicit global sign-out owns all auth slots, including PKCE verifier and `-user`.
+  expect(harness.store.get(sessionKey)).toBeUndefined();
+  expect(harness.store.get(userKey)).toBeUndefined();
+  expect(harness.store.get(verifierKey)).toBeUndefined();
+  expect(harness.legacyRemoveCalls).toContain(sessionKey);
 });
 
 it("keeps the missing profile diagnostic code without displaying SQL instructions", async () => {

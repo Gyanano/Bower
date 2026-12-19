@@ -16,6 +16,7 @@ import {
   type DimensionTag,
   doesSessionMatchRemoval,
   type ExtensionBridgeStatus,
+  evaluateAuthStorageRemoval,
   formatMediaSessionKey,
   GEMINI_API_ORIGIN,
   hasAuthSessionRemovalCriteria,
@@ -158,6 +159,8 @@ import {
 } from "@/lib/quota-state";
 import {
   createRendererSupabaseClient,
+  readStoredAuthSession,
+  readUnmanagedClientSession,
   signOutLocalSessionIfSessionMatches,
 } from "@/lib/supabase-client";
 import {
@@ -301,12 +304,17 @@ async function readClientSession(client: SupabaseClient | null): Promise<Session
   if (!client) {
     return null;
   }
-  try {
-    const result = await client.auth.getSession();
-    return result?.data?.session ?? null;
-  } catch {
-    return null;
+  const stored = await readStoredAuthSession(client);
+  if (stored.managed) {
+    if (stored.readFailed || stored.unparseable) {
+      // Fail-closed readback: the raw slot was preserved untouched; it is simply not a
+      // usable session for App identity/UI purposes.
+      console.warn("[auth] preserved unreadable stored session during readback");
+      return null;
+    }
+    return stored.session;
   }
+  return readUnmanagedClientSession(client);
 }
 
 function buildSessionRemovalMatch(
@@ -820,12 +828,39 @@ export function App() {
         return;
       }
       if (result.outcome === "auth-required") {
-        commitQuotaState((prev) => ({
-          ...mergeCopyResultState(prev, result.state, requestPending),
-          authenticated: false,
-          mode: "Guest",
-          pending: requestPending ?? prev.pending,
-        }));
+        commitQuotaState((prev) => {
+          const merged = mergeCopyResultState(prev, result.state, requestPending);
+          // Keep only the newest un-settled pending action. An older request (P1) that
+          // returns auth-required after it was already dispatched must not overwrite a
+          // newer manual pending action (P2) or resurrect a settled action.
+          const candidates = new Map<string, PendingCopyAction>();
+          for (const candidate of [prev.pending, requestPending, merged.pending]) {
+            if (candidate && !candidates.has(candidate.actionId)) {
+              candidates.set(candidate.actionId, candidate);
+            }
+          }
+          let pending: PendingCopyAction | null = null;
+          let pendingOrder: number | null = null;
+          for (const candidate of candidates.values()) {
+            if (copyActionLedgerRef.current.get(candidate.actionId) === "settled") {
+              continue;
+            }
+            const order = readPendingActionOrder(candidate);
+            if (
+              pending === null ||
+              (order !== null && (pendingOrder === null || order > pendingOrder))
+            ) {
+              pending = candidate;
+              pendingOrder = order;
+            }
+          }
+          return {
+            ...merged,
+            authenticated: false,
+            mode: "Guest",
+            pending,
+          };
+        });
         setAuthDialogOpen(true);
         pushStatusToast("info", "请重新登录", result.message);
         return;
@@ -1232,30 +1267,112 @@ export function App() {
       if (!client || !canClear()) {
         return false;
       }
+      const warnUnparseable = () => {
+        console.warn("[auth] preserved unreadable stored session during cleanup");
+      };
       const isStaleSession = (stored: Session): boolean => {
         if (match === null) {
           return true;
         }
         return doesSessionMatchRemoval(stored, match);
       };
+      const initial = await readStoredAuthSession(client);
+      if (!initial.managed) {
+        // Legacy SDK doubles (tests): the production raw-read path below is not available.
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (!canClear()) {
+            return false;
+          }
+          const stored = await readClientSession(client);
+          if (!stored || !isStaleSession(stored)) {
+            return attempt > 0;
+          }
+          if (!canClear()) {
+            return false;
+          }
+          // Session-lineage guarded atomic removal: production storage routes the session
+          // key through main's compare-and-remove IPC, matching userId + JWT session_id
+          // (rotated tokens stay in the same lineage) and exact tokens. A newer login
+          // (including the same account with a new session_id) is preserved. `null` means
+          // "any observed session" (abandoned recovery), so derive the match from this read.
+          const removalMatch = match ?? buildSessionRemovalMatch([stored]);
+          if (!hasAuthSessionRemovalCriteria(removalMatch)) {
+            return false;
+          }
+          authRecoverySigningOutRef.current = true;
+          try {
+            // This must work even while a recovery lock is held.
+            const signOutResult = await withTimeout(
+              signOutLocalSessionIfSessionMatches(client, removalMatch),
+              1500,
+            );
+            if (signOutResult?.preservedUnparseableSession) {
+              // Fail-closed: malformed/unknown storage was preserved for inspection, never
+              // silently deleted. Readback below decides whether a usable stale session remains.
+              console.warn("[auth] preserved unreadable stored session during cleanup");
+            }
+          } catch {
+            // Verify storage below even if the SDK signOut wrapper timed out.
+          } finally {
+            authRecoverySigningOutRef.current = false;
+          }
+          const after = await readClientSession(client);
+          if (!after || !isStaleSession(after)) {
+            // Confirm cleanup by re-reading: null or a legitimately newer session is fine;
+            // a persisted session matching the stale lineage is not.
+            return true;
+          }
+        }
+        const residual = await readClientSession(client);
+        return !residual || !isStaleSession(residual);
+      }
+
+      // Production path: read the raw slot directly and evaluate with the shared matcher
+      // before ever involving the SDK. Malformed/unknown JSON never reaches SDK
+      // `getSession()`/`__loadSession`, so it cannot self-clean via `_removeSession`.
+      const isStaleRead = (read: Awaited<ReturnType<typeof readStoredAuthSession>>): boolean => {
+        if (read.readFailed || read.unparseable || !read.session) {
+          return false;
+        }
+        if (match === null) {
+          return true;
+        }
+        return doesSessionMatchRemoval(read.session, match);
+      };
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (!canClear()) {
           return false;
         }
-        const stored = await readClientSession(client);
-        if (!stored || !isStaleSession(stored)) {
+        const read = await readStoredAuthSession(client);
+        if (!read.managed) {
+          return false;
+        }
+        if (read.readFailed || read.unparseable) {
+          warnUnparseable();
+          return false;
+        }
+        if (!read.raw || !read.session) {
+          return attempt > 0;
+        }
+        if (!isStaleRead(read)) {
+          return attempt > 0;
+        }
+        const removalMatch = match ?? buildSessionRemovalMatch([read.session]);
+        if (!hasAuthSessionRemovalCriteria(removalMatch)) {
+          return false;
+        }
+        const outcome = evaluateAuthStorageRemoval(read.storageKey, read.raw, removalMatch);
+        if (outcome === "unparseable") {
+          warnUnparseable();
+          return false;
+        }
+        if (outcome === "preserved") {
+          return false;
+        }
+        if (outcome === "absent") {
           return attempt > 0;
         }
         if (!canClear()) {
-          return false;
-        }
-        // Session-lineage guarded atomic removal: production storage routes the session
-        // key through main's compare-and-remove IPC, matching userId + JWT session_id
-        // (rotated tokens stay in the same lineage) and exact tokens. A newer login
-        // (including the same account with a new session_id) is preserved. `null` means
-        // "any observed session" (abandoned recovery), so derive the match from this read.
-        const removalMatch = match ?? buildSessionRemovalMatch([stored]);
-        if (!hasAuthSessionRemovalCriteria(removalMatch)) {
           return false;
         }
         authRecoverySigningOutRef.current = true;
@@ -1266,24 +1383,36 @@ export function App() {
             1500,
           );
           if (signOutResult?.preservedUnparseableSession) {
-            // Fail-closed: malformed/unknown storage was preserved for inspection, never
-            // silently deleted. Readback below decides whether a usable stale session remains.
-            console.warn("[auth] preserved unreadable stored session during cleanup");
+            warnUnparseable();
           }
         } catch {
           // Verify storage below even if the SDK signOut wrapper timed out.
         } finally {
           authRecoverySigningOutRef.current = false;
         }
-        const after = await readClientSession(client);
-        if (!after || !isStaleSession(after)) {
-          // Confirm cleanup by re-reading: null or a legitimately newer session is fine;
+        const after = await readStoredAuthSession(client);
+        if (!after.managed) {
+          return false;
+        }
+        if (after.readFailed || after.unparseable) {
+          warnUnparseable();
+          return true;
+        }
+        if (!after.raw || !after.session || !isStaleRead(after)) {
+          // Confirm cleanup by re-reading: absent or a legitimately newer session is fine;
           // a persisted session matching the stale lineage is not.
           return true;
         }
       }
-      const residual = await readClientSession(client);
-      return !residual || !isStaleSession(residual);
+      const residual = await readStoredAuthSession(client);
+      if (!residual.managed) {
+        return false;
+      }
+      if (residual.readFailed || residual.unparseable) {
+        warnUnparseable();
+        return true;
+      }
+      return !residual.raw || !residual.session || !isStaleRead(residual);
     },
     [],
   );
@@ -1445,7 +1574,11 @@ export function App() {
       const stored = await readClientSession(client);
       const pendingNow = authAttemptRef.current;
       if (pendingNow && pendingNow.id !== attemptId) {
-        if (stored && failedToken !== "" && stored.access_token === failedToken) {
+        if (
+          stored &&
+          hasAuthSessionRemovalCriteria(failedRemovalMatch) &&
+          doesSessionMatchRemoval(stored, failedRemovalMatch)
+        ) {
           await discardStoredSessionIfMatches(
             client,
             failedRemovalMatch,
@@ -1524,14 +1657,8 @@ export function App() {
             return;
           }
           const authClient = client;
-          const readStoredSession = async (): Promise<Session | null> => {
-            try {
-              const result = await authClient.auth.getSession();
-              return result?.data?.session ?? null;
-            } catch {
-              return null;
-            }
-          };
+          const readStoredSession = async (): Promise<Session | null> =>
+            readClientSession(authClient);
           const discardMatchingStoredSession = async (
             match: AuthSessionRemovalMatch | null,
             canClear: () => boolean,
@@ -1801,17 +1928,20 @@ export function App() {
         return;
       }
       const actualToken = actual.access_token ?? "";
-      const matchesStaleToken = staleToken !== "" && actualToken === staleToken;
+      const staleRemovalMatch = buildSessionRemovalMatch([staleSession], [staleToken]);
+      const matchesStaleLineage =
+        hasAuthSessionRemovalCriteria(staleRemovalMatch) &&
+        doesSessionMatchRemoval(actual, staleRemovalMatch);
       const pendingNow = authAttemptRef.current;
-      if (!matchesStaleToken && !(!pendingNow && actual.user.id === staleUserId)) {
+      if (!matchesStaleLineage && !(!pendingNow && actual.user.id === staleUserId)) {
         return;
       }
       const cleanupEpoch = authEpochRef.current;
-      // Re-read storage immediately before local cleanup and match the exact stale session
-      // lineage (userId + JWT session_id / tokens) so a narrower race cannot delete a freshly
-      // written C login, while a same-login rotation of the stale session is still cleared.
-      const cleanupMatch = matchesStaleToken
-        ? buildSessionRemovalMatch([staleSession], [staleToken])
+      // Re-read storage immediately before local cleanup and match the stale session
+      // lineage (userId + JWT session_id / tokens) so a rotated stale session A' is still
+      // cleared while a narrower race cannot delete a freshly written C login.
+      const cleanupMatch = matchesStaleLineage
+        ? staleRemovalMatch
         : buildSessionRemovalMatch([actual], [actualToken]);
       await discardStoredSessionIfMatches(
         client,
@@ -1819,7 +1949,7 @@ export function App() {
         () =>
           activeSessionRef.current === null &&
           authEpochRef.current === cleanupEpoch &&
-          (matchesStaleToken || !authAttemptRef.current),
+          (matchesStaleLineage || !authAttemptRef.current),
       );
       if (
         !activeSessionRef.current &&
@@ -2142,11 +2272,11 @@ export function App() {
       return;
     }
     try {
-      const result = await client.auth.getSession();
+      const actualSession = await readClientSession(client);
       if (authEpochRef.current !== canceledEpoch) {
         return;
       }
-      const actualId = result?.data?.session?.user?.id ?? null;
+      const actualId = actualSession?.user?.id ?? null;
       if (actualId && activeSessionRef.current?.user.id !== actualId) {
         void handleUnexpectedSession(client, actualId, { silent: true });
       }
@@ -2221,12 +2351,12 @@ export function App() {
         }
       }
       try {
-        const { data } = await client.auth.getSession();
+        const initialSession = await readClientSession(client);
         if (disposed) {
           return;
         }
-        if (data.session?.user) {
-          await syncAuthSession(data.session);
+        if (initialSession?.user) {
+          await syncAuthSession(initialSession);
         } else {
           setAuthStatus("unauthenticated");
         }
@@ -4720,8 +4850,7 @@ export function App() {
       }
       let actualSession: Session | null = null;
       try {
-        const result = await client.auth.getSession();
-        actualSession = result?.data?.session ?? null;
+        actualSession = await readClientSession(client);
       } catch {
         actualSession = null;
       }

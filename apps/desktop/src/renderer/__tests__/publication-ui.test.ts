@@ -3350,6 +3350,169 @@ it("single-flight busy resume is queued and a manual copy after old A fails does
   }
 }, 20000);
 
+it("stale auth result cleanup removes same-lineage rotated A' even while a newer login is pending (N3)", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.useJwtLineage("a@example.com", "sess-a");
+  const detail = makeEntryDetail({ slug: "fable-n3-stale-lineage", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openAuthDialog(dom);
+    const aGate = fake.deferPassword("a@example.com");
+    await submitPasswordLogin(dom, "a@example.com", "secret-a");
+    await flushApp(2);
+    expect(fake.passwordStarts).toContain("a@example.com");
+    await closeAuthDialog(dom);
+
+    const bGate = fake.deferExchange();
+    await openAuthDialog(dom);
+    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
+    await flushApp(2);
+    await waitForMini(() => fake.exchangeCodes.length === 1, "newer GitHub attempt did not start");
+
+    const originalA = fake.createJwtSessionForEmail("a@example.com", "sess-a");
+    const rotatedA = fake.createJwtSessionForEmail("a@example.com", "sess-a");
+    expect(originalA.access_token).not.toBe(rotatedA.access_token);
+    let swapped = false;
+    fake.storageHooks.beforeRead = () => {
+      if (!swapped) {
+        swapped = true;
+        fake.setCurrentSessionSilently(rotatedA);
+      }
+    };
+    aGate.resolve(originalA);
+    await flushApp(12);
+    expect(swapped).toBe(true);
+    // Old exact-token precheck saw A' != A and skipped cleanup while B was pending.
+    expect(fake.currentSession).toBeNull();
+    expect(fake.profileRequests).not.toContain("user-a");
+
+    bGate.resolve(fake.createSessionForEmail("c@example.com"));
+    await flushApp(16);
+    await waitForAccountAuthenticated(dom, "Carol");
+    expect(fake.currentSession?.user.id).toBe("user-c");
+  } finally {
+    fake.storageHooks.beforeRead = undefined;
+    dom.restore();
+  }
+}, 15000);
+
+it("failed login cleanup with a newer pending attempt removes same-lineage rotated A' (N3)", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.useJwtLineage("a@example.com", "sess-a");
+  fake.deferProfile("user-a");
+  const detail = makeEntryDetail({ slug: "fable-n3-failed-lineage", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await openAuthDialog(dom);
+    await submitPasswordLogin(dom, "a@example.com", "secret-a");
+    await flushApp(4);
+    expect(fake.profileRequests).toContain("user-a");
+
+    // Cancel the slow A sync (profile still pending), then seed rotated A' storage.
+    await closeAuthDialog(dom);
+    await flushApp(6);
+    expect(fake.currentSession).toBeNull();
+    const rotatedA = fake.createJwtSessionForEmail("a@example.com", "sess-a");
+    fake.setCurrentSessionSilently(rotatedA);
+
+    // Start a newer login attempt B that stays pending.
+    const bGate = fake.deferPassword("b@example.com");
+    await openAuthDialog(dom);
+    await submitPasswordLogin(dom, "b@example.com", "secret-b");
+    await flushApp(2);
+    expect(fake.passwordStarts).toContain("b@example.com");
+
+    // Resolving A's profile makes sync fail against newer attempt B and enter
+    // cleanupFailedLoginAttempt(attemptA, sessionA) with pendingNow = B.
+    fake.resolveProfile("user-a");
+    await flushApp(12);
+    // Old exact-token precheck skipped cleanup because storage held rotated A'.
+    expect(fake.currentSession).toBeNull();
+
+    bGate.reject(new Error("network down"));
+    await flushApp(12);
+    expect(fake.currentSession).toBeNull();
+    expect(fake.profileRequests).not.toContain("user-b");
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+  } finally {
+    dom.restore();
+  }
+}, 15000);
+
+it("auth-required result keeps a newer manual pending copy instead of overwriting it with settled P1 (N3)", async () => {
+  const fake = new FakeSupabaseClient();
+  const clipboard = installFakeClipboard();
+  const detail = makeEntryDetail({ slug: "fable-n3-auth-required-pending", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    const copyButton = await openFablePromptCopyButton(dom);
+    fake.rpcResponses.set("consume_copy_quota", {
+      data: {
+        allowed: false,
+        remaining: 2,
+        free_remaining: 2,
+        bonus_remaining: 0,
+        tier: "free",
+        reason: "unauthenticated",
+      },
+      error: null,
+    });
+    const rpcGate = createDeferred<void>();
+    fake.rpcGate = rpcGate;
+    await clickElement(copyButton);
+    await flushApp(4);
+    await waitForMini(
+      () => fake.rpcCalls.filter((call) => call.name === "consume_copy_quota").length === 1,
+      "P1 consume did not start",
+    );
+
+    // Manual click while P1 is in flight stores newer pending P2 (queued behind busy guard).
+    const copyButton2 = findMiniElements(
+      dom.container,
+      (el) => el.tagName === "BUTTON" && el.textContent.includes("AI Prompt"),
+    )[0];
+    expect(copyButton2).toBeDefined();
+    await clickElement(copyButton2);
+    await flushApp(2);
+
+    fake.rpcGate = null;
+    await React.act(async () => {
+      rpcGate.resolve();
+      await Promise.resolve();
+    });
+    await flushApp(16);
+    await waitForMini(
+      () => byTestId(dom.container, "quota-login-dialog").length > 0,
+      "auth-required login dialog did not open",
+    );
+    expect(clipboard.writes).toHaveLength(0);
+
+    // After re-login the newer P2 must resume exactly once; old P1 (settled) must not win.
+    fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
+    await submitPasswordLogin(dom, "c@example.com", "secret-c");
+    await flushApp(20);
+    await waitForMini(
+      () => clipboard.writes.length === 1,
+      "newer pending copy P2 was lost after auth-required",
+    );
+    await waitForAccountAuthenticated(dom, "Carol");
+    const consumeCalls = fake.rpcCalls.filter((call) => call.name === "consume_copy_quota");
+    expect(consumeCalls).toHaveLength(2);
+    expect(
+      consumeCalls.filter(
+        (call) => call.sessionUserId === "user-c" || call.fetchedTokenUserId === "user-c",
+      ),
+    ).toHaveLength(1);
+    expect(clipboard.writes).toHaveLength(1);
+  } finally {
+    clipboard.restore();
+    dom.restore();
+  }
+}, 20000);
+
 it("wires App, both studio entries, and the drawer through the same publication source and submit handler", () => {
   const rendererRoot = path.resolve(import.meta.dirname, "..");
   const appSrc = fs.readFileSync(path.join(rendererRoot, "App.tsx"), "utf8");
@@ -3384,7 +3547,9 @@ it("wires App, both studio entries, and the drawer through the same publication 
   expect(drawerElement).toContain("onSubmit={handlePublishSubmit}");
   expect(appSrc).toContain("authEpochRef");
   expect(appSrc).toContain("authEpoch: authEpochRef.current");
-  expect(appSrc).toContain("client.auth.getSession()");
+  expect(appSrc).toContain("readClientSession");
+  expect(appSrc).toContain("readStoredAuthSession");
+  expect(appSrc).not.toContain("auth.getSession()");
   expect(appSrc).toContain("profileReadyRef.current");
   expect(appSrc).toContain("handleUnexpectedSession");
   expect(fableSrc).toMatch(/useWorkshopSource\(\s*publicationSourceRef/);
