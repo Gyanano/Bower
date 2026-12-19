@@ -1056,9 +1056,16 @@ export async function listMyCommunityEffects(
   }
 }
 
+export function decisionStatus(kind: ModerationNoticeKind) {
+  if (kind === "approved" || kind === "restored") return "published";
+  if (kind === "rejected" || kind === "hidden") return kind;
+  return null;
+}
+
 export async function listMyModerationNotices(
   client: SupabaseClient | null,
   limit = 50,
+  options?: PublishRequestAuthOptions & { offset?: number },
 ): Promise<ListMyModerationNoticesResult> {
   if (!client) {
     const unconfigured = unconfiguredModerationError("读取审核通知");
@@ -1072,11 +1079,18 @@ export async function listMyModerationNotices(
     };
   }
   try {
-    const { data, error } = await client
+    const size = clampModerationNoticeLimit(limit);
+    const query = client
       .from("moderation_notices")
       .select("id,effect_id,case_id,kind,message,created_at,read_at")
-      .order("created_at", { ascending: false })
-      .limit(clampModerationNoticeLimit(limit));
+      .order("created_at", { ascending: false });
+    const offset = options?.offset;
+    const { data, error } = await pinPublishAuthHeader(
+      offset === undefined
+        ? query.limit(size)
+        : query.order("id", { ascending: false }).range(offset, offset + size - 1),
+      options?.accessToken,
+    );
     if (error) {
       return { ok: false, error: normalizeCommunityRpcError(error) };
     }

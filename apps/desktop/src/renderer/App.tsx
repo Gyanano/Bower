@@ -105,7 +105,10 @@ import {
   shouldResetScopeOnVaultTransition,
 } from "@/lib/capture-routing";
 import {
+  decisionStatus,
   listMyCommunityEffects,
+  listMyModerationNotices,
+  type ModerationNotice,
   PUBLISH_REJECT_MESSAGES,
   type PublishCommunityEffectResult,
   PublishRejectCode,
@@ -5172,6 +5175,40 @@ export function App() {
     [],
   );
 
+  const loadMySubmissions = useCallback(
+    async (userId: string) => {
+      const client = supabaseRef.current;
+      if (!client) return null;
+      const check = await verifyPublishIdentity(userId, authEpochRef.current, client);
+      if (!check.ok || !isPublishIdentityCurrent(check.identity)) return null;
+      const { accessToken } = check.identity;
+      const list = await listMyCommunityEffects(client, userId, { accessToken });
+      if (!list.ok || !isPublishIdentityCurrent(check.identity)) return null;
+
+      // An older rejection can fall outside the latest page of notifications.
+      const notices: ModerationNotice[] = [];
+      const pageSize = 100;
+      const remaining = new Set(
+        list.effects
+          .filter(({ status }) => ["published", "rejected", "hidden"].includes(status))
+          .map(({ id }) => id),
+      );
+      for (let offset = 0; remaining.size; offset += pageSize) {
+        const page = await listMyModerationNotices(client, pageSize, { accessToken, offset });
+        if (!isPublishIdentityCurrent(check.identity)) return null;
+        if (!page.ok) return { effects: list.effects, notices: null };
+        for (const notice of page.notices) {
+          if (notice.effectId && decisionStatus(notice.kind) && remaining.delete(notice.effectId)) {
+            notices.push(notice);
+          }
+        }
+        if (page.notices.length < pageSize) break;
+      }
+      return { effects: list.effects, notices };
+    },
+    [isPublishIdentityCurrent, verifyPublishIdentity],
+  );
+
   const handlePublishList = useCallback(async () => {
     const request = publishRequest;
     const client = supabaseRef.current;
@@ -6510,6 +6547,7 @@ export function App() {
             ) : fableView === "effects" ? (
               <FableEffectsPage
                 quotaState={quotaState}
+                loadMySubmissions={loadMySubmissions}
                 openEffectId={fableEffectId}
                 onOpenEffectChange={setFableEffectId}
                 onRequestCopy={handleCopyRequest}

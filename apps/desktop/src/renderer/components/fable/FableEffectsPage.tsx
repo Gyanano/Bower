@@ -5,7 +5,6 @@ import {
   buildFableAiPrompt,
   extractFableSignature,
   fableParamLinePattern,
-  formatFableParamValue,
 } from "@/components/effects/fable/fable-effect-copy";
 import { FableQuotaDialog } from "@/components/fable/FableQuotaDialog";
 import { cx } from "@/components/fable/fable-color";
@@ -28,6 +27,11 @@ import {
   Segmented,
   useSize,
 } from "@/components/fable/fable-ui";
+import {
+  type LoadMySubmissions,
+  MySubmissions,
+  useMySubmissions,
+} from "@/components/fable/MySubmissions";
 import type { CopyRequestInput, QuotaState } from "@/lib/quota-state";
 import { describeQuotaWallet } from "@/lib/quota-state";
 
@@ -35,6 +39,7 @@ export type FableEffectsTone = "success" | "error" | "info";
 
 export interface FableEffectsPageProps {
   quotaState: QuotaState;
+  loadMySubmissions?: LoadMySubmissions;
   openEffectId: string | null;
   onOpenEffectChange: (id: string | null) => void;
   onRequestCopy?: (input: CopyRequestInput) => void | Promise<void>;
@@ -55,11 +60,13 @@ export function nextGalleryBatchCount(current: number, total: number): number {
 function SourceRow({
   label,
   count,
+  unread,
   active,
   onClick,
 }: {
   label: string;
   count?: number;
+  unread?: number;
   active: boolean;
   onClick: () => void;
 }): React.ReactElement {
@@ -71,6 +78,7 @@ function SourceRow({
       onClick={onClick}
     >
       <span className="row__name">{label}</span>
+      {unread ? <span className="submission-unread">{unread} 未读</span> : null}
       {count !== undefined && <span className="row__count">{count}</span>}
     </button>
   );
@@ -233,7 +241,6 @@ function Gallery({
   onZoom,
   onToggleLeft,
   onOpen,
-  onGoStudio,
 }: {
   list: readonly FableEffect[];
   category: FableEffectCategory;
@@ -246,18 +253,15 @@ function Gallery({
   onZoom: (value: number) => void;
   onToggleLeft: () => void;
   onOpen: (id: string) => void;
-  onGoStudio?: () => void;
 }): React.ReactElement {
   const mod =
     typeof navigator !== "undefined" && /Mac/.test(navigator.platform || "") ? "⌘" : "Ctrl ";
   const title =
     category === "pick"
       ? "编辑精选"
-      : category === "mine"
-        ? "我发布的"
-        : category === "all"
-          ? "全部特效"
-          : (CATEGORY_LABEL.get(category) ?? "全部特效");
+      : category === "all"
+        ? "全部特效"
+        : (CATEGORY_LABEL.get(category) ?? "全部特效");
   const galleryRef = React.useRef<HTMLDivElement>(null);
   const filterKey = `${category}\u0000${query}`;
   const [lastFilterKey, setLastFilterKey] = React.useState(filterKey);
@@ -346,14 +350,6 @@ function Gallery({
               </div>
             )}
           </>
-        ) : category === "mine" ? (
-          <div className="empty">
-            <h2>你还没有发布组件</h2>
-            <p>去组件工坊选一个本地组件，参考已有代码改一版，发布到特效库就能换次数。</p>
-            <Button icon="bench" onClick={() => onGoStudio?.()}>
-              去组件工坊
-            </Button>
-          </div>
         ) : (
           <div className="empty">
             <h2>没有找到「{query}」</h2>
@@ -549,6 +545,7 @@ function EffectTake({
 
 export function FableEffectsPage({
   quotaState,
+  loadMySubmissions,
   openEffectId,
   onOpenEffectChange,
   onRequestCopy,
@@ -565,12 +562,16 @@ export function FableEffectsPage({
   const [quotaOpen, setQuotaOpen] = React.useState(false);
   const [paramsByEffect, setParamsByEffect] = React.useState<Record<string, FableEffectParams>>({});
   const openEffect = FABLE_EFFECTS.find((effect) => effect.id === openEffectId) ?? null;
+  const submissions = useMySubmissions(
+    quotaState.authenticated ? quotaState.userId : null,
+    category === "mine",
+    loadMySubmissions,
+  );
 
   const list = React.useMemo(() => {
     const base = FABLE_EFFECTS.filter((effect) => {
       if (category === "all") return true;
       if (category === "pick") return effect.pick;
-      if (category === "mine") return false;
       return effect.cat === category;
     });
     if (!query.trim()) return base;
@@ -585,6 +586,8 @@ export function FableEffectsPage({
   }, [category, query]);
 
   const goCategory = (next: FableEffectCategory) => {
+    if (next === "mine" && !submissions.loading) submissions.refresh();
+    if (next !== category && (category === "mine" || next === "mine")) setQuery("");
     setCategory(next);
     onOpenEffectChange(null);
   };
@@ -616,8 +619,8 @@ export function FableEffectsPage({
           <Icon name="search" />
           <input
             type="search"
-            aria-label="搜索特效"
-            placeholder="搜名称或作者"
+            aria-label={category === "mine" ? "搜索投稿" : "搜索特效"}
+            placeholder={category === "mine" ? "搜投稿标题" : "搜名称或作者"}
             value={query}
             onChange={(event) => {
               setQuery(event.target.value);
@@ -641,7 +644,8 @@ export function FableEffectsPage({
             />
             <SourceRow
               label="我发布的"
-              count={0}
+              count={submissions.rows?.length}
+              unread={submissions.unread}
               active={category === "mine"}
               onClick={() => goCategory("mine")}
             />
@@ -688,6 +692,16 @@ export function FableEffectsPage({
             onOpen={onOpenEffectChange}
             onBack={() => onOpenEffectChange(null)}
           />
+        ) : category === "mine" ? (
+          <MySubmissions
+            data={submissions}
+            query={query}
+            onClear={() => setQuery("")}
+            leftOpen={leftOpen}
+            onToggleLeft={() => setLeftOpen((open) => !open)}
+            onLogin={onOpenLogin}
+            onGoStudio={onOpenPublish}
+          />
         ) : (
           <Gallery
             list={list}
@@ -701,7 +715,6 @@ export function FableEffectsPage({
             onZoom={setCardWidth}
             onToggleLeft={() => setLeftOpen((value) => !value)}
             onOpen={onOpenEffectChange}
-            onGoStudio={onOpenPublish}
           />
         )}
       </section>

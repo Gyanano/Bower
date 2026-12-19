@@ -493,6 +493,11 @@ function PublicationDialog({
               {error}
             </p>
           )}
+          {(result || (confirming && error)) && (
+            <p style={{ color: BN_TOKENS.ink }}>
+              投稿记录和审核通知请到「特效库 → 我发布的」查看。
+            </p>
+          )}
         </section>
         <footer className="flex gap-3 border-t px-6 py-4" style={{ borderColor: BN_TOKENS.line }}>
           {confirming && !result && (

@@ -1477,6 +1477,7 @@ it("walks FableStudioPage publish entry through real App auth, drawer, and RPC w
     expect(typeof args.p_slug).toBe("string");
     expect((args.p_slug as string).length).toBeGreaterThan(0);
     expect(dom.container.textContent).toContain("组件已公开。");
+    expect(dom.container.textContent).toContain("特效库 → 我发布的");
   } finally {
     dom.restore();
   }
@@ -1545,6 +1546,7 @@ it("walks ComponentStudio publish entry through real App auth, drawer, and RPC w
       p_source_credit: "",
     });
     expect(dom.container.textContent).toContain(`${PUBLISH_PENDING_NOTICE}。`);
+    expect(dom.container.textContent).toContain("特效库 → 我发布的");
   } finally {
     dom.restore();
   }
@@ -1755,6 +1757,7 @@ it("shows localized rejection guidance from the submit RPC without request fallb
     await flushAct();
     expect(rpc).toHaveBeenCalledTimes(1);
     expect(dom.container.textContent).toContain(PUBLISH_REJECT_MESSAGES.G0_OFFICIAL_SOURCE);
+    expect(dom.container.textContent).toContain("特效库 → 我发布的");
     expect(dom.container.textContent).not.toContain("raw-source-message");
   } finally {
     dom.restore();
