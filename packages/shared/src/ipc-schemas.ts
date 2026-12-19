@@ -1073,6 +1073,27 @@ export const AuthStorageRemoveInputSchema = z.strictObject({
 });
 export type AuthStorageRemoveInput = z.infer<typeof AuthStorageRemoveInputSchema>;
 
+export const AuthSessionRemovalOwnerSchema = z.strictObject({
+  userId: z.string().min(1).max(200),
+  sessionId: z.string().min(1).max(200),
+});
+export const AuthSessionRemovalMatchSchema = z.strictObject({
+  accessTokens: z.array(z.string().min(1).max(8192)).max(64).optional(),
+  refreshTokens: z.array(z.string().min(1).max(8192)).max(64).optional(),
+  userIds: z.array(z.string().min(1).max(200)).max(64).optional(),
+  sessionOwners: z.array(AuthSessionRemovalOwnerSchema).max(64).optional(),
+});
+export const AuthStorageRemoveSessionIfMatchesInputSchema = z.strictObject({
+  key: AuthStorageKeySchema,
+  match: AuthSessionRemovalMatchSchema,
+});
+export type AuthStorageRemoveSessionIfMatchesInput = z.infer<
+  typeof AuthStorageRemoveSessionIfMatchesInputSchema
+>;
+export const AuthStorageRegisterSessionRevocationInputSchema =
+  AuthStorageRemoveSessionIfMatchesInputSchema;
+export type AuthStorageRegisterSessionRevocationInput = AuthStorageRemoveSessionIfMatchesInput;
+
 export const AuthStartOAuthResultSchema = z.strictObject({
   redirectUrl: z.string().min(1),
 });

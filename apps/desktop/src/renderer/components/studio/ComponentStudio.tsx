@@ -16,6 +16,7 @@ import {
 } from "@bower/shared";
 import { Code2, Columns2, Download, Pause, Play, RefreshCw, Save, Upload } from "lucide-react";
 import * as React from "react";
+import { type PublicationSourceRef, useWorkshopSource } from "@/components/lab/publication-source";
 import { ComponentCodePanel } from "@/components/studio/ComponentCodePanel";
 import { PreviewControls } from "@/components/studio/PreviewControls";
 import { normalizePublication, PublicationPanel } from "@/components/studio/PublicationPanel";
@@ -345,7 +346,8 @@ export interface ComponentStudioProps {
   /** Vault reference handed off from Explore/Vault: auto-loads and opens 50/50 compare mode. */
   initialReferenceInspiration?: InspirationMeta | null;
   /** Opens the 3-step community publish drawer with the current draft name. */
-  onOpenPublishDrawer?: (defaultName?: string) => void;
+  publicationSourceRef?: PublicationSourceRef;
+  onOpenPublishDrawer?: () => void;
 }
 
 const TSX_TOKEN_PATTERN =
@@ -415,6 +417,7 @@ export function ComponentStudio({
   session = null,
   prefillSourceId = null,
   initialReferenceInspiration = null,
+  publicationSourceRef,
   onOpenPublishDrawer,
 }: ComponentStudioProps) {
   const [savedDetail, setSavedDetail] = React.useState<ComponentDetail | null>(component);
@@ -777,6 +780,16 @@ export function ComponentStudio({
   ]);
 
   const displayedDetail = latestDetail;
+  useWorkshopSource(
+    publicationSourceRef,
+    session,
+    component,
+    displayedDetail,
+    editGenerationRef.current,
+    draftCode,
+    draftName,
+    draftSummary,
+  );
 
   const initialReferenceItem = React.useMemo<InspirationViewItem | null>(
     () => (initialReferenceInspiration ? hydrateInspiration(initialReferenceInspiration) : null),
@@ -1723,7 +1736,7 @@ export function ComponentStudio({
             type="button"
             disabled={!onOpenPublishDrawer}
             data-testid="studio-open-publish"
-            onClick={() => onOpenPublishDrawer?.(draftName.trim() || displayedDetail.meta.name)}
+            onClick={onOpenPublishDrawer}
             className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-[7px] border border-[var(--bower-host-border-strong)] bg-[var(--bower-host-surface)] px-2.5 text-[12px] font-medium text-[var(--bower-host-ink)] outline-none transition-colors duration-150 hover:bg-[var(--bower-host-surface-hover)] disabled:pointer-events-none disabled:opacity-45 focus-visible:ring-[3px] focus-visible:ring-[var(--bower-host-ring)]"
           >
             <Upload className="size-3.5" />
@@ -1875,6 +1888,7 @@ export function ComponentStudio({
       <ComponentCodePanel detail={copyDetail} onShowStatusToast={onShowStatusToast} />
 
       <PublicationPanel
+        onOpenPublishDrawer={onOpenPublishDrawer}
         publication={publication}
         componentSlug={displayedDetail.meta.slug}
         onChange={updateDraftPublication}

@@ -1,3 +1,7 @@
+import {
+  evaluateAuthStorageRemovalWithParent,
+  isAuthSessionUserStorageKey,
+} from "../auth-session-match.js";
 import type { BowerHostBridge } from "../bridge.js";
 import { formatBridgePairingCode } from "../bridge-protocol.js";
 import {
@@ -332,6 +336,32 @@ export function createMockBowerHostBridge(options?: {
   const deepLinkListeners = new Set<(link: BowerDeepLink) => void>();
   const vaultEventListeners = new Set<(event: VaultEvent) => void>();
   const mockAuthStorage = new Map<string, string>();
+  const mockAuthRevocations: Array<{
+    key: string;
+    match: Parameters<typeof evaluateAuthStorageRemovalWithParent>[3];
+  }> = [];
+  const mockParentRaw = (key: string): string | null =>
+    isAuthSessionUserStorageKey(key)
+      ? (mockAuthStorage.get(key.slice(0, -"-user".length)) ?? null)
+      : null;
+  const mockRevocationOutcome = (key: string, raw: string | null) => {
+    if (raw === null || raw === "") {
+      return "absent" as const;
+    }
+    for (const record of mockAuthRevocations) {
+      if (record.key !== key) continue;
+      const outcome = evaluateAuthStorageRemovalWithParent(
+        key,
+        raw,
+        mockParentRaw(key),
+        record.match,
+      );
+      if (outcome === "removed") {
+        return outcome;
+      }
+    }
+    return "preserved" as const;
+  };
   const keyStatusMap = new Map<AiProviderId, AiKeyStatus>([
     ["gemini", { provider: "gemini", configured: false, updatedAt: null, keyHint: null }],
     [
@@ -1697,15 +1727,56 @@ export function createMockBowerHostBridge(options?: {
       },
     },
     auth: {
-      storageGetItem: async (key: string) => mockAuthStorage.get(key) ?? null,
+      storageGetItem: async (key: string) => {
+        const raw = mockAuthStorage.get(key) ?? null;
+        if (raw !== null && mockRevocationOutcome(key, raw) === "removed") {
+          mockAuthStorage.delete(key);
+          return null;
+        }
+        return raw;
+      },
       storageSetItem: async (key: string, value: string) => {
+        if (mockRevocationOutcome(key, value) === "removed") {
+          return;
+        }
         mockAuthStorage.set(key, value);
       },
       storageRemoveItem: async (key: string) => {
         mockAuthStorage.delete(key);
       },
+      storageRemoveSessionIfMatches: async (key, match) => {
+        const raw = mockAuthStorage.get(key) ?? null;
+        const parentRaw = isAuthSessionUserStorageKey(key)
+          ? (mockAuthStorage.get(key.slice(0, -"-user".length)) ?? null)
+          : null;
+        const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw, match);
+        if (outcome === "removed") {
+          mockAuthStorage.delete(key);
+          return { removed: true, outcome };
+        }
+        return { removed: false, outcome };
+      },
+      storageRegisterSessionRevocation: async (key, match) => {
+        const already = mockAuthRevocations.some(
+          (record) => record.key === key && JSON.stringify(record.match) === JSON.stringify(match),
+        );
+        if (!already) {
+          if (mockAuthRevocations.length >= 64) {
+            mockAuthRevocations.shift();
+          }
+          mockAuthRevocations.push({ key, match });
+        }
+        const raw = mockAuthStorage.get(key) ?? null;
+        const outcome = evaluateAuthStorageRemovalWithParent(key, raw, mockParentRaw(key), match);
+        if (outcome === "removed") {
+          mockAuthStorage.delete(key);
+          return { removed: true, outcome };
+        }
+        return { removed: false, outcome };
+      },
       storageClear: async () => {
         mockAuthStorage.clear();
+        mockAuthRevocations.length = 0;
       },
       storageStatus: async (): Promise<AuthStorageStatus> => ({
         available: true,

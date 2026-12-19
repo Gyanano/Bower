@@ -162,15 +162,16 @@ export function AuthDialog({
     tone: "info" | "error" | "success";
     text: string;
   } | null>(null);
-  const oauthAttemptRef = React.useRef(0);
+  const actionAttemptRef = React.useRef(0);
 
   React.useEffect(() => {
+    actionAttemptRef.current += 1;
     if (!open) {
-      oauthAttemptRef.current += 1;
       setBusyAction(null);
       setMessage(null);
       return;
     }
+    setBusyAction(null);
     setMessage(null);
   }, [open]);
 
@@ -226,27 +227,29 @@ export function AuthDialog({
 
   const runAction = async (actionName: string, task: () => Promise<AuthActionResultLike>) => {
     if (busyAction !== null || unavailable()) return;
+    const attempt = ++actionAttemptRef.current;
     setBusyAction(actionName);
     setMessage(null);
     try {
       const result = await task();
+      if (attempt !== actionAttemptRef.current) return;
+      if (actionName === "send-otp" && result.ok) {
+        setOtpSent(true);
+      }
       applyResult(result);
     } catch {
+      if (attempt !== actionAttemptRef.current) return;
       report("request-failed");
       setMessage({ tone: "error", text: RETRY_LOGIN });
     } finally {
-      setBusyAction(null);
+      if (attempt === actionAttemptRef.current) {
+        setBusyAction(null);
+      }
     }
   };
 
   const handleSendOtp = () => {
-    void runAction("send-otp", async () => {
-      const result = await onSendEmailOtp(email);
-      if (result.ok) {
-        setOtpSent(true);
-      }
-      return result;
-    });
+    void runAction("send-otp", () => onSendEmailOtp(email));
   };
 
   const handleVerifyOtp = () => {
@@ -264,28 +267,28 @@ export function AuthDialog({
 
   const handleGitHub = () => {
     if (busyAction !== null || unavailable()) return;
-    const attempt = ++oauthAttemptRef.current;
+    const attempt = ++actionAttemptRef.current;
     setBusyAction("github");
     setMessage(null);
     void onSignInWithGitHub()
       .then((result) => {
-        if (attempt !== oauthAttemptRef.current) return;
+        if (attempt !== actionAttemptRef.current) return;
         applyResult(result);
       })
       .catch(() => {
-        if (attempt !== oauthAttemptRef.current) return;
+        if (attempt !== actionAttemptRef.current) return;
         report("request-failed");
         setMessage({ tone: "error", text: "GitHub 登录失败，请重试" });
       })
       .finally(() => {
-        if (attempt === oauthAttemptRef.current) {
+        if (attempt === actionAttemptRef.current) {
           setBusyAction(null);
         }
       });
   };
 
   const handleCancelGitHub = () => {
-    oauthAttemptRef.current += 1;
+    actionAttemptRef.current += 1;
     setBusyAction(null);
     setMessage({ tone: "info", text: "已取消 GitHub 登录" });
     void onCancelGitHub();
@@ -293,9 +296,10 @@ export function AuthDialog({
 
   const handleClose = () => {
     if (busyAction === "github") {
-      oauthAttemptRef.current += 1;
       void onCancelGitHub();
     }
+    actionAttemptRef.current += 1;
+    setBusyAction(null);
     onClose();
   };
 

@@ -1,3 +1,4 @@
+export * from "./auth-session-match.js";
 export * from "./bridge.js";
 export * from "./bridge-protocol.js";
 export * from "./color-oklch.js";

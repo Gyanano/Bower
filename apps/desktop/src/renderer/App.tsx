@@ -6,15 +6,20 @@ import {
   AiSettingsSchema,
   type AppInfo,
   type ApplyTasteAiProposalInput,
+  type AuthSessionRemovalMatch,
   type BoardEntity,
   type BowerDeepLink,
   type ColorFilteredInspirationItem,
   type ComponentDetail,
   type ComponentMeta,
+  createAuthSessionRemovalMatch,
   type DimensionTag,
+  doesSessionMatchRemoval,
   type ExtensionBridgeStatus,
+  evaluateAuthStorageRemoval,
   formatMediaSessionKey,
   GEMINI_API_ORIGIN,
+  hasAuthSessionRemovalCriteria,
   type InspirationMeta,
   normalizeHttpOrigin,
   type TasteDetail,
@@ -51,6 +56,12 @@ import {
   restoreStudioSelection,
 } from "@/components/fable/studio-selection";
 import { EffectLabView } from "@/components/lab/EffectLabView";
+import type { Submission } from "@/components/lab/publication-form";
+import {
+  isCurrentPublication,
+  type PublicationContext,
+  type PublicationSource,
+} from "@/components/lab/publication-source";
 import { AuthDialog, ZeroQuotaDialog } from "@/components/lab/QuotaDialogs";
 import { BowerNextShell, type BowerNextView } from "@/components/shell";
 import type { QuickLookItem } from "@/components/smoothui/quick-look-modal";
@@ -93,7 +104,15 @@ import {
   shouldIgnoreGlobalPasteEvent,
   shouldResetScopeOnVaultTransition,
 } from "@/lib/capture-routing";
-import { submitCommunityEffect } from "@/lib/community-publish";
+import {
+  listMyCommunityEffects,
+  PUBLISH_REJECT_MESSAGES,
+  type PublishCommunityEffectResult,
+  PublishRejectCode,
+  submitCommunityEffect,
+  type UpdateCommunityEffectResult,
+  updateMyCommunityEffect,
+} from "@/lib/community-publish";
 import {
   attachDeepLinkLifecycle,
   requestAndCopyPairingCode,
@@ -138,7 +157,15 @@ import {
   SUPABASE_UNCONFIGURED_MESSAGE,
   type SupabaseRpcLike,
 } from "@/lib/quota-state";
-import { createRendererSupabaseClient } from "@/lib/supabase-client";
+import {
+  createRendererSupabaseClient,
+  isSessionExpired,
+  isSessionRevokedForClient,
+  readStoredAuthSession,
+  readUnmanagedClientSessionWithStatus,
+  revokeStoredAuthSession,
+  signOutLocalSessionIfSessionMatches,
+} from "@/lib/supabase-client";
 import {
   aggregateCorpusPalette,
   type BoundAiKeyDraft,
@@ -209,6 +236,100 @@ function readInitialTheme(): HostTheme {
 
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+type TimeoutOutcome<T> =
+  { status: "timeout" } | { status: "ok"; value: T } | { status: "error"; error: unknown };
+
+async function withTimeoutOutcome<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<TimeoutOutcome<T>> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise.then(
+        (value): TimeoutOutcome<T> => ({ status: "ok", value }),
+        (error): TimeoutOutcome<T> => ({ status: "error", error }),
+      ),
+      new Promise<TimeoutOutcome<T>>((resolve) => {
+        timer = setTimeout(() => resolve({ status: "timeout" }), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+interface ClientSessionReadback {
+  session: Session | null;
+  /** False when the persisted slot could not be read/parsed authoritatively (transient IPC error). */
+  authoritative: boolean;
+  /** True when reading the storage slot itself threw/failed (distinct from an absent slot). */
+  readFailed: boolean;
+}
+
+async function readClientSessionDetails(
+  client: SupabaseClient | null,
+): Promise<ClientSessionReadback> {
+  if (!client) {
+    return { session: null, authoritative: true, readFailed: false };
+  }
+  const stored = await readStoredAuthSession(client);
+  if (stored.managed) {
+    if (stored.readFailed || stored.unparseable) {
+      // Fail-closed readback: the raw slot was preserved untouched; it is simply not a
+      // usable session for App identity/UI purposes, and also not an authoritative absence.
+      console.warn("[auth] preserved unreadable stored session during readback");
+      return {
+        session: null,
+        authoritative: false,
+        readFailed: stored.readFailed,
+      };
+    }
+    return { session: stored.session, authoritative: true, readFailed: false };
+  }
+  const unmanaged = await readUnmanagedClientSessionWithStatus(client);
+  return {
+    session: unmanaged.session,
+    authoritative: !unmanaged.readFailed,
+    readFailed: unmanaged.readFailed,
+  };
+}
+
+async function readClientSession(client: SupabaseClient | null): Promise<Session | null> {
+  return (await readClientSessionDetails(client)).session;
+}
+
+function buildSessionRemovalMatch(
+  sessions: Array<Session | null | undefined>,
+  tokens: Array<string | null | undefined> = [],
+): AuthSessionRemovalMatch {
+  return createAuthSessionRemovalMatch({ sessions, tokens });
+}
+
+function readPendingActionOrder(pending: PendingCopyAction | undefined): number | null {
+  const match = /^copy-(\d+)-/.exec(pending?.actionId ?? "");
+  const order = match ? Number(match[1]) : null;
+  return order !== null && Number.isFinite(order) ? order : null;
 }
 
 async function writeClipboardText(text: string): Promise<boolean> {
@@ -307,12 +428,8 @@ export function App() {
     selection: VaultSelection;
     nonce: number;
   } | null>(null);
-  const [publishDrawerOpen, setPublishDrawerOpen] = useState(false);
-  const [publishDefaults, setPublishDefaults] = useState<{
-    defaultName?: string;
-    effectId?: string;
-    accentHex?: string | null;
-  }>({});
+  const publicationSourceRef = useRef<PublicationSource | null>(null);
+  const [publishRequest, setPublishRequest] = useState<PublicationContext | null>(null);
   const [accountPopoverOpen, setAccountPopoverOpen] = useState(false);
   const [supabase] = useState<SupabaseClient | null>(() => {
     try {
@@ -337,8 +454,44 @@ export function App() {
   const [authDialogOpen, setAuthDialogOpen] = useState(false);
   const [zeroQuotaOpen, setZeroQuotaOpen] = useState(false);
   const copyGuardRef = useRef(createSingleFlightRunner());
+  // Set when a resume/manual copy dispatch arrives while the single-flight guard is busy.
+  // The guard's current owner retries the current pending action after releasing it.
+  const copyResumeQueuedRef = useRef(false);
+  const resumePendingCopyRef = useRef<() => Promise<void>>(async () => undefined);
+  // Per-copy-action dispatch ledger. Together with state.pending this is mount-local memory
+  // only (never persisted); remounting/refreshing cannot auto-replay a copy because the
+  // pending action itself is not restored from storage. Once a user copy action has sent
+  // consume_copy_quota it can never be auto-sent again by any later login/recovery within
+  // this mount. Settled entries are pruned past a small bound (N2) so the map cannot grow
+  // without limit; dispatched/in-flight and current-pending entries are always kept.
+  const copyActionLedgerRef = useRef<Map<string, "dispatched" | "settled">>(new Map());
+  // Newest manual copy actionId ever created. Older verification failures may only apply their
+  // pending/UI writeback when they still own this latest action.
+  const latestCopyActionIdRef = useRef<string | null>(null);
   const quotaVersionRef = useRef(0);
   const syncRequestSeqRef = useRef(0);
+  const authEpochRef = useRef(0);
+  // Startup/bootstrap generation: any interactive login attempt, cancellation/dialog close or
+  // sign-out invalidates the original bootstrap trust so a late canceled login SIGNED_IN or a
+  // late startup readback can never be accepted as the trusted startup session.
+  const bootstrapEpochRef = useRef(0);
+  const authAttemptSeqRef = useRef(0);
+  const authAttemptRef = useRef<{
+    id: number;
+    email: string | null;
+    kind: string;
+    syncStarted?: boolean;
+  } | null>(null);
+  const authAttemptsInFlightRef = useRef<Set<number>>(new Set());
+  const activeSessionRef = useRef<Session | null>(null);
+  const activeSessionTokenRef = useRef("");
+  const profileReadyRef = useRef(false);
+  const syncInFlightRef = useRef<{ key: string; promise: Promise<boolean> } | null>(null);
+  const authRecoveryRef = useRef<{ promise: Promise<void> } | null>(null);
+  const authRecoverySigningOutRef = useRef(false);
+  const lateRestoreEntriesRef = useRef<Map<number, string>>(new Map());
+  const lateRestoreSeqRef = useRef(0);
+  const handleAuthDialogCloseRef = useRef<() => void>(() => undefined);
   const [replicateSeedSourceId, setReplicateSeedSourceId] = useState<string | null>(null);
 
   // Drawers & Modals
@@ -593,37 +746,140 @@ export function App() {
     [],
   );
 
+  const clearPendingCopyForAction = useCallback(
+    (actionId: string) => {
+      if (quotaStateRef.current.pending?.actionId !== actionId) {
+        return;
+      }
+      commitQuotaState(
+        (prev) => (prev.pending?.actionId === actionId ? { ...prev, pending: null } : prev),
+        { bumpVersion: false },
+      );
+    },
+    [commitQuotaState],
+  );
+
+  const markCopyActionDispatched = useCallback((actionId: string) => {
+    if (!copyActionLedgerRef.current.has(actionId)) {
+      copyActionLedgerRef.current.set(actionId, "dispatched");
+    }
+  }, []);
+
+  const markCopyActionSettled = useCallback((actionId: string) => {
+    const ledger = copyActionLedgerRef.current;
+    ledger.set(actionId, "settled");
+    const settledLimit = 32;
+    if (ledger.size <= settledLimit * 2) {
+      return;
+    }
+    const protectedPendingId = quotaStateRef.current.pending?.actionId;
+    for (const [entryId, status] of ledger) {
+      if (ledger.size <= settledLimit) {
+        break;
+      }
+      if (status === "settled" && entryId !== actionId && entryId !== protectedPendingId) {
+        ledger.delete(entryId);
+      }
+    }
+  }, []);
+
+  const mergeCopyResultState = useCallback(
+    (prev: QuotaState, resultState: QuotaState, requestPending?: PendingCopyAction): QuotaState => {
+      const actionId = requestPending?.actionId ?? "";
+      if (!prev.pending || !actionId || prev.pending.actionId === actionId) {
+        return resultState;
+      }
+      const prevOrder = readPendingActionOrder(prev.pending);
+      const currentOrder = readPendingActionOrder(requestPending);
+      const prevPendingIsNewer =
+        prevOrder !== null && currentOrder !== null ? prevOrder > currentOrder : false;
+      // Only a genuinely newer un-dispatched pending action survives an older response.
+      // A valid terminal result for a newer action never resurrects (or retains) an older
+      // un-dispatched pending action: it is cleared/invalidated instead.
+      if (resultState.pending === null) {
+        return prevPendingIsNewer ? { ...resultState, pending: prev.pending } : resultState;
+      }
+      if (prevPendingIsNewer) {
+        const resultOrder = readPendingActionOrder(resultState.pending);
+        if (
+          resultState.pending.actionId === actionId ||
+          resultOrder === null ||
+          (prevOrder !== null && resultOrder < prevOrder)
+        ) {
+          return { ...resultState, pending: prev.pending };
+        }
+      }
+      return resultState;
+    },
+    [],
+  );
+
   const applyCopyResult = useCallback(
     (result: QuotaCopyExecutionResult, requestPending?: PendingCopyAction) => {
+      const applyState = () => {
+        commitQuotaState((prev) => mergeCopyResultState(prev, result.state, requestPending));
+      };
       if (result.outcome === "allowed") {
-        commitQuotaState(() => result.state);
+        applyState();
         pushStatusToast(
           result.wroteClipboard ? "success" : "error",
           result.wroteClipboard ? "已写入剪贴板" : "剪贴板写入失败",
           result.message,
         );
-        setAuthDialogOpen(false);
+        handleAuthDialogCloseRef.current();
         return;
       }
       if (result.outcome === "quota-exhausted") {
-        commitQuotaState(() => result.state);
-        setAuthDialogOpen(false);
+        applyState();
+        handleAuthDialogCloseRef.current();
         setZeroQuotaOpen(true);
         pushStatusToast("info", "剩余 0 次", result.message);
         return;
       }
       if (result.outcome === "auth-required") {
-        commitQuotaState((prev) => ({
-          ...result.state,
-          authenticated: false,
-          mode: "Guest",
-          pending: requestPending ?? prev.pending,
-        }));
+        commitQuotaState((prev) => {
+          const merged = mergeCopyResultState(prev, result.state, requestPending);
+          // Keep only the newest un-settled pending action. An older request (P1) that
+          // returns auth-required after it was already dispatched must not overwrite a
+          // newer manual pending action (P2) or resurrect a settled action.
+          const candidates = new Map<string, PendingCopyAction>();
+          for (const candidate of [prev.pending, requestPending, merged.pending]) {
+            if (candidate && !candidates.has(candidate.actionId)) {
+              candidates.set(candidate.actionId, candidate);
+            }
+          }
+          let pending: PendingCopyAction | null = null;
+          let pendingOrder: number | null = null;
+          for (const candidate of candidates.values()) {
+            if (copyActionLedgerRef.current.get(candidate.actionId) === "settled") {
+              continue;
+            }
+            const order = readPendingActionOrder(candidate);
+            if (
+              pending === null ||
+              (order !== null && (pendingOrder === null || order > pendingOrder))
+            ) {
+              pending = candidate;
+              pendingOrder = order;
+            }
+          }
+          return {
+            ...merged,
+            authenticated: false,
+            mode: "Guest",
+            pending,
+          };
+        });
         setAuthDialogOpen(true);
         pushStatusToast("info", "请重新登录", result.message);
         return;
       }
-      commitQuotaState(() => result.state);
+      if (result.outcome === "identity-changed") {
+        applyState();
+        pushStatusToast("info", "登录状态已变化", result.message);
+        return;
+      }
+      applyState();
       const title =
         result.error?.kind === "migration-missing"
           ? "账号服务暂不可用"
@@ -634,7 +890,160 @@ export function App() {
               : "无法复制";
       pushStatusToast(result.outcome === "error" ? "error" : "info", title, result.message);
     },
-    [commitQuotaState, pushStatusToast],
+    [commitQuotaState, mergeCopyResultState, pushStatusToast],
+  );
+
+  const isCopyIdentityCurrent = useCallback(
+    (identity: { userId: string; accessToken: string; epoch: number }): boolean => {
+      const state = quotaStateRef.current;
+      const active = activeSessionRef.current;
+      return (
+        authEpochRef.current === identity.epoch &&
+        !authRecoveryRef.current &&
+        authAttemptsInFlightRef.current.size === 0 &&
+        profileReadyRef.current &&
+        state.authenticated &&
+        state.userId === identity.userId &&
+        active?.user.id === identity.userId &&
+        activeSessionTokenRef.current === identity.accessToken &&
+        active?.access_token === identity.accessToken &&
+        !isSessionExpired(active)
+      );
+    },
+    [],
+  );
+
+  const resolveCopyIdentity = useCallback(
+    async (expected?: {
+      userId: string;
+      accessToken: string;
+      epoch: number;
+    }): Promise<
+      { ok: true; identity: { userId: string; accessToken: string; epoch: number } } | { ok: false }
+    > => {
+      const client = supabaseRef.current;
+      if (!client) {
+        return { ok: false };
+      }
+      const state = quotaStateRef.current;
+      const active = activeSessionRef.current;
+      const token = activeSessionTokenRef.current;
+      if (
+        !state.authenticated ||
+        !state.userId ||
+        !profileReadyRef.current ||
+        authRecoveryRef.current ||
+        authAttemptsInFlightRef.current.size > 0 ||
+        !active ||
+        active.user.id !== state.userId ||
+        !token ||
+        active.access_token !== token ||
+        isSessionExpired(active)
+      ) {
+        return { ok: false };
+      }
+      const epoch = authEpochRef.current;
+      const userId = state.userId;
+      if (
+        expected &&
+        (expected.userId !== userId || expected.epoch !== epoch || expected.accessToken !== token)
+      ) {
+        return { ok: false };
+      }
+      const stored = await readClientSession(client);
+      const after = quotaStateRef.current;
+      if (
+        !stored ||
+        stored.user?.id !== userId ||
+        stored.access_token !== token ||
+        isSessionExpired(stored) ||
+        authEpochRef.current !== epoch ||
+        authRecoveryRef.current ||
+        authAttemptsInFlightRef.current.size > 0 ||
+        !profileReadyRef.current ||
+        !after.authenticated ||
+        after.userId !== userId ||
+        activeSessionRef.current !== active ||
+        activeSessionTokenRef.current !== token
+      ) {
+        return { ok: false };
+      }
+      return { ok: true, identity: { userId, accessToken: token, epoch } };
+    },
+    [],
+  );
+
+  const verifyCopyIdentityCurrent = useCallback(
+    async (identity: { userId: string; accessToken: string; epoch: number }): Promise<boolean> => {
+      if (!isCopyIdentityCurrent(identity)) {
+        return false;
+      }
+      const stored = await readClientSession(supabaseRef.current);
+      return Boolean(
+        stored &&
+          stored.user?.id === identity.userId &&
+          stored.access_token === identity.accessToken &&
+          !isSessionExpired(stored) &&
+          isCopyIdentityCurrent(identity),
+      );
+    },
+    [isCopyIdentityCurrent],
+  );
+
+  const finalizeCopyResult = useCallback(
+    (
+      pending: PendingCopyAction,
+      identity: { userId: string; accessToken: string; epoch: number },
+      result: QuotaCopyExecutionResult,
+    ) => {
+      const wasDispatched = copyActionLedgerRef.current.has(pending.actionId);
+      if (wasDispatched) {
+        markCopyActionSettled(pending.actionId);
+      }
+      if (!isCopyIdentityCurrent(identity)) {
+        // Identity changed while the response was in flight (or recovery failed): discard
+        // stale UI feedback/quota state, but key any pending cleanup to this exact action.
+        // The action stays recorded as dispatched/settled so no later login can resend it.
+        if (wasDispatched) {
+          clearPendingCopyForAction(pending.actionId);
+        }
+        return;
+      }
+      applyCopyResult(result, pending);
+      if (result.outcome === "allowed" || result.outcome === "quota-exhausted") {
+        handleAuthDialogCloseRef.current();
+      }
+    },
+    [applyCopyResult, clearPendingCopyForAction, isCopyIdentityCurrent, markCopyActionSettled],
+  );
+
+  const runCopyGuarded = useCallback(
+    async (key: string, task: () => Promise<void>): Promise<boolean> => {
+      const drainQueuedCopy = () => {
+        if (copyResumeQueuedRef.current) {
+          copyResumeQueuedRef.current = false;
+          void resumePendingCopyRef.current();
+        }
+      };
+      let outcome: { ran: boolean };
+      try {
+        outcome = await copyGuardRef.current.run(key, task);
+      } catch (error) {
+        // The guard is released in its finally; never lose a queued continuation.
+        drainQueuedCopy();
+        throw error;
+      }
+      if (!outcome.ran) {
+        // Single-flight busy must never silently drop an auto-resume or manual copy
+        // request. The guard's current owner drains this flag after releasing the guard;
+        // the action ledger still prevents re-sending any already-dispatched actionId.
+        copyResumeQueuedRef.current = true;
+        return false;
+      }
+      drainQueuedCopy();
+      return true;
+    },
+    [],
   );
 
   const resumePendingCopy = useCallback(async () => {
@@ -643,24 +1052,78 @@ export function App() {
     if (!pending || !current.authenticated) {
       return;
     }
-    await copyGuardRef.current.run(`resume:${pending.effectSlug}:${pending.copyKind}`, async () => {
+    const ledgerStatus = copyActionLedgerRef.current.get(pending.actionId);
+    if (ledgerStatus === "dispatched") {
+      // The original request is still in flight; it alone owns this action's response.
+      return;
+    }
+    if (ledgerStatus === "settled") {
+      clearPendingCopyForAction(pending.actionId);
+      return;
+    }
+    if (authRecoveryRef.current || authAttemptsInFlightRef.current.size > 0) {
+      return;
+    }
+    await runCopyGuarded(`resume:${pending.actionId}`, async () => {
+      const live = quotaStateRef.current;
+      const activePending = live.pending;
+      if (!activePending || activePending.actionId !== pending.actionId || !live.authenticated) {
+        return;
+      }
+      const liveLedger = copyActionLedgerRef.current.get(pending.actionId);
+      if (liveLedger === "dispatched") {
+        return;
+      }
+      if (liveLedger === "settled") {
+        clearPendingCopyForAction(pending.actionId);
+        return;
+      }
+      // Auto-copy is strictly bound to a verified userId + authEpoch + profileReady + live
+      // active/stored token. Recovery/switch/not-ready states simply leave pending armed.
+      const verified = await resolveCopyIdentity();
+      if (!verified.ok) {
+        return;
+      }
+      if (quotaStateRef.current.pending?.actionId !== pending.actionId) {
+        return;
+      }
+      const { identity } = verified;
       const result = await executeQuotaCopy(quotaStateRef.current, pending, {
         client: supabaseRef.current as unknown as SupabaseRpcLike | null,
         writeClipboard: writeClipboardText,
         isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
+        accessToken: identity.accessToken,
+        verifyIdentity: () => verifyCopyIdentityCurrent(identity),
+        beforeConsume: () => {
+          markCopyActionDispatched(pending.actionId);
+        },
       });
-      applyCopyResult(result, pending);
-      if (result.outcome === "allowed" || result.outcome === "quota-exhausted") {
-        setAuthDialogOpen(false);
-      }
+      finalizeCopyResult(pending, identity, result);
     });
-  }, [applyCopyResult]);
+  }, [
+    clearPendingCopyForAction,
+    finalizeCopyResult,
+    markCopyActionDispatched,
+    resolveCopyIdentity,
+    runCopyGuarded,
+    verifyCopyIdentityCurrent,
+  ]);
+  resumePendingCopyRef.current = resumePendingCopy;
 
   const syncAuthSession = useCallback(
-    async (session: Session | null) => {
-      const requestSeq = ++syncRequestSeqRef.current;
+    async (session: Session | null, options?: { attemptId?: number }): Promise<boolean> => {
+      const attemptId = options?.attemptId;
+      const isAttemptStillActive = () =>
+        attemptId === undefined ||
+        (attemptId === authAttemptSeqRef.current && authAttemptRef.current?.id === attemptId);
       const user = session?.user ?? null;
       if (!user) {
+        authEpochRef.current += 1;
+        syncRequestSeqRef.current += 1;
+        profileReadyRef.current = false;
+        activeSessionRef.current = null;
+        activeSessionTokenRef.current = "";
+        setPublishRequest(null);
         setAuthStatus("unauthenticated");
         commitQuotaState((prev) =>
           createInitialQuotaState({
@@ -669,10 +1132,89 @@ export function App() {
             pending: prev.pending,
           }),
         );
-        return;
+        return true;
       }
-      setAuthStatus("authenticated");
+      if (isSessionExpired(session)) {
+        // Never promote an expired/revoked persisted session to an authenticated identity
+        // (it would otherwise fall into the profile-error branch as authenticated Free 0).
+        // Keep the raw slot untouched: the SDK owns refresh/cleanup and emits SIGNED_OUT or
+        // TOKEN_REFRESHED, which the auth listener above reconciles.
+        authEpochRef.current += 1;
+        syncRequestSeqRef.current += 1;
+        profileReadyRef.current = false;
+        activeSessionRef.current = null;
+        activeSessionTokenRef.current = "";
+        setPublishRequest(null);
+        setAuthStatus("unauthenticated");
+        commitQuotaState((prev) =>
+          createInitialQuotaState({
+            offline: prev.offline,
+            storageMode: prev.storageMode,
+            pending: prev.pending,
+          }),
+        );
+        return false;
+      }
       const client = supabaseRef.current;
+      if (client && isSessionRevokedForClient(client, session)) {
+        // Canceled/stale login identity pending cleanup: never accept it or fetch its profile
+        // even if a transient read error delayed physical removal. Reject to Guest and keep
+        // retrying the storage-side revocation cleanup.
+        authEpochRef.current += 1;
+        syncRequestSeqRef.current += 1;
+        profileReadyRef.current = false;
+        activeSessionRef.current = null;
+        activeSessionTokenRef.current = "";
+        setPublishRequest(null);
+        setAuthStatus("unauthenticated");
+        commitQuotaState((prev) =>
+          createInitialQuotaState({
+            offline: prev.offline,
+            storageMode: prev.storageMode,
+            pending: prev.pending,
+          }),
+        );
+        void revokeStoredAuthSession(client, buildSessionRemovalMatch([session]));
+        return false;
+      }
+      if (!isAttemptStillActive()) {
+        return false;
+      }
+      const token = session?.access_token ?? "";
+      const syncKey = `${user.id}:${token}`;
+      if (
+        syncInFlightRef.current?.key === syncKey &&
+        activeSessionRef.current?.user.id === user.id &&
+        activeSessionTokenRef.current === token
+      ) {
+        return syncInFlightRef.current.promise;
+      }
+      if (
+        activeSessionRef.current?.user.id === user.id &&
+        activeSessionTokenRef.current === token &&
+        profileReadyRef.current
+      ) {
+        activeSessionRef.current = session;
+        return true;
+      }
+      const requestSeq = ++syncRequestSeqRef.current;
+      const epoch = ++authEpochRef.current;
+      if (attemptId !== undefined && authAttemptRef.current?.id === attemptId) {
+        authAttemptRef.current = { ...authAttemptRef.current, syncStarted: true };
+      }
+      activeSessionRef.current = session;
+      activeSessionTokenRef.current = token;
+      profileReadyRef.current = false;
+      setPublishRequest(null);
+      setAuthStatus("loading");
+      // Immediately drop the previous identity's quota/UI state while the new profile loads.
+      commitQuotaState((prev) =>
+        createInitialQuotaState({
+          offline: prev.offline,
+          storageMode: prev.storageMode,
+          pending: prev.pending,
+        }),
+      );
       const metadata = user.user_metadata as Record<string, unknown> | undefined;
       const metaName =
         (typeof metadata?.full_name === "string" && metadata.full_name.trim()) ||
@@ -681,46 +1223,1026 @@ export function App() {
         null;
       if (!client) {
         pushStatusToast("error", "无法连接账号服务", SUPABASE_UNCONFIGURED_MESSAGE);
-        return;
+        profileReadyRef.current = false;
+        setAuthStatus("unauthenticated");
+        return false;
       }
-      const versionAtStart = quotaVersionRef.current;
-      const profileResult = await fetchAccountProfile(client, user.id);
-      if (syncRequestSeqRef.current !== requestSeq || quotaVersionRef.current !== versionAtStart) {
-        // A newer sync or a local consume/sign-out mutation superseded this profile fetch.
-        return;
+      const promise = (async (): Promise<boolean> => {
+        const versionAtStart = quotaVersionRef.current;
+        const profileResult = await fetchAccountProfile(client, user.id);
+        if (
+          syncRequestSeqRef.current !== requestSeq ||
+          authEpochRef.current !== epoch ||
+          quotaVersionRef.current !== versionAtStart ||
+          !isAttemptStillActive()
+        ) {
+          // A newer sync/identity change, attempt cancellation or local mutation superseded
+          // this profile fetch.
+          return false;
+        }
+        if (!profileResult.ok) {
+          pushStatusToast("error", "读取账号资料失败", profileResult.error.message);
+          profileReadyRef.current = false;
+          commitQuotaState((prev) => ({
+            ...prev,
+            authenticated: true,
+            userId: user.id,
+            email: user.email ?? prev.email,
+            displayName: prev.displayName ?? metaName,
+            tier: "free",
+            mode: "Free",
+            freeQuota: 0,
+            bonusQuota: 0,
+            quota: 0,
+          }));
+          setAuthStatus("authenticated");
+          return authEpochRef.current === epoch && isAttemptStillActive();
+        }
+        if (profileResult.profile.id !== user.id) {
+          profileReadyRef.current = false;
+          setAuthStatus("unauthenticated");
+          return false;
+        }
+        profileReadyRef.current = true;
+        commitQuotaState((prev) =>
+          quotaStateFromProfile(profileResult.profile, {
+            pending: prev.pending,
+            offline: prev.offline,
+            storageMode: prev.storageMode,
+          }),
+        );
+        setAuthStatus("authenticated");
+        if (authEpochRef.current === epoch && isAttemptStillActive()) {
+          await resumePendingCopy();
+        }
+        return authEpochRef.current === epoch && isAttemptStillActive();
+      })();
+      syncInFlightRef.current = { key: syncKey, promise };
+      try {
+        return await promise;
+      } finally {
+        if (syncInFlightRef.current?.promise === promise) {
+          syncInFlightRef.current = null;
+        }
       }
-      if (!profileResult.ok) {
-        pushStatusToast("error", "读取账号资料失败", profileResult.error.message);
-        commitQuotaState((prev) => ({
-          ...prev,
-          authenticated: true,
-          userId: user.id,
-          email: user.email ?? prev.email,
-          displayName: prev.displayName ?? metaName,
-          tier: "free",
-          mode: "Free",
-          freeQuota: 0,
-          bonusQuota: 0,
-          quota: 0,
-        }));
-        return;
-      }
-      const profile = profileResult.profile;
-      commitQuotaState((prev) =>
-        quotaStateFromProfile(profile, {
-          pending: prev.pending,
-          offline: prev.offline,
-          storageMode: prev.storageMode,
-        }),
-      );
-      await resumePendingCopy();
     },
     [commitQuotaState, pushStatusToast, resumePendingCopy],
   );
 
+  const clearAuthIdentityState = useCallback(
+    (options?: { clearPending?: boolean }) => {
+      authEpochRef.current += 1;
+      syncRequestSeqRef.current += 1;
+      profileReadyRef.current = false;
+      activeSessionRef.current = null;
+      activeSessionTokenRef.current = "";
+      setPublishRequest(null);
+      setAuthStatus("unauthenticated");
+      commitQuotaState((prev) =>
+        createInitialQuotaState({
+          offline: prev.offline,
+          storageMode: prev.storageMode,
+          pending: options?.clearPending ? null : prev.pending,
+        }),
+      );
+    },
+    [commitQuotaState],
+  );
+
+  const discardStoredSessionIfMatches = useCallback(
+    async (
+      client: SupabaseClient | null,
+      match: AuthSessionRemovalMatch | null,
+      canClear: () => boolean,
+    ): Promise<boolean> => {
+      if (!client || !canClear()) {
+        return false;
+      }
+      const warnUnparseable = () => {
+        console.warn("[auth] preserved unreadable stored session during cleanup");
+      };
+      const isStaleSession = (stored: Session): boolean => {
+        if (match === null) {
+          return true;
+        }
+        return doesSessionMatchRemoval(stored, match);
+      };
+      const initial = await readStoredAuthSession(client);
+      if (!initial.managed) {
+        // Legacy SDK doubles (tests): the production raw-read path below is not available.
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (!canClear()) {
+            return false;
+          }
+          const read = await readClientSessionDetails(client);
+          if (!read.authoritative) {
+            // Read failure is NOT an absent slot: fail closed and never sign out/clean up.
+            warnUnparseable();
+            return false;
+          }
+          const stored = read.session;
+          if (!stored || !isStaleSession(stored)) {
+            return attempt > 0;
+          }
+          if (!canClear()) {
+            return false;
+          }
+          // Session-lineage guarded atomic removal: production storage routes the session
+          // key through main's compare-and-remove IPC, matching userId + JWT session_id
+          // (rotated tokens stay in the same lineage) and exact tokens. A newer login
+          // (including the same account with a new session_id) is preserved. `null` means
+          // "any observed session" (abandoned recovery), so derive the match from this read.
+          const removalMatch = match ?? buildSessionRemovalMatch([stored]);
+          if (!hasAuthSessionRemovalCriteria(removalMatch)) {
+            return false;
+          }
+          authRecoverySigningOutRef.current = true;
+          try {
+            // This must work even while a recovery lock is held.
+            const signOutResult = await withTimeout(
+              signOutLocalSessionIfSessionMatches(client, removalMatch),
+              1500,
+            );
+            if (signOutResult?.preservedUnparseableSession) {
+              // Fail-closed: malformed/unknown storage was preserved for inspection, never
+              // silently deleted. Readback below decides whether a usable stale session remains.
+              console.warn("[auth] preserved unreadable stored session during cleanup");
+            }
+          } catch {
+            // Verify storage below even if the SDK signOut wrapper timed out.
+          } finally {
+            authRecoverySigningOutRef.current = false;
+          }
+          const afterRead = await readClientSessionDetails(client);
+          if (!afterRead.authoritative) {
+            warnUnparseable();
+            return false;
+          }
+          const after = afterRead.session;
+          if (!after || !isStaleSession(after)) {
+            // Confirm cleanup by re-reading: null or a legitimately newer session is fine;
+            // a persisted session matching the stale lineage is not.
+            return true;
+          }
+        }
+        const residualRead = await readClientSessionDetails(client);
+        if (!residualRead.authoritative) {
+          warnUnparseable();
+          return false;
+        }
+        const residual = residualRead.session;
+        return !residual || !isStaleSession(residual);
+      }
+
+      // Production path: read the raw slot directly and evaluate with the shared matcher
+      // before ever involving the SDK. Malformed/unknown JSON never reaches SDK
+      // `getSession()`/`__loadSession`, so it cannot self-clean via `_removeSession`.
+      const isStaleRead = (read: Awaited<ReturnType<typeof readStoredAuthSession>>): boolean => {
+        if (read.readFailed || read.unparseable || !read.session) {
+          return false;
+        }
+        if (match === null) {
+          return true;
+        }
+        return doesSessionMatchRemoval(read.session, match);
+      };
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (!canClear()) {
+          return false;
+        }
+        const read = await readStoredAuthSession(client);
+        if (!read.managed) {
+          return false;
+        }
+        if (read.readFailed || read.unparseable) {
+          warnUnparseable();
+          return false;
+        }
+        if (!read.raw || !read.session) {
+          return attempt > 0;
+        }
+        if (!isStaleRead(read)) {
+          return attempt > 0;
+        }
+        const removalMatch = match ?? buildSessionRemovalMatch([read.session]);
+        if (!hasAuthSessionRemovalCriteria(removalMatch)) {
+          return false;
+        }
+        const outcome = evaluateAuthStorageRemoval(read.storageKey, read.raw, removalMatch);
+        if (outcome === "unparseable") {
+          warnUnparseable();
+          return false;
+        }
+        if (outcome === "preserved") {
+          return false;
+        }
+        if (outcome === "absent") {
+          return attempt > 0;
+        }
+        if (!canClear()) {
+          return false;
+        }
+        authRecoverySigningOutRef.current = true;
+        try {
+          // This must work even while a recovery lock is held.
+          const signOutResult = await withTimeout(
+            signOutLocalSessionIfSessionMatches(client, removalMatch),
+            1500,
+          );
+          if (signOutResult?.preservedUnparseableSession) {
+            warnUnparseable();
+          }
+        } catch {
+          // Verify storage below even if the SDK signOut wrapper timed out.
+        } finally {
+          authRecoverySigningOutRef.current = false;
+        }
+        const after = await readStoredAuthSession(client);
+        if (!after.managed) {
+          return false;
+        }
+        if (after.readFailed || after.unparseable) {
+          warnUnparseable();
+          return false;
+        }
+        if (!after.raw || !after.session || !isStaleRead(after)) {
+          // Confirm cleanup by re-reading: absent or a legitimately newer session is fine;
+          // a persisted session matching the stale lineage is not.
+          return true;
+        }
+      }
+      const residual = await readStoredAuthSession(client);
+      if (!residual.managed) {
+        return false;
+      }
+      if (residual.readFailed || residual.unparseable) {
+        warnUnparseable();
+        return false;
+      }
+      return !residual.raw || !residual.session || !isStaleRead(residual);
+    },
+    [],
+  );
+
+  const failClosedActiveIdentity = useCallback(
+    async (
+      client: SupabaseClient | null,
+      expectedActive: Session | null,
+      expectedEpoch: number | null,
+      extraTokens: Iterable<string> = [],
+    ): Promise<void> => {
+      if (expectedActive) {
+        if (
+          activeSessionRef.current !== expectedActive ||
+          (expectedEpoch !== null && authEpochRef.current !== expectedEpoch)
+        ) {
+          return;
+        }
+      }
+      const ownedMatch = buildSessionRemovalMatch(expectedActive ? [expectedActive] : [], [
+        ...extraTokens,
+      ]);
+      const removalTarget = hasAuthSessionRemovalCriteria(ownedMatch) ? ownedMatch : null;
+      clearAuthIdentityState();
+      const clearedEpoch = authEpochRef.current;
+      await discardStoredSessionIfMatches(
+        client,
+        removalTarget,
+        // Cleanup must not be blocked by authRecoveryRef: a recovery continuation that
+        // settles late can call failClosed while still inside the recovery lock. Generation
+        // + session-lineage/token guards keep a newer login/session from being deleted.
+        () => activeSessionRef.current === null && authEpochRef.current === clearedEpoch,
+      );
+      pushStatusToast("info", "登录状态已失效", "请重新登录后再继续");
+    },
+    [clearAuthIdentityState, discardStoredSessionIfMatches, pushStatusToast],
+  );
+
+  const reassertActiveSessionStrict = useCallback(
+    async (
+      client: SupabaseClient,
+      active: Session,
+      expectedEpoch: number,
+    ): Promise<"restored" | "failed" | "unverified"> => {
+      if (
+        !active.access_token ||
+        !active.refresh_token ||
+        typeof client.auth.setSession !== "function"
+      ) {
+        return "failed";
+      }
+      let raw: Promise<{
+        data?: { session?: Session | null };
+        error?: unknown;
+      }> | null = null;
+      try {
+        raw = Promise.resolve(
+          client.auth.setSession({
+            access_token: active.access_token,
+            refresh_token: active.refresh_token,
+          }),
+        ) as Promise<{ data?: { session?: Session | null }; error?: unknown }>;
+      } catch {
+        return "failed";
+      }
+      if (!raw) {
+        return "failed";
+      }
+      const outcome = await withTimeoutOutcome(raw, 1500);
+      if (outcome.status === "ok") {
+        const result = outcome.value;
+        if (result?.error) {
+          return "failed";
+        }
+        const returned = result?.data?.session ?? null;
+        if (
+          !returned ||
+          returned.user?.id !== active.user.id ||
+          returned.access_token !== active.access_token ||
+          isSessionExpired(returned)
+        ) {
+          return "failed";
+        }
+        const storedRead = await readClientSessionDetails(client);
+        if (!storedRead.authoritative) {
+          // Storage read failure after a successful setSession is an uncertain storage
+          // view, not proof that the still-active identity is invalid: fail closed by
+          // preserving the active session instead of signing it out.
+          return "unverified";
+        }
+        const stored = storedRead.session;
+        if (
+          authEpochRef.current !== expectedEpoch ||
+          activeSessionRef.current !== active ||
+          activeSessionTokenRef.current !== active.access_token
+        ) {
+          return "failed";
+        }
+        return stored?.user?.id === active.user.id &&
+          stored.access_token === active.access_token &&
+          !isSessionExpired(stored)
+          ? "restored"
+          : "failed";
+      }
+      if (outcome.status === "timeout") {
+        const activeToken = active.access_token ?? "";
+        void raw.then(
+          (value) => {
+            const returned = value?.data?.session ?? null;
+            const timeoutMatch = buildSessionRemovalMatch(
+              [active, returned],
+              [activeToken, returned?.access_token],
+            );
+            void discardStoredSessionIfMatches(
+              client,
+              timeoutMatch,
+              () => authEpochRef.current !== expectedEpoch || activeSessionRef.current !== active,
+            ).catch(() => undefined);
+          },
+          () => undefined,
+        );
+      }
+      return "failed";
+    },
+    [discardStoredSessionIfMatches],
+  );
+
+  const cleanupFailedLoginAttempt = useCallback(
+    async (
+      attemptId: number,
+      client: SupabaseClient | null,
+      failedSession: Session | null,
+    ): Promise<void> => {
+      if (!client) {
+        if (
+          !activeSessionRef.current &&
+          (!authAttemptRef.current || authAttemptRef.current.id === attemptId)
+        ) {
+          clearAuthIdentityState();
+        }
+        return;
+      }
+      const failedToken = failedSession?.access_token ?? "";
+      const failedRemovalMatch = buildSessionRemovalMatch(
+        failedSession ? [failedSession] : [],
+        failedToken ? [failedToken] : [],
+      );
+      if (failedSession && hasAuthSessionRemovalCriteria(failedRemovalMatch)) {
+        // A failed/canceled login session must be revoked by identity too, not only by
+        // fragile reads, so a transient read error cannot leave it for a later remount.
+        await revokeStoredAuthSession(client, failedRemovalMatch);
+      }
+      const active = activeSessionRef.current;
+      if (active && !(failedToken !== "" && activeSessionTokenRef.current === failedToken)) {
+        // A legitimate active identity (for example the previous account) wins: never sign it
+        // out when the failed attempt re-assertion fails, just make storage match it again.
+        const activeEpoch = authEpochRef.current;
+        const storedRead = await readClientSessionDetails(client);
+        if (!storedRead.authoritative) {
+          // Fail closed: an IPC read error is not evidence the active session vanished. Keep
+          // the verified active identity/UI and its stored session untouched.
+          return;
+        }
+        const stored = storedRead.session;
+        const stillActive = activeSessionRef.current;
+        if (
+          stillActive?.access_token &&
+          stillActive.refresh_token &&
+          stored?.access_token !== stillActive.access_token
+        ) {
+          const restored = await reassertActiveSessionStrict(client, stillActive, activeEpoch);
+          if (restored === "failed") {
+            await failClosedActiveIdentity(client, stillActive, activeEpoch, [failedToken]);
+          }
+        }
+        return;
+      }
+      if (active && failedToken !== "" && activeSessionTokenRef.current === failedToken) {
+        clearAuthIdentityState();
+      }
+      const storedRead = await readClientSessionDetails(client);
+      if (!storedRead.authoritative) {
+        // Unknown storage view: preserve the slot/companion records and skip destructive
+        // cleanup rather than treating a read failure as an absent session.
+        return;
+      }
+      const stored = storedRead.session;
+      const pendingNow = authAttemptRef.current;
+      if (pendingNow && pendingNow.id !== attemptId) {
+        if (
+          stored &&
+          hasAuthSessionRemovalCriteria(failedRemovalMatch) &&
+          doesSessionMatchRemoval(stored, failedRemovalMatch)
+        ) {
+          await discardStoredSessionIfMatches(
+            client,
+            failedRemovalMatch,
+            () => authAttemptRef.current?.id === pendingNow.id,
+          );
+        }
+        return;
+      }
+      if (stored && !activeSessionRef.current) {
+        await discardStoredSessionIfMatches(
+          client,
+          failedToken !== "" ? failedRemovalMatch : null,
+          () =>
+            activeSessionRef.current === null &&
+            (!authAttemptRef.current || authAttemptRef.current.id === attemptId),
+        );
+      }
+      if (
+        !activeSessionRef.current &&
+        (!authAttemptRef.current || authAttemptRef.current.id === attemptId)
+      ) {
+        clearAuthIdentityState();
+      }
+    },
+    [
+      clearAuthIdentityState,
+      discardStoredSessionIfMatches,
+      failClosedActiveIdentity,
+      reassertActiveSessionStrict,
+    ],
+  );
+
+  const handleUnexpectedSession = useCallback(
+    (
+      client: SupabaseClient | null,
+      staleUserId: string | null,
+      options?: { silent?: boolean },
+    ): Promise<void> => {
+      if (authRecoveryRef.current) {
+        return authRecoveryRef.current.promise;
+      }
+      const previousActive = activeSessionRef.current;
+      const previousToken = activeSessionTokenRef.current;
+      const previousProfileReady = profileReadyRef.current;
+      const previousQuotaState = quotaStateRef.current;
+      const target =
+        staleUserId !== null && previousActive && previousActive.user.id !== staleUserId
+          ? previousActive
+          : null;
+      // Synchronously invalidate all identity-bound state before any async recovery.
+      const recoveryEpoch = ++authEpochRef.current;
+      syncRequestSeqRef.current += 1;
+      profileReadyRef.current = false;
+      activeSessionRef.current = null;
+      activeSessionTokenRef.current = "";
+      setPublishRequest(null);
+      setAuthStatus("loading");
+      commitQuotaState((prev) =>
+        createInitialQuotaState({
+          offline: prev.offline,
+          storageMode: prev.storageMode,
+          pending: prev.pending,
+        }),
+      );
+      if (!options?.silent) {
+        pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后再提交发布");
+      }
+      const recoveryStillCurrent = () =>
+        authEpochRef.current === recoveryEpoch &&
+        activeSessionRef.current === null &&
+        authAttemptRef.current === null;
+      const restorePreviousIdentityOnReadFailure = (): void => {
+        // A storage read failure is not an authoritative session change. Fail closed by
+        // preserving the previously verified active identity/UI instead of signing A out.
+        if (
+          previousActive &&
+          previousProfileReady &&
+          recoveryStillCurrent() &&
+          authEpochRef.current === recoveryEpoch
+        ) {
+          activeSessionRef.current = previousActive;
+          activeSessionTokenRef.current = previousToken;
+          profileReadyRef.current = true;
+          setAuthStatus("authenticated");
+          commitQuotaState(() => previousQuotaState, { bumpVersion: false });
+        }
+      };
+      const promise = (async () => {
+        try {
+          if (!client) {
+            if (recoveryStillCurrent()) {
+              clearAuthIdentityState();
+            }
+            return;
+          }
+          const authClient = client;
+          const readStoredSessionStatus = () => readClientSessionDetails(authClient);
+          const discardMatchingStoredSession = async (
+            match: AuthSessionRemovalMatch | null,
+            canClear: () => boolean,
+          ): Promise<boolean> => discardStoredSessionIfMatches(authClient, match, canClear);
+          const reconcileSettledRestore = async (
+            restored: Session | null,
+            staleActualToken: string | null,
+          ): Promise<void> => {
+            const activeNow = activeSessionRef.current;
+            if (activeNow) {
+              const activeEpoch = authEpochRef.current;
+              const storedRead = await readStoredSessionStatus();
+              if (!storedRead.authoritative) {
+                return;
+              }
+              const stored = storedRead.session;
+              if (activeSessionRef.current !== activeNow) {
+                return;
+              }
+              if (
+                stored?.access_token === activeNow.access_token &&
+                stored.user?.id === activeNow.user.id &&
+                !isSessionExpired(stored)
+              ) {
+                void resumePendingCopy();
+                return;
+              }
+              const restoredActive = await reassertActiveSessionStrict(
+                authClient,
+                activeNow,
+                activeEpoch,
+              );
+              if (restoredActive === "restored") {
+                void resumePendingCopy();
+                return;
+              }
+              if (restoredActive === "failed") {
+                const extraTokens: string[] = [];
+                if (restored?.access_token) extraTokens.push(restored.access_token);
+                if (target?.access_token) extraTokens.push(target.access_token);
+                if (staleActualToken) extraTokens.push(staleActualToken);
+                if (stored?.access_token && stored.access_token !== activeNow.access_token) {
+                  extraTokens.push(stored.access_token);
+                }
+                await failClosedActiveIdentity(authClient, activeNow, activeEpoch, extraTokens);
+              }
+              return;
+            }
+            const ownedMatch = buildSessionRemovalMatch([restored, target], [staleActualToken]);
+            if (authAttemptRef.current) {
+              if (hasAuthSessionRemovalCriteria(ownedMatch)) {
+                await discardMatchingStoredSession(
+                  ownedMatch,
+                  () => activeSessionRef.current === null,
+                );
+              }
+              return;
+            }
+            // Recovery was interrupted or abandoned with no active identity and no pending
+            // login: no stored session from this restore may survive to auto-login later.
+            await discardMatchingStoredSession(
+              null,
+              () => activeSessionRef.current === null && authAttemptRef.current === null,
+            );
+          };
+
+          const actualRead = await readStoredSessionStatus();
+          if (!recoveryStillCurrent()) {
+            return;
+          }
+          if (!actualRead.authoritative) {
+            restorePreviousIdentityOnReadFailure();
+            return;
+          }
+          let actual = actualRead.session;
+          if (
+            target &&
+            actual?.user?.id &&
+            actual.user.id !== target.user.id &&
+            target.access_token &&
+            target.refresh_token &&
+            typeof authClient.auth.setSession === "function"
+          ) {
+            const staleActualToken = actual.access_token ?? null;
+            let rawRestore: Promise<{
+              data?: { session?: Session | null };
+              error?: unknown;
+            }> | null = null;
+            try {
+              rawRestore = Promise.resolve(
+                authClient.auth.setSession({
+                  access_token: target.access_token,
+                  refresh_token: target.refresh_token,
+                }),
+              ) as Promise<{ data?: { session?: Session | null }; error?: unknown }>;
+            } catch {
+              rawRestore = null;
+            }
+            if (rawRestore) {
+              const outcome = await withTimeoutOutcome(rawRestore, 1500);
+              if (outcome.status === "timeout") {
+                const entryId = ++lateRestoreSeqRef.current;
+                lateRestoreEntriesRef.current.set(entryId, target.user.id);
+                const reconcileLate = (restored: Session | null): void => {
+                  lateRestoreEntriesRef.current.delete(entryId);
+                  void reconcileSettledRestore(restored, staleActualToken).catch(() => undefined);
+                };
+                void rawRestore.then(
+                  (value) => reconcileLate(value?.data?.session ?? null),
+                  () => reconcileLate(null),
+                );
+                if (recoveryStillCurrent()) {
+                  // Stop the loading state after the timeout; the continuation above still
+                  // clears the late restored target or re-asserts a newer active login.
+                  clearAuthIdentityState();
+                }
+                const staleMatch = buildSessionRemovalMatch(
+                  [target],
+                  [staleActualToken, target.access_token],
+                );
+                void discardMatchingStoredSession(
+                  staleMatch,
+                  () => activeSessionRef.current === null,
+                ).catch(() => undefined);
+                return;
+              }
+              const restoreError = outcome.status === "error" || Boolean(outcome.value?.error);
+              const restoredSession =
+                outcome.status === "ok" ? (outcome.value?.data?.session ?? null) : null;
+              if (!recoveryStillCurrent()) {
+                await reconcileSettledRestore(
+                  restoreError ? null : restoredSession,
+                  staleActualToken,
+                );
+                return;
+              }
+              if (
+                !restoreError &&
+                restoredSession?.user?.id === target.user.id &&
+                restoredSession.access_token
+              ) {
+                const storedRead = await readStoredSessionStatus();
+                if (!recoveryStillCurrent()) {
+                  await reconcileSettledRestore(restoredSession, staleActualToken);
+                  return;
+                }
+                if (!storedRead.authoritative) {
+                  restorePreviousIdentityOnReadFailure();
+                  return;
+                }
+                const stored = storedRead.session;
+                const storedMatchesRestore =
+                  stored?.user?.id === target.user.id &&
+                  stored.access_token === restoredSession.access_token &&
+                  !isSessionExpired(stored) &&
+                  !isSessionExpired(restoredSession);
+                if (storedMatchesRestore) {
+                  actual = stored;
+                } else {
+                  const ownedMatch = buildSessionRemovalMatch(
+                    [target, restoredSession],
+                    [staleActualToken],
+                  );
+                  await discardMatchingStoredSession(ownedMatch, () => recoveryStillCurrent());
+                  if (recoveryStillCurrent()) {
+                    clearAuthIdentityState();
+                    pushStatusToast("info", "请重新登录", "登录会话恢复失败，请重新认证后继续");
+                  }
+                  return;
+                }
+              } else {
+                // The restore failed (error/timeout/mismatch): never trust any leftover stored
+                // session from this attempt; clear it and require fresh authentication.
+                const ownedMatch = buildSessionRemovalMatch(
+                  [target, restoredSession],
+                  [staleActualToken],
+                );
+                await discardMatchingStoredSession(ownedMatch, () => recoveryStillCurrent());
+                if (recoveryStillCurrent()) {
+                  clearAuthIdentityState();
+                  pushStatusToast("info", "请重新登录", "登录会话恢复失败，请重新认证后继续");
+                }
+                return;
+              }
+            }
+          }
+          if (!recoveryStillCurrent()) {
+            return;
+          }
+          if (target && actual?.user?.id === target.user.id) {
+            await syncAuthSession(actual);
+            return;
+          }
+          if (!recoveryStillCurrent()) {
+            return;
+          }
+          if (actual?.user?.id) {
+            await revokeStoredAuthSession(
+              authClient,
+              buildSessionRemovalMatch([actual], [actual.access_token]),
+            );
+            await discardMatchingStoredSession(buildSessionRemovalMatch([actual]), () =>
+              recoveryStillCurrent(),
+            );
+          }
+          if (recoveryStillCurrent()) {
+            clearAuthIdentityState();
+          }
+        } finally {
+          authRecoveryRef.current = null;
+          // The recovery lock deliberately pauses pending copies while identity/storage
+          // settle. Once unlocked, schedule any not-yet-dispatched pending action once for
+          // the now-verified identity; the action ledger guarantees at-most-once dispatch.
+          void resumePendingCopy();
+        }
+      })();
+      authRecoveryRef.current = { promise };
+      return promise;
+    },
+    [
+      clearAuthIdentityState,
+      commitQuotaState,
+      discardStoredSessionIfMatches,
+      failClosedActiveIdentity,
+      pushStatusToast,
+      reassertActiveSessionStrict,
+      resumePendingCopy,
+      syncAuthSession,
+    ],
+  );
+
+  const handleStaleAuthResult = useCallback(
+    async (client: SupabaseClient | null, result: AuthActionResult): Promise<void> => {
+      if (!client || !result.ok || !result.session?.user) {
+        return;
+      }
+      const staleSession = result.session;
+      const staleToken = staleSession.access_token ?? "";
+      const staleUserId = staleSession.user.id;
+      const activeNow = activeSessionRef.current;
+      if (activeNow && activeSessionTokenRef.current === staleToken) {
+        return;
+      }
+      // Register the canceled/stale login identity immediately and retry its cleanup through
+      // the storage-layer atomic primitive/tombstone, independently of fragile renderer
+      // reads. Even a transient read error cannot let this session survive a remount/new SDK.
+      await revokeStoredAuthSession(
+        client,
+        buildSessionRemovalMatch([staleSession], staleToken ? [staleToken] : []),
+      );
+      if (activeNow) {
+        const activeEpoch = authEpochRef.current;
+        const storedRead = await readClientSessionDetails(client);
+        if (!storedRead.authoritative) {
+          // Fail closed: never treat a read failure as the active session vanishing.
+          return;
+        }
+        const stored = storedRead.session;
+        const stillActive = activeSessionRef.current;
+        if (stillActive) {
+          if (
+            stored?.access_token === stillActive.access_token &&
+            stored.user?.id === stillActive.user.id &&
+            !isSessionExpired(stored)
+          ) {
+            void resumePendingCopy();
+            return;
+          }
+          const restored = await reassertActiveSessionStrict(client, stillActive, activeEpoch);
+          if (restored === "failed") {
+            await failClosedActiveIdentity(client, stillActive, activeEpoch, [staleToken]);
+          } else if (restored === "restored") {
+            void resumePendingCopy();
+          }
+        }
+        return;
+      }
+      if (authRecoveryRef.current) {
+        // An in-flight recovery owns storage reconciliation for the active target.
+        return;
+      }
+      const actualRead = await readClientSessionDetails(client);
+      if (!actualRead.authoritative) {
+        return;
+      }
+      const actual = actualRead.session;
+      const activeAfterRead = activeSessionRef.current;
+      if (activeAfterRead || authRecoveryRef.current) {
+        if (activeAfterRead && !authRecoveryRef.current && actual?.access_token === staleToken) {
+          const activeEpoch = authEpochRef.current;
+          const restored = await reassertActiveSessionStrict(client, activeAfterRead, activeEpoch);
+          if (restored === "failed") {
+            await failClosedActiveIdentity(client, activeAfterRead, activeEpoch, [staleToken]);
+          } else if (restored === "restored") {
+            void resumePendingCopy();
+          }
+        }
+        return;
+      }
+      if (!actual?.user?.id) {
+        return;
+      }
+      const actualToken = actual.access_token ?? "";
+      const staleRemovalMatch = buildSessionRemovalMatch([staleSession], [staleToken]);
+      const matchesStaleLineage =
+        hasAuthSessionRemovalCriteria(staleRemovalMatch) &&
+        doesSessionMatchRemoval(actual, staleRemovalMatch);
+      const pendingNow = authAttemptRef.current;
+      if (!matchesStaleLineage && !(!pendingNow && actual.user.id === staleUserId)) {
+        return;
+      }
+      const cleanupEpoch = authEpochRef.current;
+      // Re-read storage immediately before local cleanup and match the stale session
+      // lineage (userId + JWT session_id / tokens) so a rotated stale session A' is still
+      // cleared while a narrower race cannot delete a freshly written C login.
+      const cleanupMatch = matchesStaleLineage
+        ? staleRemovalMatch
+        : buildSessionRemovalMatch([actual], [actualToken]);
+      await discardStoredSessionIfMatches(
+        client,
+        cleanupMatch,
+        () =>
+          activeSessionRef.current === null &&
+          authEpochRef.current === cleanupEpoch &&
+          (matchesStaleLineage || !authAttemptRef.current),
+      );
+      if (
+        !activeSessionRef.current &&
+        !authAttemptRef.current &&
+        !authRecoveryRef.current &&
+        authEpochRef.current === cleanupEpoch
+      ) {
+        clearAuthIdentityState();
+      }
+    },
+    [
+      clearAuthIdentityState,
+      discardStoredSessionIfMatches,
+      failClosedActiveIdentity,
+      reassertActiveSessionStrict,
+      resumePendingCopy,
+    ],
+  );
+
+  const beginAuthAttempt = useCallback(
+    (email: string | null, kind: string) => {
+      // Any interactive login attempt supersedes startup bootstrap trust: a late SDK
+      // SIGNED_IN or delayed startup readback must no longer be accepted as a trusted
+      // bootstrap session.
+      bootstrapEpochRef.current += 1;
+      const previous = authAttemptRef.current;
+      const mustResetUnsettledSync =
+        previous?.syncStarted === true || syncInFlightRef.current !== null;
+      const id = ++authAttemptSeqRef.current;
+      authAttemptRef.current = {
+        id,
+        email: email ? email.trim().toLowerCase() : null,
+        kind,
+        syncStarted: false,
+      };
+      authAttemptsInFlightRef.current.add(id);
+      if (mustResetUnsettledSync) {
+        clearAuthIdentityState();
+      } else {
+        authEpochRef.current += 1;
+        syncRequestSeqRef.current += 1;
+        setPublishRequest(null);
+      }
+      return id;
+    },
+    [clearAuthIdentityState],
+  );
+
+  const completeAuthAttempt = useCallback(
+    async (
+      attemptId: number,
+      client: SupabaseClient | null,
+      result: AuthActionResult,
+    ): Promise<AuthActionResult> => {
+      if (attemptId !== authAttemptSeqRef.current || authAttemptRef.current?.id !== attemptId) {
+        if (result.ok) {
+          await handleStaleAuthResult(client, result);
+          return { ok: false, message: "登录状态已变化，请重新登录" };
+        }
+        if (!activeSessionRef.current && !authAttemptRef.current && !authRecoveryRef.current) {
+          await cleanupFailedLoginAttempt(attemptId, client, null);
+        }
+        return result;
+      }
+      if (result.ok && result.session) {
+        const synced = await syncAuthSession(result.session, { attemptId });
+        if (!synced) {
+          await cleanupFailedLoginAttempt(attemptId, client, result.session);
+          return { ok: false, message: "登录状态已变化，请重新登录" };
+        }
+        return result;
+      }
+      if (!result.ok) {
+        await cleanupFailedLoginAttempt(attemptId, client, result.session ?? null);
+      }
+      return result;
+    },
+    [cleanupFailedLoginAttempt, handleStaleAuthResult, syncAuthSession],
+  );
+
+  const handleAuthDialogClose = useCallback(() => {
+    const pending = authAttemptRef.current;
+    if (!pending) {
+      // Merely opening/closing the auth dialog (e.g. the login-required prompt opened by a
+      // pending copy or the account button) is not a login attempt cancellation: preserve
+      // both the startup trust generation (so a valid delayed persisted session can still
+      // sync) and any pending copy action (closing the prompt is not revoking a login).
+      setAuthDialogOpen(false);
+      return;
+    }
+    bootstrapEpochRef.current += 1;
+    if (pending.syncStarted && profileReadyRef.current) {
+      // The login already reached a verified profile; a forced close from resume/copy
+      // must not roll back the completed session.
+      setAuthDialogOpen(false);
+      return;
+    }
+    authAttemptSeqRef.current += 1;
+    authAttemptRef.current = null;
+    if (pending.syncStarted) {
+      clearAuthIdentityState();
+      const canceledEpoch = authEpochRef.current;
+      const client = supabaseRef.current;
+      if (client) {
+        void (async () => {
+          try {
+            if (authEpochRef.current !== canceledEpoch) {
+              return;
+            }
+            if (profileReadyRef.current || activeSessionRef.current || authAttemptRef.current) {
+              return;
+            }
+            const stored = await readClientSession(client);
+            if (!stored?.user?.id) {
+              return;
+            }
+            await revokeStoredAuthSession(
+              client,
+              buildSessionRemovalMatch([stored], [stored.access_token ?? ""]),
+            );
+            await discardStoredSessionIfMatches(
+              client,
+              buildSessionRemovalMatch([stored]),
+              () =>
+                authEpochRef.current === canceledEpoch &&
+                !profileReadyRef.current &&
+                !activeSessionRef.current &&
+                !authAttemptRef.current,
+            );
+          } catch {
+            // Best-effort cleanup of a canceled login session.
+          }
+        })();
+      }
+    } else {
+      authEpochRef.current += 1;
+      syncRequestSeqRef.current += 1;
+      setPublishRequest(null);
+    }
+    setAuthDialogOpen(false);
+  }, [clearAuthIdentityState, discardStoredSessionIfMatches]);
+  handleAuthDialogCloseRef.current = handleAuthDialogClose;
+
   const handleCopyRequest = useCallback(
     async (input: CopyRequestInput) => {
       const gate = gateCopyRequest(quotaStateRef.current, input);
+      latestCopyActionIdRef.current = gate.pending.actionId;
       if (gate.kind === "login-required") {
         commitQuotaState(() => gate.state);
         setAuthDialogOpen(true);
@@ -728,19 +2250,63 @@ export function App() {
         return;
       }
       const pending = gate.pending;
-      await copyGuardRef.current.run(
-        `copy:${pending.effectSlug}:${pending.copyKind}:${pending.content.length}`,
-        async () => {
-          const result = await executeQuotaCopy(quotaStateRef.current, pending, {
-            client: supabaseRef.current as unknown as SupabaseRpcLike | null,
-            writeClipboard: writeClipboardText,
-            isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
-          });
-          applyCopyResult(result, pending);
-        },
+      // A manual authenticated copy becomes the current pending action immediately: it
+      // supersedes any older un-dispatched pending action (so a later resume cannot replay
+      // the old one) and lets a single-flight-busy request drain after the current owner.
+      commitQuotaState(
+        (prev) => (prev.pending?.actionId === pending.actionId ? prev : { ...prev, pending }),
+        { bumpVersion: false },
       );
+      await runCopyGuarded(`copy:${pending.actionId}`, async () => {
+        if (copyActionLedgerRef.current.has(pending.actionId)) {
+          return;
+        }
+        const verified = await resolveCopyIdentity();
+        if (!verified.ok) {
+          // Only the still-current, latest un-settled copy action may apply a verification
+          // failure writeback. A superseded older click must never overwrite a newer pending
+          // action (or resurrect itself after the newer action settled).
+          if (latestCopyActionIdRef.current !== pending.actionId) {
+            return;
+          }
+          if (copyActionLedgerRef.current.has(pending.actionId)) {
+            return;
+          }
+          commitQuotaState((prev) => {
+            if (prev.pending?.actionId !== pending.actionId) {
+              return prev;
+            }
+            return prev.authenticated && prev.userId ? { ...prev, pending } : prev;
+          });
+          if (quotaStateRef.current.pending?.actionId !== pending.actionId) {
+            return;
+          }
+          pushStatusToast("info", "登录状态正在确认", "请稍候后再复制，当前参数已暂存");
+          return;
+        }
+        const { identity } = verified;
+        const result = await executeQuotaCopy(quotaStateRef.current, pending, {
+          client: supabaseRef.current as unknown as SupabaseRpcLike | null,
+          writeClipboard: writeClipboardText,
+          isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
+          accessToken: identity.accessToken,
+          verifyIdentity: () => verifyCopyIdentityCurrent(identity),
+          beforeConsume: () => {
+            markCopyActionDispatched(pending.actionId);
+          },
+        });
+        finalizeCopyResult(pending, identity, result);
+      });
     },
-    [applyCopyResult, commitQuotaState, pushStatusToast],
+    [
+      commitQuotaState,
+      finalizeCopyResult,
+      markCopyActionDispatched,
+      pushStatusToast,
+      resolveCopyIdentity,
+      runCopyGuarded,
+      verifyCopyIdentityCurrent,
+    ],
   );
 
   const handleSendEmailOtp = useCallback(async (email: string): Promise<AuthActionResult> => {
@@ -748,6 +2314,9 @@ export function App() {
     if (!client) {
       return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
     }
+    // Requesting an email OTP is an explicit interactive login attempt request: it
+    // supersedes startup bootstrap trust even though no session exists until verification.
+    bootstrapEpochRef.current += 1;
     return sendEmailOtp(client, email);
   }, []);
 
@@ -757,13 +2326,25 @@ export function App() {
       if (!client) {
         return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
       }
-      const result = await verifyEmailOtp(client, email, token);
-      if (result.ok && result.session) {
-        await syncAuthSession(result.session);
+      const attemptId = beginAuthAttempt(email, "otp");
+      try {
+        const result = await verifyEmailOtp(client, email, token);
+        return await completeAuthAttempt(attemptId, client, result);
+      } finally {
+        authAttemptsInFlightRef.current.delete(attemptId);
+        if (authAttemptRef.current?.id === attemptId) {
+          authAttemptRef.current = null;
+        }
+        if (
+          authAttemptsInFlightRef.current.size === 0 &&
+          !authAttemptRef.current &&
+          !authRecoveryRef.current
+        ) {
+          void resumePendingCopy();
+        }
       }
-      return result;
     },
-    [syncAuthSession],
+    [beginAuthAttempt, completeAuthAttempt, resumePendingCopy],
   );
 
   const handlePasswordSignIn = useCallback(
@@ -772,13 +2353,25 @@ export function App() {
       if (!client) {
         return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
       }
-      const result = await signInWithPassword(client, email, password);
-      if (result.ok && result.session) {
-        await syncAuthSession(result.session);
+      const attemptId = beginAuthAttempt(email, "password");
+      try {
+        const result = await signInWithPassword(client, email, password);
+        return await completeAuthAttempt(attemptId, client, result);
+      } finally {
+        authAttemptsInFlightRef.current.delete(attemptId);
+        if (authAttemptRef.current?.id === attemptId) {
+          authAttemptRef.current = null;
+        }
+        if (
+          authAttemptsInFlightRef.current.size === 0 &&
+          !authAttemptRef.current &&
+          !authRecoveryRef.current
+        ) {
+          void resumePendingCopy();
+        }
       }
-      return result;
     },
-    [syncAuthSession],
+    [beginAuthAttempt, completeAuthAttempt, resumePendingCopy],
   );
 
   const handlePasswordSignUp = useCallback(
@@ -787,13 +2380,25 @@ export function App() {
       if (!client) {
         return { ok: false, message: SUPABASE_UNCONFIGURED_MESSAGE };
       }
-      const result = await signUpWithPassword(client, email, password);
-      if (result.ok && result.session) {
-        await syncAuthSession(result.session);
+      const attemptId = beginAuthAttempt(email, "signup");
+      try {
+        const result = await signUpWithPassword(client, email, password);
+        return await completeAuthAttempt(attemptId, client, result);
+      } finally {
+        authAttemptsInFlightRef.current.delete(attemptId);
+        if (authAttemptRef.current?.id === attemptId) {
+          authAttemptRef.current = null;
+        }
+        if (
+          authAttemptsInFlightRef.current.size === 0 &&
+          !authAttemptRef.current &&
+          !authRecoveryRef.current
+        ) {
+          void resumePendingCopy();
+        }
       }
-      return result;
     },
-    [syncAuthSession],
+    [beginAuthAttempt, completeAuthAttempt, resumePendingCopy],
   );
 
   const handleGitHubSignIn = useCallback(async (): Promise<AuthActionResult> => {
@@ -804,21 +2409,72 @@ export function App() {
     if (!hasHostBridge()) {
       return { ok: false, message: "桌面端桥接不可用，无法发起 GitHub 登录" };
     }
-    const result = await signInWithGitHub(client, getHostBridge().auth);
-    if (result.ok && result.session) {
-      await syncAuthSession(result.session);
+    const attemptId = beginAuthAttempt(null, "github");
+    try {
+      const result = await signInWithGitHub(client, getHostBridge().auth);
+      return await completeAuthAttempt(attemptId, client, result);
+    } finally {
+      authAttemptsInFlightRef.current.delete(attemptId);
+      if (authAttemptRef.current?.id === attemptId) {
+        authAttemptRef.current = null;
+      }
+      if (
+        authAttemptsInFlightRef.current.size === 0 &&
+        !authAttemptRef.current &&
+        !authRecoveryRef.current
+      ) {
+        void resumePendingCopy();
+      }
     }
-    return result;
-  }, [syncAuthSession]);
+  }, [beginAuthAttempt, completeAuthAttempt, resumePendingCopy]);
 
   const handleCancelGitHub = useCallback(async () => {
-    if (!hasHostBridge()) {
+    bootstrapEpochRef.current += 1;
+    const pending = authAttemptRef.current;
+    let canceledEpoch = authEpochRef.current;
+    if (pending) {
+      authAttemptSeqRef.current += 1;
+      authAttemptRef.current = null;
+      if (pending.syncStarted) {
+        clearAuthIdentityState();
+      } else {
+        authEpochRef.current += 1;
+        syncRequestSeqRef.current += 1;
+        setPublishRequest(null);
+      }
+      canceledEpoch = authEpochRef.current;
+    }
+    if (hasHostBridge()) {
+      await cancelGitHubSignIn(getHostBridge().auth);
+    }
+    const client = supabaseRef.current;
+    if (!client || authEpochRef.current !== canceledEpoch) {
       return;
     }
-    await cancelGitHubSignIn(getHostBridge().auth);
-  }, []);
+    try {
+      const actualSession = await readClientSession(client);
+      if (authEpochRef.current !== canceledEpoch) {
+        return;
+      }
+      const actualId = actualSession?.user?.id ?? null;
+      if (actualId && activeSessionRef.current?.user.id !== actualId) {
+        void handleUnexpectedSession(client, actualId, { silent: true });
+      }
+    } catch {
+      // A late exchange result or auth event will reconcile the same session.
+    }
+  }, [clearAuthIdentityState, handleUnexpectedSession]);
 
   const handleSignOut = useCallback(async () => {
+    bootstrapEpochRef.current += 1;
+    authAttemptSeqRef.current += 1;
+    authAttemptRef.current = null;
+    authEpochRef.current += 1;
+    syncRequestSeqRef.current += 1;
+    profileReadyRef.current = false;
+    activeSessionRef.current = null;
+    activeSessionTokenRef.current = "";
+    setPublishRequest(null);
     const client = supabaseRef.current;
     const bridge = hasHostBridge() ? getHostBridge() : null;
     await signOutAccount(client, bridge ? () => bridge.auth.storageClear() : null);
@@ -826,6 +2482,7 @@ export function App() {
     setAccountPopoverOpen(false);
     setAuthDialogOpen(false);
     setZeroQuotaOpen(false);
+    setPublishRequest(null);
     commitQuotaState((prev) =>
       createInitialQuotaState({
         offline: prev.offline,
@@ -861,6 +2518,108 @@ export function App() {
       };
     }
 
+    // Register the auth listener before any storage readback/initial sync so SDK
+    // initialization refresh/cleanup events (SIGNED_OUT, TOKEN_REFRESHED, INITIAL_SESSION)
+    // are never missed while the initial read or profile sync is in flight.
+    // `bootstrapComplete` marks the end of the initial persisted-session readback. Before
+    // that boundary the real SDK's initialize() may deliver a SIGNED_IN for a valid
+    // persisted session before our readback establishes the active identity; such a
+    // bootstrap SIGNED_IN is a trusted session event (coordinated through syncAuthSession),
+    // not an unexpected late/external session that may delete the stored session.
+    let bootstrapComplete = false;
+    const bootstrapEpoch = bootstrapEpochRef.current;
+    const isBootstrapEpochCurrent = () => bootstrapEpochRef.current === bootstrapEpoch;
+    const { data: subscription } = client.auth.onAuthStateChange((event, session) => {
+      if (disposed) {
+        return;
+      }
+      if (event === "SIGNED_OUT") {
+        if (authRecoverySigningOutRef.current) {
+          return;
+        }
+        authEpochRef.current += 1;
+        syncRequestSeqRef.current += 1;
+        profileReadyRef.current = false;
+        activeSessionRef.current = null;
+        activeSessionTokenRef.current = "";
+        setPublishRequest(null);
+        setAuthStatus("unauthenticated");
+        commitQuotaState((prev) =>
+          createInitialQuotaState({
+            offline: prev.offline,
+            storageMode: prev.storageMode,
+            pending: null,
+          }),
+        );
+        return;
+      }
+      const user = session?.user;
+      if (!user) {
+        return;
+      }
+      if (event === "SIGNED_IN") {
+        for (const targetUserId of lateRestoreEntriesRef.current.values()) {
+          if (targetUserId === user.id) {
+            // A timed-out recovery setSession is still settling; its continuation will
+            // clear this stale target session or re-assert the newer active session.
+            return;
+          }
+        }
+      }
+      const active = activeSessionRef.current;
+      if (active && active.user.id === user.id) {
+        const token = session.access_token ?? "";
+        const tokenChanged = activeSessionTokenRef.current !== token;
+        if (
+          event === "TOKEN_REFRESHED" ||
+          event === "USER_UPDATED" ||
+          (event === "SIGNED_IN" && tokenChanged)
+        ) {
+          if (profileReadyRef.current) {
+            authEpochRef.current += 1;
+            setPublishRequest(null);
+          }
+          activeSessionRef.current = session;
+          activeSessionTokenRef.current = token;
+        }
+        return;
+      }
+      if (authAttemptRef.current) {
+        // Login attempts are completed only by their own result (completeAuthAttempt),
+        // never by wildcard-matching a SIGNED_IN event to a pending GitHub/password attempt.
+        return;
+      }
+      if (authRecoveryRef.current) {
+        return;
+      }
+      const bootstrapTrusted = isBootstrapEpochCurrent() && !bootstrapComplete;
+      const bootstrapSignedIn = event === "SIGNED_IN" && bootstrapTrusted;
+      if (event === "INITIAL_SESSION" || event === "TOKEN_REFRESHED" || bootstrapSignedIn) {
+        if (!isBootstrapEpochCurrent()) {
+          // Interactive login/cancel/sign-out superseded the original startup generation:
+          // an INITIAL_SESSION/TOKEN_REFRESHED/SIGNED_IN event from a canceled/stale attempt
+          // is never trusted as a bootstrap session.
+          void handleUnexpectedSession(client, user.id);
+          return;
+        }
+        if (activeSessionRef.current || quotaStateRef.current.authenticated) {
+          void handleUnexpectedSession(client, user.id);
+          return;
+        }
+        // A successful SDK refresh (including one started from an expired persisted
+        // session at startup) or the SDK's initialize() recovery of a valid persisted
+        // session establishes the session normally. Expired sessions are still rejected
+        // synchronously at the syncAuthSession entry.
+        void syncAuthSession(session);
+        return;
+      }
+      // A late/canceled login or external session event not initiated by the active attempt.
+      void handleUnexpectedSession(client, user.id);
+    });
+    unsubscribe = () => {
+      subscription.subscription.unsubscribe();
+    };
+
     void (async () => {
       if (hasHostBridge()) {
         try {
@@ -875,53 +2634,94 @@ export function App() {
         }
       }
       try {
-        const { data } = await client.auth.getSession();
+        const initialRead = await readClientSessionDetails(client);
         if (disposed) {
           return;
         }
-        if (data.session?.user) {
-          await syncAuthSession(data.session);
-        } else {
+        if (!isBootstrapEpochCurrent() || authAttemptRef.current) {
+          // An interactive login attempt/cancel superseded this startup generation: a late
+          // initial readback must never be treated as a trusted startup session or clobber
+          // the interactive flow's identity/storage state.
+          return;
+        }
+        if (!initialRead.authoritative) {
+          // Transient readback failure (IPC error/unparseable slot): keep bootstrap trust
+          // open rather than marking initialization complete. A later SDK initialize()
+          // event carrying a valid persisted session is then reconciled normally instead
+          // of being treated as an unexpected late session and cleaned up.
+          if (
+            !activeSessionRef.current &&
+            !quotaStateRef.current.authenticated &&
+            !authAttemptRef.current
+          ) {
+            setAuthStatus("unauthenticated");
+          }
+          return;
+        }
+        // Authoritative initial readback is now complete: subsequent SIGNED_IN events (late
+        // logins, external session switches) are reconciled through unexpected-session
+        // recovery again instead of being trusted as bootstrap events.
+        bootstrapComplete = true;
+        const initialSession = initialRead.session;
+        if (initialSession?.user) {
+          if (isSessionExpired(initialSession)) {
+            // Do not sync an expired persisted session as authenticated (it must never
+            // surface as authenticated Free 0). Keep the raw slot untouched for the SDK to
+            // refresh/clean up and reconcile through the auth listener; do not clobber a
+            // valid session that an auth event already established.
+            if (
+              !activeSessionRef.current &&
+              !quotaStateRef.current.authenticated &&
+              !authAttemptRef.current
+            ) {
+              clearAuthIdentityState();
+            }
+          } else {
+            const active = activeSessionRef.current;
+            const initialToken = initialSession.access_token ?? "";
+            if (
+              active &&
+              (active.user.id !== initialSession.user.id ||
+                activeSessionTokenRef.current !== initialToken)
+            ) {
+              // An early bootstrap auth event established a newer/different active session
+              // while this readback was in flight: never overwrite it with a stale readback.
+              return;
+            }
+            if (
+              active &&
+              active.user.id === initialSession.user.id &&
+              activeSessionTokenRef.current === initialToken
+            ) {
+              // Already synced from the same bootstrap session event; nothing to redo.
+              return;
+            }
+            await syncAuthSession(initialSession);
+          }
+        } else if (
+          !activeSessionRef.current &&
+          !quotaStateRef.current.authenticated &&
+          !authAttemptRef.current
+        ) {
+          // A bootstrap SIGNED_IN event may already have established the validated
+          // session while this read returned nothing/stale; never clobber it.
           setAuthStatus("unauthenticated");
         }
       } catch (error) {
-        if (!disposed) {
-          setAuthStatus("unauthenticated");
+        if (!disposed && isBootstrapEpochCurrent() && !authAttemptRef.current) {
+          // Keep bootstrap trust open on failure so delayed SDK initialization events can
+          // still establish the valid persisted session.
+          bootstrapComplete = false;
+          if (
+            !activeSessionRef.current &&
+            !quotaStateRef.current.authenticated &&
+            !authAttemptRef.current
+          ) {
+            setAuthStatus("unauthenticated");
+          }
           pushStatusToast("error", "读取账号会话失败", normalizeSupabaseError(error).message);
         }
       }
-      if (disposed) {
-        return;
-      }
-      const { data: subscription } = client.auth.onAuthStateChange((event, session) => {
-        if (disposed) {
-          return;
-        }
-        if (event === "SIGNED_OUT") {
-          setAuthStatus("unauthenticated");
-          commitQuotaState((prev) =>
-            createInitialQuotaState({
-              offline: prev.offline,
-              storageMode: prev.storageMode,
-              pending: null,
-            }),
-          );
-          return;
-        }
-        if (session?.user) {
-          if (
-            event === "TOKEN_REFRESHED" &&
-            quotaStateRef.current.authenticated &&
-            quotaStateRef.current.userId === session.user.id
-          ) {
-            return;
-          }
-          void syncAuthSession(session);
-        }
-      });
-      unsubscribe = () => {
-        subscription.subscription.unsubscribe();
-      };
     })();
 
     return () => {
@@ -930,7 +2730,13 @@ export function App() {
       window.removeEventListener("online", updateOnlineState);
       window.removeEventListener("offline", updateOnlineState);
     };
-  }, [commitQuotaState, pushStatusToast, syncAuthSession]);
+  }, [
+    clearAuthIdentityState,
+    commitQuotaState,
+    handleUnexpectedSession,
+    pushStatusToast,
+    syncAuthSession,
+  ]);
 
   // Hydrate authoritative host theme (Electron main settings.json) on mount before writing back
   useEffect(() => {
@@ -3247,12 +5053,322 @@ export function App() {
     setActiveView("lab");
   }, []);
 
-  const openPublishDrawer = useCallback(
-    (defaults?: { defaultName?: string; effectId?: string; accentHex?: string | null }) => {
-      setPublishDefaults(defaults ?? {});
-      setPublishDrawerOpen(true);
+  const getPublicationContext = useCallback((): PublicationContext => {
+    const slug = selectedComponentSlugRef.current;
+    const meta = componentsRef.current.find((entry) => entry.slug === slug);
+    const quota = quotaStateRef.current;
+    const publishIdentityReady = quota.authenticated && profileReadyRef.current;
+    return {
+      source: publicationSourceRef.current,
+      userId: publishIdentityReady ? quota.userId : null,
+      authEpoch: authEpochRef.current,
+      session: sessionRef.current,
+      slug,
+      version: meta?.version ?? 0,
+      instanceUid: meta?.instanceUid,
+    };
+  }, []);
+  const openPublishDrawer = useCallback(() => {
+    const current = getPublicationContext();
+    if (!current.source) {
+      pushStatusToast("info", "请先打开本地组件或特效", "内置开关请先另存为新组件");
+      return;
+    }
+    setPublishRequest(current);
+  }, [getPublicationContext, pushStatusToast]);
+  useEffect(() => {
+    if (
+      publishRequest &&
+      (publishRequest.userId !==
+        (quotaState.authenticated && profileReadyRef.current ? quotaState.userId : null) ||
+        publishRequest.session?.vaultInstanceKey !== currentSession?.vaultInstanceKey ||
+        publishRequest.session?.vaultEpoch !== currentSession?.vaultEpoch ||
+        (publishRequest.source?.kind === "workshop" &&
+          (publishRequest.slug !== selectedComponentSlug ||
+            publishRequest.version !== selectedComponentVersion ||
+            publishRequest.instanceUid !== selectedInstance)))
+    )
+      setPublishRequest(null);
+  }, [
+    publishRequest,
+    quotaState.authenticated,
+    quotaState.userId,
+    currentSession,
+    selectedComponentSlug,
+    selectedComponentVersion,
+    selectedInstance,
+  ]);
+
+  const isPublishIdentityCurrent = useCallback(
+    (identity: { userId: string; accessToken: string; epoch: number }): boolean =>
+      authEpochRef.current === identity.epoch &&
+      authAttemptsInFlightRef.current.size === 0 &&
+      profileReadyRef.current &&
+      quotaStateRef.current.authenticated &&
+      quotaStateRef.current.userId === identity.userId &&
+      activeSessionRef.current?.user.id === identity.userId &&
+      activeSessionTokenRef.current === identity.accessToken,
+    [],
+  );
+
+  const verifyPublishIdentity = useCallback(
+    async (
+      expectedUserId: string,
+      expectedEpoch: number | undefined,
+      client: SupabaseClient,
+    ): Promise<
+      | { ok: true; identity: { userId: string; accessToken: string; epoch: number } }
+      | { ok: false; actualUserId: string | null; readFailed?: boolean }
+    > => {
+      const state = quotaStateRef.current;
+      if (
+        !state.authenticated ||
+        state.userId !== expectedUserId ||
+        expectedEpoch !== authEpochRef.current ||
+        !profileReadyRef.current ||
+        authAttemptsInFlightRef.current.size > 0
+      ) {
+        return { ok: false, actualUserId: state.userId };
+      }
+      let actualSession: Session | null = null;
+      let readFailed = false;
+      try {
+        const read = await readClientSessionDetails(client);
+        actualSession = read.session;
+        readFailed = read.readFailed;
+      } catch {
+        actualSession = null;
+        readFailed = true;
+      }
+      if (readFailed) {
+        // A storage read failure is an uncertain verification result, not a different
+        // account/session: fail closed without triggering unexpected-session cleanup of A.
+        return { ok: false, actualUserId: state.userId, readFailed: true };
+      }
+      const actualUserId = actualSession?.user?.id ?? null;
+      const after = quotaStateRef.current;
+      if (
+        actualUserId !== expectedUserId ||
+        expectedEpoch !== authEpochRef.current ||
+        !profileReadyRef.current ||
+        !after.authenticated ||
+        after.userId !== expectedUserId ||
+        authAttemptsInFlightRef.current.size > 0 ||
+        activeSessionRef.current?.user.id !== expectedUserId ||
+        !actualSession?.access_token ||
+        isSessionExpired(actualSession)
+      ) {
+        return { ok: false, actualUserId };
+      }
+      return {
+        ok: true,
+        identity: {
+          userId: expectedUserId,
+          accessToken: actualSession.access_token,
+          epoch: authEpochRef.current,
+        },
+      };
     },
     [],
+  );
+
+  const handlePublishList = useCallback(async () => {
+    const request = publishRequest;
+    const client = supabaseRef.current;
+    if (!request?.userId || !client) {
+      return {
+        ok: false as const,
+        error: {
+          kind: "unknown" as const,
+          code: "SUPABASE_UNCONFIGURED",
+          message: "账号服务暂不可用，无法读取我的社区作品",
+        },
+      };
+    }
+    if (!isCurrentPublication(request, getPublicationContext())) {
+      setPublishRequest(null);
+      pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后再读取稿件");
+      return {
+        ok: false as const,
+        error: {
+          kind: "unknown" as const,
+          code: PublishRejectCode.STATE_CHANGED,
+          message: PUBLISH_REJECT_MESSAGES[PublishRejectCode.STATE_CHANGED],
+        },
+      };
+    }
+    const check = await verifyPublishIdentity(request.userId, request.authEpoch, client);
+    if (!check.ok) {
+      setPublishRequest(null);
+      if (check.readFailed) {
+        pushStatusToast("info", "登录状态正在确认", "暂时无法读取账号存储，请稍候后再读取稿件");
+      } else if (check.actualUserId !== request.userId) {
+        void handleUnexpectedSession(client, check.actualUserId);
+      } else {
+        pushStatusToast(
+          "info",
+          "登录状态已变化",
+          authAttemptsInFlightRef.current.size > 0
+            ? "正在取消旧登录，请稍候后再读取稿件"
+            : "请重新确认登录状态后再读取稿件",
+        );
+      }
+      return {
+        ok: false as const,
+        error: {
+          kind: "unknown" as const,
+          code: PublishRejectCode.STATE_CHANGED,
+          message: PUBLISH_REJECT_MESSAGES[PublishRejectCode.STATE_CHANGED],
+        },
+      };
+    }
+    if (
+      !isPublishIdentityCurrent(check.identity) ||
+      !isCurrentPublication(request, getPublicationContext())
+    ) {
+      setPublishRequest(null);
+      pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后再读取稿件");
+      return {
+        ok: false as const,
+        error: {
+          kind: "unknown" as const,
+          code: PublishRejectCode.STATE_CHANGED,
+          message: PUBLISH_REJECT_MESSAGES[PublishRejectCode.STATE_CHANGED],
+        },
+      };
+    }
+    const result = await listMyCommunityEffects(client, request.userId, {
+      accessToken: check.identity.accessToken,
+    });
+    if (!isPublishIdentityCurrent(check.identity)) {
+      setPublishRequest(null);
+      pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后再读取稿件");
+      return {
+        ok: false as const,
+        error: {
+          kind: "unknown" as const,
+          code: PublishRejectCode.STATE_CHANGED,
+          message: PUBLISH_REJECT_MESSAGES[PublishRejectCode.STATE_CHANGED],
+        },
+      };
+    }
+    return result;
+  }, [
+    getPublicationContext,
+    handleUnexpectedSession,
+    isPublishIdentityCurrent,
+    publishRequest,
+    pushStatusToast,
+    verifyPublishIdentity,
+  ]);
+
+  const handlePublishSubmit = useCallback(
+    async (
+      payload: Exclude<Submission, { kind: "error" }>,
+    ): Promise<PublishCommunityEffectResult | UpdateCommunityEffectResult> => {
+      const rejected = (code: PublishRejectCode) => {
+        const message = PUBLISH_REJECT_MESSAGES[code];
+        return {
+          ok: false as const,
+          code,
+          message,
+          error: { kind: "rejected" as const, code, message },
+        };
+      };
+      const request = publishRequest;
+      const client = supabaseRef.current;
+      if (!request?.userId) {
+        return rejected(PublishRejectCode.AUTH_REQUIRED);
+      }
+      if (!client) {
+        setPublishRequest(null);
+        return {
+          ok: false as const,
+          code: "SUPABASE_UNCONFIGURED",
+          message: "账号服务暂不可用，无法发布",
+          error: {
+            kind: "unconfigured" as const,
+            code: "SUPABASE_UNCONFIGURED",
+            message: "账号服务暂不可用，无法发布",
+          },
+        };
+      }
+      if (!isCurrentPublication(request, getPublicationContext())) {
+        setPublishRequest(null);
+        pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后再提交发布");
+        return rejected(PublishRejectCode.STATE_CHANGED);
+      }
+      const check = await verifyPublishIdentity(request.userId, request.authEpoch, client);
+      if (!check.ok) {
+        setPublishRequest(null);
+        if (check.readFailed) {
+          pushStatusToast("info", "登录状态正在确认", "暂时无法读取账号存储，请稍候后再提交发布");
+        } else if (check.actualUserId !== request.userId) {
+          void handleUnexpectedSession(client, check.actualUserId);
+        } else {
+          pushStatusToast(
+            "info",
+            "登录状态已变化",
+            authAttemptsInFlightRef.current.size > 0
+              ? "正在取消旧登录，请稍候后再提交发布"
+              : "请重新确认登录状态后再提交发布",
+          );
+        }
+        return rejected(PublishRejectCode.STATE_CHANGED);
+      }
+      // Re-check the full publication snapshot and pinned identity after async verification.
+      if (
+        !isPublishIdentityCurrent(check.identity) ||
+        !isCurrentPublication(request, getPublicationContext())
+      ) {
+        setPublishRequest(null);
+        pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后再提交发布");
+        return rejected(PublishRejectCode.STATE_CHANGED);
+      }
+      const identity = check.identity;
+      const expectedUserId = identity.userId;
+      const expectedEpoch = identity.epoch;
+      let result: PublishCommunityEffectResult | UpdateCommunityEffectResult;
+      try {
+        result =
+          payload.kind === "edit"
+            ? await updateMyCommunityEffect(client, payload.input, {
+                accessToken: identity.accessToken,
+              })
+            : await submitCommunityEffect(client, payload.input, {
+                accessToken: identity.accessToken,
+              });
+      } catch {
+        if (
+          !isPublishIdentityCurrent(identity) ||
+          !isCurrentPublication(request, getPublicationContext())
+        ) {
+          setPublishRequest(null);
+          return rejected(PublishRejectCode.STATE_CHANGED);
+        }
+        return rejected(PublishRejectCode.UNKNOWN);
+      }
+      if (
+        authEpochRef.current !== expectedEpoch ||
+        quotaStateRef.current.userId !== expectedUserId ||
+        !profileReadyRef.current ||
+        !isPublishIdentityCurrent(identity)
+      ) {
+        // Never apply an old identity's in-flight submit response to a new session.
+        setPublishRequest(null);
+        pushStatusToast("info", "登录状态已变化", "请重新确认登录状态后查看投稿结果");
+        return rejected(PublishRejectCode.INVALID_RESPONSE);
+      }
+      return result;
+    },
+    [
+      getPublicationContext,
+      handleUnexpectedSession,
+      isPublishIdentityCurrent,
+      publishRequest,
+      pushStatusToast,
+      verifyPublishIdentity,
+    ],
   );
 
   const shellAccount = useMemo(() => {
@@ -3327,11 +5443,8 @@ export function App() {
       setAuthDialogOpen(true);
       return;
     }
-    openPublishDrawer({
-      effectId: activeEffectId,
-      accentHex: labAccentOverride ?? vaultAccentHex,
-    });
-  }, [activeEffectId, labAccentOverride, openPublishDrawer, vaultAccentHex]);
+    openPublishDrawer();
+  }, [openPublishDrawer]);
 
   const vaultItems = useMemo(() => {
     if (supplementalItemsById.size === 0) return allInspirations;
@@ -4064,12 +6177,7 @@ export function App() {
               setAuthDialogOpen(true);
             }
           }}
-          onPublishComponent={() =>
-            openPublishDrawer({
-              effectId: activeEffectId,
-              accentHex: labAccentOverride ?? vaultAccentHex,
-            })
-          }
+          onPublishComponent={openPublishDrawer}
           onOpenVault={() => setSettingsDrawerOpen(true)}
           onOpenSettings={() => setSettingsDrawerOpen(true)}
           paletteOpen={paletteOpen}
@@ -4183,6 +6291,7 @@ export function App() {
               <ExploreView onOpenEffect={handleOpenEffect} className="h-full" />
             ) : activeView === "lab" ? (
               <EffectLabView
+                publicationSourceRef={publicationSourceRef}
                 effectId={activeEffectId}
                 vaultAccentHex={labAccentOverride ?? vaultAccentHex}
                 tasteSummary={labTasteSummaryOverride ?? vaultTasteSummary}
@@ -4231,9 +6340,8 @@ export function App() {
                         session={currentSession}
                         prefillSourceId={replicateSeedSourceId}
                         initialReferenceInspiration={studioReference}
-                        onOpenPublishDrawer={(defaultName) =>
-                          openPublishDrawer({ defaultName, accentHex: vaultAccentHex })
-                        }
+                        publicationSourceRef={publicationSourceRef}
+                        onOpenPublishDrawer={openPublishDrawer}
                       />
                     </Suspense>
                   </PanelErrorBoundary>
@@ -4489,9 +6597,8 @@ export function App() {
                 session={currentSession}
                 prefillSourceId={replicateSeedSourceId}
                 initialReferenceInspiration={studioReference}
-                onOpenPublishDrawer={(defaultName) =>
-                  openPublishDrawer({ defaultName, accentHex: vaultAccentHex })
-                }
+                publicationSourceRef={publicationSourceRef}
+                onOpenPublishDrawer={openPublishDrawer}
                 getThumbUrl={getThumbForSize}
                 getBlobUrl={getBlobUrl}
                 onOpenAsset={(id) => {
@@ -4891,47 +6998,22 @@ export function App() {
       )}
 
       {/* Community Publish Drawer */}
-      {publishDrawerOpen && (
+      {publishRequest && (
         <PanelErrorBoundary
           panelName="发布组件"
           variant="overlay"
-          onClose={() => setPublishDrawerOpen(false)}
+          onClose={() => setPublishRequest(null)}
         >
           <Suspense fallback={null}>
             <PublishComponentDrawer
-              open={publishDrawerOpen}
-              defaultName={publishDefaults.defaultName}
-              effectId={publishDefaults.effectId}
-              accentHex={publishDefaults.accentHex ?? vaultAccentHex}
+              open
+              request={publishRequest}
+              current={getPublicationContext}
+              onList={handlePublishList}
+              onSubmit={handlePublishSubmit}
               accountMode={quotaState.mode}
               offline={quotaState.offline}
-              onClose={() => setPublishDrawerOpen(false)}
-              onToast={pushStatusToast}
-              onPublish={async (payload) => {
-                const current = quotaStateRef.current;
-                if (!current.authenticated || !current.userId) {
-                  throw new Error("请先登录账号后再提交发布");
-                }
-                if (current.offline) {
-                  throw new Error("当前离线或无法连接账号服务，请联网后重试");
-                }
-                const client = supabaseRef.current;
-                if (!client) {
-                  throw new Error(SUPABASE_UNCONFIGURED_MESSAGE);
-                }
-                const result = await submitCommunityEffect(client, {
-                  userId: current.userId,
-                  effectId: publishDefaults.effectId ?? payload.effectId,
-                  name: payload.name,
-                  summary: payload.summary,
-                  tags: payload.tags,
-                  params: payload.params,
-                  accentHex: payload.accentHex,
-                });
-                if (!result.ok) {
-                  throw new Error(result.error.message);
-                }
-              }}
+              onClose={() => setPublishRequest(null)}
             />
           </Suspense>
         </PanelErrorBoundary>
@@ -4943,7 +7025,7 @@ export function App() {
         configured={supabase !== null}
         storageMode={quotaState.storageMode}
         offline={quotaState.offline}
-        onClose={() => setAuthDialogOpen(false)}
+        onClose={handleAuthDialogClose}
         onSendEmailOtp={handleSendEmailOtp}
         onVerifyEmailOtp={handleVerifyEmailOtp}
         onSignInWithPassword={handlePasswordSignIn}

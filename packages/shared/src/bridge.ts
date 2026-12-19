@@ -1,3 +1,4 @@
+import type { AuthSessionRemovalMatch, AuthStorageRemovalResult } from "./auth-session-match.js";
 import type { ThumbSize } from "./constants.js";
 import type {
   AiJobRecord,
@@ -159,6 +160,14 @@ export interface BowerHostBridge {
     storageGetItem(key: string): Promise<string | null>;
     storageSetItem(key: string, value: string): Promise<void>;
     storageRemoveItem(key: string): Promise<void>;
+    storageRemoveSessionIfMatches(
+      key: string,
+      match: AuthSessionRemovalMatch,
+    ): Promise<AuthStorageRemovalResult>;
+    storageRegisterSessionRevocation(
+      key: string,
+      match: AuthSessionRemovalMatch,
+    ): Promise<AuthStorageRemovalResult>;
     storageClear(): Promise<void>;
     storageStatus(): Promise<AuthStorageStatus>;
     startOAuth(): Promise<AuthStartOAuthResult>;

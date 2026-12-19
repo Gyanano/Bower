@@ -219,6 +219,7 @@ describe("Stage 5A real Supabase auth + atomic quota state", () => {
     expect(gated.kind).toBe("login-required");
     if (gated.kind !== "login-required") throw new Error("expected login gate");
     expect(gated.pending).toEqual({
+      actionId: expect.any(String),
       effectSlug: "darkroom-compare-curtain",
       copyKind: "react",
       sourceApp: "desktop",
@@ -256,6 +257,7 @@ describe("Stage 5A real Supabase auth + atomic quota state", () => {
       bonusQuota: 0,
     });
     const pending = {
+      actionId: "copy-action-effect-lab-unit",
       effectSlug: "darkroom-compare-curtain",
       copyKind: "prompt" as const,
       sourceApp: "desktop" as const,
@@ -321,6 +323,7 @@ describe("Stage 5A real Supabase auth + atomic quota state", () => {
     const result = await executeQuotaCopy(
       state,
       {
+        actionId: "copy-action-effect-lab-pro",
         effectSlug: "magnetic-dock-pill",
         copyKind: "react",
         sourceApp: "desktop",
@@ -343,6 +346,7 @@ describe("Stage 5A real Supabase auth + atomic quota state", () => {
     const result = await executeQuotaCopy(
       state,
       {
+        actionId: "copy-action-effect-lab-offline",
         effectSlug: "chromatic-reveal-text",
         copyKind: "react",
         sourceApp: "desktop",
