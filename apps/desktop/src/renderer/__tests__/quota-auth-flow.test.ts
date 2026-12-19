@@ -57,6 +57,7 @@ import {
   createPkceSafeStorage,
   createPreloadStorageAdapter,
   createRendererSupabaseClient,
+  isSessionExpired,
   readStoredAuthSession,
   resolveSupabaseConfig,
   signOutLocalSessionIfSessionMatches,
@@ -2134,16 +2135,62 @@ function createAtomicBridgeHarness(options?: {
   };
 }
 
-function buildTestRendererClient(bridge: Pick<BowerHostBridge, "auth">): SupabaseClient {
+function buildTestRendererClient(
+  bridge: Pick<BowerHostBridge, "auth">,
+  fetchImpl: typeof fetch = okAuthFetch,
+): SupabaseClient {
   const client = createRendererSupabaseClient({
     config: TEST_SUPABASE_CONFIG,
     bridge,
-    fetch: okAuthFetch,
+    fetch: fetchImpl,
   });
   if (!client) {
     throw new Error("expected renderer client");
   }
   return client;
+}
+
+function makeExpiredStoredSession(userId: string, sessionId: string, label: string) {
+  const now = Math.floor(Date.now() / 1000);
+  const session = makeStoredSession(userId, sessionId, label);
+  session.access_token = makeSessionJwt(
+    { sub: userId, session_id: sessionId, exp: now - 3600 },
+    label,
+  );
+  session.expires_at = now - 3600;
+  return session;
+}
+
+const invalidGrantFetch = (async (input: RequestInfo | URL) => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (url.includes("/token")) {
+    return new Response(
+      JSON.stringify({
+        code: "invalid_grant",
+        error: "invalid_grant",
+        msg: "Invalid Refresh Token: Refresh Token Not Found",
+      }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    );
+  }
+  return new Response("{}", {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}) as typeof fetch;
+
+async function waitForCondition(
+  predicate: () => boolean,
+  message = "condition not met",
+  attempts = 200,
+): Promise<void> {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (predicate()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(message);
 }
 
 it("production adapter atomic removal preserves C written after async getItem read and before delete (B1)", async () => {
@@ -2469,6 +2516,305 @@ it("global signOut is serialized with guarded local cleanup and clears all own a
   expect(harness.store.get(userKey)).toBeUndefined();
   expect(harness.store.get(verifierKey)).toBeUndefined();
   expect(harness.legacyRemoveCalls).toContain(sessionKey);
+});
+
+it("real SDK failed refresh preserves malformed token-bearing session, -user and PKCE verifiers (M1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const verifierEntries = [
+    [`${sessionKey}-code-verifier`, JSON.stringify("verifier-legacy")],
+    [`${sessionKey}-flows-code-verifier`, JSON.stringify(["flow-1"])],
+    [`${sessionKey}-flow-flow1-code-verifier`, JSON.stringify("verifier-flow-1")],
+  ] as const;
+  const malformedRawValues = [
+    JSON.stringify({ access_token: "token-missing-fields" }),
+    JSON.stringify({ access_token: "token-missing-expires", refresh_token: "r" }),
+    JSON.stringify({ access_token: "token-bad-expires", refresh_token: "r", expires_at: "soon" }),
+    JSON.stringify({ access_token: "token-null-expires", refresh_token: "r", expires_at: null }),
+    JSON.stringify({
+      access_token: "token-bad-refresh",
+      refresh_token: 42,
+      expires_at: 9_999_999_999,
+    }),
+  ];
+  for (const raw of malformedRawValues) {
+    const harness = createAtomicBridgeHarness();
+    const userRaw = JSON.stringify({ user: { id: "user-a" } });
+    harness.store.set(sessionKey, raw);
+    harness.store.set(userKey, userRaw);
+    for (const [key, value] of verifierEntries) {
+      harness.store.set(key, value);
+    }
+    const client = buildTestRendererClient(harness.bridge, invalidGrantFetch);
+    const result = await client.auth.refreshSession({ refresh_token: "dead-refresh" });
+    expect(result.error).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Malformed-with-token raw must never be self-matched by no-context `_removeSession`.
+    expect(harness.store.get(sessionKey)).toBe(raw);
+    expect(harness.store.get(userKey)).toBe(userRaw);
+    for (const [key, value] of verifierEntries) {
+      expect(harness.store.get(key)).toBe(value);
+    }
+    expect(harness.legacyRemoveCalls).not.toContain(sessionKey);
+  }
+});
+
+it("real SDK expired session refresh failure preserves concurrently written OAuth PKCE verifiers (M1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const harness = createAtomicBridgeHarness();
+  const expiredA = makeExpiredStoredSession("user-a", "sess-a", "expired-a");
+  harness.store.set(sessionKey, JSON.stringify(expiredA));
+  harness.store.set(userKey, JSON.stringify({ user: expiredA.user }));
+  let releaseFetch!: () => void;
+  const fetchGate = new Promise<void>((resolve) => {
+    releaseFetch = resolve;
+  });
+  let signalStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    signalStarted = resolve;
+  });
+  const deferredInvalidGrantFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/token")) {
+      signalStarted();
+      await fetchGate;
+      return new Response(
+        JSON.stringify({
+          code: "invalid_grant",
+          error: "invalid_grant",
+          msg: "Invalid Refresh Token: Refresh Token Not Found",
+        }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("{}", {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  const client = buildTestRendererClient(harness.bridge, deferredInvalidGrantFetch);
+  const events: string[] = [];
+  const { data: subscription } = client.auth.onAuthStateChange((event) => {
+    events.push(event);
+  });
+  await started;
+  // A concurrent new OAuth login writes its PKCE verifier slots while the old session's
+  // refresh request is still in flight.
+  const concurrentVerifierEntries = [
+    [`${sessionKey}-code-verifier`, JSON.stringify("new-flow-verifier")],
+    [`${sessionKey}-flows-code-verifier`, JSON.stringify(["flow-newflow1"])],
+    [`${sessionKey}-flow-newflow1-code-verifier`, JSON.stringify("new-flow1-verifier")],
+  ] as const;
+  for (const [key, value] of concurrentVerifierEntries) {
+    harness.store.set(key, value);
+  }
+  releaseFetch();
+  await waitForCondition(
+    () => events.includes("SIGNED_OUT") && harness.store.get(sessionKey) === undefined,
+    "expired session refresh teardown did not settle",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  // The fully readable owned expired session is cleaned up, but the concurrent verifiers survive.
+  expect(harness.store.get(userKey)).toBeUndefined();
+  for (const [key, value] of concurrentVerifierEntries) {
+    expect(harness.store.get(key)).toBe(value);
+  }
+  expect(events).toContain("SIGNED_OUT");
+  subscription.subscription.unsubscribe();
+});
+
+it("real SDK readable owned session teardown still works while changed/malformed slots fail closed (M1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  const storedC = makeStoredSession("user-c", "sess-c", "c");
+
+  const harness = createAtomicBridgeHarness();
+  harness.store.set(sessionKey, JSON.stringify(storedA));
+  harness.store.set(userKey, JSON.stringify({ user: storedA.user }));
+  const client = buildTestRendererClient(harness.bridge, okAuthFetch);
+  const loaded = await client.auth.getSession();
+  expect(loaded.data.session?.user.id).toBe("user-a");
+  expect(harness.store.get(sessionKey)).toBe(JSON.stringify(storedA));
+  const verifierKey = `${sessionKey}-code-verifier`;
+  harness.store.set(verifierKey, JSON.stringify("pending-verifier"));
+  await (client.auth as unknown as { _removeSession: () => Promise<void> })._removeSession();
+  expect(harness.store.get(sessionKey)).toBeUndefined();
+  expect(harness.store.get(userKey)).toBeUndefined();
+  expect(harness.store.get(verifierKey)).toBe(JSON.stringify("pending-verifier"));
+
+  // A different session written directly into storage after the SDK snapshot was loaded is
+  // never self-matched/deleted by an internal no-context teardown.
+  const concurrentHarness = createAtomicBridgeHarness();
+  concurrentHarness.store.set(sessionKey, JSON.stringify(storedA));
+  concurrentHarness.store.set(userKey, JSON.stringify({ user: storedA.user }));
+  concurrentHarness.store.set(verifierKey, JSON.stringify("pending-verifier"));
+  const concurrentClient = buildTestRendererClient(concurrentHarness.bridge, okAuthFetch);
+  expect((await concurrentClient.auth.getSession()).data.session?.user.id).toBe("user-a");
+  concurrentHarness.store.set(sessionKey, JSON.stringify(storedC));
+  await (
+    concurrentClient.auth as unknown as { _removeSession: () => Promise<void> }
+  )._removeSession();
+  expect(concurrentHarness.store.get(sessionKey)).toBe(JSON.stringify(storedC));
+  expect(concurrentHarness.store.get(userKey)).toBe(JSON.stringify({ user: storedA.user }));
+  expect(concurrentHarness.store.get(verifierKey)).toBe(JSON.stringify("pending-verifier"));
+});
+
+it("real SDK expired persisted session reports expired and cleans up via SIGNED_OUT after rejected refresh (M2)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const harness = createAtomicBridgeHarness();
+  const expiredA = makeExpiredStoredSession("user-a", "sess-a", "expired-a");
+  harness.store.set(sessionKey, JSON.stringify(expiredA));
+  harness.store.set(userKey, JSON.stringify({ user: expiredA.user }));
+  let releaseFetch!: () => void;
+  const fetchGate = new Promise<void>((resolve) => {
+    releaseFetch = resolve;
+  });
+  let signalStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    signalStarted = resolve;
+  });
+  const deferredInvalidGrantFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/token")) {
+      signalStarted();
+      await fetchGate;
+      return new Response(
+        JSON.stringify({
+          code: "invalid_grant",
+          error: "invalid_grant",
+          msg: "Invalid Refresh Token: Refresh Token Not Found",
+        }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("{}", {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  const client = buildTestRendererClient(harness.bridge, deferredInvalidGrantFetch);
+  await started;
+  const before = await readStoredAuthSession(client);
+  expect(before.managed).toBe(true);
+  expect(before.session?.user.id).toBe("user-a");
+  expect(before.expired).toBe(true);
+  expect(isSessionExpired(before.session)).toBe(true);
+  const events: Array<[string, string | null]> = [];
+  const { data: subscription } = client.auth.onAuthStateChange((event, session) => {
+    events.push([event, session?.user?.id ?? null]);
+  });
+  releaseFetch();
+  await waitForCondition(
+    () =>
+      events.some(([event]) => event === "SIGNED_OUT") &&
+      events.some(([event, userId]) => event === "INITIAL_SESSION" && userId === null),
+    "SDK rejected-refresh cleanup/SIGNED_OUT did not fire",
+  );
+  const after = await readStoredAuthSession(client);
+  expect(after.session).toBeNull();
+  expect(after.expired).toBe(false);
+  expect(after.raw ?? null).toBeNull();
+  expect(events).toContainEqual(["SIGNED_OUT", null]);
+  subscription.subscription.unsubscribe();
+});
+
+it("real SDK readable unexpired session stays valid and a successful refresh produces a usable session (M2)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+
+  const harness = createAtomicBridgeHarness();
+  harness.store.set(sessionKey, JSON.stringify(storedA));
+  harness.store.set(userKey, JSON.stringify({ user: storedA.user }));
+  const client = buildTestRendererClient(harness.bridge, okAuthFetch);
+  const read = await readStoredAuthSession(client);
+  expect(read.expired).toBe(false);
+  expect(read.session?.user.id).toBe("user-a");
+  const loaded = await client.auth.getSession();
+  expect(loaded.data.session?.user.id).toBe("user-a");
+  expect(harness.store.get(sessionKey)).toBe(JSON.stringify(storedA));
+
+  const now = Math.floor(Date.now() / 1000);
+  const nearExpiry = makeStoredSession("user-a", "sess-a", "near");
+  nearExpiry.access_token = makeSessionJwt(
+    { sub: "user-a", session_id: "sess-a", exp: now + 10 },
+    "near",
+  );
+  nearExpiry.expires_at = now + 10;
+  const refreshed = makeStoredSession("user-a", "sess-a", "fresh");
+  const refreshHarness = createAtomicBridgeHarness();
+  refreshHarness.store.set(sessionKey, JSON.stringify(nearExpiry));
+  refreshHarness.store.set(userKey, JSON.stringify({ user: nearExpiry.user }));
+  const refreshFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/token")) {
+      return new Response(
+        JSON.stringify({
+          access_token: refreshed.access_token,
+          token_type: "bearer",
+          expires_in: 3600,
+          refresh_token: refreshed.refresh_token,
+          user: refreshed.user,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("{}", {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  const refreshClient = buildTestRendererClient(refreshHarness.bridge, refreshFetch);
+  const events: string[] = [];
+  const { data: subscription } = refreshClient.auth.onAuthStateChange((event) => {
+    events.push(event);
+  });
+  await waitForCondition(
+    () => events.includes("TOKEN_REFRESHED"),
+    "successful refresh did not emit TOKEN_REFRESHED",
+  );
+  const afterRefresh = await readStoredAuthSession(refreshClient);
+  expect(afterRefresh.expired).toBe(false);
+  expect(afterRefresh.session?.access_token).toBe(refreshed.access_token);
+  expect(afterRefresh.session?.user.id).toBe("user-a");
+  subscription.subscription.unsubscribe();
+});
+
+it("global signOut explicitly clears malformed auth slots while scope others leaves local slots untouched (N3)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const verifierKey = `${sessionKey}-code-verifier`;
+
+  const malformedHarness = createAtomicBridgeHarness();
+  const malformedRaw = JSON.stringify({ access_token: "token-missing-fields" });
+  const userRaw = JSON.stringify({ user: { id: "user-a" } });
+  malformedHarness.store.set(sessionKey, malformedRaw);
+  malformedHarness.store.set(userKey, userRaw);
+  malformedHarness.store.set(verifierKey, JSON.stringify("pending-verifier"));
+  const malformedClient = buildTestRendererClient(malformedHarness.bridge, okAuthFetch);
+  const globalResult = await malformedClient.auth.signOut();
+  expect(globalResult.error).toBeNull();
+  expect(malformedHarness.store.get(sessionKey)).toBeUndefined();
+  expect(malformedHarness.store.get(userKey)).toBeUndefined();
+  expect(malformedHarness.store.get(verifierKey)).toBeUndefined();
+
+  const otherHarness = createAtomicBridgeHarness();
+  const validA = makeStoredSession("user-a", "sess-a", "a");
+  const validRaw = JSON.stringify(validA);
+  otherHarness.store.set(sessionKey, validRaw);
+  otherHarness.store.set(userKey, JSON.stringify({ user: validA.user }));
+  otherHarness.store.set(verifierKey, JSON.stringify("pending-verifier"));
+  const otherClient = buildTestRendererClient(otherHarness.bridge, okAuthFetch);
+  const othersResult = await otherClient.auth.signOut({ scope: "others" });
+  expect(othersResult.error).toBeNull();
+  // `others` only revokes other server sessions; the local session/-user/verifier stay.
+  expect(otherHarness.store.get(sessionKey)).toBe(validRaw);
+  expect(otherHarness.store.get(userKey)).toBe(JSON.stringify({ user: validA.user }));
+  expect(otherHarness.store.get(verifierKey)).toBe(JSON.stringify("pending-verifier"));
 });
 
 it("keeps the missing profile diagnostic code without displaying SQL instructions", async () => {

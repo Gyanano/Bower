@@ -159,6 +159,7 @@ import {
 } from "@/lib/quota-state";
 import {
   createRendererSupabaseClient,
+  isSessionExpired,
   readStoredAuthSession,
   readUnmanagedClientSession,
   signOutLocalSessionIfSessionMatches,
@@ -274,30 +275,6 @@ async function withTimeoutOutcome<T>(
       clearTimeout(timer);
     }
   }
-}
-
-function isSessionExpired(session: Session | null | undefined, nowMs = Date.now()): boolean {
-  if (!session?.access_token) {
-    return true;
-  }
-  if (typeof session.expires_at === "number" && Number.isFinite(session.expires_at)) {
-    return session.expires_at <= Math.floor(nowMs / 1000);
-  }
-  const parts = session.access_token.split(".");
-  if (parts.length === 3) {
-    try {
-      const encoded = parts[1] ?? "";
-      const payload = encoded.replace(/-/g, "+").replace(/_/g, "/");
-      const padded = payload + "=".repeat((4 - (payload.length % 4)) % 4);
-      const decoded = JSON.parse(atob(padded)) as { exp?: unknown };
-      if (typeof decoded.exp === "number" && Number.isFinite(decoded.exp)) {
-        return decoded.exp <= Math.floor(nowMs / 1000);
-      }
-    } catch {
-      // Opaque tokens without a JSON payload rely on Supabase's expires_at above.
-    }
-  }
-  return false;
 }
 
 async function readClientSession(client: SupabaseClient | null): Promise<Session | null> {
@@ -1124,6 +1101,27 @@ export function App() {
           }),
         );
         return true;
+      }
+      if (isSessionExpired(session)) {
+        // Never promote an expired/revoked persisted session to an authenticated identity
+        // (it would otherwise fall into the profile-error branch as authenticated Free 0).
+        // Keep the raw slot untouched: the SDK owns refresh/cleanup and emits SIGNED_OUT or
+        // TOKEN_REFRESHED, which the auth listener above reconciles.
+        authEpochRef.current += 1;
+        syncRequestSeqRef.current += 1;
+        profileReadyRef.current = false;
+        activeSessionRef.current = null;
+        activeSessionTokenRef.current = "";
+        setPublishRequest(null);
+        setAuthStatus("unauthenticated");
+        commitQuotaState((prev) =>
+          createInitialQuotaState({
+            offline: prev.offline,
+            storageMode: prev.storageMode,
+            pending: prev.pending,
+          }),
+        );
+        return false;
       }
       if (!isAttemptStillActive()) {
         return false;
@@ -2337,6 +2335,89 @@ export function App() {
       };
     }
 
+    // Register the auth listener before any storage readback/initial sync so SDK
+    // initialization refresh/cleanup events (SIGNED_OUT, TOKEN_REFRESHED, INITIAL_SESSION)
+    // are never missed while the initial read or profile sync is in flight.
+    const { data: subscription } = client.auth.onAuthStateChange((event, session) => {
+      if (disposed) {
+        return;
+      }
+      if (event === "SIGNED_OUT") {
+        if (authRecoverySigningOutRef.current) {
+          return;
+        }
+        authEpochRef.current += 1;
+        syncRequestSeqRef.current += 1;
+        profileReadyRef.current = false;
+        activeSessionRef.current = null;
+        activeSessionTokenRef.current = "";
+        setPublishRequest(null);
+        setAuthStatus("unauthenticated");
+        commitQuotaState((prev) =>
+          createInitialQuotaState({
+            offline: prev.offline,
+            storageMode: prev.storageMode,
+            pending: null,
+          }),
+        );
+        return;
+      }
+      const user = session?.user;
+      if (!user) {
+        return;
+      }
+      if (event === "SIGNED_IN") {
+        for (const targetUserId of lateRestoreEntriesRef.current.values()) {
+          if (targetUserId === user.id) {
+            // A timed-out recovery setSession is still settling; its continuation will
+            // clear this stale target session or re-assert the newer active session.
+            return;
+          }
+        }
+      }
+      const active = activeSessionRef.current;
+      if (active && active.user.id === user.id) {
+        const token = session.access_token ?? "";
+        const tokenChanged = activeSessionTokenRef.current !== token;
+        if (
+          event === "TOKEN_REFRESHED" ||
+          event === "USER_UPDATED" ||
+          (event === "SIGNED_IN" && tokenChanged)
+        ) {
+          if (profileReadyRef.current) {
+            authEpochRef.current += 1;
+            setPublishRequest(null);
+          }
+          activeSessionRef.current = session;
+          activeSessionTokenRef.current = token;
+        }
+        return;
+      }
+      if (authAttemptRef.current) {
+        // Login attempts are completed only by their own result (completeAuthAttempt),
+        // never by wildcard-matching a SIGNED_IN event to a pending GitHub/password attempt.
+        return;
+      }
+      if (authRecoveryRef.current) {
+        return;
+      }
+      if (event === "INITIAL_SESSION" || event === "TOKEN_REFRESHED") {
+        if (activeSessionRef.current || quotaStateRef.current.authenticated) {
+          void handleUnexpectedSession(client, user.id);
+          return;
+        }
+        // A successful SDK refresh (including one started from an expired persisted
+        // session at startup) establishes the refreshed session normally.
+        void syncAuthSession(session);
+        return;
+      }
+      // A late/canceled login or external session event not initiated by the active attempt.
+      void handleUnexpectedSession(client, user.id);
+    });
+    unsubscribe = () => {
+      subscription.subscription.unsubscribe();
+    };
+
     void (async () => {
       if (hasHostBridge()) {
         try {
@@ -2356,7 +2437,21 @@ export function App() {
           return;
         }
         if (initialSession?.user) {
-          await syncAuthSession(initialSession);
+          if (isSessionExpired(initialSession)) {
+            // Do not sync an expired persisted session as authenticated (it must never
+            // surface as authenticated Free 0). Keep the raw slot untouched for the SDK to
+            // refresh/clean up and reconcile through the auth listener; do not clobber a
+            // valid session that an auth event already established.
+            if (
+              !activeSessionRef.current &&
+              !quotaStateRef.current.authenticated &&
+              !authAttemptRef.current
+            ) {
+              clearAuthIdentityState();
+            }
+          } else {
+            await syncAuthSession(initialSession);
+          }
         } else {
           setAuthStatus("unauthenticated");
         }
@@ -2366,86 +2461,6 @@ export function App() {
           pushStatusToast("error", "读取账号会话失败", normalizeSupabaseError(error).message);
         }
       }
-      if (disposed) {
-        return;
-      }
-      const { data: subscription } = client.auth.onAuthStateChange((event, session) => {
-        if (disposed) {
-          return;
-        }
-        if (event === "SIGNED_OUT") {
-          if (authRecoverySigningOutRef.current) {
-            return;
-          }
-          authEpochRef.current += 1;
-          syncRequestSeqRef.current += 1;
-          profileReadyRef.current = false;
-          activeSessionRef.current = null;
-          activeSessionTokenRef.current = "";
-          setPublishRequest(null);
-          setAuthStatus("unauthenticated");
-          commitQuotaState((prev) =>
-            createInitialQuotaState({
-              offline: prev.offline,
-              storageMode: prev.storageMode,
-              pending: null,
-            }),
-          );
-          return;
-        }
-        const user = session?.user;
-        if (!user) {
-          return;
-        }
-        if (event === "SIGNED_IN") {
-          for (const targetUserId of lateRestoreEntriesRef.current.values()) {
-            if (targetUserId === user.id) {
-              // A timed-out recovery setSession is still settling; its continuation will
-              // clear this stale target session or re-assert the newer active session.
-              return;
-            }
-          }
-        }
-        const active = activeSessionRef.current;
-        if (active && active.user.id === user.id) {
-          const token = session.access_token ?? "";
-          const tokenChanged = activeSessionTokenRef.current !== token;
-          if (
-            event === "TOKEN_REFRESHED" ||
-            event === "USER_UPDATED" ||
-            (event === "SIGNED_IN" && tokenChanged)
-          ) {
-            if (profileReadyRef.current) {
-              authEpochRef.current += 1;
-              setPublishRequest(null);
-            }
-            activeSessionRef.current = session;
-            activeSessionTokenRef.current = token;
-          }
-          return;
-        }
-        if (authAttemptRef.current) {
-          // Login attempts are completed only by their own result (completeAuthAttempt),
-          // never by wildcard-matching a SIGNED_IN event to a pending GitHub/password attempt.
-          return;
-        }
-        if (authRecoveryRef.current) {
-          return;
-        }
-        if (event === "INITIAL_SESSION") {
-          if (activeSessionRef.current || quotaStateRef.current.authenticated) {
-            void handleUnexpectedSession(client, user.id);
-            return;
-          }
-          void syncAuthSession(session);
-          return;
-        }
-        // A late/canceled login or external session event not initiated by the active attempt.
-        void handleUnexpectedSession(client, user.id);
-      });
-      unsubscribe = () => {
-        subscription.subscription.unsubscribe();
-      };
     })();
 
     return () => {
@@ -2454,7 +2469,13 @@ export function App() {
       window.removeEventListener("online", updateOnlineState);
       window.removeEventListener("offline", updateOnlineState);
     };
-  }, [commitQuotaState, handleUnexpectedSession, pushStatusToast, syncAuthSession]);
+  }, [
+    clearAuthIdentityState,
+    commitQuotaState,
+    handleUnexpectedSession,
+    pushStatusToast,
+    syncAuthSession,
+  ]);
 
   // Hydrate authoritative host theme (Electron main settings.json) on mount before writing back
   useEffect(() => {

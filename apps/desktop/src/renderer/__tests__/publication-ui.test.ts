@@ -3513,6 +3513,59 @@ it("auth-required result keeps a newer manual pending copy instead of overwritin
   }
 }, 20000);
 
+it("keeps App guest for an expired persisted session and never syncs it as authenticated Free 0 (M2)", async () => {
+  const fake = new FakeSupabaseClient();
+  const expired = fake.createSessionForEmail("a@example.com");
+  expired.expires_at = Math.floor(Date.now() / 1000) - 3600;
+  fake.setCurrentSessionSilently(expired);
+  const detail = makeEntryDetail({
+    slug: "fable-expired-session-mount",
+    name: "Fable Draft",
+  });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await flushApp(10);
+    expect(fake.profileRequests).not.toContain("user-a");
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Free 0");
+
+    // An INITIAL_SESSION event carrying the same expired session must also be rejected
+    // at the syncAuthSession entry instead of syncing authenticated Free 0.
+    fake.emitAuthEvent("INITIAL_SESSION", expired);
+    await flushApp(10);
+    expect(fake.profileRequests).not.toContain("user-a");
+    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(dom.container.textContent).not.toContain("Free 0");
+
+    // When the SDK successfully refreshes that session, TOKEN_REFRESHED with a valid
+    // session establishes the authenticated identity normally.
+    const refreshed = fake.createSessionForEmail("a@example.com");
+    fake.setCurrentSessionSilently(refreshed);
+    fake.emitAuthEvent("TOKEN_REFRESHED", refreshed);
+    await flushApp(12);
+    expect(fake.profileRequests).toContain("user-a");
+    await waitForAccountAuthenticated(dom, "Alice");
+  } finally {
+    dom.restore();
+  }
+
+  // A valid unexpired persisted session still syncs normally.
+  const validFake = new FakeSupabaseClient();
+  const validSession = validFake.createSessionForEmail("a@example.com");
+  validFake.setCurrentSessionSilently(validSession);
+  const validMount = await mountRealApp({ entry: "fable", detail, client: validFake });
+  try {
+    await waitForAccountAuthenticated(validMount.dom, "Alice");
+    expect(validFake.profileRequests).toContain("user-a");
+  } finally {
+    validMount.dom.restore();
+  }
+});
+
 it("wires App, both studio entries, and the drawer through the same publication source and submit handler", () => {
   const rendererRoot = path.resolve(import.meta.dirname, "..");
   const appSrc = fs.readFileSync(path.join(rendererRoot, "App.tsx"), "utf8");
