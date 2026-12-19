@@ -162,17 +162,70 @@ export class MiniElement extends MiniNode {
   readonly tagName: string;
   readonly namespaceURI = "http://www.w3.org/1999/xhtml";
   private readonly attrs = new Map<string, string>();
-  readonly style: Record<string, string> = {};
+  readonly style: Record<string, string> = Object.assign(Object.create(null), {
+    setProperty(this: Record<string, string>, name: string, value: string) {
+      this[name] = String(value);
+    },
+    removeProperty(this: Record<string, string>, name: string) {
+      const previous = this[name] ?? "";
+      delete this[name];
+      return previous;
+    },
+    getPropertyValue(this: Record<string, string>, name: string) {
+      return this[name] ?? "";
+    },
+  });
   readonly srcHistory: string[] = [];
+  readonly dataset: Record<string, string> = {};
   private _value = "";
   private _defaultValue = "";
   private _dirtyValue = false;
   scrollTop = 0;
   scrollLeft = 0;
+  scrollHeight = 0;
+  clientWidth = 0;
+  clientHeight = 0;
+  offsetLeft = 0;
+  offsetTop = 0;
+  offsetWidth = 0;
+  offsetHeight = 0;
   paused = true;
   selected = false;
   defaultSelected = false;
   disabled = false;
+
+  get classList(): {
+    contains: (token: string) => boolean;
+    add: (...tokens: string[]) => void;
+    remove: (...tokens: string[]) => void;
+    toggle: (token: string, force?: boolean) => boolean;
+  } {
+    const read = () => new Set(this.className.split(/\s+/).filter(Boolean));
+    const write = (set: Set<string>) => {
+      this.className = [...set].join(" ");
+    };
+    return {
+      contains: (token) => read().has(token),
+      add: (...tokens) => {
+        const set = read();
+        for (const token of tokens) set.add(token);
+        write(set);
+      },
+      remove: (...tokens) => {
+        const set = read();
+        for (const token of tokens) set.delete(token);
+        write(set);
+      },
+      toggle: (token, force) => {
+        const set = read();
+        const next = force === undefined ? !set.has(token) : force;
+        if (next) set.add(token);
+        else set.delete(token);
+        write(set);
+        return next;
+      },
+    };
+  }
 
   pause(): void {
     this.paused = true;
@@ -184,6 +237,14 @@ export class MiniElement extends MiniNode {
   }
 
   load(): void {}
+
+  showModal(): void {}
+
+  close(): void {}
+
+  focus(): void {}
+
+  scrollIntoView(): void {}
 
   get defaultValue(): string {
     return this._defaultValue;
@@ -301,35 +362,87 @@ export class MiniElement extends MiniNode {
     return this.childNodes.filter((child): child is MiniElement => child instanceof MiniElement);
   }
 
-  closest(selector: string): MiniElement | null {
+  matches(selector: string): boolean {
     const parts = selector
       .split(",")
       .map((part) => part.trim())
       .filter(Boolean);
+    for (const part of parts) {
+      if (part.startsWith(".")) {
+        if (this.className.split(/\s+/).includes(part.slice(1))) return true;
+        continue;
+      }
+      if (part.startsWith("[")) {
+        const eq = part.indexOf("=");
+        if (eq > 1) {
+          const attrName = part.slice(1, eq).trim();
+          const attrVal = part
+            .slice(eq + 1, part.length - 1)
+            .trim()
+            .replace(/^["']|["']$/g, "");
+          if (this.getAttribute(attrName) === attrVal) return true;
+        } else {
+          const attrName = part.slice(1, part.length - 1).trim();
+          if (this.hasAttribute(attrName)) return true;
+        }
+        continue;
+      }
+      if (part.includes("*") || part.includes(">") || part.includes(" ")) continue;
+      if (this.tagName.toLowerCase() === part.toLowerCase()) return true;
+    }
+    return false;
+  }
+
+  closest(selector: string): MiniElement | null {
     let cur: MiniNode | null = this;
     while (cur) {
-      if (cur instanceof MiniElement) {
-        for (const part of parts) {
-          if (part.startsWith("[")) {
-            const eq = part.indexOf("=");
-            if (eq > 1) {
-              const attrName = part.slice(1, eq).trim();
-              const attrVal = part
-                .slice(eq + 1, part.length - 1)
-                .trim()
-                .replace(/^["']|["']$/g, "");
-              if (cur.getAttribute(attrName) === attrVal) {
-                return cur;
-              }
-            }
-          } else if (cur.tagName.toLowerCase() === part.toLowerCase()) {
-            return cur;
-          }
-        }
+      if (cur instanceof MiniElement && cur.matches(selector)) {
+        return cur;
       }
       cur = cur.parentNode;
     }
     return null;
+  }
+
+  querySelectorAll(selector: string): MiniElement[] {
+    return findMiniElements(this, (el) => el !== this && el.matches(selector));
+  }
+
+  querySelector(selector: string): MiniElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+
+  getBoundingClientRect(): {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    top: number;
+    left: number;
+    right: number;
+    bottom: number;
+    toJSON: () => Record<string, number>;
+  } {
+    const rect = {
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 0,
+      top: 0,
+      left: 0,
+      right: 0,
+      bottom: 0,
+      toJSON: () => ({ x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }),
+    };
+    return rect;
+  }
+
+  remove(): void {
+    this.parentNode?.removeChild(this);
+  }
+
+  click(): void {
+    this.dispatchEvent(createMiniDispatchEvent("click", { bubbles: true }));
   }
 }
 
@@ -429,16 +542,46 @@ export function setupMiniDom(): MiniDomSession {
     "HTMLElement",
     "HTMLIFrameElement",
     "ShadowRoot",
+    "localStorage",
+    "sessionStorage",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+    "matchMedia",
+    "getComputedStyle",
   ] as const;
   const previous = new Map<string, { existed: boolean; value: unknown }>();
   for (const key of savedKeys) {
     previous.set(key, { existed: Object.hasOwn(g, key), value: g[key] });
   }
 
+  const createStorage = () => {
+    const store = new Map<string, string>();
+    return {
+      get length() {
+        return store.size;
+      },
+      key: (index: number) => [...store.keys()][index] ?? null,
+      getItem: (key: string) => store.get(String(key)) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(String(key), String(value));
+      },
+      removeItem: (key: string) => {
+        store.delete(String(key));
+      },
+      clear: () => {
+        store.clear();
+      },
+    };
+  };
+  const localStorage = createStorage();
+  const sessionStorage = createStorage();
   const doc = new MiniDocument();
   const win: Record<string, unknown> = {
     document: doc,
-    navigator: { userAgent: "node" },
+    navigator: { userAgent: "node", platform: "Win32", onLine: true },
+    location: { search: "", hash: "", href: "http://localhost/", pathname: "/" },
+    localStorage,
+    sessionStorage,
     addEventListener: (
       type: string,
       fn: (event: MiniDispatchEvent) => void,
@@ -451,6 +594,21 @@ export function setupMiniDom(): MiniDomSession {
     ) => doc.removeEventListener(type, fn, opts),
     setTimeout: (...args: Parameters<typeof setTimeout>) => globalThis.setTimeout(...args),
     clearTimeout: (id: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
+    requestAnimationFrame: (cb: (time: number) => void) =>
+      globalThis.setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
+    matchMedia: () => ({
+      matches: false,
+      media: "",
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+    }),
+    getComputedStyle: () => ({
+      getPropertyValue: () => "",
+      setProperty: () => undefined,
+    }),
     Node: MiniNode,
     Element: MiniElement,
     HTMLElement: MiniElement,
@@ -467,6 +625,12 @@ export function setupMiniDom(): MiniDomSession {
   g.HTMLElement = MiniElement;
   g.HTMLIFrameElement = MiniIFrameElement;
   g.ShadowRoot = MiniShadowRoot;
+  g.localStorage = localStorage;
+  g.sessionStorage = sessionStorage;
+  g.requestAnimationFrame = win.requestAnimationFrame;
+  g.cancelAnimationFrame = win.cancelAnimationFrame;
+  g.matchMedia = win.matchMedia;
+  g.getComputedStyle = win.getComputedStyle;
 
   const container = doc.createElement("div");
   doc.body.appendChild(container);

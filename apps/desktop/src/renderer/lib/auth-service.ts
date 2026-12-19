@@ -36,11 +36,13 @@ function normalizeEmail(raw: string): string {
 export async function sendEmailOtp(
   client: SupabaseClient,
   rawEmail: string,
+  onBeforeSend?: () => void,
 ): Promise<AuthActionResult> {
   const email = normalizeEmail(rawEmail);
   if (!isValidEmail(email)) {
     return fail("请输入有效的邮箱地址");
   }
+  onBeforeSend?.();
   try {
     const { error } = await client.auth.signInWithOtp({
       email,
@@ -201,15 +203,20 @@ export async function signInWithGitHub(
       await bridge.cancelOAuth().catch(() => undefined);
       return fail("GitHub 授权地址必须是 HTTPS");
     }
+    const flowId =
+      typeof (data as { flowId?: unknown }).flowId === "string" &&
+      /^[a-zA-Z0-9_-]{8,64}$/.test((data as { flowId: string }).flowId)
+        ? (data as { flowId: string }).flowId
+        : null;
     await bridge.openExternalUrl(data.url);
     const callback = await bridge.waitOAuthCallback();
     if (!callback.code) {
       await bridge.cancelOAuth().catch(() => undefined);
       return fail("GitHub 登录回调缺少授权码，请重试");
     }
-    const { data: exchanged, error: exchangeError } = await client.auth.exchangeCodeForSession(
-      callback.code,
-    );
+    const { data: exchanged, error: exchangeError } = flowId
+      ? await client.auth.exchangeCodeForSession(callback.code, { flowId })
+      : await client.auth.exchangeCodeForSession(callback.code);
     if (exchangeError) {
       return failFromError(exchangeError);
     }

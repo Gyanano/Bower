@@ -1,4 +1,5 @@
 import type { EffectParamValue } from "@/lib/effect-registry";
+import { pinVerifiedAuthHeader } from "@/lib/publish-auth";
 
 export type AccountMode = "Guest" | "Free" | "Pro" | "Offline";
 export type AccountTier = "free" | "pro";
@@ -6,6 +7,7 @@ export type QuotaCopyKind = "react" | "prompt";
 export type AuthStorageMode = "encrypted" | "memory-only";
 
 export interface PendingCopyAction {
+  actionId: string;
   effectSlug: string;
   copyKind: QuotaCopyKind;
   sourceApp: "desktop";
@@ -64,6 +66,8 @@ export const SUPABASE_OFFLINE_MESSAGE = "当前离线或无法连接账号服务
 export const SUPABASE_MIGRATION_MESSAGE = "账号服务尚未就绪，请稍后重试";
 export const SUPABASE_UNCONFIGURED_MESSAGE = "暂时无法登录，请稍后重试";
 export const SUPABASE_GENERIC_MESSAGE = "账号服务暂不可用，请稍后重试";
+export const SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE =
+  "旧版发布通道已停用，请升级到最新版 Bower 后再发布组件。";
 
 export const PRO_PRICING = {
   monthlyUsd: 5,
@@ -299,12 +303,24 @@ export function quotaStateFromProfile(
   };
 }
 
+let pendingCopyActionSeq = 0;
+
+function createCopyActionId(): string {
+  pendingCopyActionSeq += 1;
+  const randomPart =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `copy-${pendingCopyActionSeq}-${randomPart}`;
+}
+
 export function createPendingCopy(input: CopyRequestInput): PendingCopyAction {
   const paramsSnapshot: Record<string, EffectParamValue> = {};
   for (const [key, value] of Object.entries(input.paramsSnapshot ?? {})) {
     paramsSnapshot[key] = value;
   }
   return {
+    actionId: createCopyActionId(),
     effectSlug: input.effectSlug,
     copyKind: input.copyKind,
     sourceApp: "desktop",
@@ -398,6 +414,14 @@ function isMigrationMissingText(text: string): boolean {
   );
 }
 
+function isLegacyPublishDisabledError(rawCode: string, rawMessage: string): boolean {
+  if (rawCode !== "42501") return false;
+  return rawMessage === SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE;
+}
+
+const AUTH_ERROR_MESSAGE_PATTERN =
+  /invalid login credentials|invalid credentials|email not confirmed|email_not_confirmed|user already registered|already been registered|token has expired|otp.*expired|invalid.*otp|invalid.*token|rate limit|too many requests|over_email_send_rate_limit|signup.*disabled|signups not allowed|jwt expired|invalid jwt|refresh token/i;
+
 function translateAuthMessage(rawMessage: string): string {
   const lower = rawMessage.toLowerCase();
   if (/invalid login credentials|invalid credentials/.test(lower)) {
@@ -418,7 +442,11 @@ function translateAuthMessage(rawMessage: string): string {
   if (/signup.*disabled|signups not allowed/.test(lower)) {
     return "当前账号服务暂未开放注册，请稍后再试";
   }
-  return rawMessage.trim().length > 0 ? rawMessage : SUPABASE_GENERIC_MESSAGE;
+  if (/jwt expired|invalid jwt|refresh token/.test(lower)) {
+    return "登录状态已过期，请重新登录";
+  }
+  // Unknown auth/credential failures must never surface raw provider text in toasts/dialogs.
+  return SUPABASE_GENERIC_MESSAGE;
 }
 
 export function normalizeSupabaseError(error: unknown): NormalizedSupabaseError {
@@ -448,9 +476,20 @@ export function normalizeSupabaseError(error: unknown): NormalizedSupabaseError 
       message: SUPABASE_OFFLINE_MESSAGE,
     };
   }
+  // Permission errors are handled before auth heuristics so ordinary table/RLS
+  // failures (for example on user_profiles) can never leak raw SQL text into UI.
+  if (rawCode === "42501") {
+    return {
+      kind: "unknown",
+      code: rawCode,
+      message: isLegacyPublishDisabledError(rawCode, rawMessage)
+        ? SUPABASE_LEGACY_PUBLISH_DISABLED_MESSAGE
+        : SUPABASE_GENERIC_MESSAGE,
+    };
+  }
   if (rawCode.startsWith("PGRST") || rawMessage.length > 0) {
     const looksLikeAuth =
-      /invalid|credentials|email|password|otp|token|signup|rate limit|user/i.test(rawMessage) ||
+      AUTH_ERROR_MESSAGE_PATTERN.test(rawMessage) ||
       /auth/i.test(name ?? "") ||
       /auth/i.test(rawCode);
     if (looksLikeAuth) {
@@ -528,7 +567,7 @@ function parseQuotaRpcData(raw: unknown): ConsumeCopyQuotaData | null {
 }
 
 export type QuotaCopyOutcome =
-  "allowed" | "quota-exhausted" | "auth-required" | "rejected" | "error";
+  "allowed" | "quota-exhausted" | "auth-required" | "rejected" | "error" | "identity-changed";
 
 export interface QuotaCopyExecutionResult {
   outcome: QuotaCopyOutcome;
@@ -544,6 +583,24 @@ export interface QuotaCopyDeps {
   client: SupabaseRpcLike | null;
   writeClipboard: (text: string) => Promise<boolean>;
   isOnline?: () => boolean;
+  /**
+   * Previously verified access token for the exact userId/authEpoch this copy belongs to.
+   * When supplied, `consume_copy_quota` pins it with PostgREST `setHeader` so a late shared
+   * storage write by a stale login can never charge another account. Empty/invalid tokens
+   * fail closed without falling back to shared storage.
+   */
+  accessToken?: string;
+  /**
+   * Re-checks the live active identity/userId/token/authEpoch before consuming and again
+   * immediately before writing the clipboard. Returning false aborts without fallback.
+   */
+  verifyIdentity?: () => boolean | Promise<boolean>;
+  /**
+   * Invoked synchronously immediately before consume_copy_quota is sent over the wire.
+   * Callers use this to durably mark the copy action as dispatched so an identity change
+   * or UI reset can never cause the same user copy action to be charged twice.
+   */
+  beforeConsume?: () => void;
 }
 
 function updateStateFromAllowedRpc(current: QuotaState, data: ConsumeCopyQuotaData): QuotaState {
@@ -611,14 +668,51 @@ export async function executeQuotaCopy(
       error: normalized,
     };
   }
+  if (deps.accessToken !== undefined && deps.accessToken.trim().length === 0) {
+    const normalized: NormalizedSupabaseError = {
+      kind: "auth",
+      code: "SUPABASE_AUTH_REQUIRED",
+      message: "登录状态已失效，请重新登录后继续",
+    };
+    return {
+      outcome: "auth-required",
+      state: current,
+      message: normalized.message,
+      wroteClipboard: false,
+      error: normalized,
+    };
+  }
+  const verifyIdentity = async (): Promise<boolean> => {
+    if (!deps.verifyIdentity) {
+      return true;
+    }
+    try {
+      return (await deps.verifyIdentity()) === true;
+    } catch {
+      return false;
+    }
+  };
+  if (!(await verifyIdentity())) {
+    return {
+      outcome: "identity-changed",
+      state: current,
+      message: "登录状态正在确认，请稍候后再复制",
+      wroteClipboard: false,
+    };
+  }
 
   let response: SupabaseRpcResponse;
   try {
-    response = await deps.client.rpc("consume_copy_quota", {
-      p_effect_slug: pending.effectSlug,
-      p_copy_kind: pending.copyKind,
-      p_source_app: "desktop",
-    });
+    deps.beforeConsume?.();
+    const request = pinVerifiedAuthHeader(
+      deps.client.rpc("consume_copy_quota", {
+        p_effect_slug: pending.effectSlug,
+        p_copy_kind: pending.copyKind,
+        p_source_app: "desktop",
+      }),
+      deps.accessToken,
+    );
+    response = await request;
   } catch (error) {
     const normalized = normalizeSupabaseError(error);
     return {
@@ -659,6 +753,18 @@ export async function executeQuotaCopy(
 
   if (data.allowed) {
     const nextState = updateStateFromAllowedRpc(current, data);
+    if (!(await verifyIdentity())) {
+      // The quota RPC already succeeded for the verified identity, but the live session/user/
+      // token/epoch no longer matches it. Never write the clipboard under another identity and
+      // never leave the pending copy armed for an automatic double consume.
+      return {
+        outcome: "identity-changed",
+        state: { ...nextState, pending: null },
+        message: "登录状态已变化，剪贴板未写入，请重新确认登录状态后重试",
+        wroteClipboard: false,
+        data,
+      };
+    }
     let wroteClipboard = false;
     try {
       wroteClipboard = await deps.writeClipboard(pending.content);

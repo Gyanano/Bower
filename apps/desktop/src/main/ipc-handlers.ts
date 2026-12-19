@@ -17,7 +17,9 @@ import {
   type AppThemeState,
   AuthOpenExternalInputSchema,
   AuthStorageGetInputSchema,
+  AuthStorageRegisterSessionRevocationInputSchema,
   AuthStorageRemoveInputSchema,
+  AuthStorageRemoveSessionIfMatchesInputSchema,
   AuthStorageSetInputSchema,
   BatchUpdateInspirationDimensionsInputSchema,
   BowerError,
@@ -33,11 +35,13 @@ import {
   deriveTasteTokens,
   ExportComponentBundleInputSchema,
   type ExtensionBridgeStatus,
+  evaluateAuthStorageRemovalWithParent,
   FilterInspirationsByColorInputSchema,
   GetAiKeyStatusInputSchema,
   GetComponentInputSchema,
   GetInspirationInputSchema,
   GetTasteInputSchema,
+  hasAuthSessionRemovalCriteria,
   ImportImageInputSchema,
   ImportMediaInputSchema,
   InspirationListPageInputSchema,
@@ -88,6 +92,7 @@ import {
 } from "./auth-oauth.js";
 import {
   type AuthStorage,
+  validateAuthSessionStorageKey,
   validateAuthStorageKey,
   validateAuthStorageValue,
 } from "./auth-storage.js";
@@ -1111,6 +1116,67 @@ export function registerIpcHandlers(deps: {
       throw error;
     }
   });
+
+  registerTrackedIpc(IPC_CHANNELS.auth.storageRemoveSessionIfMatches, async (_event, rawInput) => {
+    const { key, match } = AuthStorageRemoveSessionIfMatchesInputSchema.parse(rawInput);
+    const storage = requireAuthStorage();
+    try {
+      validateAuthSessionStorageKey(key);
+    } catch (error) {
+      if (error instanceof RangeError) {
+        throw new BowerError("VALIDATION_ERROR", error.message);
+      }
+      throw error;
+    }
+    if (!hasAuthSessionRemovalCriteria(match)) {
+      throw new BowerError("VALIDATION_ERROR", "Session removal match criteria required");
+    }
+    // Synchronous compare-and-remove critical section: read, compare and delete must not
+    // contain any await, so no other IPC handler or renderer write can interleave here.
+    // For the legacy split-user `-user` companion, also read and verify the parent session
+    // slot in the same critical section so a concurrently persisted newer login (including a
+    // same-user login) can never lose its companion record.
+    const raw = storage.getItem(key);
+    const isUserCompanion = key.endsWith("-user");
+    const parentRaw = isUserCompanion ? storage.getItem(key.slice(0, -"-user".length)) : null;
+    const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw, match);
+    if (outcome === "removed") {
+      storage.removeItem(key);
+      return { removed: true, outcome } as const;
+    }
+    return { removed: false, outcome } as const;
+  });
+
+  registerTrackedIpc(
+    IPC_CHANNELS.auth.storageRegisterSessionRevocation,
+    async (_event, rawInput) => {
+      const { key, match } = AuthStorageRegisterSessionRevocationInputSchema.parse(rawInput);
+      const storage = requireAuthStorage();
+      try {
+        validateAuthSessionStorageKey(key);
+      } catch (error) {
+        if (error instanceof RangeError) {
+          throw new BowerError("VALIDATION_ERROR", error.message);
+        }
+        throw error;
+      }
+      if (!hasAuthSessionRemovalCriteria(match)) {
+        throw new BowerError("VALIDATION_ERROR", "Session removal match criteria required");
+      }
+      // Register the revoked identity and immediately attempt cleanup in the same
+      // synchronous main-process critical section. The storage layer keeps the revocation
+      // tombstone so a late canceled session write is never returned or accepted, even
+      // across renderer remounts, new SDK clients and encrypted-store restarts.
+      try {
+        return storage.registerSessionRevocation(key, match);
+      } catch (error) {
+        if (error instanceof RangeError) {
+          throw new BowerError("VALIDATION_ERROR", error.message);
+        }
+        throw error;
+      }
+    },
+  );
 
   registerTrackedIpc(IPC_CHANNELS.auth.storageClear, async () => {
     requireAuthStorage().clear();

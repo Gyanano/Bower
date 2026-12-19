@@ -45,6 +45,12 @@ corepack pnpm build      # 全量构建
 
 深入架构设计（桌面与渲染解耦、三层物理存储边界、本地加密桥接与离线沙盒协议）请参阅 [docs/architecture-v3.md](docs/architecture-v3.md)。
 
+### 账号会话存储与旧版 preload 兼容（桌面端）
+
+- 受保护的会话清理依赖主进程原子原语 `auth.storageRemoveSessionIfMatches`（preload 暴露 `storageRemoveSessionIfMatches`）。桌面端 renderer 与 preload 必须同包升级。
+- 若旧版 preload 缺少该原语，renderer 采用 fail-closed：不会回退到非原子 `removeItem` 盲删，而是保留持久化的旧会话和 `sb-*-auth-token-user`（避免误删并发新登录）；受影响用户需升级到新版桌面端，或通过显式退出登录（global sign-out / `storageClear`）后重新登录。
+- 显式 `signOut({ scope: "global" })` 是用户发起的全量本地清理，与受保护本地清理共用串行链，并有意清空本账号的 session（含畸形记录）、`-user` 与 PKCE verifier；`scope: "others"` 仅撤销服务端其他会话、不删除本地会话，因此不纳入本地清理上下文。
+
 ## License
 
 [MIT](LICENSE)

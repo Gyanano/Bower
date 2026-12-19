@@ -2,6 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createAuthSessionRemovalMatch } from "@bower/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   AUTH_STORAGE_FILENAME,
@@ -166,6 +167,78 @@ describe("Stage 5A Electron safeStorage auth session store", () => {
     memoryOnly.setItem("key", "value");
     memoryOnly.clear();
     expect(memoryOnly.getItem("key")).toBeNull();
+  });
+
+  it("persists encrypted session revocation tombstones across restarts and filters revoked sessions", async () => {
+    const dir = await createTempDir();
+    const safeStorage = createMockSafeStorage();
+    const sessionB = {
+      access_token: "b-access-token",
+      refresh_token: "b-refresh-token",
+      expires_at: 9_999_999_999,
+      user: { id: "user-b" },
+    };
+    const sessionC = {
+      access_token: "c-access-token",
+      refresh_token: "c-refresh-token",
+      expires_at: 9_999_999_999,
+      user: { id: "user-c" },
+    };
+    const matchB = createAuthSessionRemovalMatch({ sessions: [sessionB] });
+    const storage = createStorage(dir, safeStorage);
+    expect(storage.registerSessionRevocation("sb-test-auth-token", matchB)).toEqual({
+      removed: false,
+      outcome: "absent",
+    });
+    // Late canceled B write is rejected even while the slot was absent at registration.
+    storage.setItem("sb-test-auth-token", JSON.stringify(sessionB));
+    expect(storage.getItem("sb-test-auth-token")).toBeNull();
+    storage.setItem("sb-test-auth-token", JSON.stringify(sessionC));
+    expect(storage.getItem("sb-test-auth-token")).toBe(JSON.stringify(sessionC));
+
+    // Simulate an existing persisted B record on disk (e.g. crash before cleanup) plus the
+    // persisted revocation tombstone; a fresh process must drop B on load and reject rewrites.
+    const filePath = path.join(dir, AUTH_STORAGE_FILENAME);
+    const rawFile = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
+      version: number;
+      entries: Record<string, string>;
+      revocations?: string[];
+    };
+    rawFile.entries["sb-test-auth-token"] = safeStorage
+      .encryptString(JSON.stringify(sessionB))
+      .toString("base64");
+    fs.writeFileSync(filePath, JSON.stringify(rawFile), "utf8");
+    expect(fs.readFileSync(filePath, "utf8")).not.toContain("b-access-token");
+
+    const reloaded = createStorage(dir, createMockSafeStorage());
+    expect(reloaded.getItem("sb-test-auth-token")).toBeNull();
+    reloaded.setItem("sb-test-auth-token", JSON.stringify(sessionB));
+    expect(reloaded.getItem("sb-test-auth-token")).toBeNull();
+    reloaded.setItem("sb-test-auth-token", JSON.stringify(sessionC));
+    expect(reloaded.getItem("sb-test-auth-token")).toBe(JSON.stringify(sessionC));
+    expect(fs.readFileSync(filePath, "utf8")).not.toContain("b-access-token");
+
+    // clear() drops both sessions and revocations.
+    reloaded.clear();
+    expect(reloaded.getItem("sb-test-auth-token")).toBeNull();
+    reloaded.setItem("sb-test-auth-token", JSON.stringify(sessionB));
+    expect(reloaded.getItem("sb-test-auth-token")).toBe(JSON.stringify(sessionB));
+  });
+
+  it("keeps revocation tombstones in memory-only mode without writing plaintext files", async () => {
+    const dir = await createTempDir();
+    const storage = createStorage(dir, createMockSafeStorage({ available: false }));
+    const sessionB = {
+      access_token: "b-access-token",
+      refresh_token: "b-refresh-token",
+      expires_at: 9_999_999_999,
+      user: { id: "user-b" },
+    };
+    const matchB = createAuthSessionRemovalMatch({ sessions: [sessionB] });
+    storage.registerSessionRevocation("sb-test-auth-token", matchB);
+    storage.setItem("sb-test-auth-token", JSON.stringify(sessionB));
+    expect(storage.getItem("sb-test-auth-token")).toBeNull();
+    expect(fs.existsSync(path.join(dir, AUTH_STORAGE_FILENAME))).toBe(false);
   });
 
   it("validates keys and 64 KB values before touching storage", async () => {

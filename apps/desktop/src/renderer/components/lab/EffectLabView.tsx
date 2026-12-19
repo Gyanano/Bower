@@ -21,6 +21,7 @@ import {
   type QuotaState,
 } from "@/lib/quota-state";
 import { cn } from "@/lib/utils";
+import { type PublicationSourceRef, usePublicationSource } from "./publication-source";
 
 type CanvasRatio = "auto" | "16:9" | "4:3" | "1:1";
 type StageSurface = "darkroom" | "paper";
@@ -33,6 +34,7 @@ const RATIO_VALUES: Record<Exclude<CanvasRatio, "auto">, number> = {
 };
 
 export interface EffectLabViewProps {
+  publicationSourceRef?: PublicationSourceRef;
   effectId: string;
   initialParams?: Readonly<EffectParams> | null;
   vaultAccentHex?: string | null;
@@ -51,6 +53,7 @@ function resolveEffect(effectId: string) {
 }
 
 export function EffectLabView({
+  publicationSourceRef,
   effectId,
   initialParams,
   vaultAccentHex,
@@ -107,6 +110,22 @@ export function EffectLabView({
   );
 
   const activeAccent = synced ? accent : null;
+  const publicationSource = React.useMemo(
+    () =>
+      effect.id === effectId
+        ? {
+            kind: "effect" as const,
+            effectId,
+            name: effect.title,
+            summary: effect.description,
+            category: effect.category,
+            params,
+            accentHex: activeAccent,
+          }
+        : null,
+    [effect, effectId, params, activeAccent],
+  );
+  usePublicationSource(publicationSourceRef, publicationSource);
 
   const performCopy = React.useCallback(
     (kind: CopyKind, paramSnapshot: EffectParams, accentSnapshot: string | null) => {

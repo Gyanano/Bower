@@ -26,6 +26,17 @@
 .quotanote p { display: grid; text-wrap: balance; font: var(--text-meta); color: var(--ink-2); gap: 2px; }
 .quotanote b { font: var(--text-strong); color: var(--ink); }
 
+/* 投稿记录与审核通知 */
+.submission-unread { flex: none; border-radius: 10px; padding: 1px 7px; background: var(--mark); color: var(--on-mark); font: var(--text-meta); }
+.submissions { margin: 0; padding: 0 8px; list-style: none; }
+.submissions li { display: grid; gap: 6px; padding: 16px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.submissions__heading { display: flex; align-items: baseline; gap: 12px; }
+.submissions__heading h2 { flex: 1; min-width: 0; font: var(--text-title); }
+.submissions__heading strong { flex: none; font: var(--text-strong); }
+.submissions p { color: var(--ink-2); white-space: pre-wrap; user-select: text; }
+.submissions .submissions__meta { display: flex; gap: 12px; color: var(--ink-3); font: var(--text-meta); }
+.submissions__warning { padding: 10px; border-radius: var(--r-control); background: var(--hover); }
+
 /* ---------- 舞台：和画廊卡片同一块底色，两种模式都不变 ---------- */
 .frame--fx[data-right="true"] .well { background: var(--stage); color: #F1F3F5; --ink: #F1F3F5; --ink-2: #B2B7BE; --ink-3: #8C929A; --ctl: rgb(255 255 255 / .08); --hover: rgb(255 255 255 / .06); --press: rgb(255 255 255 / .14); --mark: #FFFFFF; }
 .bar--stage .bar__title { margin-left: 8px; }
