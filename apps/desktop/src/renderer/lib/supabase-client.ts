@@ -5,7 +5,7 @@ import {
   type BowerHostBridge,
   createAuthSessionRemovalMatch,
   doesSessionMatchRemoval,
-  evaluateAuthStorageRemoval,
+  evaluateAuthStorageRemovalWithParent,
   hasAuthSessionRemovalCriteria,
 } from "@bower/shared";
 import {
@@ -88,7 +88,11 @@ export function createMemoryStorageAdapter(): AtomicSessionRemovalStorage {
       store.delete(key);
     },
     removeSessionIfMatches: (key, match) => {
-      const outcome = evaluateAuthStorageRemoval(key, store.get(key) ?? null, match);
+      const raw = store.get(key) ?? null;
+      const parentRaw = isAuthSessionUserStorageKey(key)
+        ? (store.get(key.slice(0, -"-user".length)) ?? null)
+        : null;
+      const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw, match);
       if (outcome === "removed") {
         store.delete(key);
         return { removed: true, outcome };
@@ -106,13 +110,9 @@ export function createPreloadStorageAdapter(
     return createMemoryStorageAdapter();
   }
   const adapter: AtomicSessionRemovalStorage = {
-    getItem: async (key) => {
-      try {
-        return await auth.storageGetItem(key);
-      } catch {
-        return null;
-      }
-    },
+    // Distinguish read failure from an absent slot: bridge/IPC errors propagate so callers
+    // (SDK/auth readback/cleanup) fail closed instead of mistaking an error for an empty store.
+    getItem: async (key) => auth.storageGetItem(key),
     setItem: async (key, value) => {
       try {
         await auth.storageSetItem(key, value);
@@ -419,6 +419,38 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
   // Set when a normal single-flow PKCE slot cleanup/write is observed during `pending`, so
   // that cleanup's own flow-index read is not mistaken for the `removeAll` sweep index read.
   let noContextPendingPkceActivity = false;
+  // Per-key short-lived ownership tokens for concurrent single-flow PKCE cleanup observed
+  // during a no-context teardown sweep. The teardown's own removeAll sweep never pre-reads a
+  // slot/index/legacy key before deleting it, whereas removePKCEVerifier reads the slot (and
+  // index/legacy) immediately before its cleanup removals. Tokens are scoped per key and
+  // expire within the same task (a few microtasks) so plain concurrent reads never authorize
+  // a later teardown deletion.
+  const flowPkceCleanupTokens = new Map<string, number>();
+  let flowPkceCleanupTokenSeq = 0;
+  const markFlowPkceCleanupToken = (key: string): void => {
+    const token = ++flowPkceCleanupTokenSeq;
+    flowPkceCleanupTokens.set(key, token);
+    let hops = 0;
+    const clear = (): void => {
+      if (flowPkceCleanupTokens.get(key) !== token) {
+        return;
+      }
+      hops += 1;
+      if (hops < 4) {
+        queueMicrotask(clear);
+        return;
+      }
+      flowPkceCleanupTokens.delete(key);
+    };
+    queueMicrotask(clear);
+  };
+  const consumeFlowPkceCleanupToken = (key: string): boolean => {
+    if (!flowPkceCleanupTokens.has(key)) {
+      return false;
+    }
+    flowPkceCleanupTokens.delete(key);
+    return true;
+  };
   const resetNoContextTeardown = (): void => {
     noContextPendingSettleSeq += 1;
     noContextTeardownPhase = "idle";
@@ -486,12 +518,16 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
     // Fallback for plain SupportedStorage doubles without an atomic primitive: evaluate the
     // exact raw slot immediately before deletion with the same fail-closed matcher.
     let raw: string | null;
+    let parentRaw: string | null = null;
     try {
       raw = await storage.getItem(key);
+      if (isAuthSessionUserStorageKey(key)) {
+        parentRaw = await storage.getItem(key.slice(0, -"-user".length));
+      }
     } catch {
       return "error";
     }
-    const outcome = evaluateAuthStorageRemoval(key, raw, match);
+    const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw, match);
     if (outcome === "removed") {
       try {
         await storage.removeItem(key);
@@ -551,6 +587,7 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
   return {
     storage: {
       getItem: async (key) => {
+        let isTeardownIndexRead = false;
         if (isPkceStorageKey(key)) {
           if (isPkceFlowIndexKey(key) && noContextTeardownPhase === "pending") {
             if (noContextPendingPkceActivity) {
@@ -559,15 +596,39 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
               noContextPendingPkceActivity = false;
             } else {
               // `removeAllPKCEVerifiers` reads the flow index before deleting slots/index/
-              // legacy: arm suppression for the remainder of the teardown sequence.
-              noContextTeardownPhase = "sweep";
+              // legacy. Keep the pending window open while the index read is in flight so a
+              // parallel exchange cleanup during a delayed index read is not suppressed, and
+              // arm the sweep right before returning to the teardown continuation.
+              isTeardownIndexRead = true;
+              noContextPendingSettleSeq += 1;
             }
           }
           // Flow slot/legacy reads never close or advance the teardown window: concurrent
           // retrievePKCEVerifier/removePKCEVerifier reads may run while removeAll awaits
           // async storage IPC, and must not disable suppression for other pending flows.
         }
-        const raw = await storage.getItem(key);
+        let raw: string | null;
+        try {
+          raw = await storage.getItem(key);
+        } catch (error) {
+          if (isTeardownIndexRead && noContextTeardownPhase === "pending") {
+            resetNoContextTeardown();
+          }
+          throw error;
+        }
+        if (isPkceStorageKey(key)) {
+          if (isTeardownIndexRead) {
+            if (noContextTeardownPhase === "pending") {
+              noContextTeardownPhase = "sweep";
+              noContextPendingPkceActivity = false;
+            }
+          } else if (noContextTeardownPhase !== "idle" || noContextPreservedSession) {
+            // A flow-originated PKCE read (slot/index/legacy) completed while teardown is
+            // active (or preserved fail-closed): let its imminent own cleanup removals
+            // proceed even if sweep/preservation suppression is armed.
+            markFlowPkceCleanupToken(key);
+          }
+        }
         if (raw === null || raw === "") {
           if (isAuthSessionStorageKey(key)) {
             sdkLoadedSessionRaw.delete(key);
@@ -593,6 +654,10 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
         return raw;
       },
       setItem: (key, value) => {
+        if (isPkceStorageKey(key)) {
+          // A flow-owned index/verifier write consumes any pending flow cleanup token.
+          flowPkceCleanupTokens.delete(key);
+        }
         if (isAuthSessionStorageKey(key)) {
           noContextPreservedSession = false;
           lastNoContextRemovedUserId = null;
@@ -643,11 +708,27 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
         // `__loadSession`/`_removeSession` after invalid data or a dead refresh token, or from
         // normal single-flow PKCE cleanup (`removePKCEVerifier`) after a code exchange.
         if (isPkceStorageKey(key)) {
+          if (noContextPreservedSession) {
+            // A fail-closed preserved teardown must not continue wiping PKCE verifiers as
+            // part of the same sequence; only a fresh flow-owned cleanup read (e.g. exchange
+            // completion) may remove its own key.
+            if (!consumeFlowPkceCleanupToken(key)) {
+              return;
+            }
+            await storage.removeItem(key);
+            return;
+          }
           if (noContextTeardownPhase === "sweep") {
             // Session teardown (`_removeSession` -> `removeAllPKCEVerifiers`) must not wipe
             // PKCE verifiers that may belong to another in-flight OAuth flow (including a
             // login started concurrently while an old session refreshes). The sweep stays
-            // closed until the trailing `-user` removal of `_removeSession`.
+            // closed until the trailing `-user` removal of `_removeSession`. Only the
+            // specific cleanup removal that immediately owns a concurrent flow read may
+            // proceed; teardown's own removeAll sweep calls removals without such a token.
+            if (!consumeFlowPkceCleanupToken(key)) {
+              return;
+            }
+            await storage.removeItem(key);
             return;
           }
           if (noContextTeardownPhase === "pending" && isPkceFlowSlotKey(key)) {
@@ -657,7 +738,9 @@ export function createPkceSafeStorage(storage: SupportedStorage): PkceSafeStorag
             noContextPendingPkceActivity = true;
           }
           // Normal single-flow cleanup/eviction (successful or failed code exchange) only
-          // targets the exchanged/evicted flow's slot, index entry and legacy key; apply it.
+          // targets the exchanged/evicted flow's slot, index entry and legacy key; apply it
+          // and consume any flow ownership token for this key.
+          flowPkceCleanupTokens.delete(key);
           await storage.removeItem(key);
           return;
         }

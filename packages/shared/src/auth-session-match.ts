@@ -303,3 +303,76 @@ export function evaluateAuthStorageRemoval(
   }
   return sessionRecordMatches(session, match) ? "removed" : "preserved";
 }
+
+function readUserCompanionId(raw: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    const user = (parsed as Record<string, unknown>).user;
+    if (!user || typeof user !== "object" || Array.isArray(user)) {
+      return null;
+    }
+    return readStringField((user as Record<string, unknown>).id, MAX_USER_ID_CHARS);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Evaluates a `*-user` companion removal together with the current parent session slot in
+ * the same synchronous critical section. The companion may only be removed when:
+ * - the parent session slot is absent (the owning session was already removed), or
+ * - the parent session still positively matches the same removal criteria, or
+ * - the parent is the legacy split-user session shape (SDK-readable session JSON without a
+ *   `user` field) belonging to the same user during migration cleanup.
+ *
+ * A newer login that persisted a full session (including a same-user new login) or an
+ * unreadable/malformed parent slot makes the companion fail closed (`preserved`/`unparseable`).
+ */
+export function evaluateAuthStorageRemovalWithParent(
+  key: string,
+  raw: string | null,
+  parentRaw: string | null,
+  match: AuthSessionRemovalMatch,
+): AuthStorageRemovalOutcome {
+  const outcome = evaluateAuthStorageRemoval(key, raw, match);
+  if (outcome !== "removed" || !isAuthSessionUserStorageKey(key)) {
+    return outcome;
+  }
+  if (parentRaw === null || parentRaw === "") {
+    return outcome;
+  }
+  const sessionKey = key.slice(0, -"-user".length);
+  const parentOutcome = evaluateAuthStorageRemoval(sessionKey, parentRaw, match);
+  if (parentOutcome === "removed") {
+    return "removed";
+  }
+  if (parentOutcome === "unparseable") {
+    return "unparseable";
+  }
+  let parentRecord: unknown;
+  try {
+    parentRecord = JSON.parse(parentRaw);
+  } catch {
+    return "unparseable";
+  }
+  if (!parentRecord || typeof parentRecord !== "object" || Array.isArray(parentRecord)) {
+    return "unparseable";
+  }
+  if (Object.hasOwn(parentRecord, "user")) {
+    // A full session record exists in the parent slot and does not match the old session:
+    // a newer/concurrent login owns the companion; preserve it.
+    return "preserved";
+  }
+  const parentSession = parseStoredSessionRecord(parentRecord as Record<string, unknown>);
+  if (!parentSession) {
+    return "unparseable";
+  }
+  const companionUserId = raw === null ? null : readUserCompanionId(raw);
+  if (companionUserId && parentSession.userId && parentSession.userId !== companionUserId) {
+    return "preserved";
+  }
+  return "removed";
+}

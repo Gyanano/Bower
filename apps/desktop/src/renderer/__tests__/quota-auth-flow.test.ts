@@ -2,7 +2,8 @@ import {
   type AuthSessionRemovalMatch,
   type BowerHostBridge,
   createAuthSessionRemovalMatch,
-  evaluateAuthStorageRemoval,
+  evaluateAuthStorageRemovalWithParent,
+  isAuthSessionUserStorageKey,
 } from "@bower/shared";
 import type { SupabaseClient, SupportedStorage } from "@supabase/supabase-js";
 import * as React from "react";
@@ -2114,7 +2115,15 @@ function createAtomicBridgeHarness(options?: {
             await options?.beforeAtomicRemove?.(key, match);
             await wait();
             // Main handler critical section: synchronous read -> compare -> delete.
-            const outcome = evaluateAuthStorageRemoval(key, store.get(key) ?? null, match);
+            const parentRaw = isAuthSessionUserStorageKey(key)
+              ? (store.get(key.slice(0, -"-user".length)) ?? null)
+              : null;
+            const outcome = evaluateAuthStorageRemovalWithParent(
+              key,
+              store.get(key) ?? null,
+              parentRaw,
+              match,
+            );
             if (outcome === "removed") {
               store.delete(key);
               return { removed: true, outcome };
@@ -2766,6 +2775,276 @@ it("real SDK failed PKCE code exchange also clears the failed flow verifier stat
   });
   expect(failedSecond.error).toBeTruthy();
   expect([...harness.store.keys()].filter((key) => key.includes("code-verifier"))).toEqual([]);
+});
+
+it("preload adapter propagates IPC read failures and preserves A/-user/verifier fail-closed (P2-1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const verifierKey = `${sessionKey}-code-verifier`;
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  const sessionRaw = JSON.stringify(storedA);
+  const userRaw = JSON.stringify({ user: storedA.user });
+
+  // Read failure must reject instead of being converted into an absent (null) slot.
+  let failSessionRead = false;
+  const adapterHarness = createAtomicBridgeHarness({
+    onGetItem: (key) => {
+      if (failSessionRead && key === sessionKey) {
+        throw new Error("auth storage read IPC unavailable");
+      }
+    },
+  });
+  adapterHarness.store.set(sessionKey, sessionRaw);
+  adapterHarness.store.set(userKey, userRaw);
+  adapterHarness.store.set(verifierKey, JSON.stringify("pending-verifier"));
+  const adapter = createPreloadStorageAdapter(adapterHarness.bridge);
+  failSessionRead = true;
+  await expect(adapter.getItem(sessionKey)).rejects.toThrow("auth storage read IPC unavailable");
+  const readClient = buildTestRendererClient(adapterHarness.bridge);
+  const read = await readStoredAuthSession(readClient);
+  expect(read.managed).toBe(true);
+  expect(read.readFailed).toBe(true);
+  expect(read.unparseable).toBe(true);
+  expect(read.session).toBeNull();
+  expect(adapterHarness.store.get(sessionKey)).toBe(sessionRaw);
+
+  // No-context teardown with a failing session read preserves valid A and companions.
+  failSessionRead = false;
+  const teardownHarness = createAtomicBridgeHarness({
+    onGetItem: (key) => {
+      if (failSessionRead && key === sessionKey) {
+        throw new Error("auth storage read IPC unavailable");
+      }
+    },
+  });
+  teardownHarness.store.set(sessionKey, sessionRaw);
+  teardownHarness.store.set(userKey, userRaw);
+  teardownHarness.store.set(verifierKey, JSON.stringify("pending-verifier"));
+  const teardownPkce = createPkceSafeStorage(createPreloadStorageAdapter(teardownHarness.bridge));
+  expect(await teardownPkce.storage.getItem(sessionKey)).toBe(sessionRaw);
+  failSessionRead = true;
+  await teardownPkce.storage.removeItem(sessionKey);
+  await teardownPkce.storage.removeItem(userKey);
+  await teardownPkce.storage.removeItem(verifierKey);
+  expect(teardownHarness.store.get(sessionKey)).toBe(sessionRaw);
+  expect(teardownHarness.store.get(userKey)).toBe(userRaw);
+  expect(teardownHarness.store.get(verifierKey)).toBe(JSON.stringify("pending-verifier"));
+  expect(teardownHarness.legacyRemoveCalls).not.toContain(sessionKey);
+  expect(teardownHarness.legacyRemoveCalls).not.toContain(userKey);
+  expect(teardownHarness.legacyRemoveCalls).not.toContain(verifierKey);
+
+  // Companion cleanup after old A was removed must preserve -user when the parent-session
+  // read throws (previously the adapter turned this into null and deleted the companion).
+  failSessionRead = false;
+  const companionHarness = createAtomicBridgeHarness({
+    onGetItem: (key) => {
+      if (failSessionRead && key === sessionKey) {
+        throw new Error("auth storage read IPC unavailable");
+      }
+    },
+  });
+  companionHarness.store.set(sessionKey, sessionRaw);
+  companionHarness.store.set(userKey, userRaw);
+  companionHarness.store.set(verifierKey, JSON.stringify("pending-verifier"));
+  const companionPkce = createPkceSafeStorage(createPreloadStorageAdapter(companionHarness.bridge));
+  expect(await companionPkce.storage.getItem(sessionKey)).toBe(sessionRaw);
+  await companionPkce.storage.removeItem(sessionKey);
+  expect(companionHarness.store.has(sessionKey)).toBe(false);
+  failSessionRead = true;
+  await companionPkce.storage.removeItem(userKey);
+  expect(companionHarness.store.get(userKey)).toBe(userRaw);
+  expect(companionHarness.store.get(verifierKey)).toBe(JSON.stringify("pending-verifier"));
+  expect(companionHarness.legacyRemoveCalls).not.toContain(userKey);
+});
+
+it("atomic companion removal preserves a concurrent same-user login persisted after final read (P2-1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const userKey = `${sessionKey}-user`;
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  const storedA2 = makeStoredSession("user-a", "sess-a2", "new-login-same-user");
+  const oldUserRaw = JSON.stringify({ user: storedA.user });
+  const newUserRaw = JSON.stringify({
+    user: { ...storedA2.user, email: "new-login@example.com" },
+  });
+  let planted = false;
+  const harness = createAtomicBridgeHarness({
+    beforeAtomicRemove: (key) => {
+      if (key === userKey && !planted) {
+        // A concurrent new same-user login persists its full session and companion after the
+        // renderer's final session read but before the main-process atomic -user removal.
+        planted = true;
+        harness.store.set(sessionKey, JSON.stringify(storedA2));
+        harness.store.set(userKey, newUserRaw);
+      }
+    },
+  });
+  harness.store.set(sessionKey, JSON.stringify(storedA));
+  harness.store.set(userKey, oldUserRaw);
+  const pkce = createPkceSafeStorage(createPreloadStorageAdapter(harness.bridge));
+  expect(await pkce.storage.getItem(sessionKey)).toBe(JSON.stringify(storedA));
+  await pkce.storage.removeItem(sessionKey);
+  expect(harness.store.has(sessionKey)).toBe(false);
+  await pkce.storage.removeItem(userKey);
+  expect(planted).toBe(true);
+  expect(harness.store.get(sessionKey)).toBe(JSON.stringify(storedA2));
+  expect(harness.store.get(userKey)).toBe(newUserRaw);
+});
+
+it("real SDK delayed PKCE index read: concurrent exchange success cleans its own verifier and keeps other flow (NB1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const indexKey = `${sessionKey}-flows-code-verifier`;
+  const legacyKey = `${sessionKey}-code-verifier`;
+  const slotKey = (flowId: string) => `${sessionKey}-flow-${flowId}-code-verifier`;
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  let delayIndex = false;
+  let releaseIndex!: () => void;
+  const indexGate = new Promise<void>((resolve) => {
+    releaseIndex = resolve;
+  });
+  let markIndexStarted!: () => void;
+  const indexStarted = new Promise<void>((resolve) => {
+    markIndexStarted = resolve;
+  });
+  const harness = createAtomicBridgeHarness({
+    onGetItem: async (key) => {
+      if (key === indexKey && delayIndex) {
+        delayIndex = false;
+        markIndexStarted();
+        await indexGate;
+      }
+    },
+  });
+  harness.store.set(sessionKey, JSON.stringify(storedA));
+  harness.store.set(`${sessionKey}-user`, JSON.stringify({ user: storedA.user }));
+  const successFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/token")) {
+      const sessionB = makeStoredSession("user-b", "sess-b", "exchange-success");
+      return new Response(
+        JSON.stringify({
+          access_token: sessionB.access_token,
+          token_type: "bearer",
+          expires_in: 3600,
+          refresh_token: sessionB.refresh_token,
+          user: sessionB.user,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  const client = buildTestRendererClient(harness.bridge, successFetch);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const first = await client.auth.signInWithOAuth({
+    provider: "github",
+    options: { redirectTo: "http://127.0.0.1:4321/cb?f=1", skipBrowserRedirect: true },
+  });
+  const second = await client.auth.signInWithOAuth({
+    provider: "github",
+    options: { redirectTo: "http://127.0.0.1:4321/cb?f=2", skipBrowserRedirect: true },
+  });
+  const firstFlow = (first.data as { flowId?: string }).flowId;
+  const secondFlow = (second.data as { flowId?: string }).flowId;
+  if (!firstFlow || !secondFlow) throw new Error("expected two PKCE flow ids");
+  expect(harness.store.has(slotKey(firstFlow))).toBe(true);
+  expect(harness.store.has(slotKey(secondFlow))).toBe(true);
+
+  delayIndex = true;
+  const teardown = (
+    client.auth as unknown as { _removeSession: () => Promise<void> }
+  )._removeSession();
+  await indexStarted;
+  const exchange = client.auth.exchangeCodeForSession("oauth-success-code", {
+    flowId: firstFlow,
+  });
+  // Release the delayed teardown index read while the exchange cleanup is still in flight.
+  releaseIndex();
+  const [exchanged] = await Promise.all([exchange, teardown]);
+  expect(exchanged.error).toBeNull();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  // Concurrent successful exchange owns the session it persisted; teardown's sweep did not
+  // wipe the other in-flight flow or leave the exchanged flow's verifier behind.
+  expect(harness.store.get(sessionKey)).toBeTruthy();
+  expect(JSON.parse(harness.store.get(sessionKey) ?? "null").user?.id).toBe("user-b");
+  expect(harness.store.has(slotKey(firstFlow))).toBe(false);
+  expect(harness.store.has(slotKey(secondFlow))).toBe(true);
+  expect(JSON.parse(harness.store.get(indexKey) ?? "null")).toEqual([secondFlow]);
+  expect(harness.store.has(legacyKey)).toBe(true);
+});
+
+it("real SDK delayed PKCE index read: concurrent exchange failure cleans its own verifier and keeps other flow (NB1)", async () => {
+  const sessionKey = "sb-test-auth-token";
+  const indexKey = `${sessionKey}-flows-code-verifier`;
+  const legacyKey = `${sessionKey}-code-verifier`;
+  const slotKey = (flowId: string) => `${sessionKey}-flow-${flowId}-code-verifier`;
+  const storedA = makeStoredSession("user-a", "sess-a", "a");
+  let delayIndex = false;
+  let releaseIndex!: () => void;
+  const indexGate = new Promise<void>((resolve) => {
+    releaseIndex = resolve;
+  });
+  let markIndexStarted!: () => void;
+  const indexStarted = new Promise<void>((resolve) => {
+    markIndexStarted = resolve;
+  });
+  const harness = createAtomicBridgeHarness({
+    onGetItem: async (key) => {
+      if (key === indexKey && delayIndex) {
+        delayIndex = false;
+        markIndexStarted();
+        await indexGate;
+      }
+    },
+  });
+  harness.store.set(sessionKey, JSON.stringify(storedA));
+  harness.store.set(`${sessionKey}-user`, JSON.stringify({ user: storedA.user }));
+  const failingFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/token")) {
+      return new Response(
+        JSON.stringify({
+          code: "invalid_grant",
+          error: "invalid_grant",
+          msg: "Invalid PKCE code verifier",
+        }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  const client = buildTestRendererClient(harness.bridge, failingFetch);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const first = await client.auth.signInWithOAuth({
+    provider: "github",
+    options: { redirectTo: "http://127.0.0.1:4321/cb?f=1", skipBrowserRedirect: true },
+  });
+  const second = await client.auth.signInWithOAuth({
+    provider: "github",
+    options: { redirectTo: "http://127.0.0.1:4321/cb?f=2", skipBrowserRedirect: true },
+  });
+  const firstFlow = (first.data as { flowId?: string }).flowId;
+  const secondFlow = (second.data as { flowId?: string }).flowId;
+  if (!firstFlow || !secondFlow) throw new Error("expected two PKCE flow ids");
+
+  delayIndex = true;
+  const teardown = (
+    client.auth as unknown as { _removeSession: () => Promise<void> }
+  )._removeSession();
+  await indexStarted;
+  const exchange = client.auth.exchangeCodeForSession("oauth-failing-code", {
+    flowId: firstFlow,
+  });
+  releaseIndex();
+  const [exchanged] = await Promise.all([exchange, teardown]);
+  expect(exchanged.error).toBeTruthy();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  expect(harness.store.get(sessionKey)).toBeUndefined();
+  expect(harness.store.has(slotKey(firstFlow))).toBe(false);
+  expect(harness.store.has(slotKey(secondFlow))).toBe(true);
+  expect(JSON.parse(harness.store.get(indexKey) ?? "null")).toEqual([secondFlow]);
+  expect(harness.store.has(legacyKey)).toBe(true);
 });
 
 it("real SDK legacy split-user migration cleans up the companion -user record and keeps the session (N1)", async () => {

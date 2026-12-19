@@ -241,6 +241,69 @@ describe("auth.storageRemoveSessionIfMatches atomic IPC (B1/M1/M2)", () => {
     expect(h.authStorage.getItem(USER_KEY)).toBe(JSON.stringify({ user: sessionC.user }));
   });
 
+  it("checks the parent session slot atomically before removing a -user companion (P2-1)", async () => {
+    const h = await createHarness();
+    const sessionA = makeSession("user-a", "sess-a", "a");
+    const sessionA2 = makeSession("user-a", "sess-a2", "a-new-login");
+    const matchA = matchFrom(sessionA);
+
+    // Normal cleanup: parent session already removed/absent -> companion is removed.
+    h.authStorage.setItem(USER_KEY, JSON.stringify({ user: sessionA.user }));
+    const absentParent = await h.invoke<{ removed: boolean; outcome: string }>(
+      IPC_CHANNELS.auth.storageRemoveSessionIfMatches,
+      { key: USER_KEY, match: matchA },
+    );
+    expect(absentParent).toEqual({ ok: true, data: { removed: true, outcome: "removed" } });
+    expect(h.authStorage.getItem(USER_KEY)).toBeNull();
+
+    // Normal cleanup while the parent still holds the exact matched old session -> removed.
+    h.authStorage.setItem(SESSION_KEY, JSON.stringify(sessionA));
+    h.authStorage.setItem(USER_KEY, JSON.stringify({ user: sessionA.user }));
+    const oldParent = await h.invoke<{ removed: boolean; outcome: string }>(
+      IPC_CHANNELS.auth.storageRemoveSessionIfMatches,
+      { key: USER_KEY, match: matchA },
+    );
+    expect(oldParent).toEqual({ ok: true, data: { removed: true, outcome: "removed" } });
+    expect(h.authStorage.getItem(USER_KEY)).toBeNull();
+    expect(h.authStorage.getItem(SESSION_KEY)).toBe(JSON.stringify(sessionA));
+
+    // Concurrent new login for the same user changed the parent slot: preserve its companion.
+    h.authStorage.setItem(SESSION_KEY, JSON.stringify(sessionA2));
+    h.authStorage.setItem(USER_KEY, JSON.stringify({ user: sessionA.user }));
+    const newerParent = await h.invoke<{ removed: boolean; outcome: string }>(
+      IPC_CHANNELS.auth.storageRemoveSessionIfMatches,
+      { key: USER_KEY, match: matchA },
+    );
+    expect(newerParent).toEqual({ ok: true, data: { removed: false, outcome: "preserved" } });
+    expect(h.authStorage.getItem(SESSION_KEY)).toBe(JSON.stringify(sessionA2));
+    expect(h.authStorage.getItem(USER_KEY)).toBe(JSON.stringify({ user: sessionA.user }));
+
+    // Legacy split-user migration: parent is session JSON without `user` for the same user.
+    const legacySession = { ...sessionA } as Record<string, unknown>;
+    delete legacySession.user;
+    h.authStorage.setItem(SESSION_KEY, JSON.stringify(legacySession));
+    const legacyRemoved = await h.invoke<{ removed: boolean; outcome: string }>(
+      IPC_CHANNELS.auth.storageRemoveSessionIfMatches,
+      { key: USER_KEY, match: matchA },
+    );
+    expect(legacyRemoved).toEqual({ ok: true, data: { removed: true, outcome: "removed" } });
+    expect(h.authStorage.getItem(USER_KEY)).toBeNull();
+    expect(h.authStorage.getItem(SESSION_KEY)).toBe(JSON.stringify(legacySession));
+
+    // Unreadable/malformed parent slot fails closed and preserves the companion.
+    for (const malformed of ["{broken-json", JSON.stringify({ access_token: 42 })]) {
+      h.authStorage.setItem(SESSION_KEY, malformed);
+      h.authStorage.setItem(USER_KEY, JSON.stringify({ user: sessionA.user }));
+      const preserved = await h.invoke<{ removed: boolean; outcome: string }>(
+        IPC_CHANNELS.auth.storageRemoveSessionIfMatches,
+        { key: USER_KEY, match: matchA },
+      );
+      expect(preserved).toEqual({ ok: true, data: { removed: false, outcome: "unparseable" } });
+      expect(h.authStorage.getItem(SESSION_KEY)).toBe(malformed);
+      expect(h.authStorage.getItem(USER_KEY)).toBe(JSON.stringify({ user: sessionA.user }));
+    }
+  });
+
   it("whitelists only auth session keys and rejects empty match criteria", async () => {
     const h = await createHarness();
     const sessionA = makeSession("user-a", "sess-a", "a");

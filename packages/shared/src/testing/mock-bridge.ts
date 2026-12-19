@@ -1,4 +1,7 @@
-import { evaluateAuthStorageRemoval } from "../auth-session-match.js";
+import {
+  evaluateAuthStorageRemovalWithParent,
+  isAuthSessionUserStorageKey,
+} from "../auth-session-match.js";
 import type { BowerHostBridge } from "../bridge.js";
 import { formatBridgePairingCode } from "../bridge-protocol.js";
 import {
@@ -1706,7 +1709,11 @@ export function createMockBowerHostBridge(options?: {
         mockAuthStorage.delete(key);
       },
       storageRemoveSessionIfMatches: async (key, match) => {
-        const outcome = evaluateAuthStorageRemoval(key, mockAuthStorage.get(key) ?? null, match);
+        const raw = mockAuthStorage.get(key) ?? null;
+        const parentRaw = isAuthSessionUserStorageKey(key)
+          ? (mockAuthStorage.get(key.slice(0, -"-user".length)) ?? null)
+          : null;
+        const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw, match);
         if (outcome === "removed") {
           mockAuthStorage.delete(key);
           return { removed: true, outcome };

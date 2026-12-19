@@ -3350,6 +3350,122 @@ it("single-flight busy resume is queued and a manual copy after old A fails does
   }
 }, 20000);
 
+it("older copy verification failure cannot overwrite a newer manual pending prompt (P2-2)", async () => {
+  const fake = new FakeSupabaseClient();
+  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
+  const clipboard = installFakeClipboard();
+  const detail = makeEntryDetail({ slug: "fable-p2-2-newer-pending", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    await openFablePromptCopyButton(dom);
+    const reactButton = findMiniElements(
+      dom.container,
+      (el) => el.tagName === "BUTTON" && el.textContent.includes("React"),
+    )[0];
+    const promptButton = findMiniElements(
+      dom.container,
+      (el) => el.tagName === "BUTTON" && el.textContent.includes("AI Prompt"),
+    )[0];
+    expect(reactButton).toBeDefined();
+    expect(promptButton).toBeDefined();
+
+    const verifyGate = createDeferred<void>();
+    let verifyEntered = false;
+    fake.storageHooks.beforeRead = async () => {
+      if (!verifyEntered) {
+        verifyEntered = true;
+        await verifyGate.promise;
+      }
+    };
+    // First click (old React action) starts identity verification and waits on the gate.
+    await clickElement(reactButton);
+    await waitForMini(() => verifyEntered, "first copy verification did not start");
+    // Second click (new AI Prompt action) becomes the current pending action immediately.
+    await clickElement(promptButton);
+    await flushApp(2);
+
+    // Fail the old verification after the newer pending action exists.
+    fake.storageHooks.beforeRead = undefined;
+    await React.act(async () => {
+      verifyGate.reject(new Error("transient auth storage read failure"));
+      await Promise.resolve();
+    });
+    await flushApp(20);
+    await waitForMini(
+      () => clipboard.writes.length === 1,
+      "newer pending prompt was not copied once after old verification failure",
+    );
+    const consumeCalls = fake.rpcCalls.filter((call) => call.name === "consume_copy_quota");
+    expect(consumeCalls).toHaveLength(1);
+    expect(consumeCalls[0]?.args).toMatchObject({
+      p_copy_kind: "prompt",
+      p_effect_slug: "magnetic",
+    });
+    expect(clipboard.writes).toHaveLength(1);
+    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
+    expect(fake.rpcCalls.filter((call) => call.name === "update_my_community_effect")).toHaveLength(
+      0,
+    );
+    expect(fake.listCalls).toHaveLength(0);
+  } finally {
+    clipboard.restore();
+    dom.restore();
+  }
+}, 15000);
+
+it("IPC read failure during copy/publish verification preserves valid A without sign-out or cleanup (P2-1)", async () => {
+  const fake = new FakeSupabaseClient();
+  const clipboard = installFakeClipboard();
+  const detail = makeEntryDetail({ slug: "fable-p2-1-read-failed", name: "Fable Draft" });
+  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
+  try {
+    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
+    expect(accountButton(dom)?.getAttribute("aria-label") ?? "").toContain("Alice");
+    const signOutsBefore = fake.signOutCalls;
+
+    // A read failure during publish identity verification must not be mistaken for a
+    // different/absent session and trigger unexpected-session cleanup of A.
+    await openPublishConfirmPage(dom, "fable");
+    fake.storageHooks.beforeRead = async () => {
+      throw new Error("auth storage read IPC failed");
+    };
+    await clickElement(byTestId(dom.container, "publish-next-button")[0]);
+    await flushApp(8);
+    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
+    expect(fake.signOutCalls).toBe(signOutsBefore);
+    expect(accountButton(dom)?.getAttribute("aria-label") ?? "").toContain("Alice");
+    await waitForAccountAuthenticated(dom, "Alice");
+
+    // A read failure during copy verification fails closed (no consume/clipboard) while A
+    // stays authenticated and its pending action remains intact.
+    const copyButton = await openFablePromptCopyButton(dom);
+    fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
+    await clickElement(copyButton);
+    await flushApp(8);
+    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(0);
+    expect(clipboard.writes).toHaveLength(0);
+    expect(fake.signOutCalls).toBe(signOutsBefore);
+    expect(accountButton(dom)?.getAttribute("aria-label") ?? "").toContain("Alice");
+    await waitForAccountAuthenticated(dom, "Alice");
+
+    // Once storage reads recover, A can still copy normally with the retained pending action.
+    fake.storageHooks.beforeRead = undefined;
+    await clickElement(findButtonByText(dom.container, "复制 AI Prompt"));
+    await flushApp(16);
+    await waitForMini(
+      () => clipboard.writes.length === 1,
+      "valid A did not recover copy after read failure",
+    );
+    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(1);
+    expect(fake.signOutCalls).toBe(signOutsBefore);
+  } finally {
+    fake.storageHooks.beforeRead = undefined;
+    clipboard.restore();
+    dom.restore();
+  }
+}, 20000);
+
 it("stale auth result cleanup removes same-lineage rotated A' even while a newer login is pending (N3)", async () => {
   const fake = new FakeSupabaseClient();
   fake.useJwtLineage("a@example.com", "sess-a");
@@ -3951,6 +4067,384 @@ it("real SDK early bootstrap active session is not overwritten by a delayed stal
     dom.restore();
   }
 }, 15000);
+
+type P1BootstrapCondition = "bad-json" | "access-token-only" | "delayed-readback";
+
+async function runCanceledBootstrapLoginRegression(
+  condition: P1BootstrapCondition,
+  path: "github" | "password",
+) {
+  const actualSupabase =
+    await vi.importActual<typeof import("@/lib/supabase-client")>("@/lib/supabase-client");
+  const sessionKey = "sb-test-auth-token";
+  const backing = new Map<string, string>();
+  if (condition === "bad-json") {
+    backing.set(sessionKey, "{broken-json");
+  } else if (condition === "access-token-only") {
+    backing.set(sessionKey, JSON.stringify({ access_token: "token-only-record" }));
+  }
+  let sessionReads = 0;
+  const readbackGate = createDeferred<void>();
+  const storage: SupportedStorage = {
+    getItem: async (key) => {
+      if (key === sessionKey) {
+        sessionReads += 1;
+        if (condition === "delayed-readback" && sessionReads === 2) {
+          // App startup readback stays pending while the guest starts an interactive login.
+          await readbackGate.promise;
+        }
+      }
+      return backing.get(key) ?? null;
+    },
+    setItem: async (key, value) => {
+      backing.set(key, value);
+    },
+    removeItem: async (key) => {
+      backing.delete(key);
+    },
+  };
+  const tokenFetchStarted = createDeferred<void>();
+  const tokenGate = createDeferred<Response>();
+  const profileRequests: string[] = [];
+  const rpcCalls: Array<{ name: string }> = [];
+  let listCalls = 0;
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  const realFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/auth/v1/token")) {
+      tokenFetchStarted.resolve();
+      return await tokenGate.promise;
+    }
+    if (url.includes("/rest/v1/profiles")) {
+      profileRequests.push(url);
+      const userId = /[?&]id=eq\.([^&]+)/.exec(url)?.[1] ?? "";
+      const isBob = userId === "user-b";
+      return json({
+        id: userId,
+        email: isBob ? "b@example.com" : "a@example.com",
+        display_name: isBob ? "Bob" : "Alice",
+        tier: "free",
+        free_copy_quota: 2,
+        bonus_quota: 0,
+      });
+    }
+    if (url.includes("/rest/v1/rpc/")) {
+      const name = /\/rest\/v1\/rpc\/([^?]+)/.exec(url)?.[1] ?? "";
+      rpcCalls.push({ name });
+      if (name === "consume_copy_quota") {
+        return json({
+          allowed: true,
+          remaining: 1,
+          free_remaining: 1,
+          bonus_remaining: 0,
+          tier: "free",
+          reason: "consumed",
+        });
+      }
+      return json({ ok: true, id: "effect", slug: "effect", status: "published", reviewFlags: [] });
+    }
+    if (url.includes("/rest/v1/community_effects")) {
+      listCalls += 1;
+      return json([]);
+    }
+    return json({});
+  }) as typeof fetch;
+  const client = actualSupabase.createRendererSupabaseClient({
+    config: {
+      url: "https://test.supabase.co",
+      origin: "https://test.supabase.co",
+      publishableKey: "sb_publishable_test",
+    },
+    storage,
+    fetch: realFetch,
+  });
+  if (!client) throw new Error("expected real renderer client");
+  const detail = makeEntryDetail({
+    slug: `fable-p1-${condition}-${path}`,
+    name: "Fable Draft",
+  });
+  const clipboard = installFakeClipboard();
+  let mountedDom: ReturnType<typeof setupMiniDom> | null = null;
+  let remountedDom: ReturnType<typeof setupMiniDom> | null = null;
+  try {
+    const mounted = await mountRealApp({
+      entry: "fable",
+      detail,
+      client: client as unknown as FakeSupabaseClient,
+    });
+    mountedDom = mounted.dom;
+    await openFablePromptCopyForGuest(mounted.dom);
+    if (path === "github") {
+      await clickElement(byTestId(mounted.dom.container, "auth-github-button")[0]);
+      let tokenStarted = false;
+      void tokenFetchStarted.promise.then(() => {
+        tokenStarted = true;
+      });
+      await waitForMini(() => tokenStarted, "github token exchange did not start");
+      await waitForMini(
+        () => byTestId(mounted.dom.container, "auth-cancel-oauth").length > 0,
+        "github cancel control did not appear",
+      );
+      await clickElement(byTestId(mounted.dom.container, "auth-cancel-oauth")[0]);
+      await flushApp(4);
+    } else {
+      await submitPasswordLogin(mounted.dom, "b@example.com", "secret-b");
+      let tokenStarted = false;
+      void tokenFetchStarted.promise.then(() => {
+        tokenStarted = true;
+      });
+      await waitForMini(() => tokenStarted, "password token request did not start");
+      await closeAuthDialog(mounted.dom);
+    }
+
+    const bSession = makeRealSdkStoredSession({
+      userId: "user-b",
+      email: "b@example.com",
+      fullName: "Bob",
+      sessionId: "sess-b",
+      label: `p1-canceled-b-${condition}-${path}`,
+    });
+    tokenGate.resolve(
+      json({
+        access_token: bSession.access_token,
+        token_type: "bearer",
+        expires_in: 3600,
+        expires_at: bSession.expires_at,
+        refresh_token: bSession.refresh_token,
+        user: bSession.user,
+      }),
+    );
+    await flushApp(30);
+    await waitForMini(
+      () =>
+        !backing.has(sessionKey) &&
+        (accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "") !==
+          "authenticated",
+      "canceled B session was not rejected/cleaned",
+      200,
+    );
+    expect(profileRequests).toHaveLength(0);
+    expect(rpcCalls).toHaveLength(0);
+    expect(listCalls).toBe(0);
+    expect(clipboard.writes).toHaveLength(0);
+    expect(backing.has(sessionKey)).toBe(false);
+    expect(accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(mounted.dom.container.textContent).not.toContain("Bob");
+    expect(mounted.dom.container.textContent).not.toContain("已复制带参");
+
+    // Let any delayed startup readback resolve late: it must still never accept canceled B.
+    readbackGate.resolve();
+    await flushApp(20);
+    expect(profileRequests).toHaveLength(0);
+    expect(rpcCalls).toHaveLength(0);
+    expect(listCalls).toBe(0);
+    expect(clipboard.writes).toHaveLength(0);
+    expect(backing.has(sessionKey)).toBe(false);
+    expect(accountButton(mounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(mounted.dom.container.textContent).not.toContain("Bob");
+
+    // Remount stays Guest with zero requests and no Bob identity.
+    mounted.dom.restore();
+    mountedDom = null;
+    const remounted = await mountRealApp({
+      entry: "fable",
+      detail,
+      client: client as unknown as FakeSupabaseClient,
+    });
+    remountedDom = remounted.dom;
+    await flushApp(12);
+    expect(profileRequests).toHaveLength(0);
+    expect(rpcCalls).toHaveLength(0);
+    expect(listCalls).toBe(0);
+    expect(clipboard.writes).toHaveLength(0);
+    expect(accountButton(remounted.dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+      "authenticated",
+    );
+    expect(remounted.dom.container.textContent).not.toContain("Bob");
+  } finally {
+    readbackGate.resolve();
+    clipboard.restore();
+    mountedDom?.restore();
+    remountedDom?.restore();
+  }
+}
+
+for (const condition of ["bad-json", "access-token-only", "delayed-readback"] as const) {
+  it(`rejects canceled GitHub B login under ${condition} bootstrap condition (P1)`, async () => {
+    await runCanceledBootstrapLoginRegression(condition, "github");
+  }, 25000);
+  it(`rejects canceled password B login under ${condition} bootstrap condition (P1)`, async () => {
+    await runCanceledBootstrapLoginRegression(condition, "password");
+  }, 25000);
+}
+
+it("startup controls: bad/delayed bootstrap stays Guest and valid/refreshed persisted sessions authenticate normally", async () => {
+  const actualSupabase =
+    await vi.importActual<typeof import("@/lib/supabase-client")>("@/lib/supabase-client");
+  const sessionKey = "sb-test-auth-token";
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  const runControl = async (options: {
+    seedRaw?: string;
+    delayAppReadback?: boolean;
+    refreshTo?: ReturnType<typeof makeRealSdkStoredSession>;
+    expectedName: string | null;
+  }) => {
+    const backing = new Map<string, string>();
+    if (options.seedRaw) backing.set(sessionKey, options.seedRaw);
+    let sessionReads = 0;
+    const gate = createDeferred<void>();
+    const storage: SupportedStorage = {
+      getItem: async (key) => {
+        if (key === sessionKey) {
+          sessionReads += 1;
+          if (options.delayAppReadback && sessionReads === 2) {
+            await gate.promise;
+          }
+        }
+        return backing.get(key) ?? null;
+      },
+      setItem: async (key, value) => {
+        backing.set(key, value);
+      },
+      removeItem: async (key) => {
+        backing.delete(key);
+      },
+    };
+    const profileRequests: string[] = [];
+    const tokenRefreshCalls: string[] = [];
+    const rpcCalls: Array<{ name: string }> = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/auth/v1/token")) {
+        tokenRefreshCalls.push(url);
+        if (options.refreshTo) {
+          return json({
+            access_token: options.refreshTo.access_token,
+            token_type: "bearer",
+            expires_in: 3600,
+            expires_at: options.refreshTo.expires_at,
+            refresh_token: options.refreshTo.refresh_token,
+            user: options.refreshTo.user,
+          });
+        }
+        return json({ error: "unexpected refresh" }, 400);
+      }
+      if (url.includes("/rest/v1/profiles")) {
+        profileRequests.push(url);
+        const userId = /[?&]id=eq\.([^&]+)/.exec(url)?.[1] ?? "user-a";
+        return json({
+          id: userId,
+          email: "a@example.com",
+          display_name: "Alice",
+          tier: "free",
+          free_copy_quota: 2,
+          bonus_quota: 0,
+        });
+      }
+      if (url.includes("/rest/v1/rpc/")) {
+        const name = /\/rest\/v1\/rpc\/([^?]+)/.exec(url)?.[1] ?? "";
+        rpcCalls.push({ name });
+        return json({});
+      }
+      return json({});
+    }) as typeof fetch;
+    const client = actualSupabase.createRendererSupabaseClient({
+      config: {
+        url: "https://test.supabase.co",
+        origin: "https://test.supabase.co",
+        publishableKey: "sb_publishable_test",
+      },
+      storage,
+      fetch: fetchImpl,
+    });
+    if (!client) throw new Error("expected real renderer client");
+    const detail = makeEntryDetail({
+      slug: "fable-p1-control",
+      name: "Fable Draft",
+    });
+    const { dom } = await mountRealApp({
+      entry: "fable",
+      detail,
+      client: client as unknown as FakeSupabaseClient,
+    });
+    try {
+      await flushApp(10);
+      if (options.expectedName) {
+        await waitForAccountAuthenticated(dom, options.expectedName);
+      }
+      gate.resolve();
+      await flushApp(16);
+      if (options.expectedName) {
+        await waitForAccountAuthenticated(dom, options.expectedName);
+        expect(profileRequests.some((url) => url.includes("id=eq.user-a"))).toBe(true);
+      } else {
+        expect(profileRequests).toHaveLength(0);
+        expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
+          "authenticated",
+        );
+      }
+      expect(rpcCalls).toHaveLength(0);
+      if (options.refreshTo) {
+        expect(tokenRefreshCalls.length).toBeGreaterThan(0);
+      }
+    } finally {
+      dom.restore();
+    }
+  };
+
+  // Bad JSON and delayed readback without any interactive login remain Guest, zero requests.
+  await runControl({ seedRaw: "{broken-json", expectedName: null });
+  await runControl({ delayAppReadback: true, expectedName: null });
+
+  // Normal valid persisted session authenticates without quota/board writes.
+  const validSession = makeRealSdkStoredSession({
+    userId: "user-a",
+    email: "a@example.com",
+    fullName: "Alice",
+    sessionId: "sess-a",
+    label: "p1-control-valid",
+  });
+  await runControl({ seedRaw: JSON.stringify(validSession), expectedName: "Alice" });
+
+  // Near-expiry persisted session refresh success also authenticates normally.
+  const now = Math.floor(Date.now() / 1000);
+  const nearExpiry = makeRealSdkStoredSession({
+    userId: "user-a",
+    email: "a@example.com",
+    fullName: "Alice",
+    sessionId: "sess-a",
+    label: "p1-control-near-expiry",
+  });
+  nearExpiry.access_token = makeFakeSessionJwt(
+    { sub: "user-a", session_id: "sess-a", exp: now + 10, email: "a@example.com" },
+    "p1-control-near-expiry",
+  );
+  nearExpiry.expires_at = now + 10;
+  const refreshed = makeRealSdkStoredSession({
+    userId: "user-a",
+    email: "a@example.com",
+    fullName: "Alice",
+    sessionId: "sess-a",
+    label: "p1-control-refreshed",
+  });
+  await runControl({
+    seedRaw: JSON.stringify(nearExpiry),
+    refreshTo: refreshed,
+    expectedName: "Alice",
+  });
+}, 30000);
 
 it("wires App, both studio entries, and the drawer through the same publication source and submit handler", () => {
   const rendererRoot = path.resolve(import.meta.dirname, "..");

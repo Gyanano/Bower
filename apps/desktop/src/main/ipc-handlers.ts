@@ -34,7 +34,7 @@ import {
   deriveTasteTokens,
   ExportComponentBundleInputSchema,
   type ExtensionBridgeStatus,
-  evaluateAuthStorageRemoval,
+  evaluateAuthStorageRemovalWithParent,
   FilterInspirationsByColorInputSchema,
   GetAiKeyStatusInputSchema,
   GetComponentInputSchema,
@@ -1132,8 +1132,13 @@ export function registerIpcHandlers(deps: {
     }
     // Synchronous compare-and-remove critical section: read, compare and delete must not
     // contain any await, so no other IPC handler or renderer write can interleave here.
+    // For the legacy split-user `-user` companion, also read and verify the parent session
+    // slot in the same critical section so a concurrently persisted newer login (including a
+    // same-user login) can never lose its companion record.
     const raw = storage.getItem(key);
-    const outcome = evaluateAuthStorageRemoval(key, raw, match);
+    const isUserCompanion = key.endsWith("-user");
+    const parentRaw = isUserCompanion ? storage.getItem(key.slice(0, -"-user".length)) : null;
+    const outcome = evaluateAuthStorageRemovalWithParent(key, raw, parentRaw, match);
     if (outcome === "removed") {
       storage.removeItem(key);
       return { removed: true, outcome } as const;
