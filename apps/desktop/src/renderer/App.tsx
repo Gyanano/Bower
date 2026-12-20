@@ -5526,7 +5526,7 @@ export function App() {
       return;
     }
     try {
-      await getHostBridge().app.openExternal("https://bower.app/pricing");
+      await getHostBridge().app.openExternal("https://bower.gyanano.com/pricing");
       pushStatusToast("info", "已打开 Pro 订阅页面", "完成订阅后请退出并重新登录刷新账号权益");
     } catch (error) {
       pushStatusToast("error", "打开订阅页面失败", describeError(error));
