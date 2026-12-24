@@ -8,108 +8,149 @@
 
 <h1 align="center">Bower</h1>
 
-<p align="center">存放视觉灵感的本地暗房，也是写组件的工坊。</p>
+<p align="center"><strong>本地优先的视觉灵感库和 React 组件工坊</strong></p>
+
+<p align="center">
+  <a href="LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/license/Gyanano/Bower?style=flat-square&amp;labelColor=21262d&amp;color=30363d"><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/license/Gyanano/Bower?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de"><img src="https://img.shields.io/github/license/Gyanano/Bower?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de" alt="开源协议：MIT" height="20"></picture></a>
+  <a href="https://github.com/Gyanano/Bower/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/v/release/Gyanano/Bower?style=flat-square&amp;labelColor=21262d&amp;color=30363d"><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/v/release/Gyanano/Bower?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de"><img src="https://img.shields.io/github/v/release/Gyanano/Bower?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de" alt="最新版本" height="20"></picture></a>
+  <a href="https://github.com/Gyanano/Bower/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/platform-Windows%20x64-30363d?style=flat-square&amp;labelColor=21262d&amp;color=30363d"><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/platform-Windows%20x64-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de"><img src="https://img.shields.io/badge/platform-Windows%20x64-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de" alt="支持平台：Windows x64" height="20"></picture></a>
+  <a href="apps/desktop/src/main"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/Electron-45-30363d?style=flat-square&amp;labelColor=21262d&amp;color=30363d&amp;logo=electron&amp;logoColor=e6edf3"><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/Electron-45-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de&amp;logo=electron&amp;logoColor=1f2328"><img src="https://img.shields.io/badge/Electron-45-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de&amp;logo=electron&amp;logoColor=1f2328" alt="Electron 45" height="20"></picture></a>
+  <a href="apps/desktop/src/renderer"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/React-19-30363d?style=flat-square&amp;labelColor=21262d&amp;color=30363d&amp;logo=react&amp;logoColor=e6edf3"><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/React-19-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de&amp;logo=react&amp;logoColor=1f2328"><img src="https://img.shields.io/badge/React-19-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de&amp;logo=react&amp;logoColor=1f2328" alt="React 19" height="20"></picture></a>
+  <a href="tsconfig.base.json"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/TypeScript-5-30363d?style=flat-square&amp;labelColor=21262d&amp;color=30363d&amp;logo=typescript&amp;logoColor=e6edf3"><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/TypeScript-5-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de&amp;logo=typescript&amp;logoColor=1f2328"><img src="https://img.shields.io/badge/TypeScript-5-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de&amp;logo=typescript&amp;logoColor=1f2328" alt="TypeScript 5" height="20"></picture></a>
+  <a href="apps/desktop/vite.config.ts"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/Tailwind%20CSS-4-30363d?style=flat-square&amp;labelColor=21262d&amp;color=30363d&amp;logo=tailwindcss&amp;logoColor=e6edf3"><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/Tailwind%20CSS-4-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de&amp;logo=tailwindcss&amp;logoColor=1f2328"><img src="https://img.shields.io/badge/Tailwind%20CSS-4-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de&amp;logo=tailwindcss&amp;logoColor=1f2328" alt="Tailwind CSS 4" height="20"></picture></a>
+</p>
 
 <p align="center">
   <a href="https://bower.gyanano.com/">官网</a>
-  &nbsp;&nbsp;·&nbsp;&nbsp;
-  <a href="https://github.com/Gyanano/Bower/releases/latest">下载</a>
-  &nbsp;&nbsp;·&nbsp;&nbsp;
+  &nbsp;·&nbsp;
   <a href="https://bower.gyanano.com/docs">文档</a>
-  &nbsp;&nbsp;·&nbsp;&nbsp;
+  &nbsp;·&nbsp;
+  <a href="https://github.com/Gyanano/Bower/releases/latest">下载</a>
+  &nbsp;·&nbsp;
   <a href="https://www.gyanano.com/work/">宣传片</a>
 </p>
-
-<br>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/public/screenshots/hero-v31-vault-dark.webp">
     <source media="(prefers-color-scheme: light)" srcset="docs/public/screenshots/hero-v31-vault-light.webp">
-    <img src="docs/public/screenshots/hero-v31-vault-light.webp" alt="Bower 暗房主视图：五张静物素材，左侧是文件夹和标签，右侧是这组素材的主色" width="100%">
+    <img src="docs/public/screenshots/hero-v31-vault-light.webp" alt="Bower 主界面：素材墙、文件夹和标签，以及这组素材的主色" width="100%">
   </picture>
 </p>
 
-<p align="center">图中的五张静物是 Bower 自带的示例素材，第一次打开就能看到。</p>
+Bower 是一款面向设计师和前端开发者的桌面应用。它把你收集的图片和录屏存进本机文件夹，从中提炼出一份设计规范 `DESIGN.md`，再帮你对照参考素材写出 React 组件。规范和组件代码都可以直接复制到自己的项目里。
 
-<br>
-<br>
-<br>
-<br>
+## 功能
 
-<a href="https://www.gyanano.com/work/"><img src="https://media.gyanano.com/bower/v3.3/poster-1080p.webp" alt="Bower 宣传片封面：把灵感收进本地暗房" width="100%"></a>
+### 收集素材
 
-## 宣传片
+- 拖入、粘贴或选择文件，导入 PNG、JPG、WebP、GIF、AVIF 图片和 MP4、WebM 录屏。单张图片上限 25 MiB，单段录屏上限 200 MiB、60 秒。
+- 自动读取每份素材的主色和尺寸，并生成缩略图。
+- 按文件内容去重，同一张图重复导入也只存一份原件。
 
-片长 48 秒。点封面，到作者的作品页观看。
+### 整理和查找
 
-<br>
-<br>
-<br>
-<br>
+- 用多级文件夹和标签归类，给素材写备注。删除的素材先进回收站，清空之前都能恢复。
+- 按颜色、类型、尺寸和收集时间筛选。在色轮上取一个颜色，就能找到主色相近的素材。
+- 按 `Ctrl + K` 打开命令面板，搜索素材、特效、文件夹和标签。
+- 全屏查看录屏时，可以逐帧前进或后退，也可以放慢到 ¼ 速度。
+- 选出 2 到 4 份素材并排对比，查看各自的主色和样式读数。
 
-<img src="docs/public/screenshots/vault-v31-inspector-dark.webp" alt="暗房：选中素材「纸脊晨光」，右侧检查器显示主色、审美读数、标签和备注" width="100%">
+### 提炼审美
 
-## 暗房
+- 导入第一张自己的图片后，自动生成一份个人风格，包含色彩、字体、圆角、间距等 8 个维度。
+- 更换主色，调整色温、圆角、间距和层级，在页面、应用和组件三种样本上实时查看结果。
+- 查看正文和按钮文字的对比度数值，以及对应的 WCAG 等级。
+- 复制 `DESIGN.md` 放进项目，让 Cursor、Claude Code 或 Codex 按这份规范写界面。
+- 在 `DESIGN.md` 的下半部分写自己的原则。之后再调整参数，这部分会原样保留。
 
-图片、GIF 和录屏都收在这里，可以按颜色、类型、尺寸和时间筛选。图中选中的是「纸脊晨光」，右侧检查器列出它的主色、审美读数、标签和备注。
+<img src="docs/public/screenshots/taste-v31-workbench-dark.webp" alt="Taste DNA 工作台：来源素材、实时样本页面、八个设计维度和复制 DESIGN.md 按钮" width="100%">
 
-<br>
-<br>
-<br>
-<br>
+### 试用特效
 
-<img src="docs/public/screenshots/taste-v31-workbench-dark.webp" alt="Taste DNA：左侧是五张来源素材，中间是活体样本页面，右侧是八个设计维度和复制 DESIGN.md 按钮" width="100%">
+- 试用 19 个内置的交互特效，包括按钮、文字、数字、卡片、导航、控件和背景。
+- 拖动参数刻度，画面和代码里的数值同步变化。
+- 复制带当前参数的 React 代码，或者复制一段可以交给 AI 的提示词。试玩和调参不用登录，复制需要登录，新账号有 2 次免费复制。
 
-## Taste DNA
+### 编写组件
 
-选一组素材，Bower 会从中提炼出色彩、字体、间距等 8 个维度，并套用到中间的活体样本上。右侧标出正文和按钮文字的对比度。复制 `DESIGN.md` 放进项目，Cursor、Claude Code 或 Codex 就能照着它写界面。
+- 在内置编辑器里用 React 和 Tailwind CSS 写组件，改动代码后预览随之更新。
+- 把参考素材放在组件旁边对照。参考是录屏时，可以暂停、拖动进度和放慢到 0.5 倍速。
+- 直接使用 `lucide-react` 图标和 `motion` 动效库，不用另外安装。
+- 配置 AI 密钥后，选 1 到 4 份素材，写一句说明，生成组件代码，再用文字继续修改。
+- 导出静态预览包。对方双击 `index.html` 就能离线查看，不用安装 Bower。
 
-<br>
-<br>
-<br>
-<br>
+<img src="docs/public/screenshots/studio-v31-switch-preview-dark.webp" alt="组件工坊：参考素材、开关组件的实时预览、对照读数和组件代码" width="100%">
 
-<img src="docs/public/screenshots/effects-v31-lab-dark.webp" alt="特效库：倾斜登机牌，右侧是最大倾角、层深、回正时长三条刻度和对应的代码" width="100%">
+### 从浏览器收集
 
-## 特效库
+- 安装 [Chrome 和 Edge 扩展](https://bower.gyanano.com/docs/guide/browser-extension)后，点网页图片上的「+ 收进 Bower」按钮，或者用右键菜单，把图片存进素材库。
+- 桌面端没有打开时，图片先留在扩展的队列里，重新连上后自动补传。
+- 扩展只连接本机的 Bower，首次使用需要配对，图片加密传输。
 
-图中是「倾斜登机牌」，指针移过时卡片会随之倾斜。拖动右侧的刻度，新的数值会直接写进代码。试玩和调参不用登录，复制代码需要登录，新账号有 2 次免费复制。
+## 产品设计
 
-<br>
-<br>
-<br>
-<br>
+### 素材是普通文件
 
-<img src="docs/public/screenshots/studio-v31-switch-preview-dark.webp" alt="组件工坊：左上是参考素材，右上是开关组件的实时预览，左下是对照读数，右下是组件代码" width="100%">
+原图、标注、设计规范和组件源码都存在你选的文件夹里，格式是原始媒体文件、JSON、Markdown 和 `.tsx`。你可以直接打开、备份，也可以用 iCloud Drive、OneDrive 或 Git [同步](https://bower.gyanano.com/docs/guide/vault-and-sync)。搜索索引和缩略图放在系统缓存目录，不会混进同步文件夹，删掉后也能重建。
 
-## 组件工坊
+### 不登录就能用
 
-左侧是参考素材，右侧是你正在写的 React 组件，改动代码后预览随之更新。「对照读数」列出两边的尺寸和主色差在哪里。保存后的组件可以导出成静态预览包，用浏览器打开就能看。
+收集、提炼和写组件都在本机完成，所以不需要账号，断网时也能用。账号只用于复制特效代码和投稿组件，因为这两件事要由服务器核对次数或审核内容。
 
-<br>
-<br>
-<br>
-<br>
+### AI 是可选项
+
+主色提取和规范生成都用本地算法，同样的素材会得到同样的结果。归纳风格建议、生成和修改组件才会用到 AI，你可以接入 Gemini、OpenAI 兼容接口或本机的 Ollama。密钥由操作系统加密保存，不会写进素材文件夹。你主动发起 AI 任务时，Bower 才会把选中的素材发给你配置的接口。
+
+### 组件在离线沙盒里预览
+
+组件代码可能来自 AI，也可能是从别处粘贴来的，所以预览运行在隔离的沙盒里。沙盒里的代码不能联网，也不能访问你的文件。React、Tailwind CSS 和常用依赖已经内置，断网时照样能编译和预览。
+
+### 按人眼的感受提取主色
+
+主色在 OKLab 色彩空间里计算，这个空间里的颜色距离更接近人眼看到的差别。看起来几乎一样的颜色会合并成一个，留下的色板更干净，也更适合直接拿来做设计。
+
+### 保留主色，只调整文字颜色
+
+亮黄或荧光绿做主色时，按钮上的文字容易看不清。Bower 不会改动你选的主色，而是在深色和浅色文字之间选对比度更高的一种，让对比度不低于 4.5:1。
+
+## 技术栈和架构
+
+| 部分 | 技术 |
+| --- | --- |
+| 桌面端 | Electron 45、TypeScript 5 |
+| 界面 | React 19、Tailwind CSS 4、Vite 8 |
+| 存储和检索 | 本地文件、SQLite |
+| 图片处理 | sharp |
+| 组件编译 | esbuild |
+| 浏览器扩展 | Manifest V3 |
+| 测试和代码检查 | Vitest、Biome |
+
+```text
+apps/desktop         Electron 主进程、预加载脚本和 React 界面
+packages/core        素材库读写、索引、缩略图和取色
+packages/shared      数据结构、颜色计算和设计规范生成
+browser-extension    Chrome 和 Edge 扩展
+docs                 文档站和架构说明
+```
+
+存储边界、本机通信协议和沙盒的细节见[架构说明](docs/architecture-v3.md)。
 
 ## 开始使用
 
-[最新版本](https://github.com/Gyanano/Bower/releases/latest)目前提供 Windows x64 的安装版和便携版。macOS 和 Linux 的安装包还在补齐。
+目前已发布 Windows x64 的安装版和便携版，macOS 和 Linux 的安装包还在补齐。
 
-1. 打开 Bower，不用登录，从暗房里的示例素材看起。
-2. 把图片或录屏拖进窗口，或者按 `Ctrl + V` 粘贴图片。要从网页上收集，先装[浏览器扩展](https://bower.gyanano.com/docs/guide/browser-extension)。
-3. 打开「组件工坊」，点「你的组件」旁边的组件名，在菜单里选「新建组件」。
+1. 从 [Releases](https://github.com/Gyanano/Bower/releases/latest) 下载 `.exe` 安装版，或者下载 `.zip` 便携版并完整解压。
+2. 打开 Bower。素材库会自动建好，里面有 5 张示例素材。
+3. 把自己的图片拖进窗口，打开「Taste DNA」查看生成的风格。
+4. 打开「组件工坊」，点「你的组件」旁边的组件名，在菜单里选「新建组件」。
 
-第一次使用，可以跟着[快速开始](https://bower.gyanano.com/docs/guide/quick-start)走一遍。
-
-<br>
-
-## 你的文件
-
-素材、设计规范和组件源码都是普通文件，存在你选的本地文件夹里。你可以用 iCloud Drive、OneDrive 或 Git [同步这个文件夹](https://bower.gyanano.com/docs/guide/vault-and-sync)。
-
-<br>
+图文步骤见[快速开始](https://bower.gyanano.com/docs/guide/quick-start)。Windows 弹出 SmartScreen 提示时，处理方法见[常见问题](https://bower.gyanano.com/docs/reference/faq)。
 
 ## 参与开发
 
-本地构建命令、架构说明和旧版兼容说明见 [docs/architecture-v3.md](docs/architecture-v3.md#13-本地开发贡献者)。Bower 以 [MIT 许可](LICENSE)开源。
+本地构建需要 Node.js 22.14 或更高版本，命令和旧版兼容说明见[本地开发](docs/architecture-v3.md#13-本地开发贡献者)。问题和建议可以提交到 [Issues](https://github.com/Gyanano/Bower/issues)。
+
+## 许可
+
+Bower 以 [MIT 许可](LICENSE)开源。
