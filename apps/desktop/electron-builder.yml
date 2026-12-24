@@ -3,6 +3,12 @@ productName: Bower
 copyright: Copyright © Bower
 artifactName: Bower-${os}-${arch}-v${version}.${ext}
 
+# fpm/deb metadata fallback: apps/desktop/package.json has no homepage, and
+# electron-builder runs fpm with apps/desktop as projectDir (no .git/config),
+# so FpmTarget's computePackageUrl() would otherwise return null and fail.
+extraMetadata:
+  homepage: "https://github.com/Gyanano/Bower"
+
 directories:
   output: ../../release
   buildResources: resources
@@ -81,6 +87,13 @@ mac:
           - bower
 
 linux:
+  # LinuxPackager defaults executableName to appInfo.sanitizedName ("@bowerdesktop"
+  # from package.json name "@bower/desktop"), which fails AppImage's path whitelist.
+  # Scoped to linux so Windows (Bower.exe) and macOS (Bower.app) stay unchanged.
+  executableName: bower
+  # FpmTarget requires a maintainer with an email address; package.json author is
+  # the string "Bower" without an email, so provide it explicitly for Linux packages.
+  maintainer: "Gyanano <82562473+Gyanano@users.noreply.github.com>"
   icon: resources/icon.png
   category: Graphics
   target:
@@ -90,3 +103,8 @@ linux:
     - target: deb
       arch:
         - x64
+
+deb:
+  # "@bower/desktop" starts with "@", so AppInfo.linuxPackageName falls back to
+  # sanitizedProductName "Bower" (uppercase); use an explicit lowercase Debian package name.
+  packageName: bower
