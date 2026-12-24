@@ -448,21 +448,55 @@ jobs:
           dmg="${dmg_matches[0]}"
           echo "Preparing to sign, notarize, and staple macOS DMG: $dmg"
 
-          keychain_dir="$(mktemp -d "${RUNNER_TEMP}/bower-dmg-sign.XXXXXX")"
-          keychain="$keychain_dir/bower-dmg-sign.keychain-db"
-          p12="$keychain_dir/csc.p12"
+          # Save the current user keychain search list before creating the temporary keychain
+          # (matches app-builder-lib@26.18.0/out/codeSign/macCodeSign.js:103-111,145-148).
+          # Strip surrounding whitespace and outer double quotes per line without word-splitting.
+          prev_keychains=()
+          prev_keychain_count=0
+          while IFS= read -r keychain_line || [ -n "$keychain_line" ]; do
+            keychain_line="${keychain_line%$'\r'}"
+            keychain_line="${keychain_line#"${keychain_line%%[![:space:]]*}"}"
+            keychain_line="${keychain_line%"${keychain_line##*[![:space:]]}"}"
+            if [ "${#keychain_line}" -ge 2 ] && [[ "$keychain_line" == \"*\" ]]; then
+              keychain_line="${keychain_line:1:${#keychain_line}-2}"
+            fi
+            if [ -n "$keychain_line" ]; then
+              prev_keychains+=("$keychain_line")
+              prev_keychain_count=$((prev_keychain_count + 1))
+            fi
+          done < <(security list-keychains -d user)
+
+          keychain_dir=""
+          keychain=""
+          p12=""
           notary_json="$RUNNER_TEMP/notary-dmg.json"
           cleanup() {
             local rc=$?
             set +e
-            if [ -n "${keychain:-}" ] && [ -f "$keychain" ]; then
+            # Restore the original user search list before deleting the temporary keychain.
+            if [ "$prev_keychain_count" -gt 0 ]; then
+              security list-keychains -d user -s "${prev_keychains[@]}" >/dev/null 2>&1 || true
+            fi
+            if [ -n "${keychain:-}" ]; then
               security delete-keychain "$keychain" >/dev/null 2>&1 || true
             fi
-            rm -f "${p12:-}" "${notary_json:-}"
-            rm -rf "${keychain_dir:-}"
+            if [ -n "${p12:-}" ]; then
+              rm -f "$p12"
+            fi
+            if [ -n "${notary_json:-}" ]; then
+              rm -f "$notary_json"
+            fi
+            if [ -n "${keychain_dir:-}" ]; then
+              rm -rf "$keychain_dir"
+            fi
             exit "$rc"
           }
           trap cleanup EXIT
+
+          keychain_dir="$(mktemp -d "${RUNNER_TEMP}/bower-dmg-sign.XXXXXX")"
+          # macCodeSign.js:127 uses a temporary "<hash>.keychain" path for the isolated keychain.
+          keychain="$keychain_dir/bower-dmg-sign.keychain"
+          p12="$keychain_dir/csc.p12"
           keychain_password="$(openssl rand -hex 32)"
 
           # Decode CSC_LINK into a private temporary .p12 without echoing its contents.
@@ -538,15 +572,23 @@ jobs:
           fi
 
           # Import the signing certificate into an isolated temporary keychain.
+          # Aligns with macCodeSign.js:138-148,161-170:
+          # create-keychain -> unlock-keychain -> set-keychain-settings -> list-keychains -> import.
           security create-keychain -p "$keychain_password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
           security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$p12" -k "$keychain" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security set-keychain-settings -lut 21600 "$keychain"
+          if [ "$prev_keychain_count" -gt 0 ]; then
+            security list-keychains -d user -s "$keychain" "${prev_keychains[@]}"
+          else
+            security list-keychains -d user -s "$keychain"
+          fi
+          security import "$p12" -k "$keychain" -T /usr/bin/codesign -T /usr/bin/productbuild -P "$CSC_KEY_PASSWORD"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
 
           identity=""
           identity_count=0
-          while IFS= read -r identity_line; do
+          while IFS= read -r identity_line || [ -n "$identity_line" ]; do
+            identity_line="${identity_line%$'\r'}"
             case "$identity_line" in
               *'"Developer ID Application:'*)
                 identity_hash="$(printf '%s\n' "$identity_line" | sed -n 's/^[[:space:]]*[0-9][0-9]*) \([0-9A-Fa-f]\{40\}\) .*/\1/p')"
@@ -563,7 +605,18 @@ jobs:
           fi
           echo "Signing macOS DMG with the unique Developer ID Application identity."
 
+          set +e
           codesign --force --timestamp --sign "$identity" --keychain "$keychain" "$dmg"
+          codesign_rc=$?
+          set -e
+          if [ "$codesign_rc" -ne 0 ]; then
+            keychain_listed="no"
+            if security list-keychains -d user 2>/dev/null | grep -Fq "\"$keychain\""; then
+              keychain_listed="yes"
+            fi
+            echo "::error::codesign failed to sign macOS DMG (exit code=$codesign_rc, identity=${identity:0:8}..., temporary keychain in user search list=$keychain_listed)"
+            exit "$codesign_rc"
+          fi
           codesign --verify --verbose=2 "$dmg"
 
           notary_auth=()
@@ -595,25 +648,45 @@ jobs:
           submit_rc=$?
           set -e
 
-          notary_meta="$(node - "$notary_json" <<'NODE'
+          set +e
+          notary_meta="$(node - "$notary_json" "$submit_rc" <<'NODE'
           const fs = require("node:fs");
           const file = process.argv[2];
+          const submitRc = process.argv[3] || "unknown";
+          let raw;
+          try {
+            raw = fs.readFileSync(file, "utf8");
+          } catch {
+            console.error(`::error::notarytool submit output could not be read (notarytool exit code=${submitRc}, valid_json=false)`);
+            process.exit(1);
+          }
+          const bytes = Buffer.byteLength(raw, "utf8");
           let parsed;
           try {
-            parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+            parsed = JSON.parse(raw);
           } catch {
-            console.error("::error::notarytool did not return valid JSON");
+            console.error(`::error::notarytool submit did not return valid JSON (notarytool exit code=${submitRc}, response bytes=${bytes}, valid_json=false)`);
+            process.exit(1);
+          }
+          if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+            console.error(`::error::notarytool submit returned non-object JSON (notarytool exit code=${submitRc}, response bytes=${bytes}, valid_json=false)`);
             process.exit(1);
           }
           const status = typeof parsed.status === "string" && /^[A-Za-z]+$/.test(parsed.status) ? parsed.status : "missing";
           const id = typeof parsed.id === "string" ? parsed.id : "";
           if (!/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(id)) {
-            console.error(`::error::notarytool response did not include a valid submission id (status=${status})`);
+            console.error(`::error::notarytool submit response did not include a valid submission id (status=${status}, notarytool exit code=${submitRc}, valid_json=true)`);
             process.exit(1);
           }
           process.stdout.write(`${status}\t${id}\n`);
           NODE
           )"
+          notary_parse_rc=$?
+          set -e
+          if [ "$notary_parse_rc" -ne 0 ]; then
+            echo "::error::notarytool submit did not yield a valid submission UUID; refusing to call notarytool log or continue (notarytool exit code=$submit_rc, parser exit code=$notary_parse_rc)"
+            exit 1
+          fi
           read -r notary_status notary_id <<< "$notary_meta"
           if [ "$submit_rc" -ne 0 ] || [ "$notary_status" != "Accepted" ]; then
             masked_id="${notary_id:0:8}...${notary_id: -4}"
