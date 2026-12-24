@@ -57,6 +57,31 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          case "$INPUT_TAG" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::INPUT_TAG must not contain newline or carriage return"
+              exit 1
+              ;;
+          esac
+          case "$INPUT_REF" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::INPUT_REF must not contain newline or carriage return"
+              exit 1
+              ;;
+          esac
+          if [ -n "$INPUT_REF" ]; then
+            case "$INPUT_REF" in
+              -*)
+                echo "::error::INPUT_REF must not start with '-'"
+                exit 1
+                ;;
+            esac
+            if printf '%s' "$INPUT_REF" | LC_ALL=C grep -Eq '[[:space:][:cntrl:]]'; then
+              echo "::error::INPUT_REF must not contain whitespace or control characters"
+              exit 1
+            fi
+          fi
+
           if [ "$EVENT_NAME" = "push" ]; then
             checkout_ref="$GITHUB_REF_VALUE"
             release_tag="$GITHUB_REF_NAME_VALUE"
@@ -78,15 +103,60 @@ jobs:
             fi
           fi
 
+          case "$checkout_ref" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::Resolved checkout_ref must not contain newline or carriage return"
+              exit 1
+              ;;
+          esac
+
           if [ -n "$release_tag" ]; then
-            if ! printf '%s' "$release_tag" | grep -Eq '^v[0-9A-Za-z][0-9A-Za-z._+-]*$'; then
+            if ! printf '%s' "$release_tag" | LC_ALL=C grep -Eqx 'v[0-9A-Za-z][0-9A-Za-z._+-]*'; then
               echo "::error::Invalid release tag format: '$release_tag'"
               exit 1
             fi
           fi
 
-          printf 'checkout_ref=%s\n' "$checkout_ref" >> "$GITHUB_OUTPUT"
-          printf 'release_tag=%s\n' "$release_tag" >> "$GITHUB_OUTPUT"
+          output_delimiter="BOWER_RELEASE_OUTPUT_$(openssl rand -hex 16)"
+          while printf '%s\n%s\n' "$checkout_ref" "$release_tag" | LC_ALL=C grep -Fqx "$output_delimiter"; do
+            output_delimiter="BOWER_RELEASE_OUTPUT_$(openssl rand -hex 16)"
+          done
+          {
+            printf 'checkout_ref<<%s\n' "$output_delimiter"
+            printf '%s\n' "$checkout_ref"
+            printf '%s\n' "$output_delimiter"
+            printf 'release_tag<<%s\n' "$output_delimiter"
+            printf '%s\n' "$release_tag"
+            printf '%s\n' "$output_delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout resolved ref for version consistency check
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Verify release tag matches desktop package version
+        shell: bash
+        env:
+          RESOLVED_RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RESOLVED_RELEASE_TAG" ]; then
+            echo "No release tag resolved; skipping desktop package version check."
+            exit 0
+          fi
+          desktop_version="$(node -p 'require("./apps/desktop/package.json").version')"
+          if [ "v${desktop_version}" != "$RESOLVED_RELEASE_TAG" ]; then
+            echo "::error::Release tag '$RESOLVED_RELEASE_TAG' does not match apps/desktop/package.json version 'v${desktop_version}'"
+            exit 1
+          fi
+          echo "Release tag '$RESOLVED_RELEASE_TAG' matches apps/desktop/package.json version 'v${desktop_version}'."
 
   build:
     name: Build ${{ matrix.name }}
@@ -288,20 +358,78 @@ jobs:
             unset CSC_LINK CSC_KEY_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
             export CSC_IDENTITY_AUTO_DISCOVERY=false
             builder_args+=(-c.mac.notarize=false)
-          elif [ "$NOTARIZE_MODE" = "api" ]; then
-            unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
-            export APPLE_API_KEY="$RUNNER_TEMP/apple-api-key.p8"
-            if [ ! -s "$APPLE_API_KEY" ]; then
-              echo "::error::Missing materialized App Store Connect API key file"
+          else
+            builder_args+=(-c.mac.forceCodeSigning=true)
+            if [ "$NOTARIZE_MODE" = "api" ]; then
+              unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+              export APPLE_API_KEY="$RUNNER_TEMP/apple-api-key.p8"
+              if [ ! -s "$APPLE_API_KEY" ]; then
+                echo "::error::Missing materialized App Store Connect API key file"
+                exit 1
+              fi
+            elif [ "$NOTARIZE_MODE" = "apple-id" ]; then
+              unset APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER
+            else
+              echo "::error::Unexpected notarization mode: $NOTARIZE_MODE"
               exit 1
             fi
-          elif [ "$NOTARIZE_MODE" = "apple-id" ]; then
-            unset APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER
-          else
-            echo "::error::Unexpected notarization mode: $NOTARIZE_MODE"
-            exit 1
           fi
           corepack pnpm --filter @bower/desktop exec electron-builder "${builder_args[@]}"
+
+      - name: Verify signed and notarized macOS app
+        if: matrix.platform == 'mac' && steps.macos_credentials.outputs.allow_unsigned != 'true'
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          expected_suffix="mac"
+          if [ "$TARGET_ARCH" = "arm64" ]; then
+            expected_suffix="mac-arm64"
+          elif [ "$TARGET_ARCH" != "x64" ]; then
+            echo "::error::Unsupported macOS target architecture: $TARGET_ARCH"
+            exit 1
+          fi
+
+          # electron-builder resolves directories.output (../../release) relative to apps/desktop,
+          # emitting workspace-root release/mac-arm64/Bower.app or release/mac/Bower.app.
+          # Scan apps/desktop/release defensively as well and require exactly one match.
+          app_count=0
+          app_path=""
+          while IFS= read -r candidate; do
+            app_count=$((app_count + 1))
+            app_path="$candidate"
+          done < <(find release apps/desktop/release -maxdepth 2 -type d -name "Bower.app" -print 2>/dev/null | LC_ALL=C sort)
+          if [ "$app_count" -ne 1 ]; then
+            echo "::error::Expected exactly one Bower.app for architecture $TARGET_ARCH, found $app_count"
+            find release apps/desktop/release -maxdepth 2 -type d -name "Bower.app" -print 2>/dev/null || true
+            exit 1
+          fi
+          app_parent="$(basename "$(dirname "$app_path")")"
+          if [ "$app_parent" != "$expected_suffix" ]; then
+            echo "::error::Bower.app directory '$app_parent' does not match expected '$expected_suffix' for $TARGET_ARCH"
+            exit 1
+          fi
+          echo "Verifying signed/notarized app: $app_path"
+
+          codesign --verify --deep --strict --verbose=2 "$app_path"
+          signing_info="$(codesign -dvv "$app_path" 2>&1)"
+          printf '%s\n' "$signing_info"
+          if ! printf '%s\n' "$signing_info" | grep -Fq 'Authority=Developer ID Application:'; then
+            echo "::error::Bower.app is not signed with a Developer ID Application certificate"
+            exit 1
+          fi
+          if ! printf '%s\n' "$signing_info" | grep -Eq 'flags=.*runtime'; then
+            echo "::error::Bower.app is missing Hardened Runtime flags"
+            exit 1
+          fi
+
+          # electron-builder 26.18.0 notarizes and staples only Bower.app via @electron/notarize 2.5.0
+          # (lib/index.js:46-49 -> lib/staple.js:43-52). dmg-builder's DmgTarget has no stapler step,
+          # so only the .app is validated here; validating the .dmg would fail falsely.
+          xcrun stapler validate "$app_path"
+          spctl --assess --type execute -vv "$app_path"
+          echo "macOS code signature, Hardened Runtime, stapler ticket, and Gatekeeper assessment passed."
 
       - name: Package Linux x64 (AppImage + deb)
         if: matrix.platform == 'linux'
@@ -357,9 +485,10 @@ jobs:
             exit 1
           fi
           zip_file="${zips[0]}"
-          if unzip -Z1 "$zip_file" | grep -Eq '(^|/)\.'; then
+          listing="$(unzip -Z1 "$zip_file")"
+          if printf '%s\n' "$listing" | grep -Eq '(^|/)\.'; then
             echo "::error::Extension zip contains hidden files"
-            unzip -Z1 "$zip_file"
+            printf '%s\n' "$listing"
             exit 1
           fi
 
@@ -453,8 +582,10 @@ jobs:
           require_assets "macOS arm64 zip" "Bower-mac-arm64-v*.zip"
           require_assets "macOS x64 dmg" "Bower-mac-x64-v*.dmg"
           require_assets "macOS x64 zip" "Bower-mac-x64-v*.zip"
-          require_assets "Linux AppImage" "Bower-linux-x64-v*.AppImage"
-          require_assets "Linux deb" "Bower-linux-x64-v*.deb"
+          # electron-builder 26.18.0 uses builder-util@26.16.0 getArtifactArchName(arch, ext):
+          # x64 expands to x86_64 for AppImage and amd64 for deb.
+          require_assets "Linux AppImage" "Bower-linux-x86_64-v*.AppImage"
+          require_assets "Linux deb" "Bower-linux-amd64-v*.deb"
           require_assets "Browser extension zip" "bower-extension-v*.zip"
 
           : > release-assets/SHA256SUMS
@@ -490,6 +621,43 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.checkout_ref }}
           persist-credentials: false
+
+      - name: Verify remote release tag matches checked out HEAD
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_UPLOAD_TO_RELEASE: ${{ inputs.upload_to_release }}
+          RESOLVED_RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RESOLVED_RELEASE_TAG" ]; then
+            echo "No release tag resolved; skipping remote tag consistency check."
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_UPLOAD_TO_RELEASE" != "true" ]; then
+            echo "workflow_dispatch did not request upload_to_release; skipping remote tag consistency check."
+            exit 0
+          fi
+          tag_ref="refs/tags/${RESOLVED_RELEASE_TAG}"
+          set +e
+          git ls-remote --exit-code --tags origin "$tag_ref" >/dev/null 2>&1
+          ls_remote_rc=$?
+          set -e
+          if [ "$ls_remote_rc" -eq 0 ]; then
+            git fetch --no-tags --force origin "${tag_ref}:${tag_ref}"
+            tag_commit="$(git rev-parse "${tag_ref}^{commit}")"
+            head_sha="$(git rev-parse HEAD)"
+            if [ "$tag_commit" != "$head_sha" ]; then
+              echo "::error::Remote tag ${RESOLVED_RELEASE_TAG} points to ${tag_commit}, but checked out HEAD is ${head_sha}; refusing to attach this build to that tag."
+              exit 1
+            fi
+            echo "Remote tag ${RESOLVED_RELEASE_TAG} matches checked out HEAD ${head_sha}."
+          elif [ "$ls_remote_rc" -eq 2 ]; then
+            echo "Remote tag ${RESOLVED_RELEASE_TAG} does not exist yet; no tag/HEAD comparison required."
+          else
+            echo "::error::Failed to query remote tag ${RESOLVED_RELEASE_TAG} (git ls-remote exit code ${ls_remote_rc})"
+            exit 1
+          fi
 
       - name: Download aggregated release bundle
         uses: actions/download-artifact@v4
@@ -549,15 +717,50 @@ jobs:
             exit 1
           fi
 
+          expected_names=()
+          for file in "${upload_files[@]}"; do
+            expected_names+=("$(basename "$file")")
+          done
+          if ! printf '%s\n' "${expected_names[@]}" | LC_ALL=C grep -Fxq 'SHA256SUMS'; then
+            echo "::error::release-bundle is missing SHA256SUMS"
+            exit 1
+          fi
+
           if [ -n "$draft_id" ]; then
             echo "Updating existing draft release id=$draft_id for tag '$tag' with --clobber"
+            existing_assets="$(gh api --paginate "repos/${GH_REPO}/releases/${draft_id}/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"')"
+            while read -r asset_id asset_name; do
+              [ -n "${asset_id:-}" ] || continue
+              keep_asset="false"
+              for expected_name in "${expected_names[@]}"; do
+                if [ "$asset_name" = "$expected_name" ]; then
+                  keep_asset="true"
+                  break
+                fi
+              done
+              if [ "$keep_asset" != "true" ]; then
+                echo "Deleting stale draft asset: $asset_name (id=$asset_id)"
+                gh api --method DELETE "repos/${GH_REPO}/releases/assets/${asset_id}" >/dev/null
+              fi
+            done <<< "$existing_assets"
+
             gh release upload "$tag" "${upload_files[@]}" --clobber --repo "$GH_REPO"
             draft_state="$(gh api "repos/${GH_REPO}/releases/${draft_id}" --jq '.draft')"
             if [ "$draft_state" != "true" ]; then
               echo "::error::Release id=$draft_id is not a draft after upload"
               exit 1
             fi
-            echo "Draft release id=$draft_id for '$tag' updated and remains draft=true."
+            expected_asset_names="$(printf '%s\n' "${expected_names[@]}" | LC_ALL=C sort)"
+            uploaded_asset_names="$(gh api --paginate "repos/${GH_REPO}/releases/${draft_id}/assets?per_page=100" --jq '.[] | .name' | LC_ALL=C sort)"
+            if [ "$uploaded_asset_names" != "$expected_asset_names" ]; then
+              echo "::error::Draft release asset set does not match release bundle after upload"
+              echo "Expected asset names:"
+              printf '%s\n' "$expected_asset_names"
+              echo "Actual asset names:"
+              printf '%s\n' "$uploaded_asset_names"
+              exit 1
+            fi
+            echo "Draft release id=$draft_id for '$tag' updated with clobbered assets, exact asset set, and remains draft=true."
           else
             target_sha="$(git rev-parse HEAD)"
             if gh api "repos/${GH_REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
