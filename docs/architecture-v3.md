@@ -223,3 +223,24 @@ sequenceDiagram
 
 - **工作区与扩展单测**：`corepack pnpm test` 覆盖 `@bower/shared`、`@bower/core`（含 `S2`/`S3`/`N3`、`EXPLAIN QUERY PLAN` 性能基准、多格式媒体与组件契约）、`@bower/desktop`（主进程 AI / DeepLink / Bridge / 媒体协议 / 沙盒 / 静态导出单测、真实 Loopback E2E、渲染器工作台验收、摄影棚光学与性能静态守卫）以及 `browser-extension/vitest.config.ts` 扩展单测。
 - **句柄与编码约定**：所有测试临时目录建立在 `os.tmpdir()` 并于 `afterEach` 关闭 HTTP Socket、SQLite 句柄后重试清理；Windows 下 `.cjs` 打包产物、`asarUnpack` 原生依赖（`sharp` / `@img` / `esbuild` / `@esbuild`）及 `extraResources`（`starter-demo/` 5 张 960×640 WebP `< 400 KB`）通过 `build:desktop:dir` 与双主题隔离 GUI 冒烟实测验证；`electron-builder` 的 `afterPack` 钩子将 Windows 打包输出中被标记为 `Low Mandatory Level` 的 `Bower.exe` 与目录提升为 `Medium` 完整性，`verify-packaged-preview.mjs` 在运行前校验打包可执行文件不为低完整性。
+
+---
+
+## 13. 本地开发（贡献者）
+
+前置条件：Node.js `>= 22.14`，启用 Corepack（统一使用 `corepack pnpm`）。
+
+```bash
+corepack pnpm install
+corepack pnpm dev        # 启动桌面端开发环境
+corepack pnpm test       # 运行单元测试
+corepack pnpm build      # 全量构建
+```
+
+架构设计（桌面与渲染解耦、三层物理存储边界、本地加密桥接与离线沙盒协议）见本文第 2、6、7、10 节。
+
+### 13.1 账号会话存储与旧版 preload 兼容（桌面端）
+
+- 受保护的会话清理依赖主进程原子原语 `auth.storageRemoveSessionIfMatches`（preload 暴露 `storageRemoveSessionIfMatches`）。桌面端 renderer 与 preload 必须同包升级。
+- 若旧版 preload 缺少该原语，renderer 采用 fail-closed：不会回退到非原子 `removeItem` 盲删，而是保留持久化的旧会话和 `sb-*-auth-token-user`（避免误删并发新登录）；受影响用户需升级到新版桌面端，或通过显式退出登录（global sign-out / `storageClear`）后重新登录。
+- 显式 `signOut({ scope: "global" })` 是用户发起的全量本地清理，与受保护本地清理共用串行链，并有意清空本账号的 session（含畸形记录）、`-user` 与 PKCE verifier；`scope: "others"` 仅撤销服务端其他会话、不删除本地会话，因此不纳入本地清理上下文。
