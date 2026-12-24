@@ -13,6 +13,7 @@
 <p align="center">
   <a href="LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/license/Gyanano/Bower?style=flat-square&amp;labelColor=21262d&amp;color=30363d"><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/license/Gyanano/Bower?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de"><img src="https://img.shields.io/github/license/Gyanano/Bower?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de" alt="开源协议：MIT" height="20"></picture></a>
   <a href="https://github.com/Gyanano/Bower/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/v/release/Gyanano/Bower?style=flat-square&amp;labelColor=21262d&amp;color=30363d"><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/v/release/Gyanano/Bower?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de"><img src="https://img.shields.io/github/v/release/Gyanano/Bower?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de" alt="最新版本" height="20"></picture></a>
+  <!-- 平台标签。发布新平台后，改下面这一行，以及「开始使用」的第一句。 -->
   <a href="https://github.com/Gyanano/Bower/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/platform-Windows%20x64-30363d?style=flat-square&amp;labelColor=21262d&amp;color=30363d"><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/platform-Windows%20x64-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de"><img src="https://img.shields.io/badge/platform-Windows%20x64-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de" alt="支持平台：Windows x64" height="20"></picture></a>
   <a href="apps/desktop/src/main"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/Electron-45-30363d?style=flat-square&amp;labelColor=21262d&amp;color=30363d&amp;logo=electron&amp;logoColor=e6edf3"><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/Electron-45-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de&amp;logo=electron&amp;logoColor=1f2328"><img src="https://img.shields.io/badge/Electron-45-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de&amp;logo=electron&amp;logoColor=1f2328" alt="Electron 45" height="20"></picture></a>
   <a href="apps/desktop/src/renderer"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/React-19-30363d?style=flat-square&amp;labelColor=21262d&amp;color=30363d&amp;logo=react&amp;logoColor=e6edf3"><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/React-19-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de&amp;logo=react&amp;logoColor=1f2328"><img src="https://img.shields.io/badge/React-19-30363d?style=flat-square&amp;labelColor=eaeef2&amp;color=d0d7de&amp;logo=react&amp;logoColor=1f2328" alt="React 19" height="20"></picture></a>
@@ -122,15 +123,15 @@ Bower 是一款面向设计师和前端开发者的桌面应用。它把你收�
 
 ## 技术栈和架构
 
-| 部分 | 技术 |
-| --- | --- |
-| 桌面端 | Electron 45、TypeScript 5 |
-| 界面 | React 19、Tailwind CSS 4、Vite 8 |
-| 存储和检索 | 本地文件、SQLite |
-| 图片处理 | sharp |
-| 组件编译 | esbuild |
-| 浏览器扩展 | Manifest V3 |
-| 测试和代码检查 | Vitest、Biome |
+| 部分           | 技术                             |
+| -------------- | -------------------------------- |
+| 桌面端         | Electron 45、TypeScript 5        |
+| 界面           | React 19、Tailwind CSS 4、Vite 8 |
+| 存储和检索     | 本地文件、SQLite                 |
+| 图片处理       | sharp                            |
+| 组件编译       | esbuild                          |
+| 浏览器扩展     | Manifest V3                      |
+| 测试和代码检查 | Vitest、Biome                    |
 
 ```text
 apps/desktop         Electron 主进程、预加载脚本和 React 界面
@@ -146,7 +147,7 @@ docs                 文档站和架构说明
 
 目前已发布 Windows x64 的安装版和便携版，macOS 和 Linux 的安装包还在补齐。
 
-1. 从 [Releases](https://github.com/Gyanano/Bower/releases/latest) 下载 `.exe` 安装版，或者下载 `.zip` 便携版并完整解压。
+1. 从 [Releases](https://github.com/Gyanano/Bower/releases/latest) 下载适合你系统的安装包。便携版要先完整解压再打开。
 2. 打开 Bower。素材库会自动建好，里面有 5 张示例素材。
 3. 把自己的图片拖进窗口，打开「Taste DNA」查看生成的风格。
 4. 打开「组件工坊」，点「你的组件」旁边的组件名，在菜单里选「新建组件」。
