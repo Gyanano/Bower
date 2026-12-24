@@ -37,6 +37,17 @@
 <br>
 <br>
 
+<a href="https://www.gyanano.com/work/"><img src="https://media.gyanano.com/bower/v3.3/poster-1080p.webp" alt="Bower 宣传片封面：把灵感收进本地暗房" width="100%"></a>
+
+## 宣传片
+
+片长 48 秒。点封面，到作者的作品页观看。
+
+<br>
+<br>
+<br>
+<br>
+
 <img src="docs/public/screenshots/vault-v31-inspector-dark.webp" alt="暗房：选中素材「纸脊晨光」，右侧检查器显示主色、审美读数、标签和备注" width="100%">
 
 ## 暗房
@@ -75,17 +86,6 @@
 ## 组件工坊
 
 左侧是参考素材，右侧是你正在写的 React 组件，改动代码后预览随之更新。「对照读数」列出两边的尺寸和主色差在哪里。保存后的组件可以导出成静态预览包，用浏览器打开就能看。
-
-<br>
-<br>
-<br>
-<br>
-
-<a href="https://www.gyanano.com/work/"><img src="https://media.gyanano.com/bower/v3.3/poster-1080p.webp" alt="Bower 宣传片封面：把灵感收进本地暗房" width="100%"></a>
-
-## 宣传片
-
-片长 48 秒。点封面，到作者的作品页观看。
 
 <br>
 <br>
