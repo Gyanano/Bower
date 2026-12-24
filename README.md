@@ -30,6 +30,10 @@
   </picture>
 </p>
 
+<p align="center">图中的五张静物是 Bower 自带的示例素材，第一次打开就能看到。</p>
+
+<br>
+<br>
 <br>
 <br>
 
@@ -41,6 +45,8 @@
 
 <br>
 <br>
+<br>
+<br>
 
 <img src="docs/public/screenshots/taste-v31-workbench-dark.webp" alt="Taste DNA：左侧是五张来源素材，中间是活体样本页面，右侧是八个设计维度和复制 DESIGN.md 按钮" width="100%">
 
@@ -48,6 +54,8 @@
 
 选一组素材，Bower 会从中提炼出色彩、字体、间距等 8 个维度，并套用到中间的活体样本上。右侧标出正文和按钮文字的对比度。复制 `DESIGN.md` 放进项目，Cursor、Claude Code 或 Codex 就能照着它写界面。
 
+<br>
+<br>
 <br>
 <br>
 
@@ -59,13 +67,17 @@
 
 <br>
 <br>
+<br>
+<br>
 
 <img src="docs/public/screenshots/studio-v31-switch-preview-dark.webp" alt="组件工坊：左上是参考素材，右上是开关组件的实时预览，左下是对照读数，右下是组件代码" width="100%">
 
 ## 组件工坊
 
-左边是参考素材，右边是你正在写的 React 组件，改动代码后预览随之更新。「对照读数」列出两边的尺寸和主色差在哪里。保存后的组件可以导出成静态预览包，用浏览器打开就能看。
+左侧是参考素材，右侧是你正在写的 React 组件，改动代码后预览随之更新。「对照读数」列出两边的尺寸和主色差在哪里。保存后的组件可以导出成静态预览包，用浏览器打开就能看。
 
+<br>
+<br>
 <br>
 <br>
 
@@ -77,25 +89,27 @@
 
 <br>
 <br>
+<br>
+<br>
 
 ## 开始使用
 
 [最新版本](https://github.com/Gyanano/Bower/releases/latest)目前提供 Windows x64 的安装版和便携版。macOS 和 Linux 的安装包还在补齐。
 
-1. 安装并打开 Bower。暗房里已经放了 5 张示例素材，不用登录就能看。
+1. 打开 Bower，不用登录，从暗房里的示例素材看起。
 2. 把图片或录屏拖进窗口，或者按 `Ctrl + V` 粘贴图片。要从网页上收集，先装[浏览器扩展](https://bower.gyanano.com/docs/guide/browser-extension)。
 3. 打开「组件工坊」，点「你的组件」旁边的组件名，在菜单里选「新建组件」。
 
 第一次使用，可以跟着[快速开始](https://bower.gyanano.com/docs/guide/quick-start)走一遍。
 
+<br>
+
 ## 你的文件
 
 素材、设计规范和组件源码都是普通文件，存在你选的本地文件夹里。你可以用 iCloud Drive、OneDrive 或 Git [同步这个文件夹](https://bower.gyanano.com/docs/guide/vault-and-sync)。
 
+<br>
+
 ## 参与开发
 
-本地构建命令、架构说明和旧版兼容说明见 [docs/architecture-v3.md](docs/architecture-v3.md#13-本地开发贡献者)。
-
-## 许可
-
-[MIT](LICENSE)
+本地构建命令、架构说明和旧版兼容说明见 [docs/architecture-v3.md](docs/architecture-v3.md#13-本地开发贡献者)。Bower 以 [MIT 许可](LICENSE)开源。
