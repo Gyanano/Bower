@@ -1,0 +1,570 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit, branch, or tag to check out (defaults to the tag when tag is set, otherwise the current ref)"
+        required: false
+        type: string
+        default: ""
+      tag:
+        description: "Target release tag/version (for example v3.1.0)"
+        required: false
+        type: string
+        default: ""
+      allow_unsigned:
+        description: "workflow_dispatch only: skip macOS signing and notarization (never allowed for push tags)"
+        required: false
+        type: boolean
+        default: false
+      upload_to_release:
+        description: "workflow_dispatch only: create or update a Draft Release with the built assets"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "24"
+
+jobs:
+  resolve:
+    name: Resolve checkout ref and release tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+    steps:
+      - name: Resolve checkout ref and release tag
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_VALUE: ${{ github.ref }}
+          GITHUB_REF_NAME_VALUE: ${{ github.ref_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            checkout_ref="$GITHUB_REF_VALUE"
+            release_tag="$GITHUB_REF_NAME_VALUE"
+            case "$release_tag" in
+              v*) ;;
+              *)
+                echo "::error::push workflow must run from a v* tag, got '$release_tag'"
+                exit 1
+                ;;
+            esac
+          else
+            release_tag="$INPUT_TAG"
+            if [ -n "$INPUT_REF" ]; then
+              checkout_ref="$INPUT_REF"
+            elif [ -n "$INPUT_TAG" ]; then
+              checkout_ref="refs/tags/$INPUT_TAG"
+            else
+              checkout_ref="$GITHUB_REF_VALUE"
+            fi
+          fi
+
+          if [ -n "$release_tag" ]; then
+            if ! printf '%s' "$release_tag" | grep -Eq '^v[0-9A-Za-z][0-9A-Za-z._+-]*$'; then
+              echo "::error::Invalid release tag format: '$release_tag'"
+              exit 1
+            fi
+          fi
+
+          printf 'checkout_ref=%s\n' "$checkout_ref" >> "$GITHUB_OUTPUT"
+          printf 'release_tag=%s\n' "$release_tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            platform: win
+            arch: x64
+            artifact: windows-x64
+            artifacts: |
+              release/*.exe
+              release/*.zip
+          - name: macos-arm64
+            os: macos-15
+            platform: mac
+            arch: arm64
+            artifact: macos-arm64
+            artifacts: |
+              release/*.dmg
+              release/*.zip
+          - name: macos-x64
+            os: macos-15-intel
+            platform: mac
+            arch: x64
+            artifact: macos-x64
+            artifacts: |
+              release/*.dmg
+              release/*.zip
+          - name: linux-x64
+            os: ubuntu-24.04
+            platform: linux
+            arch: x64
+            artifact: linux-x64
+            artifacts: |
+              release/*.AppImage
+              release/*.deb
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Assert native macOS architecture
+        if: matrix.platform == 'mac'
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          actual="$(uname -m)"
+          if [ "$TARGET_ARCH" = "arm64" ]; then
+            expected="arm64"
+          elif [ "$TARGET_ARCH" = "x64" ]; then
+            expected="x86_64"
+          else
+            echo "::error::Unsupported macOS target architecture: $TARGET_ARCH"
+            exit 1
+          fi
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Runner architecture mismatch: expected $expected for $TARGET_ARCH, got $actual"
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Install dependencies
+        run: corepack pnpm install --frozen-lockfile
+
+      - name: Verify macOS signing and notarization credentials (fail-closed)
+        id: macos_credentials
+        if: matrix.platform == 'mac'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          allow_unsigned="false"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_ALLOW_UNSIGNED" = "true" ]; then
+            allow_unsigned="true"
+          fi
+          if [ "$allow_unsigned" = "true" ]; then
+            echo "workflow_dispatch requested allow_unsigned=true; macOS signing and notarization will be skipped explicitly."
+            echo "allow_unsigned=true" >> "$GITHUB_OUTPUT"
+            echo "notarize_mode=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          missing_signing=""
+          [ -n "$CSC_LINK" ] || missing_signing="$missing_signing CSC_LINK"
+          [ -n "$CSC_KEY_PASSWORD" ] || missing_signing="$missing_signing CSC_KEY_PASSWORD"
+
+          api_missing=""
+          [ -n "$APPLE_API_KEY" ] || api_missing="$api_missing APPLE_API_KEY"
+          [ -n "$APPLE_API_KEY_ID" ] || api_missing="$api_missing APPLE_API_KEY_ID"
+          [ -n "$APPLE_API_ISSUER" ] || api_missing="$api_missing APPLE_API_ISSUER"
+
+          apple_id_missing=""
+          [ -n "$APPLE_ID" ] || apple_id_missing="$apple_id_missing APPLE_ID"
+          [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ] || apple_id_missing="$apple_id_missing APPLE_APP_SPECIFIC_PASSWORD"
+          [ -n "$APPLE_TEAM_ID" ] || apple_id_missing="$apple_id_missing APPLE_TEAM_ID"
+
+          if [ -n "$missing_signing" ]; then
+            echo "::error::Missing macOS signing secret variable names:${missing_signing}"
+            exit 1
+          fi
+          if [ -n "$api_missing" ] && [ -n "$apple_id_missing" ]; then
+            echo "::error::Missing notarization secret variable names. App Store Connect API Key group:${api_missing}. Apple ID group:${apple_id_missing}."
+            exit 1
+          fi
+
+          if [ -z "$api_missing" ]; then
+            echo "Selected App Store Connect API key notarization credentials."
+            echo "allow_unsigned=false" >> "$GITHUB_OUTPUT"
+            echo "notarize_mode=api" >> "$GITHUB_OUTPUT"
+          else
+            echo "Selected Apple ID notarization credentials."
+            echo "allow_unsigned=false" >> "$GITHUB_OUTPUT"
+            echo "notarize_mode=apple-id" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build shared, core, renderer and Electron main
+        run: corepack pnpm build
+
+      - name: Materialize App Store Connect API key
+        if: matrix.platform == 'mac' && steps.macos_credentials.outputs.notarize_mode == 'api'
+        shell: bash
+        env:
+          APPLE_API_KEY_SECRET: ${{ secrets.APPLE_API_KEY }}
+        run: |
+          set -euo pipefail
+          key_path="$RUNNER_TEMP/apple-api-key.p8"
+          node - "$key_path" <<'NODE'
+          const fs = require("node:fs");
+          const target = process.argv[2];
+          const raw = (process.env.APPLE_API_KEY_SECRET || "")
+            .replace(/\r\n/g, "\n")
+            .replace(/\\n/g, "\n")
+            .trim();
+          if (!raw) {
+            throw new Error("APPLE_API_KEY is empty");
+          }
+          const pem = raw.startsWith("-----BEGIN PRIVATE KEY-----")
+            ? `${raw}\n`
+            : Buffer.from(raw.replace(/\s+/g, ""), "base64").toString("utf8");
+          if (!pem.includes("-----BEGIN PRIVATE KEY-----") || !pem.includes("-----END PRIVATE KEY-----")) {
+            throw new Error("APPLE_API_KEY must be a PEM or base64-encoded .p8 private key");
+          }
+          fs.writeFileSync(target, pem, { mode: 0o600 });
+          NODE
+          chmod 600 "$key_path"
+
+      - name: Package Windows x64 (NSIS + zip)
+        if: matrix.platform == 'win'
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: corepack pnpm --filter @bower/desktop exec electron-builder --config electron-builder.yml --win nsis zip --x64 --publish never
+
+      - name: Package macOS target arch (DMG + zip)
+        if: matrix.platform == 'mac'
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          ALLOW_UNSIGNED: ${{ steps.macos_credentials.outputs.allow_unsigned }}
+          NOTARIZE_MODE: ${{ steps.macos_credentials.outputs.notarize_mode }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          builder_args=(--config electron-builder.yml --mac dmg zip "--${TARGET_ARCH}" --publish never)
+          if [ "$ALLOW_UNSIGNED" = "true" ]; then
+            unset CSC_LINK CSC_KEY_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+            builder_args+=(-c.mac.notarize=false)
+          elif [ "$NOTARIZE_MODE" = "api" ]; then
+            unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+            export APPLE_API_KEY="$RUNNER_TEMP/apple-api-key.p8"
+            if [ ! -s "$APPLE_API_KEY" ]; then
+              echo "::error::Missing materialized App Store Connect API key file"
+              exit 1
+            fi
+          elif [ "$NOTARIZE_MODE" = "apple-id" ]; then
+            unset APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER
+          else
+            echo "::error::Unexpected notarization mode: $NOTARIZE_MODE"
+            exit 1
+          fi
+          corepack pnpm --filter @bower/desktop exec electron-builder "${builder_args[@]}"
+
+      - name: Package Linux x64 (AppImage + deb)
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: corepack pnpm --filter @bower/desktop exec electron-builder --config electron-builder.yml --linux AppImage deb --x64 --publish never
+
+      - name: Clean up App Store Connect API key
+        if: always()
+        shell: bash
+        run: |
+          if [ -f "$RUNNER_TEMP/apple-api-key.p8" ]; then
+            rm -f "$RUNNER_TEMP/apple-api-key.p8"
+          fi
+
+      - name: Upload ${{ matrix.name }} artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifacts }}
+          if-no-files-found: error
+          retention-days: 14
+
+  extension:
+    name: Build browser extension
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Build browser extension zip
+        run: node scripts/build-extension.mjs
+
+      - name: Verify browser extension zip is clean and non-empty
+        shell: bash
+        run: |
+          set -euo pipefail
+          zips=(release/bower-extension-v*.zip)
+          if [ "${#zips[@]}" -ne 1 ] || [ ! -s "${zips[0]}" ]; then
+            echo "::error::Expected exactly one non-empty bower-extension-v<version>.zip"
+            ls -la release
+            exit 1
+          fi
+          zip_file="${zips[0]}"
+          if unzip -Z1 "$zip_file" | grep -Eq '(^|/)\.'; then
+            echo "::error::Extension zip contains hidden files"
+            unzip -Z1 "$zip_file"
+            exit 1
+          fi
+
+      - name: Upload browser extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-extension
+          path: release/bower-extension-v*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  aggregate:
+    name: Verify and aggregate release assets
+    needs:
+      - build
+      - extension
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Download windows-x64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+          path: dist-artifacts/windows-x64
+
+      - name: Download macos-arm64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist-artifacts/macos-arm64
+
+      - name: Download macos-x64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-x64
+          path: dist-artifacts/macos-x64
+
+      - name: Download linux-x64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-x64
+          path: dist-artifacts/linux-x64
+
+      - name: Download browser-extension artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: browser-extension
+          path: dist-artifacts/browser-extension
+
+      - name: Verify artifacts, flatten without collisions, and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          duplicates="$(find dist-artifacts -type f -printf '%f\n' | LC_ALL=C sort | uniq -d)"
+          if [ -n "$duplicates" ]; then
+            echo "::error::Duplicate artifact filenames detected (flattening would overwrite files):"
+            echo "$duplicates"
+            exit 1
+          fi
+
+          while IFS= read -r -d '' file; do
+            cp -- "$file" "release-assets/$(basename "$file")"
+          done < <(find dist-artifacts -type f -print0)
+
+          require_assets() {
+            local label="$1"
+            local pattern="$2"
+            local matches=()
+            while IFS= read -r -d '' file; do
+              matches+=("$file")
+            done < <(find release-assets -maxdepth 1 -type f -name "$pattern" -print0 | LC_ALL=C sort -z)
+            if [ "${#matches[@]}" -eq 0 ]; then
+              echo "::error::Missing required $label asset matching: $pattern"
+              exit 1
+            fi
+            for file in "${matches[@]}"; do
+              if [ ! -s "$file" ]; then
+                echo "::error::Empty $label asset: $file"
+                exit 1
+              fi
+              echo "Verified $label: $file ($(stat -c%s "$file") bytes)"
+            done
+          }
+
+          require_assets "Windows installer (.exe)" "Bower-win-x64-v*.exe"
+          require_assets "Windows zip" "Bower-win-x64-v*.zip"
+          require_assets "macOS arm64 dmg" "Bower-mac-arm64-v*.dmg"
+          require_assets "macOS arm64 zip" "Bower-mac-arm64-v*.zip"
+          require_assets "macOS x64 dmg" "Bower-mac-x64-v*.dmg"
+          require_assets "macOS x64 zip" "Bower-mac-x64-v*.zip"
+          require_assets "Linux AppImage" "Bower-linux-x64-v*.AppImage"
+          require_assets "Linux deb" "Bower-linux-x64-v*.deb"
+          require_assets "Browser extension zip" "bower-extension-v*.zip"
+
+          : > release-assets/SHA256SUMS
+          while IFS= read -r name; do
+            (cd release-assets && sha256sum -- "$name") >> release-assets/SHA256SUMS
+          done < <(find release-assets -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | LC_ALL=C sort)
+          (cd release-assets && sha256sum -c SHA256SUMS)
+          echo "Aggregated release assets:"
+          ls -l release-assets
+
+      - name: Upload aggregated release bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release-assets/
+          if-no-files-found: warn
+          retention-days: 14
+
+  draft-release:
+    name: Create or update Draft Release
+    needs:
+      - resolve
+      - aggregate
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.upload_to_release == true && inputs.allow_unsigned != true && inputs.tag != '') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Download aggregated release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release-bundle
+
+      - name: Verify downloaded release bundle checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s release-bundle/SHA256SUMS
+          (cd release-bundle && sha256sum -c SHA256SUMS)
+
+      - name: Create or update Draft Release only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          RESOLVED_RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag="$RESOLVED_RELEASE_TAG"
+          if [ -z "$tag" ]; then
+            echo "::error::Resolved release tag is empty"
+            exit 1
+          fi
+          case "$tag" in
+            v*) ;;
+            *)
+              echo "::error::Release tag must start with v: '$tag'"
+              exit 1
+              ;;
+          esac
+
+          existing="$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" --jq ".[] | select(.tag_name == \"${tag}\") | \"\(.id) \(.draft)\"")"
+          published_count=0
+          draft_id=""
+          while read -r release_id is_draft; do
+            [ -n "${release_id:-}" ] || continue
+            if [ "$is_draft" = "false" ]; then
+              published_count=$((published_count + 1))
+            elif [ "$is_draft" = "true" ] && [ -z "$draft_id" ]; then
+              draft_id="$release_id"
+            fi
+          done <<< "$existing"
+
+          if [ "$published_count" -gt 0 ]; then
+            echo "::error::A published (draft=false) GitHub Release already exists for tag '$tag'; refusing to modify it."
+            exit 1
+          fi
+
+          mapfile -t upload_files < <(find release-bundle -maxdepth 1 -type f -print | LC_ALL=C sort)
+          if [ "${#upload_files[@]}" -eq 0 ]; then
+            echo "::error::No release assets found in release-bundle"
+            exit 1
+          fi
+
+          if [ -n "$draft_id" ]; then
+            echo "Updating existing draft release id=$draft_id for tag '$tag' with --clobber"
+            gh release upload "$tag" "${upload_files[@]}" --clobber --repo "$GH_REPO"
+            draft_state="$(gh api "repos/${GH_REPO}/releases/${draft_id}" --jq '.draft')"
+            if [ "$draft_state" != "true" ]; then
+              echo "::error::Release id=$draft_id is not a draft after upload"
+              exit 1
+            fi
+            echo "Draft release id=$draft_id for '$tag' updated and remains draft=true."
+          else
+            target_sha="$(git rev-parse HEAD)"
+            if gh api "repos/${GH_REPO}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+              echo "Creating new draft release for existing tag '$tag'"
+              gh release create "$tag" "${upload_files[@]}" --draft --title "$tag" --repo "$GH_REPO"
+            else
+              echo "Creating new draft release for tag '$tag' at $target_sha"
+              gh release create "$tag" "${upload_files[@]}" --draft --title "$tag" --target "$target_sha" --repo "$GH_REPO"
+            fi
+          fi
