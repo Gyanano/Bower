@@ -1,56 +1,101 @@
-# Bower
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/public/brand/bower-mark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/public/brand/bower-mark-light.svg">
+    <img src="docs/public/brand/bower-mark-light.svg" alt="Bower 标识：三片折纸拼成的字母 B" width="88">
+  </picture>
+</p>
 
-**免登录、本地优先的视觉灵感与微交互组件工作台。**
+<h1 align="center">Bower</h1>
 
-把散落在硬盘和浏览器里的视觉参考，沉淀为个人审美基因（Taste DNA），再转化为可实时预览、可一键复制、可离线导出的 React + Tailwind 组件库。
+<p align="center">存放视觉灵感的本地暗房，也是写组件的工坊。</p>
 
 <p align="center">
   <a href="https://bower.gyanano.com/">官网</a>
-  ·
-  <a href="https://bower.gyanano.com/docs"><strong>阅读完整文档（快速开始与使用指南）→</strong></a>
-  ·
-  <a href="https://github.com/Gyanano/Bower/releases">下载 Windows x64 桌面端（安装版 / 便携版）与浏览器扩展（macOS 桌面端包暂未发布）</a>
-  ·
-  <a href="https://bower.gyanano.com/docs/guide/browser-extension">浏览器扩展</a>
+  &nbsp;&nbsp;·&nbsp;&nbsp;
+  <a href="https://github.com/Gyanano/Bower/releases/latest">下载</a>
+  &nbsp;&nbsp;·&nbsp;&nbsp;
+  <a href="https://bower.gyanano.com/docs">文档</a>
+  &nbsp;&nbsp;·&nbsp;&nbsp;
+  <a href="https://www.gyanano.com/work/">宣传片</a>
 </p>
 
-![Bower 摄影棚暗色工作台](docs/public/screenshots/hero-gallery-dark.png#gh-dark-mode-only)
-![Bower 浅色画廊工作台](docs/public/screenshots/hero-gallery-light.png#gh-light-mode-only)
+<br>
 
-## 为什么是 Bower
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/public/screenshots/hero-v31-vault-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/public/screenshots/hero-v31-vault-light.webp">
+    <img src="docs/public/screenshots/hero-v31-vault-light.webp" alt="Bower 暗房主视图：五张静物素材，左侧是文件夹和标签，右侧是这组素材的主色" width="100%">
+  </picture>
+</p>
 
-- **多格式顺滑收集**：支持图片、GIF 悬停动效、MP4/WebM 微交互录屏（`Space` 播停）与超长网页全页丝滑纵滚；搭配免登录加密浏览器扩展，断网也能先存队列后同步。
-- **1 张图提炼「审美基因」**：在更贴近人眼感知的 OKLab 色彩空间自动去重提取主色锚点，四组离散风格旋钮联动活体标本，一键复制 `DESIGN.md` / `tokens.json` 给 Cursor、Claude Code 或 Codex。
-- **零密钥组件工坊**：不配 AI Key 也能手工新建、50/50「对照参考」分屏调校、在离线 Tailwind 沙盒中实时预览，并导出双击 `index.html` 即可演示的静态预览包；按需配置 Gemini / OpenAI 兼容模型（含本机 Ollama）即可开启 AI 复刻与微调。
-- **数据主权完全归你**：明文文件夹（Vault 本地灵感库目录）存储，适合 iCloud / OneDrive / Git 同步；缓存与索引自动隔离在系统缓存目录，API Key 仅加密保存在系统钥匙串。
+<br>
+<br>
 
-## 3 步快速开始
+<img src="docs/public/screenshots/vault-v31-inspector-dark.webp" alt="暗房：选中素材「纸脊晨光」，右侧检查器显示主色、审美读数、标签和备注" width="100%">
 
-1. 前往 [Releases](https://github.com/Gyanano/Bower/releases) 下载并安装 Windows x64 桌面端（`.exe` 安装版或 `.zip` 便携版；免登录、打开即自动建库），也可下载浏览器扩展（`bower-extension-v0.3.0.zip`，在 Chrome / Edge 中以「加载已解压的扩展程序」方式加载，详见[浏览器扩展文档](https://bower.gyanano.com/docs/guide/browser-extension)）；macOS 桌面端包暂未发布，暂无 macOS 发布包。
-2. 拖入你的第一批灵感图、MP4 动效或按 `Ctrl/⌘ + V` 粘贴截图，30 秒点亮顶部「我的审美名片」。
-3. 进入左侧「我的组件库」，直接点击 **「+ 新建组件」** 或选素材 **「对照参考」** 编写并导出离线预览包。
+## 暗房
 
-查看图文并茂的 **[3 分钟快速开始](https://bower.gyanano.com/docs/guide/quick-start)**、**[浏览器扩展配对](https://bower.gyanano.com/docs/guide/browser-extension)** 与 **[云同步最佳实践](https://bower.gyanano.com/docs/guide/vault-and-sync)**。
+图片、GIF 和录屏都收在这里，可以按颜色、类型、尺寸和时间筛选。图中选中的是「纸脊晨光」，右侧检查器列出它的主色、审美读数、标签和备注。
 
-## 本地开发（贡献者）
+<br>
+<br>
 
-前置条件：Node.js `>= 22.14`，启用 Corepack（统一使用 `corepack pnpm`）。
+<img src="docs/public/screenshots/taste-v31-workbench-dark.webp" alt="Taste DNA：左侧是五张来源素材，中间是活体样本页面，右侧是八个设计维度和复制 DESIGN.md 按钮" width="100%">
 
-```bash
-corepack pnpm install
-corepack pnpm dev        # 启动桌面端开发环境
-corepack pnpm test       # 运行单元测试
-corepack pnpm build      # 全量构建
-```
+## Taste DNA
 
-深入架构设计（桌面与渲染解耦、三层物理存储边界、本地加密桥接与离线沙盒协议）请参阅 [docs/architecture-v3.md](docs/architecture-v3.md)。
+选一组素材，Bower 会从中提炼出色彩、字体、间距等 8 个维度，并套用到中间的活体样本上。右侧标出正文和按钮文字的对比度。复制 `DESIGN.md` 放进项目，Cursor、Claude Code 或 Codex 就能照着它写界面。
 
-### 账号会话存储与旧版 preload 兼容（桌面端）
+<br>
+<br>
 
-- 受保护的会话清理依赖主进程原子原语 `auth.storageRemoveSessionIfMatches`（preload 暴露 `storageRemoveSessionIfMatches`）。桌面端 renderer 与 preload 必须同包升级。
-- 若旧版 preload 缺少该原语，renderer 采用 fail-closed：不会回退到非原子 `removeItem` 盲删，而是保留持久化的旧会话和 `sb-*-auth-token-user`（避免误删并发新登录）；受影响用户需升级到新版桌面端，或通过显式退出登录（global sign-out / `storageClear`）后重新登录。
-- 显式 `signOut({ scope: "global" })` 是用户发起的全量本地清理，与受保护本地清理共用串行链，并有意清空本账号的 session（含畸形记录）、`-user` 与 PKCE verifier；`scope: "others"` 仅撤销服务端其他会话、不删除本地会话，因此不纳入本地清理上下文。
+<img src="docs/public/screenshots/effects-v31-lab-dark.webp" alt="特效库：倾斜登机牌，右侧是最大倾角、层深、回正时长三条刻度和对应的代码" width="100%">
 
-## License
+## 特效库
+
+图中是「倾斜登机牌」，指针移过时卡片会随之倾斜。拖动右侧的刻度，新的数值会直接写进代码。试玩和调参不用登录，复制代码需要登录，新账号有 2 次免费复制。
+
+<br>
+<br>
+
+<img src="docs/public/screenshots/studio-v31-switch-preview-dark.webp" alt="组件工坊：左上是参考素材，右上是开关组件的实时预览，左下是对照读数，右下是组件代码" width="100%">
+
+## 组件工坊
+
+左边是参考素材，右边是你正在写的 React 组件，改动代码后预览随之更新。「对照读数」列出两边的尺寸和主色差在哪里。保存后的组件可以导出成静态预览包，用浏览器打开就能看。
+
+<br>
+<br>
+
+<a href="https://www.gyanano.com/work/"><img src="https://media.gyanano.com/bower/v3.3/poster-1080p.webp" alt="Bower 宣传片封面：把灵感收进本地暗房" width="100%"></a>
+
+## 宣传片
+
+片长 48 秒。点封面，到作者的作品页观看。
+
+<br>
+<br>
+
+## 开始使用
+
+[最新版本](https://github.com/Gyanano/Bower/releases/latest)目前提供 Windows x64 的安装版和便携版。macOS 和 Linux 的安装包还在补齐。
+
+1. 安装并打开 Bower。暗房里已经放了 5 张示例素材，不用登录就能看。
+2. 把图片或录屏拖进窗口，或者按 `Ctrl + V` 粘贴图片。要从网页上收集，先装[浏览器扩展](https://bower.gyanano.com/docs/guide/browser-extension)。
+3. 打开「组件工坊」，点「你的组件」旁边的组件名，在菜单里选「新建组件」。
+
+第一次使用，可以跟着[快速开始](https://bower.gyanano.com/docs/guide/quick-start)走一遍。
+
+## 你的文件
+
+素材、设计规范和组件源码都是普通文件，存在你选的本地文件夹里。你可以用 iCloud Drive、OneDrive 或 Git [同步这个文件夹](https://bower.gyanano.com/docs/guide/vault-and-sync)。
+
+## 参与开发
+
+本地构建命令、架构说明和旧版兼容说明见 [docs/architecture-v3.md](docs/architecture-v3.md#13-本地开发贡献者)。
+
+## 许可
 
 [MIT](LICENSE)
