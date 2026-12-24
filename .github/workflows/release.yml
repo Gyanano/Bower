@@ -26,6 +26,15 @@ on:
         required: false
         type: boolean
         default: false
+      macos_arm64_runner:
+        description: "macOS arm64 GitHub-hosted runner label (macos-14 retired 2026-11-02)"
+        required: false
+        type: choice
+        default: "macos-latest"
+        options:
+          - "macos-latest"
+          - "macos-26"
+          - "macos-15"
 
 permissions:
   contents: read
@@ -45,6 +54,7 @@ jobs:
     outputs:
       checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
+      macos_arm64_runner: ${{ steps.resolve.outputs.macos_arm64_runner }}
     steps:
       - name: Resolve checkout ref and release tag
         id: resolve
@@ -55,6 +65,7 @@ jobs:
           GITHUB_REF_NAME_VALUE: ${{ github.ref_name }}
           INPUT_REF: ${{ inputs.ref }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_MACOS_ARM64_RUNNER: ${{ inputs.macos_arm64_runner }}
         run: |
           set -euo pipefail
           case "$INPUT_TAG" in
@@ -66,6 +77,24 @@ jobs:
           case "$INPUT_REF" in
             *$'\n'*|*$'\r'*)
               echo "::error::INPUT_REF must not contain newline or carriage return"
+              exit 1
+              ;;
+          esac
+          case "$INPUT_MACOS_ARM64_RUNNER" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::INPUT_MACOS_ARM64_RUNNER must not contain newline or carriage return"
+              exit 1
+              ;;
+          esac
+          if [ -z "$INPUT_MACOS_ARM64_RUNNER" ]; then
+            macos_arm64_runner="macos-latest"
+          else
+            macos_arm64_runner="$INPUT_MACOS_ARM64_RUNNER"
+          fi
+          case "$macos_arm64_runner" in
+            macos-latest|macos-26|macos-15) ;;
+            *)
+              echo "::error::Unsupported macOS arm64 runner label: '$macos_arm64_runner' (allowed: macos-latest, macos-26, macos-15)"
               exit 1
               ;;
           esac
@@ -118,7 +147,7 @@ jobs:
           fi
 
           output_delimiter="BOWER_RELEASE_OUTPUT_$(openssl rand -hex 16)"
-          while printf '%s\n%s\n' "$checkout_ref" "$release_tag" | LC_ALL=C grep -Fqx "$output_delimiter"; do
+          while printf '%s\n%s\n%s\n' "$checkout_ref" "$release_tag" "$macos_arm64_runner" | LC_ALL=C grep -Fqx "$output_delimiter"; do
             output_delimiter="BOWER_RELEASE_OUTPUT_$(openssl rand -hex 16)"
           done
           {
@@ -127,6 +156,9 @@ jobs:
             printf '%s\n' "$output_delimiter"
             printf 'release_tag<<%s\n' "$output_delimiter"
             printf '%s\n' "$release_tag"
+            printf '%s\n' "$output_delimiter"
+            printf 'macos_arm64_runner<<%s\n' "$output_delimiter"
+            printf '%s\n' "$macos_arm64_runner"
             printf '%s\n' "$output_delimiter"
           } >> "$GITHUB_OUTPUT"
 
@@ -176,7 +208,7 @@ jobs:
               release/*.exe
               release/*.zip
           - name: macos-arm64
-            os: macos-15
+            os: ${{ needs.resolve.outputs.macos_arm64_runner }}
             platform: mac
             arch: arm64
             artifact: macos-arm64
