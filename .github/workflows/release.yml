@@ -408,6 +408,224 @@ jobs:
           fi
           corepack pnpm --filter @bower/desktop exec electron-builder "${builder_args[@]}"
 
+      - name: Sign, notarize, and staple macOS DMG
+        if: matrix.platform == 'mac' && steps.macos_credentials.outputs.allow_unsigned != 'true'
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          NOTARIZE_MODE: ${{ steps.macos_credentials.outputs.notarize_mode }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${RUNNER_TEMP:-}" ]; then
+            echo "::error::RUNNER_TEMP is not set"
+            exit 1
+          fi
+          if [ "$TARGET_ARCH" != "arm64" ] && [ "$TARGET_ARCH" != "x64" ]; then
+            echo "::error::Unsupported macOS target architecture: $TARGET_ARCH"
+            exit 1
+          fi
+
+          # electron-builder resolves directories.output (../../release) relative to
+          # apps/desktop (workspace-root release/); scan apps/desktop/release defensively
+          # as well and require exactly one architecture-matching DMG.
+          dmg_matches=()
+          while IFS= read -r -d '' candidate; do
+            dmg_matches+=("$candidate")
+          done < <(find release apps/desktop/release -maxdepth 1 -type f -name "Bower-mac-${TARGET_ARCH}-v*.dmg" -print0 2>/dev/null | LC_ALL=C sort -z)
+          if [ "${#dmg_matches[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one macOS $TARGET_ARCH DMG matching Bower-mac-${TARGET_ARCH}-v*.dmg, found ${#dmg_matches[@]}"
+            find release apps/desktop/release -maxdepth 1 -type f -name "Bower-mac-${TARGET_ARCH}-v*.dmg" -print 2>/dev/null || true
+            exit 1
+          fi
+          dmg="${dmg_matches[0]}"
+          echo "Preparing to sign, notarize, and staple macOS DMG: $dmg"
+
+          keychain_dir="$(mktemp -d "${RUNNER_TEMP}/bower-dmg-sign.XXXXXX")"
+          keychain="$keychain_dir/bower-dmg-sign.keychain-db"
+          p12="$keychain_dir/csc.p12"
+          notary_json="$RUNNER_TEMP/notary-dmg.json"
+          cleanup() {
+            local rc=$?
+            set +e
+            if [ -n "${keychain:-}" ] && [ -f "$keychain" ]; then
+              security delete-keychain "$keychain" >/dev/null 2>&1 || true
+            fi
+            rm -f "${p12:-}" "${notary_json:-}"
+            rm -rf "${keychain_dir:-}"
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          keychain_password="$(openssl rand -hex 32)"
+
+          # Decode CSC_LINK into a private temporary .p12 without echoing its contents.
+          # Accepts base64 (including multiline/whitespace), data: URLs, HTTPS URLs, file:// URLs, or a local path.
+          node - "$p12" <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { fileURLToPath } = require("node:url");
+
+          async function main() {
+            const target = process.argv[2];
+            const raw = (process.env.CSC_LINK || "").trim();
+            if (!raw) {
+              throw new Error("CSC_LINK is empty");
+            }
+            const decodeBase64 = (payload) => {
+              const compact = payload.replace(/\s+/g, "");
+              if (!compact || compact.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+                throw new Error("CSC_LINK base64 payload is invalid");
+              }
+              return Buffer.from(compact + "=".repeat((4 - (compact.length % 4)) % 4), "base64");
+            };
+            let buffer;
+            const dataUrl = /^data:[^,]*;base64,(.*)$/is.exec(raw);
+            if (dataUrl) {
+              buffer = decodeBase64(dataUrl[1]);
+            } else if (/^https:\/\//i.test(raw)) {
+              let response;
+              try {
+                response = await fetch(raw);
+              } catch {
+                throw new Error("Failed to download CSC_LINK");
+              }
+              if (!response.ok) {
+                throw new Error(`Failed to download CSC_LINK (HTTP ${response.status})`);
+              }
+              buffer = Buffer.from(await response.arrayBuffer());
+            } else {
+              let filePath = null;
+              if (/^file:\/\//i.test(raw)) {
+                try {
+                  filePath = fileURLToPath(raw);
+                } catch {
+                  throw new Error("CSC_LINK file URL is invalid");
+                }
+              } else if (fs.existsSync(raw)) {
+                filePath = path.resolve(raw);
+              }
+              if (filePath !== null) {
+                buffer = fs.readFileSync(filePath);
+              } else {
+                buffer = decodeBase64(raw);
+              }
+            }
+            if (!buffer || buffer.length === 0 || buffer[0] !== 0x30) {
+              throw new Error("CSC_LINK did not provide a valid PKCS#12 payload");
+            }
+            fs.writeFileSync(target, buffer, { mode: 0o600 });
+          }
+          main().catch((error) => {
+            console.error(`::error::${error && error.message ? error.message : "failed to decode CSC_LINK"}`);
+            process.exit(1);
+          });
+          NODE
+          chmod 600 "$p12"
+          if [ ! -s "$p12" ]; then
+            echo "::error::Missing decoded CSC_LINK PKCS#12 file"
+            exit 1
+          fi
+          if [ -z "${CSC_KEY_PASSWORD:-}" ]; then
+            echo "::error::CSC_KEY_PASSWORD is empty"
+            exit 1
+          fi
+
+          # Import the signing certificate into an isolated temporary keychain.
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$p12" -k "$keychain" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+
+          identity=""
+          identity_count=0
+          while IFS= read -r identity_line; do
+            case "$identity_line" in
+              *'"Developer ID Application:'*)
+                identity_hash="$(printf '%s\n' "$identity_line" | sed -n 's/^[[:space:]]*[0-9][0-9]*) \([0-9A-Fa-f]\{40\}\) .*/\1/p')"
+                if [ -n "$identity_hash" ]; then
+                  identity_count=$((identity_count + 1))
+                  identity="$identity_hash"
+                fi
+                ;;
+            esac
+          done < <(security find-identity -v -p codesigning "$keychain")
+          if [ "$identity_count" -ne 1 ] || ! [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+            echo "::error::Expected exactly one Developer ID Application signing identity in the temporary keychain, found $identity_count"
+            exit 1
+          fi
+          echo "Signing macOS DMG with the unique Developer ID Application identity."
+
+          codesign --force --timestamp --sign "$identity" --keychain "$keychain" "$dmg"
+          codesign --verify --verbose=2 "$dmg"
+
+          notary_auth=()
+          if [ "$NOTARIZE_MODE" = "api" ]; then
+            api_key="$RUNNER_TEMP/apple-api-key.p8"
+            if [ ! -s "$api_key" ]; then
+              echo "::error::Missing materialized App Store Connect API key file"
+              exit 1
+            fi
+            if [ -z "${APPLE_API_KEY_ID:-}" ] || [ -z "${APPLE_API_ISSUER:-}" ]; then
+              echo "::error::Missing App Store Connect API key notarization variables"
+              exit 1
+            fi
+            notary_auth=(--key "$api_key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+          elif [ "$NOTARIZE_MODE" = "apple-id" ]; then
+            if [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
+              echo "::error::Missing Apple ID notarization variables"
+              exit 1
+            fi
+            notary_auth=(--apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID")
+          else
+            echo "::error::Unexpected notarization mode: $NOTARIZE_MODE"
+            exit 1
+          fi
+
+          rm -f "$notary_json"
+          set +e
+          xcrun notarytool submit "$dmg" "${notary_auth[@]}" --wait --output-format json > "$notary_json"
+          submit_rc=$?
+          set -e
+
+          notary_meta="$(node - "$notary_json" <<'NODE'
+          const fs = require("node:fs");
+          const file = process.argv[2];
+          let parsed;
+          try {
+            parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+          } catch {
+            console.error("::error::notarytool did not return valid JSON");
+            process.exit(1);
+          }
+          const status = typeof parsed.status === "string" && /^[A-Za-z]+$/.test(parsed.status) ? parsed.status : "missing";
+          const id = typeof parsed.id === "string" ? parsed.id : "";
+          if (!/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(id)) {
+            console.error(`::error::notarytool response did not include a valid submission id (status=${status})`);
+            process.exit(1);
+          }
+          process.stdout.write(`${status}\t${id}\n`);
+          NODE
+          )"
+          read -r notary_status notary_id <<< "$notary_meta"
+          if [ "$submit_rc" -ne 0 ] || [ "$notary_status" != "Accepted" ]; then
+            masked_id="${notary_id:0:8}...${notary_id: -4}"
+            echo "::error::macOS DMG notarization was not accepted (status=$notary_status, submission id=$masked_id, notarytool exit code=$submit_rc)"
+            xcrun notarytool log "$notary_id" "${notary_auth[@]}" >&2 || true
+            exit 1
+          fi
+          echo "macOS DMG notarization accepted (submission id ${notary_id:0:8}...${notary_id: -4})."
+
+          xcrun stapler staple "$dmg"
+          echo "macOS DMG signing, notarization, and stapling completed."
+
       - name: Verify signed and notarized macOS app
         if: matrix.platform == 'mac' && steps.macos_credentials.outputs.allow_unsigned != 'true'
         shell: bash
@@ -457,11 +675,70 @@ jobs:
           fi
 
           # electron-builder 26.18.0 notarizes and staples only Bower.app via @electron/notarize 2.5.0
-          # (lib/index.js:46-49 -> lib/staple.js:43-52). dmg-builder's DmgTarget has no stapler step,
-          # so only the .app is validated here; validating the .dmg would fail falsely.
+          # (lib/index.js:46-49 -> lib/staple.js:43-52); the post-build DMG step signs, notarizes,
+          # and staples the .dmg separately, so both artifacts are validated here.
           xcrun stapler validate "$app_path"
           spctl --assess --type execute -vv "$app_path"
-          echo "macOS code signature, Hardened Runtime, stapler ticket, and Gatekeeper assessment passed."
+
+          # Verify the architecture-matching DMG was signed with a timestamp,
+          # notarized, stapled, and accepted by Gatekeeper as a notarized Developer ID disk image.
+          dmg_matches=()
+          while IFS= read -r -d '' candidate; do
+            dmg_matches+=("$candidate")
+          done < <(find release apps/desktop/release -maxdepth 1 -type f -name "Bower-mac-${TARGET_ARCH}-v*.dmg" -print0 2>/dev/null | LC_ALL=C sort -z)
+          if [ "${#dmg_matches[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one macOS $TARGET_ARCH DMG matching Bower-mac-${TARGET_ARCH}-v*.dmg, found ${#dmg_matches[@]}"
+            find release apps/desktop/release -maxdepth 1 -type f -name "Bower-mac-${TARGET_ARCH}-v*.dmg" -print 2>/dev/null || true
+            exit 1
+          fi
+          dmg="${dmg_matches[0]}"
+          echo "Verifying signed, notarized, and stapled DMG: $dmg"
+
+          codesign --verify --verbose=2 "$dmg"
+          dmg_signing_info="$(codesign -dvv "$dmg" 2>&1)"
+          printf '%s\n' "$dmg_signing_info"
+          if ! printf '%s\n' "$dmg_signing_info" | grep -Fq 'Authority=Developer ID Application:'; then
+            echo "::error::DMG is not signed with a Developer ID Application certificate"
+            exit 1
+          fi
+          if ! printf '%s\n' "$dmg_signing_info" | grep -Fq 'Timestamp='; then
+            echo "::error::DMG signature is missing a secure timestamp"
+            exit 1
+          fi
+
+          xcrun stapler validate "$dmg"
+
+          set +e
+          spctl_output="$(spctl -a -vv -t open --context context:primary-signature "$dmg" 2>&1)"
+          spctl_rc=$?
+          set -e
+          printf '%s\n' "$spctl_output"
+          if [ "$spctl_rc" -ne 0 ]; then
+            echo "::error::spctl assessment failed for DMG (exit code $spctl_rc)"
+            exit 1
+          fi
+          if ! printf '%s\n' "$spctl_output" | grep -Fq 'accepted'; then
+            echo "::error::spctl assessment for DMG did not report accepted"
+            exit 1
+          fi
+          if ! printf '%s\n' "$spctl_output" | grep -Fq 'Notarized Developer ID'; then
+            echo "::error::spctl assessment for DMG did not report Notarized Developer ID"
+            exit 1
+          fi
+
+          # Fail closed if temporary signing/notarization files leaked into release outputs.
+          # Legitimate electron-builder metadata such as builder-debug.yml / latest-mac.yml is not matched.
+          leftover_files=()
+          while IFS= read -r -d '' candidate; do
+            leftover_files+=("$candidate")
+          done < <(find release apps/desktop/release -maxdepth 2 -type f \( -name '*.keychain' -o -name '*.keychain-db' -o -name '*.p12' -o -name '*.p8' -o -name '*.json' \) -print0 2>/dev/null | LC_ALL=C sort -z)
+          if [ "${#leftover_files[@]}" -ne 0 ]; then
+            echo "::error::Temporary signing or notarization files remain in release output:"
+            printf '%s\n' "${leftover_files[@]}"
+            exit 1
+          fi
+
+          echo "macOS app and DMG code signature, Hardened Runtime, stapler ticket, and Gatekeeper assessment passed."
 
       - name: Package Linux x64 (AppImage + deb)
         if: matrix.platform == 'linux'
@@ -470,13 +747,13 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: corepack pnpm --filter @bower/desktop exec electron-builder --config electron-builder.yml --linux AppImage deb --x64 --publish never
 
-      - name: Clean up App Store Connect API key
+      - name: Clean up macOS signing and notarization temporary files
         if: always()
         shell: bash
         run: |
-          if [ -f "$RUNNER_TEMP/apple-api-key.p8" ]; then
-            rm -f "$RUNNER_TEMP/apple-api-key.p8"
-          fi
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/apple-api-key.p8" "$RUNNER_TEMP/notary-dmg.json"
+          rm -rf "$RUNNER_TEMP"/bower-dmg-sign.*
 
       - name: Upload ${{ matrix.name }} artifacts
         uses: actions/upload-artifact@v4
