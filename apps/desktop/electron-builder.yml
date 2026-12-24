@@ -60,6 +60,11 @@ nsis:
 mac:
   icon: resources/icon.icns
   category: public.app-category.graphics-design
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: resources/entitlements.mac.plist
+  entitlementsInherit: resources/entitlements.mac.plist
+  notarize: true
   target:
     - target: dmg
       arch:
@@ -76,5 +81,12 @@ mac:
           - bower
 
 linux:
-  icon: resources/icons
+  icon: resources/icon.png
   category: Graphics
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
