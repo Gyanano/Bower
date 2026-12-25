@@ -25,11 +25,15 @@ import { FableQuotaDialog } from "@/components/fable/FableQuotaDialog";
 import { FABLE_EFFECT_SOURCES } from "@/components/fable/fable-effect-sources";
 import {
   FABLE_EFFECT_CATEGORIES,
+  FABLE_EFFECT_COUNT,
   FABLE_EFFECT_DEMOS,
   FABLE_EFFECTS,
   FABLE_TRY_IT,
   getFableEffect,
   resolveFableCategoryName,
+  resolveFableEffectHint,
+  resolveFableEffectName,
+  resolveFableParamLabel,
 } from "@/components/fable/fable-effects";
 import { fuzzyMatch, fuzzyMatchFields, fuzzyScore } from "@/components/fable/fable-fuzzy";
 import { Scale } from "@/components/fable/fable-ui";
@@ -70,7 +74,202 @@ const EXPECTED_EFFECT_IDS = [
   "dotphase",
   "toasts",
   "decode",
+  "undo-seam",
+  "span-measure",
 ];
+
+const NEW_EFFECT_IDS = ["undo-seam", "span-measure"] as const;
+const LOCALES = ["zh", "en", "ja"] as const;
+
+const NEW_EFFECT_EXPECTED = {
+  "undo-seam": {
+    name: "撤销缝",
+    names: { zh: "撤销缝", en: "Undo Seam", ja: "元に戻せる継ぎ目" },
+    hint: {
+      zh: "移除一行，趁横线没收完点撤销",
+      en: "Remove a row, then undo it before the line runs out",
+      ja: "行を外し、線が縮みきる前に元に戻す",
+    },
+    category: "feedback",
+    origin: "motion",
+    pick: false,
+    artboard: { width: 400, height: 270, background: "#121315" },
+    params: [
+      {
+        key: "wait",
+        label: "撤销时限",
+        labelI18n: { zh: "撤销时限", en: "Time to undo", ja: "取り消せる時間" },
+        description: {
+          zh: "移除一行后，有多久可以撤销。调大后，「撤销」左边的横线收得更慢。指针停在「撤销」上时，横线停住不动。",
+          en: "How long you can undo after removing a row. Higher shrinks the line beside Undo more slowly. Pointing at Undo pauses it.",
+          ja: "行を外したあと、元に戻せる時間。大きくすると、「元に戻す」の左の線がゆっくり縮みます。「元に戻す」にポインターを置いている間、線は止まります。",
+        },
+        min: 2,
+        max: 10,
+        step: 0.5,
+        value: 5,
+        unit: "s",
+      },
+      {
+        key: "seam",
+        label: "缝的高度",
+        labelI18n: { zh: "缝的高度", en: "Seam height", ja: "継ぎ目の高さ" },
+        description: {
+          zh: "移除一行后，留下的缝有多高。调大后，缝接近一整行的高度。调小后，缝更窄，下面的行更靠上。",
+          en: "How tall the seam left by a removed row is. Higher is nearly a full row. Lower is thinner, so the rows below sit higher.",
+          ja: "行を外したあとに残る継ぎ目の高さ。大きくすると、ほぼ1行分になります。小さくすると細くなり、下の行が上に寄ります。",
+        },
+        min: 24,
+        max: 42,
+        step: 1,
+        value: 28,
+        unit: "px",
+      },
+      {
+        key: "close",
+        label: "合拢时长",
+        labelI18n: { zh: "合拢时长", en: "Closing time", ja: "閉じる時間" },
+        description: {
+          zh: "缝合拢用多久，移除和撤销时的移动也一样。调大后，动得更慢。调小后，动得更快。",
+          en: "How long the seam takes to close. Removing and undoing move at the same pace. Higher is slower, lower is faster.",
+          ja: "継ぎ目が閉じるまでの時間。外すときと元に戻すときの動きも同じです。大きくするとゆっくり、小さくすると素早く動きます。",
+        },
+        min: 160,
+        max: 900,
+        step: 20,
+        value: 420,
+        unit: "ms",
+      },
+    ],
+    presets: [
+      {
+        id: "brisk",
+        label: { zh: "利落", en: "Brisk", ja: "きびきび" },
+        values: { wait: 3, seam: 24, close: 260 },
+      },
+      {
+        id: "lenient",
+        label: { zh: "宽裕", en: "Lenient", ja: "余裕あり" },
+        values: { wait: 9, seam: 32, close: 560 },
+      },
+    ],
+    demo: [
+      ["wait", 600],
+      ["click", "li:nth-child(2) button"],
+      ["wait", 1700],
+      ["click", "li:nth-child(2) > div:last-child button"],
+      ["wait", 900],
+      ["click", "li:nth-child(3) button"],
+      ["wait", 1500],
+      ["click", "li:nth-child(3) > div:last-child button"],
+      ["wait", 900],
+    ],
+  },
+  "span-measure": {
+    name: "区间量尺",
+    names: { zh: "区间量尺", en: "Span Measure", ja: "区間メジャー" },
+    hint: {
+      zh: "在折线上按住拖动，单击还原",
+      en: "Press and drag on the line, click to reset",
+      ja: "折れ線の上をドラッグ、クリックで全期間に戻す",
+    },
+    category: "number",
+    origin: "motion",
+    pick: false,
+    artboard: { width: 400, height: 270, background: "#121315" },
+    params: [
+      {
+        key: "step",
+        label: "取样间隔",
+        labelI18n: { zh: "取样间隔", en: "Snap interval", ja: "目盛りの間隔" },
+        description: {
+          zh: "拖动时，被拖的圆点一次跳几天。调大后，每次跳得更远。调到 1，圆点可以停在任何一天。",
+          en: "How many days an end dot jumps at a time as you drag. Higher makes bigger jumps. At 1 it can stop on any day.",
+          ja: "ドラッグするとき、動かしている丸が一度に何日分動くか。大きくすると、大きく飛びます。1 ではどの日にも止められます。",
+        },
+        min: 1,
+        max: 14,
+        step: 1,
+        value: 1,
+        unit: "",
+      },
+      {
+        key: "glide",
+        label: "跟随时长",
+        labelI18n: { zh: "跟随时长", en: "Follow time", ja: "追従時間" },
+        description: {
+          zh: "拖动时，图上的亮线和两端圆点追上指针用多久。调大后，它们拖在指针后面。调到 0，它们立刻到位。上方的数字不会变慢。",
+          en: "As you drag, how long the bright line and end dots take to catch up. Higher lags more, 0 is instant. Numbers never lag.",
+          ja: "ドラッグするとき、明るい線と両端の丸がポインターに追いつくまでの時間。大きくすると遅れてついてきます。0 ではすぐに動きます。上の数字は遅れません。",
+        },
+        min: 0,
+        max: 500,
+        step: 10,
+        value: 120,
+        unit: "ms",
+      },
+      {
+        key: "dim",
+        label: "区间外浓度",
+        labelI18n: { zh: "区间外浓度", en: "Ink outside the span", ja: "区間外の濃さ" },
+        description: {
+          zh: "没选中的那段折线有多明显。调大后更清楚，调小后更淡。选中整条线时看不出差别。",
+          en: "How visible the line is outside the selected span. Higher is clearer, lower is fainter. No effect when all is selected.",
+          ja: "選んでいない部分の折れ線の濃さ。大きくするとはっきり、小さくすると薄くなります。全体を選んでいるときは違いが見えません。",
+        },
+        min: 12,
+        max: 70,
+        step: 2,
+        value: 34,
+        unit: "%",
+      },
+      {
+        key: "stroke",
+        label: "线宽",
+        labelI18n: { zh: "线宽", en: "Line weight", ja: "線の太さ" },
+        description: {
+          zh: "折线有多粗。调大后更粗，没选中的那段也跟着变粗。",
+          en: "How thick the line is. Higher is thicker, including the part outside the span you select.",
+          ja: "折れ線の太さ。大きくすると太くなり、選んでいない部分も一緒に太くなります。",
+        },
+        min: 1,
+        max: 4,
+        step: 0.25,
+        value: 2,
+        unit: "px",
+      },
+    ],
+    presets: [
+      {
+        id: "weekly",
+        label: { zh: "按周", en: "Weekly", ja: "週単位" },
+        values: { step: 7, glide: 220 },
+      },
+      {
+        id: "fine",
+        label: { zh: "细线", en: "Hairline", ja: "細線" },
+        values: { stroke: 1.25, dim: 26, glide: 80 },
+      },
+    ],
+    demo: [
+      ["wait", 600],
+      ["move", 0.2, 0.7, 0],
+      ["down"],
+      ["move", 0.56, 0.7, 1200],
+      ["move", 0.8, 0.62, 1000],
+      ["up"],
+      ["wait", 900],
+      ["move", 0.62, 0.7, 500],
+      ["down"],
+      ["move", 0.36, 0.7, 900],
+      ["up"],
+      ["wait", 900],
+      ["down"],
+      ["up"],
+      ["wait", 900],
+    ],
+  },
+} as const;
 
 const freeState = () =>
   quotaStateFromProfile({
@@ -82,10 +281,42 @@ const freeState = () =>
     bonusQuota: 0,
   });
 
+async function recordFableDemo(id: string): Promise<unknown[][]> {
+  const script = FABLE_EFFECT_DEMOS[id];
+  if (!script) throw new Error(`missing demo script: ${id}`);
+  const steps: unknown[][] = [];
+  await script({
+    wait: async (ms) => {
+      steps.push(["wait", ms]);
+    },
+    move: async (u, v, ms = 0, ease) => {
+      steps.push(ease ? ["move", u, v, ms, ease] : ["move", u, v, ms]);
+    },
+    click: (selector) => {
+      steps.push(selector === undefined ? ["click"] : ["click", selector]);
+    },
+    down: () => {
+      steps.push(["down"]);
+    },
+    up: () => {
+      steps.push(["up"]);
+    },
+    enter: () => {
+      steps.push(["enter"]);
+    },
+    leave: () => {
+      steps.push(["leave"]);
+    },
+  });
+  return steps;
+}
+
 describe("Fable 5.2 Stage 2 effects library", () => {
-  it("ships 19 real ported components with Bower attribution, params, demos, and raw sources", () => {
+  it("ships 21 real ported components with Bower attribution, params, demos, and raw sources", () => {
+    expect(FABLE_EFFECT_COUNT).toBe(21);
+    expect(FABLE_EFFECT_COUNT).toBe(FABLE_EFFECTS.length);
     expect(FABLE_EFFECTS.map((effect) => effect.id)).toEqual(EXPECTED_EFFECT_IDS);
-    expect(FABLE_EFFECTS).toHaveLength(19);
+    expect(FABLE_EFFECTS).toHaveLength(EXPECTED_EFFECT_IDS.length);
     expect(Object.keys(FABLE_EFFECT_COMPONENTS).sort()).toEqual([...EXPECTED_EFFECT_IDS].sort());
     expect(Object.keys(FABLE_EFFECT_SOURCES).sort()).toEqual([...EXPECTED_EFFECT_IDS].sort());
     expect(Object.keys(FABLE_EFFECT_DEMOS).sort()).toEqual(
@@ -117,7 +348,94 @@ describe("Fable 5.2 Stage 2 effects library", () => {
       expect(serialized).not.toContain(fakeHandle);
     }
     expect(getFableEffect("tilt")?.name).toBe("倾斜登机牌");
+    expect(getFableEffect("undo-seam")?.name).toBe("撤销缝");
+    expect(getFableEffect("span-measure")?.name).toBe("区间量尺");
     expect(getFableEffect("missing")).toBeNull();
+  });
+
+  it("aligns undo-seam and span-measure with bower-web@125d5b0 copy, params, presets, and demos", async () => {
+    for (const id of NEW_EFFECT_IDS) {
+      const effect = getFableEffect(id);
+      const expected = NEW_EFFECT_EXPECTED[id];
+      expect(effect, id).not.toBeNull();
+      if (!effect) continue;
+      expect(effect.by).toBe("Bower");
+      expect(effect.name).toBe(expected.name);
+      expect(effect.nameI18n).toEqual(expected.names);
+      expect(effect.hintI18n).toEqual(expected.hint);
+      expect(effect.cat).toBe(expected.category);
+      expect(effect.origin).toBe(expected.origin);
+      expect(effect.pick).toBe(expected.pick);
+      expect(effect.artboard).toEqual(expected.artboard);
+      expect(FABLE_TRY_IT[id]).toBe(expected.hint.zh);
+      for (const locale of LOCALES) {
+        expect(resolveFableEffectName(effect, locale)).toBe(expected.names[locale]);
+        expect(resolveFableEffectHint(effect, locale)).toBe(expected.hint[locale]);
+      }
+      expect(
+        effect.params.map(
+          ({ key, label, labelI18n, description, min, max, step, value, unit }) => ({
+            key,
+            label,
+            labelI18n,
+            description,
+            min,
+            max,
+            step,
+            value,
+            unit,
+          }),
+        ),
+      ).toEqual(expected.params);
+      for (const param of effect.params) {
+        for (const locale of LOCALES) {
+          expect(
+            param.labelI18n?.[locale].length ?? 0,
+            `${id}.${param.key}.${locale}`,
+          ).toBeGreaterThan(0);
+          const text = param.description?.[locale] ?? "";
+          expect(text.length, `${id}.${param.key}.description.${locale}`).toBeGreaterThan(0);
+          expect([...text].length, `${id}.${param.key}.description.${locale}`).toBeLessThanOrEqual(
+            120,
+          );
+          expect(resolveFableParamLabel(param, locale)).toBe(param.labelI18n?.[locale]);
+        }
+      }
+      expect(effect.presets).toEqual(expected.presets);
+      for (const preset of effect.presets ?? []) {
+        for (const locale of LOCALES) {
+          expect(preset.label[locale].length, `${id}.${preset.id}.${locale}`).toBeGreaterThan(0);
+        }
+        for (const [key, value] of Object.entries(preset.values)) {
+          const param = effect.params.find((entry) => entry.key === key);
+          expect(param, `${id}.${preset.id}.${key}`).toBeDefined();
+          if (!param) continue;
+          expect(value).toBeGreaterThanOrEqual(param.min);
+          expect(value).toBeLessThanOrEqual(param.max);
+        }
+      }
+      expect(await recordFableDemo(id)).toEqual(expected.demo);
+    }
+  });
+
+  it("keeps ids, localized names, components, and sources unique across the catalog", () => {
+    expect(new Set(FABLE_EFFECTS.map((effect) => effect.id)).size).toBe(FABLE_EFFECT_COUNT);
+    for (const locale of LOCALES) {
+      const names = FABLE_EFFECTS.map((effect) => resolveFableEffectName(effect, locale));
+      expect(
+        names.every((name) => name.length > 0),
+        locale,
+      ).toBe(true);
+      expect(new Set(names).size, locale).toBe(FABLE_EFFECT_COUNT);
+    }
+    expect(
+      new Set(Object.values(FABLE_EFFECT_SOURCES).map((source) => source.replace(/\r\n/g, "\n")))
+        .size,
+    ).toBe(FABLE_EFFECT_COUNT);
+    for (const source of Object.values(FABLE_EFFECT_SOURCES)) {
+      expect(source).not.toMatch(/\bimport\s*\(/);
+    }
+    expect(new Set(Object.keys(FABLE_EFFECT_COMPONENTS)).size).toBe(FABLE_EFFECT_COUNT);
   });
 
   it("does not auto-demo dotphase or register immediate-resolve demo scripts", () => {
@@ -141,7 +459,7 @@ describe("Fable 5.2 Stage 2 effects library", () => {
     expect(driverSource).toContain("await this.wait(120);");
   });
 
-  it("renders all 19 real effect components inside the preview wrapper in gallery mode", () => {
+  it("renders all 21 real effect components inside the preview wrapper in gallery mode", () => {
     for (const effect of FABLE_EFFECTS) {
       const html = renderToStaticMarkup(
         React.createElement(FableEffectInstance, {
@@ -232,6 +550,122 @@ describe("Fable 5.2 Stage 2 effects library", () => {
     expect(tickHtml).toContain('role="slider"');
   });
 
+  it("ports undo-seam and span-measure with source sync, param baking, and rendered wiring", () => {
+    for (const [id, file, component] of [
+      ["undo-seam", "UndoSeam.jsx", "UndoSeam"],
+      ["span-measure", "SpanMeasure.jsx", "SpanMeasure"],
+    ] as const) {
+      const ported = fs
+        .readFileSync(path.join(RENDERER_ROOT, "components/effects/fable/ported", file), "utf8")
+        .replace(/\r\n/g, "\n");
+      expect(FABLE_EFFECT_SOURCES[id]?.replace(/\r\n/g, "\n")).toBe(ported);
+      expect(ported).toMatch(new RegExp(`export default function ${component}\\(`));
+      const imports = [...ported.matchAll(/^import .*$/gm)].map((match) => match[0]);
+      expect(imports, id).toHaveLength(1);
+      expect(imports[0], id).toMatch(/^import \{[^}]+\} from 'react'$/);
+      expect(ported, id).not.toMatch(/\bimport\s*\(/);
+      expect(ported, id).not.toMatch(/https?:\/\//);
+    }
+
+    const undo = getFableEffect("undo-seam");
+    const span = getFableEffect("span-measure");
+    if (!undo || !span) throw new Error("new effects missing");
+    const undoSource = applyFableParamsToSource("undo-seam", undo, {
+      wait: 2,
+      seam: 42,
+      close: 900,
+    });
+    expect(undoSource).toContain("wait = 2,");
+    expect(undoSource).toContain("seam = 42,");
+    expect(undoSource).toContain("close = 900");
+    expect(undoSource).not.toContain("wait = 5,");
+    const undoSig = extractFableSignature(undoSource);
+    expect(undoSig).toContain("function UndoSeam({");
+    expect(undoSig).toContain("wait = 2,");
+    expect(undoSig).not.toContain("wait = 5,");
+
+    const spanSource = applyFableParamsToSource("span-measure", span, {
+      step: 7,
+      glide: 500,
+      dim: 70,
+      stroke: 4,
+    });
+    expect(spanSource).toContain("step = 7,");
+    expect(spanSource).toContain("glide = 500,");
+    expect(spanSource).toContain("dim = 70,");
+    expect(spanSource).toContain("stroke = 4 ");
+    const spanSig = extractFableSignature(spanSource);
+    expect(spanSig).toContain("function SpanMeasure({");
+    expect(spanSig).toContain("stroke = 4");
+    expect(spanSig).not.toContain("stroke = 2");
+
+    expect(buildFableAiPrompt(undo, { wait: 2, seam: 42, close: 900 }, undoSource)).toContain(
+      "撤销缝",
+    );
+    expect(
+      buildFableAiPrompt(span, { step: 7, glide: 500, dim: 70, stroke: 4 }, spanSource),
+    ).toContain("区间量尺");
+
+    const undoHtml = renderToStaticMarkup(
+      React.createElement(FableEffectInstance, {
+        effectId: "undo-seam",
+        width: 400,
+        height: 270,
+        mode: "interactive",
+        demo: false,
+      }),
+    );
+    expect(undoHtml).toContain("附件");
+    expect(undoHtml).toContain("移除 合同终稿.pdf");
+    expect(undoHtml).toContain("height:28px");
+    expect(undoHtml).toContain("margin-top:-14px");
+    expect(undoHtml).toContain("height 420ms");
+    const undoChanged = renderToStaticMarkup(
+      React.createElement(FableEffectInstance, {
+        effectId: "undo-seam",
+        width: 400,
+        height: 270,
+        mode: "interactive",
+        demo: false,
+        params: { wait: 2, seam: 42, close: 900 },
+      }),
+    );
+    expect(undoChanged).not.toBe(undoHtml);
+    expect(undoChanged).toContain("height:42px");
+    expect(undoChanged).toContain("margin-top:-21px");
+    expect(undoChanged).toContain("height 900ms");
+
+    const spanHtml = renderToStaticMarkup(
+      React.createElement(FableEffectInstance, {
+        effectId: "span-measure",
+        width: 400,
+        height: 270,
+        mode: "interactive",
+        demo: false,
+      }),
+    );
+    expect(spanHtml).toContain('role="slider"');
+    expect(spanHtml).toContain('aria-label="区间起点"');
+    expect(spanHtml).toContain('aria-label="区间终点"');
+    expect(spanHtml).toContain("opacity:0.34");
+    expect(spanHtml).toContain('stroke-width="1.5"');
+    expect(spanHtml).toContain('stroke-width="2"');
+    const spanChanged = renderToStaticMarkup(
+      React.createElement(FableEffectInstance, {
+        effectId: "span-measure",
+        width: 400,
+        height: 270,
+        mode: "interactive",
+        demo: false,
+        params: { step: 7, glide: 500, dim: 70, stroke: 4 },
+      }),
+    );
+    expect(spanChanged).not.toBe(spanHtml);
+    expect(spanChanged).toContain("opacity:0.7");
+    expect(spanChanged).toContain('stroke-width="3"');
+    expect(spanChanged).toContain('stroke-width="4"');
+  });
+
   it("binds the scale ruler triangle and highlighted ticks to the same current-value ratio", () => {
     const renderScale = (value: number, extra: { origin?: number } = {}) =>
       renderToStaticMarkup(
@@ -267,8 +701,8 @@ describe("Fable 5.2 Stage 2 effects library", () => {
     expect(originRule).not.toContain("var(--o)");
     expect(needleRule).toContain("left: calc(var(--p) * 100%)");
     expect(GALLERY_BATCH_SIZE).toBe(12);
-    expect(nextGalleryBatchCount(12, 19)).toBe(19);
-    expect(nextGalleryBatchCount(19, 19)).toBe(19);
+    expect(nextGalleryBatchCount(12, FABLE_EFFECT_COUNT)).toBe(FABLE_EFFECT_COUNT);
+    expect(nextGalleryBatchCount(FABLE_EFFECT_COUNT, FABLE_EFFECT_COUNT)).toBe(FABLE_EFFECT_COUNT);
   });
 
   it("renders the Fable effects gallery and immersive stage with new quota copy", () => {
@@ -288,8 +722,10 @@ describe("Fable 5.2 Stage 2 effects library", () => {
     expect(galleryHtml).toContain("反馈与控件");
     expect(galleryHtml.match(/class="fxcard"/g)?.length).toBe(GALLERY_BATCH_SIZE);
     expect(galleryHtml).toContain('data-loaded="12"');
-    expect(galleryHtml).toContain('data-total="19"');
-    expect(galleryHtml).toContain("加载更多特效（还有 7 个）");
+    expect(galleryHtml).toContain(`data-total="${FABLE_EFFECT_COUNT}"`);
+    expect(galleryHtml).toContain(
+      `加载更多特效（还有 ${FABLE_EFFECT_COUNT - GALLERY_BATCH_SIZE} 个）`,
+    );
     expect(galleryHtml).toContain("磁吸按钮");
     expect(galleryHtml).toContain("放大坞");
     expect(galleryHtml).not.toContain("刻度进度环");
@@ -318,6 +754,33 @@ describe("Fable 5.2 Stage 2 effects library", () => {
     expect(stageHtml).toContain("查看怎么拿次数");
     expect(stageHtml).toContain("指针在卡片上移动");
     expect(stageHtml).toContain("登录后继续刚才的复制");
+
+    const undoStageHtml = renderToStaticMarkup(
+      React.createElement(FableEffectsPage, {
+        quotaState: quota,
+        openEffectId: "undo-seam",
+        onOpenEffectChange: () => undefined,
+      }),
+    );
+    expect(undoStageHtml).toContain("撤销缝");
+    expect(undoStageHtml).toContain("移除一行，趁横线没收完点撤销");
+    expect(undoStageHtml).toContain("撤销时限");
+    expect(undoStageHtml).toContain("缝的高度");
+    expect(undoStageHtml).toContain("合拢时长");
+
+    const spanStageHtml = renderToStaticMarkup(
+      React.createElement(FableEffectsPage, {
+        quotaState: quota,
+        openEffectId: "span-measure",
+        onOpenEffectChange: () => undefined,
+      }),
+    );
+    expect(spanStageHtml).toContain("区间量尺");
+    expect(spanStageHtml).toContain("在折线上按住拖动，单击还原");
+    expect(spanStageHtml).toContain("取样间隔");
+    expect(spanStageHtml).toContain("跟随时长");
+    expect(spanStageHtml).toContain("区间外浓度");
+    expect(spanStageHtml).toContain("线宽");
 
     const proState = quotaStateFromProfile({
       id: "user-2",

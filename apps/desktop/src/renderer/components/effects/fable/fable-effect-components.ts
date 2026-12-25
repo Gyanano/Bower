@@ -13,11 +13,13 @@ import MenuMorph from "./ported/MenuMorph.jsx";
 import MorphingSubmit from "./ported/MorphingSubmit.jsx";
 import Odometer from "./ported/Odometer.jsx";
 import ShutterFlip from "./ported/ShutterFlip.jsx";
+import SpanMeasure from "./ported/SpanMeasure.jsx";
 import StackedToasts from "./ported/StackedToasts.jsx";
 import StretchTabs from "./ported/StretchTabs.jsx";
 import TickRing from "./ported/TickRing.jsx";
 import TickSlider from "./ported/TickSlider.jsx";
 import TiltCard from "./ported/TiltCard.jsx";
+import UndoSeam from "./ported/UndoSeam.jsx";
 import WeightWave from "./ported/WeightWave.jsx";
 
 export type FableEffectComponent = ComponentType<Record<string, EffectParamValue>>;
@@ -44,4 +46,6 @@ export const FABLE_EFFECT_COMPONENTS: Readonly<Record<string, FableEffectCompone
   dotphase: asEffect(DotPhase),
   toasts: asEffect(StackedToasts),
   decode: asEffect(DecodeText),
+  "undo-seam": asEffect(UndoSeam),
+  "span-measure": asEffect(SpanMeasure),
 };

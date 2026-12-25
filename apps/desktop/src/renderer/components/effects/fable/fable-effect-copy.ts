@@ -30,6 +30,42 @@ export function formatFableParamValue(
   return decimals > 0 ? value.toFixed(Math.min(4, decimals)) : String(Math.round(value));
 }
 
+interface ExportSignatureSpan {
+  readonly start: number;
+  readonly end: number;
+}
+
+function findExportSignatureSpan(source: string): ExportSignatureSpan | null {
+  const exportAt = source.search(/^export default\s+/m);
+  if (exportAt < 0) return null;
+  const fnAt = source.indexOf("function", exportAt);
+  if (fnAt < 0) return null;
+  const openParen = source.indexOf("(", fnAt);
+  if (openParen < 0) return null;
+  let depth = 0;
+  let quote: string | null = null;
+  let escaped = false;
+  for (let i = openParen; i < source.length; i += 1) {
+    const ch = source[i];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return { start: fnAt, end: i + 1 };
+    }
+  }
+  return null;
+}
+
 export function applyFableParamsToSource(
   effectId: string,
   effect: FableEffect,
@@ -42,9 +78,27 @@ export function applyFableParamsToSource(
       `^([ \\t]*${escapeRegExp(param.key)}[ \\t]*=[ \\t]*)[^,\\r\\n]+(,?[ \\t]*)$`,
       "m",
     );
+    const before = source;
     source = source.replace(pattern, (_line, prefix: string, suffix: string) => {
       return `${prefix}${formatFableSourceValue(value)}${suffix}`;
     });
+    if (source !== before) continue;
+    // Single-line destructured signatures keep all defaults on one line.
+    const span = findExportSignatureSpan(source);
+    if (!span) continue;
+    const signature = source.slice(span.start, span.end);
+    const inlinePattern = new RegExp(
+      `(\\b${escapeRegExp(param.key)}\\s*=\\s*)[^,}\\r\\n]*?(\\s*)(?=[,}])`,
+    );
+    const nextSignature = signature.replace(
+      inlinePattern,
+      (_match, prefix: string, suffix: string) => {
+        return `${prefix}${formatFableSourceValue(value)}${suffix}`;
+      },
+    );
+    if (nextSignature !== signature) {
+      source = `${source.slice(0, span.start)}${nextSignature}${source.slice(span.end)}`;
+    }
   }
   return source;
 }
@@ -52,7 +106,9 @@ export function applyFableParamsToSource(
 /** Pull out the component signature (`function X({ ... })`) for the params inspector. */
 export function extractFableSignature(source: string): string | null {
   const match = /^export default\s+(function[\s\S]*?^\})\)\s*\{/m.exec(source);
-  return match?.[1] ?? null;
+  if (match?.[1]) return match[1];
+  const span = findExportSignatureSpan(source);
+  return span ? source.slice(span.start, span.end) : null;
 }
 
 export function fableParamLinePattern(key: string): RegExp {
