@@ -11,11 +11,11 @@ import { cx } from "@/components/fable/fable-color";
 import {
   FABLE_EFFECT_CATEGORIES,
   FABLE_EFFECTS,
-  FABLE_TRY_IT,
   type FableEffect,
   type FableEffectCategory,
   type FableEffectParams,
   mergeFableParams,
+  resolveFableEffectHint,
 } from "@/components/fable/fable-effects";
 import { fuzzyMatchFields } from "@/components/fable/fable-fuzzy";
 import {
@@ -424,7 +424,7 @@ function EffectStage({
           />
         )}
       </div>
-      <p className="fxstage__hint">{FABLE_TRY_IT[effect.id] ?? "直接操作这个组件"}</p>
+      <p className="fxstage__hint">{resolveFableEffectHint(effect) || "直接操作这个组件"}</p>
     </>
   );
 }

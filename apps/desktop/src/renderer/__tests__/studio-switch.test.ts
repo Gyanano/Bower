@@ -5,7 +5,7 @@ import {
   BUILTIN_SWITCH_SOURCE,
   FABLE_EFFECT_SOURCES,
 } from "@/components/fable/fable-effect-sources";
-import { FABLE_EFFECTS } from "@/components/fable/fable-effects";
+import { FABLE_EFFECT_COUNT, FABLE_EFFECTS } from "@/components/fable/fable-effects";
 import {
   createSwitchCopy,
   rememberStudioSelection,
@@ -23,8 +23,9 @@ it("keeps a private workshop switch outside both public indexes", () => {
   a.meta.name = "custom";
   expect(createSwitchCopy().code).toBe(BUILTIN_SWITCH_SOURCE);
   expect(createSwitchCopy().meta.name).toBe("开关");
-  expect(FABLE_EFFECTS).toHaveLength(19);
-  expect(Object.keys(FABLE_EFFECT_SOURCES)).toHaveLength(19);
+  expect(FABLE_EFFECT_COUNT).toBe(21);
+  expect(FABLE_EFFECTS).toHaveLength(FABLE_EFFECT_COUNT);
+  expect(Object.keys(FABLE_EFFECT_SOURCES)).toHaveLength(FABLE_EFFECT_COUNT);
   expect(Object.values(FABLE_EFFECT_SOURCES)).not.toContain(BUILTIN_SWITCH_SOURCE);
 });
 it("respects existing order, remembers only a valid choice for each vault, and ignores recreated slugs", () => {
