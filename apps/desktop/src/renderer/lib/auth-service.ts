@@ -250,7 +250,9 @@ export async function fetchAccountProfile(
   try {
     const { data, error } = await client
       .from("profiles")
-      .select("id, email, display_name, tier, free_copy_quota, bonus_quota")
+      .select(
+        "id, email, display_name, tier, free_copy_quota, bonus_quota, purchased_quota, pro_expires_at",
+      )
       .eq("id", userId)
       .maybeSingle();
     if (error) {
@@ -271,6 +273,11 @@ export async function fetchAccountProfile(
     const tier = row.tier === "pro" ? "pro" : "free";
     const freeRaw = typeof row.free_copy_quota === "number" ? row.free_copy_quota : 0;
     const bonusRaw = typeof row.bonus_quota === "number" ? row.bonus_quota : 0;
+    const purchasedRaw = typeof row.purchased_quota === "number" ? row.purchased_quota : 0;
+    const proExpiresRaw =
+      typeof row.pro_expires_at === "string" && row.pro_expires_at.trim().length > 0
+        ? row.pro_expires_at
+        : null;
     return {
       ok: true,
       profile: {
@@ -283,6 +290,8 @@ export async function fetchAccountProfile(
         tier,
         freeCopyQuota: Number.isFinite(freeRaw) ? Math.max(0, Math.floor(freeRaw)) : 0,
         bonusQuota: Number.isFinite(bonusRaw) ? Math.max(0, Math.floor(bonusRaw)) : 0,
+        purchasedQuota: Number.isFinite(purchasedRaw) ? Math.max(0, Math.floor(purchasedRaw)) : 0,
+        proExpiresAt: proExpiresRaw,
       },
     };
   } catch (error) {

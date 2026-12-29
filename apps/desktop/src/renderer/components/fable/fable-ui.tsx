@@ -1,5 +1,6 @@
 import * as React from "react";
 import { createPortal } from "react-dom";
+import { useOverlayLayer } from "@/lib/overlay-stack";
 import { clamp, cx, oklchToHex } from "./fable-color";
 
 /* ---------- 16-grid folded-line icon set (ported from the Fable 5.2 prototype) ---------- */
@@ -288,6 +289,8 @@ export function Popover({
   children,
 }: PopoverProps): React.ReactElement | null {
   const ref = React.useRef<HTMLDivElement>(null);
+  const overlayId = React.useId();
+  useOverlayLayer(true, `fable-popover-${overlayId}`, onClose);
   const [pos, setPos] = React.useState({ x: -9999, y: 0 });
   React.useLayoutEffect(() => {
     const place = () => {
@@ -671,6 +674,8 @@ export interface DialogProps {
 
 export function Dialog({ title, onClose, className, children }: DialogProps): React.ReactElement {
   const ref = React.useRef<HTMLDivElement>(null);
+  const overlayId = React.useId();
+  useOverlayLayer(true, `fable-dialog-${overlayId}`, onClose);
   React.useEffect(() => {
     const back = document.activeElement as HTMLElement | null;
     const el = ref.current;

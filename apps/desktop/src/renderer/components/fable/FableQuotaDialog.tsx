@@ -33,15 +33,17 @@ export function FableQuotaDialog({
   const lead = exhausted
     ? "试玩和调参不受影响。想继续复制代码，选一条路；免费 2 次是一次性额度，不会结转。"
     : `试玩和调参一直免费。新账号有 ${FREE_INITIAL_QUOTA} 次一次性免费复制；订阅 Pro 后复制不再扣次。`;
+  const walletParts: string[] = [];
+  if (wallet.freeOneTime > 0) walletParts.push(`${wallet.freeOneTime} 次一次性免费`);
+  if (wallet.creatorCredits > 0) walletParts.push(`${wallet.creatorCredits} 次创作者所得（永久）`);
+  if (wallet.purchasedCredits > 0) walletParts.push(`${wallet.purchasedCredits} 次购买次数`);
   const walletSummary = !quotaState.authenticated
     ? `当前：未登录 · 登录后可用 ${FREE_INITIAL_QUOTA} 次一次性免费复制`
     : wallet.proUnlimited
-      ? `当前：早鸟 Pro · 不扣次${wallet.creatorCredits > 0 ? ` · 另有 ${wallet.creatorCredits} 次创作者所得永久保留` : ""}`
-      : wallet.freeOneTime > 0
-        ? `当前：${wallet.freeOneTime} 次一次性免费${wallet.creatorCredits > 0 ? ` + ${wallet.creatorCredits} 次创作者所得（永久）` : ""}`
-        : wallet.creatorCredits > 0
-          ? `当前：${wallet.creatorCredits} 次创作者所得（永不过期）`
-          : "当前：0 次 · 免费次数已用完";
+      ? `当前：早鸟 Pro · 不扣次${wallet.creatorCredits + wallet.purchasedCredits > 0 ? ` · 另有 ${wallet.creatorCredits + wallet.purchasedCredits} 次永久次数保留` : ""}`
+      : walletParts.length > 0
+        ? `当前：${walletParts.join(" + ")}`
+        : "当前：0 次 · 免费次数已用完";
   return (
     <Dialog title={title} className="fquota" onClose={onClose}>
       <header>

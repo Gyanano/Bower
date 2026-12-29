@@ -1,7 +1,5 @@
 import * as React from "react";
-import { FableEffectInstance } from "@/components/effects/fable/FableEffectInstance";
 import { clamp } from "@/components/fable/fable-color";
-import { FABLE_EFFECTS } from "@/components/fable/fable-effects";
 import { fuzzyMatchFields } from "@/components/fable/fable-fuzzy";
 import { Dialog, Icon } from "@/components/fable/fable-ui";
 
@@ -99,18 +97,12 @@ type PaletteItem =
   | { type: "tag"; id: string; name: string; meta: string; run: () => void }
   | { type: "taste"; id: string; name: string; meta: string; run: () => void };
 
-const DEFAULT_EFFECTS: readonly FablePaletteEffect[] = FABLE_EFFECTS.map((effect) => ({
-  id: effect.id,
-  name: effect.name,
-  categoryLabel: effect.cat,
-}));
-
 export function FableCommandPalette({
   onClose,
   commands,
   recentAssets,
   assets,
-  effects = DEFAULT_EFFECTS,
+  effects = [],
   folders = [],
   tags = [],
   tastes = [],
@@ -403,23 +395,16 @@ function PalettePreview({ item }: { item: PaletteItem }): React.ReactElement | n
     );
   }
   if (item.type === "effect") {
-    const effect = FABLE_EFFECTS.find((entry) => entry.id === item.effect.id);
     return (
-      <div className="cmdk__preview">
+      <div className="cmdk__preview" data-testid="palette-effect-preview">
         <div className="cmdk__frame cmdk__frame--fx">
-          <FableEffectInstance
-            key={item.effect.id}
-            effectId={item.effect.id}
-            width={244}
-            height={166}
-            mode="gallery"
-            demo
-          />
+          <span className="cmdk__effect-glyph" aria-hidden="true">
+            fx
+          </span>
         </div>
+        <p>{item.effect.description || item.effect.categoryLabel || item.effect.name}</p>
         <p>
-          {item.effect.description ??
-            effect?.params.map((param) => param.label).join("，") ??
-            "无参数"}
+          <code>#{item.effect.id}</code>
         </p>
       </div>
     );

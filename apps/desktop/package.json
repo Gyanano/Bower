@@ -1,9 +1,9 @@
 {
   "name": "@bower/desktop",
-  "version": "3.1.0",
+  "version": "3.2.0-rc.1",
   "private": true,
   "type": "module",
-  "description": "Bower v3 local-first design vault desktop application",
+  "description": "Bower v3 local-first design vault desktop application. 升级后，特效调参与复制需联网，本地 Vault 仍可离线使用",
   "author": "Bower",
   "main": "dist/main/index.cjs",
   "scripts": {

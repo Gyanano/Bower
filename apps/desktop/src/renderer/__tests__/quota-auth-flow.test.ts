@@ -430,7 +430,7 @@ describe("Stage 5A real auth & atomic quota flow", () => {
     }
     expect(from).toHaveBeenCalledWith("profiles");
     expect(select).toHaveBeenCalledWith(
-      "id, email, display_name, tier, free_copy_quota, bonus_quota",
+      "id, email, display_name, tier, free_copy_quota, bonus_quota, purchased_quota, pro_expires_at",
     );
   });
 

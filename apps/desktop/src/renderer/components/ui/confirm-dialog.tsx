@@ -1,6 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { AlertTriangle } from "lucide-react";
 import * as React from "react";
+import { useOverlayLayer } from "@/lib/overlay-stack";
 import { Button } from "./button";
 
 export interface ConfirmDialogProps {
@@ -34,6 +35,8 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const [submitting, setSubmitting] = React.useState(false);
   const [localError, setLocalError] = React.useState<string | null>(null);
+  const overlayId = React.useId();
+  useOverlayLayer(open, `bower-confirm-dialog-${overlayId}`, () => onOpenChange(false));
 
   React.useEffect(() => {
     if (!open) {

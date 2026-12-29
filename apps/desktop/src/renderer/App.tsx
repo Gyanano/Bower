@@ -9,6 +9,7 @@ import {
   type AuthSessionRemovalMatch,
   type BoardEntity,
   type BowerDeepLink,
+  type CatalogStatus,
   type ColorFilteredInspirationItem,
   type ComponentDetail,
   type ComponentMeta,
@@ -19,6 +20,7 @@ import {
   evaluateAuthStorageRemoval,
   formatMediaSessionKey,
   GEMINI_API_ORIGIN,
+  getOfficialCopy,
   hasAuthSessionRemovalCriteria,
   type InspirationMeta,
   normalizeHttpOrigin,
@@ -48,7 +50,6 @@ import { FableQuotaDialog } from "@/components/fable/FableQuotaDialog";
 import { FableDesktopShell, type FablePage } from "@/components/fable/FableShell";
 import { FableStudioPage } from "@/components/fable/FableStudioPage";
 import { FableVault, type FableVaultRequest } from "@/components/fable/FableVault";
-import { FABLE_EFFECTS, resolveFableCategoryName } from "@/components/fable/fable-effects";
 import { KIND, resolveFableKind } from "@/components/fable/fable-model";
 import { readFableView, writeFableView } from "@/components/fable/fable-persistence";
 import {
@@ -144,6 +145,7 @@ import {
   type ThumbSize,
 } from "@/lib/host-bridge-adapter";
 import { resolveAnchoredQuickLookIndex } from "@/lib/media-layout";
+import { useOverlayLayer } from "@/lib/overlay-stack";
 import {
   type CopyRequestInput,
   createInitialQuotaState,
@@ -534,6 +536,14 @@ export function App() {
   const [tuneDrawerOpen, setTuneDrawerOpen] = useState(false);
   const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
+  const [catalogStatus, setCatalogStatus] = useState<CatalogStatus>({
+    snapshot: null,
+    lastCheckedAt: null,
+    lastError: null,
+    refreshing: false,
+    revision: 0,
+  });
   const [quickLookOpen, setQuickLookOpen] = useState(false);
   const [quickLookItemId, setQuickLookItemId] = useState<string | null>(null);
   const [quickLookFallbackIndex, setQuickLookFallbackIndex] = useState(0);
@@ -1146,8 +1156,39 @@ export function App() {
   ]);
   resumePendingCopyRef.current = resumePendingCopy;
 
+  const refreshActiveProfile = useCallback(
+    async (client: SupabaseClient | null, session: Session | null): Promise<boolean> => {
+      if (!client || !session?.user) return false;
+      if (!profileReadyRef.current || activeSessionRef.current?.user.id !== session.user.id) {
+        return false;
+      }
+      const epoch = authEpochRef.current;
+      const result = await fetchAccountProfile(client, session.user.id);
+      if (
+        authEpochRef.current !== epoch ||
+        activeSessionRef.current?.user.id !== session.user.id ||
+        !profileReadyRef.current
+      ) {
+        return false;
+      }
+      if (!result.ok || result.profile.id !== session.user.id) return false;
+      commitQuotaState((prev) =>
+        quotaStateFromProfile(result.profile, {
+          pending: prev.pending,
+          offline: prev.offline,
+          storageMode: prev.storageMode,
+        }),
+      );
+      return true;
+    },
+    [commitQuotaState],
+  );
+
   const syncAuthSession = useCallback(
-    async (session: Session | null, options?: { attemptId?: number }): Promise<boolean> => {
+    async (
+      session: Session | null,
+      options?: { attemptId?: number; forceProfileRefresh?: boolean },
+    ): Promise<boolean> => {
       const attemptId = options?.attemptId;
       const isAttemptStillActive = () =>
         attemptId === undefined ||
@@ -1247,7 +1288,9 @@ export function App() {
       if (
         activeSessionRef.current?.user.id === user.id &&
         activeSessionTokenRef.current === token &&
-        profileReadyRef.current
+        profileReadyRef.current &&
+        attemptId === undefined &&
+        !options?.forceProfileRefresh
       ) {
         activeSessionRef.current = session;
         return true;
@@ -1850,6 +1893,7 @@ export function App() {
                 stored.user?.id === activeNow.user.id &&
                 !isSessionExpired(stored)
               ) {
+                void refreshActiveProfile(authClient, activeNow);
                 void resumePendingCopy();
                 return;
               }
@@ -1859,6 +1903,7 @@ export function App() {
                 activeEpoch,
               );
               if (restoredActive === "restored") {
+                void refreshActiveProfile(authClient, activeNow);
                 void resumePendingCopy();
                 return;
               }
@@ -2052,6 +2097,7 @@ export function App() {
       failClosedActiveIdentity,
       pushStatusToast,
       reassertActiveSessionStrict,
+      refreshActiveProfile,
       resumePendingCopy,
       syncAuthSession,
     ],
@@ -2091,6 +2137,7 @@ export function App() {
             stored.user?.id === stillActive.user.id &&
             !isSessionExpired(stored)
           ) {
+            void refreshActiveProfile(client, stillActive);
             void resumePendingCopy();
             return;
           }
@@ -2098,6 +2145,7 @@ export function App() {
           if (restored === "failed") {
             await failClosedActiveIdentity(client, stillActive, activeEpoch, [staleToken]);
           } else if (restored === "restored") {
+            void refreshActiveProfile(client, stillActive);
             void resumePendingCopy();
           }
         }
@@ -2120,6 +2168,7 @@ export function App() {
           if (restored === "failed") {
             await failClosedActiveIdentity(client, activeAfterRead, activeEpoch, [staleToken]);
           } else if (restored === "restored") {
+            void refreshActiveProfile(client, activeAfterRead);
             void resumePendingCopy();
           }
         }
@@ -2166,6 +2215,7 @@ export function App() {
       discardStoredSessionIfMatches,
       failClosedActiveIdentity,
       reassertActiveSessionStrict,
+      refreshActiveProfile,
       resumePendingCopy,
     ],
   );
@@ -2522,33 +2572,78 @@ export function App() {
     }
   }, [clearAuthIdentityState, handleUnexpectedSession]);
 
-  const handleSignOut = useCallback(async () => {
-    bootstrapEpochRef.current += 1;
-    authAttemptSeqRef.current += 1;
-    authAttemptRef.current = null;
-    authEpochRef.current += 1;
-    syncRequestSeqRef.current += 1;
-    profileReadyRef.current = false;
-    activeSessionRef.current = null;
-    activeSessionTokenRef.current = "";
-    setPublishRequest(null);
-    const client = supabaseRef.current;
-    const bridge = hasHostBridge() ? getHostBridge() : null;
-    await signOutAccount(client, bridge ? () => bridge.auth.storageClear() : null);
-    setAuthStatus("unauthenticated");
+  const performSignOut = useCallback(
+    async (logoutEmbedded: boolean) => {
+      bootstrapEpochRef.current += 1;
+      authAttemptSeqRef.current += 1;
+      authAttemptRef.current = null;
+      authEpochRef.current += 1;
+      syncRequestSeqRef.current += 1;
+      profileReadyRef.current = false;
+      activeSessionRef.current = null;
+      activeSessionTokenRef.current = "";
+      setPublishRequest(null);
+      const client = supabaseRef.current;
+      const bridge = hasHostBridge() ? getHostBridge() : null;
+      if (logoutEmbedded && bridge?.officialView) {
+        try {
+          await bridge.officialView.clearSession();
+        } catch {
+          // Embedded session cleanup is best-effort; desktop sign-out must still complete.
+        }
+      }
+      await signOutAccount(client, bridge ? () => bridge.auth.storageClear() : null);
+      setAuthStatus("unauthenticated");
+      setAccountPopoverOpen(false);
+      setAuthDialogOpen(false);
+      setZeroQuotaOpen(false);
+      setSignOutConfirmOpen(false);
+      setPublishRequest(null);
+      commitQuotaState((prev) =>
+        createInitialQuotaState({
+          offline: prev.offline,
+          storageMode: prev.storageMode,
+          pending: null,
+        }),
+      );
+      pushStatusToast(
+        "info",
+        "已退出登录",
+        logoutEmbedded
+          ? "已同时退出内嵌工坊；本地暗房与已有素材不受影响"
+          : "本地暗房与已有素材不受影响",
+      );
+    },
+    [commitQuotaState, pushStatusToast],
+  );
+
+  const handleSignOut = useCallback(() => {
     setAccountPopoverOpen(false);
-    setAuthDialogOpen(false);
-    setZeroQuotaOpen(false);
-    setPublishRequest(null);
-    commitQuotaState((prev) =>
-      createInitialQuotaState({
-        offline: prev.offline,
-        storageMode: prev.storageMode,
-        pending: null,
-      }),
-    );
-    pushStatusToast("info", "已退出登录", "本地暗房与已有素材不受影响");
-  }, [commitQuotaState, pushStatusToast]);
+    setSignOutConfirmOpen(true);
+  }, []);
+
+  useEffect(() => {
+    if (!hasHostBridge()) return;
+    const bridge = getHostBridge();
+    if (!bridge.catalog) return;
+    let active = true;
+    void bridge.catalog
+      .getStatus()
+      .then((next) => {
+        if (active) setCatalogStatus(next);
+      })
+      .catch(() => undefined);
+    const unsubscribe = bridge.catalog.onStatusChange((next) => {
+      if (active) setCatalogStatus(next);
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  useOverlayLayer(accountPopoverOpen, "host-account-popover", () => setAccountPopoverOpen(false));
+  useOverlayLayer(signOutConfirmOpen, "host-signout-confirm", () => setSignOutConfirmOpen(false));
 
   useEffect(() => {
     const client = supabaseRef.current;
@@ -2659,6 +2754,9 @@ export function App() {
           }
           activeSessionRef.current = session;
           activeSessionTokenRef.current = token;
+          if (event === "SIGNED_IN" && profileReadyRef.current) {
+            void refreshActiveProfile(client, session);
+          }
         }
         return;
       }
@@ -2814,6 +2912,7 @@ export function App() {
     handleStaleAuthResult,
     handleUnexpectedSession,
     pushStatusToast,
+    refreshActiveProfile,
     syncAuthSession,
   ]);
 
@@ -6100,16 +6199,18 @@ export function App() {
       .map(mapFablePaletteAsset);
   }, [mapFablePaletteAsset, paletteOpen, vaultItems]);
 
-  const fablePaletteEffects = useMemo<FablePaletteEffect[]>(
-    () =>
-      FABLE_EFFECTS.map((effect) => ({
-        id: effect.id,
-        name: effect.name,
-        categoryLabel: resolveFableCategoryName(effect.cat),
-        description: effect.params.map((param) => param.label).join("，") || "无参数",
-      })),
-    [],
-  );
+  const fablePaletteEffects = useMemo<FablePaletteEffect[]>(() => {
+    const snapshot = catalogStatus.snapshot;
+    if (!snapshot) return [];
+    return snapshot.items.map((item) => ({
+      id: item.id,
+      name: item.title.zh || item.title.en,
+      categoryLabel: snapshot.categories[item.category]?.zh ?? item.category,
+      description: [item.style ? `风格：${item.style}` : item.pick ? "编辑精选" : "", item.title.en]
+        .filter(Boolean)
+        .join(" · "),
+    }));
+  }, [catalogStatus]);
 
   const fablePaletteFolders = useMemo(
     () =>
@@ -6505,6 +6606,11 @@ export function App() {
             onOpenEffect: (id) => {
               setFableEffectId(id);
               handleFableNavigate("effects");
+              if (hasHostBridge()) {
+                const bridge = getHostBridge();
+                void bridge.catalog.touch({ source: "enter-official" }).catch(() => undefined);
+                void bridge.officialView.navigateHash({ slug: id }).catch(() => undefined);
+              }
             },
             onOpenFolder: (slug) => {
               setFableVaultRequest({
@@ -6626,11 +6732,21 @@ export function App() {
                 loadMySubmissions={loadMySubmissions}
                 openEffectId={fableEffectId}
                 onOpenEffectChange={setFableEffectId}
-                onRequestCopy={handleCopyRequest}
                 onToast={pushStatusToast}
-                onUpgradePro={() => void handleOpenProSubscription()}
                 onOpenPublish={() => handleFableNavigate("studio")}
                 onOpenLogin={() => setAuthDialogOpen(true)}
+                catalogStatus={catalogStatus}
+                onOpenPalette={() => setPaletteOpen(true)}
+                onOpenLocalVault={() => handleFableNavigate("vault")}
+                onRefreshCatalog={async () => {
+                  if (!hasHostBridge()) return;
+                  try {
+                    const next = await getHostBridge().catalog.refresh({ manual: true });
+                    setCatalogStatus(next);
+                  } catch {
+                    // Manual refresh errors surface through the catalog status banner.
+                  }
+                }}
                 className="h-full"
               />
             ) : fableView === "dna" ? (
@@ -6741,6 +6857,47 @@ export function App() {
         </div>
       )}
 
+      {signOutConfirmOpen ? (
+        <div
+          className="bare-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label={getOfficialCopy("zh").logoutConfirmTitle}
+          data-testid="signout-confirm-dialog"
+        >
+          <div className="bare-modal">
+            <h2>{getOfficialCopy("zh").logoutConfirmTitle}</h2>
+            <p>{getOfficialCopy("zh").logoutConfirmMessage}</p>
+            <div className="bare-modal__actions">
+              <button
+                type="button"
+                className="homechip"
+                data-testid="signout-confirm-cancel"
+                onClick={() => setSignOutConfirmOpen(false)}
+              >
+                {getOfficialCopy("zh").logoutCancel}
+              </button>
+              <button
+                type="button"
+                className="homechip"
+                data-testid="signout-confirm-desktop-only"
+                onClick={() => void performSignOut(false)}
+              >
+                {getOfficialCopy("zh").logoutDesktopOnly}
+              </button>
+              <button
+                type="button"
+                className="homechip homechip--primary"
+                data-testid="signout-confirm-both"
+                onClick={() => void performSignOut(true)}
+              >
+                {getOfficialCopy("zh").logoutBoth}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {/* Account & Quota Popover */}
       {accountPopoverOpen && !legacyShell && (
         <FableAccountPopover
@@ -6818,7 +6975,7 @@ export function App() {
                   <button
                     type="button"
                     data-testid="account-signout-button"
-                    onClick={() => void handleSignOut()}
+                    onClick={() => handleSignOut()}
                     className="h-8 cursor-pointer rounded-[7px] border border-[var(--bn-line)] bg-[var(--bn-box)] px-2 text-[11.5px] font-medium text-[var(--bn-ink)]"
                   >
                     退出登录

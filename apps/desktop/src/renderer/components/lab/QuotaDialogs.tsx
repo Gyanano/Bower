@@ -1,9 +1,8 @@
 import { Check, LoaderCircle, Mail, ShieldCheck, Sparkles, X } from "lucide-react";
 import * as React from "react";
-import { formatFableParamValue } from "@/components/effects/fable/fable-effect-copy";
 import { BN_FONT, BN_TOKENS } from "@/components/effects/tokens";
-import { getFableEffect } from "@/components/fable/fable-effects";
 import { getEffectById, summarizeEffectParams } from "@/lib/effect-registry";
+import { useOverlayLayer } from "@/lib/overlay-stack";
 import {
   type AuthStorageMode,
   type PendingCopyAction,
@@ -27,17 +26,8 @@ function ModalShell({
   testId: string;
   children: React.ReactNode;
 }) {
-  React.useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  const overlayId = React.useId();
+  useOverlayLayer(open, `quota-modal-${overlayId}`, onClose);
   if (!open) return null;
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: backdrop click delegates to the close action
@@ -177,21 +167,11 @@ export function AuthDialog({
 
   const actionText = pending?.copyKind === "prompt" ? "AI Prompt" : "React";
   const title = pending ? "登录后继续复制" : "登录 / 注册 Bower";
-  const pendingFableEffect = pending ? getFableEffect(pending.effectSlug) : null;
   const pendingEffectTitle = pending
-    ? (getEffectById(pending.effectSlug)?.title ?? pendingFableEffect?.name ?? pending.effectSlug)
+    ? (getEffectById(pending.effectSlug)?.title ?? pending.effectSlug)
     : null;
-  const pendingFableParams = pendingFableEffect
-    ? pendingFableEffect.params
-        .map((param) => {
-          const value = pending?.paramsSnapshot[param.key] ?? param.value;
-          return `${param.label} ${formatFableParamValue(param, value)}${param.unit}`;
-        })
-        .join(" · ")
-    : "";
   const pendingParamSummary = pending
     ? summarizeEffectParams(pending.effectSlug, pending.paramsSnapshot) ||
-      pendingFableParams ||
       "已保留当前全部调参、画布比例与暗房主色。"
     : null;
   const disabled = busyAction !== null;

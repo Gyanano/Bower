@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useOverlayLayer } from "@/lib/overlay-stack";
 import { cn } from "@/lib/utils";
 
 export interface PopoverProps {
@@ -25,6 +26,8 @@ export function Popover({
   const wrapRef = React.useRef<HTMLDivElement | null>(null);
   const openRef = React.useRef(open);
   openRef.current = open;
+  const overlayId = React.useId();
+  useOverlayLayer(open, `bower-popover-${overlayId}`, () => onOpenChange(false));
 
   React.useEffect(() => {
     if (!open) return;

@@ -11,7 +11,16 @@ import {
   type VaultEvent,
   type VaultSessionRef,
 } from "@bower/shared";
-import { app, BrowserWindow, Menu, nativeTheme, safeStorage, session } from "electron";
+import {
+  app,
+  BrowserWindow,
+  Menu,
+  nativeTheme,
+  safeStorage,
+  session,
+  shell,
+  WebContentsView,
+} from "electron";
 import { AiJobManager } from "./ai-job-manager.js";
 import { bindWindowZoom, configureApplicationMenu } from "./application-menu.js";
 import {
@@ -23,10 +32,17 @@ import {
 import { createAuthStorage } from "./auth-storage.js";
 import { bootstrapDesktopVault, DesktopStartupState } from "./bootstrap.js";
 import { createElectronBridgeCredentialsStore } from "./bridge-credentials.js";
+import { CatalogService } from "./catalog-service.js";
 import { ExtensionBridgeServer } from "./extension-bridge.js";
 import { registerIpcHandlers } from "./ipc-handlers.js";
 import { defaultVideoPosterExtractor } from "./media-probe.js";
 import { registerMediaProtocolHandler } from "./media-protocol.js";
+import {
+  OfficialEffectsViewController,
+  type OfficialHostWindowLike,
+  type OfficialSessionLike,
+  type OfficialWebContentsViewLike,
+} from "./official-view.js";
 import { MainPerfTracker } from "./perf-diagnostics.js";
 import { PreviewCompiler } from "./preview-compiler.js";
 import {
@@ -71,6 +87,8 @@ vaultManager.setVideoPosterExtractor(defaultVideoPosterExtractor);
 const deepLinkRouter = new DeepLinkRouter();
 let aiJobManager: AiJobManager | null = null;
 let extensionBridge: ExtensionBridgeServer | null = null;
+let catalogService: CatalogService | null = null;
+let officialEffectsViewController: OfficialEffectsViewController | null = null;
 let currentThemePreference: AppThemePreference = "dark";
 let currentThemeState: AppThemeState = {
   theme: "dark",
@@ -356,6 +374,11 @@ if (!singleInstanceLock) {
 
   async function performGracefulShutdown(): Promise<void> {
     try {
+      await officialEffectsViewController?.dispose();
+    } catch (err) {
+      console.error("[Bower] Failed to dispose official effects view during shutdown:", err);
+    }
+    try {
       if (extensionBridge) {
         extensionBridge.forceCloseSync();
         await extensionBridge.stop();
@@ -568,6 +591,52 @@ if (!singleInstanceLock) {
     });
     installSandboxNetworkGuard(session.defaultSession);
 
+    const sendToMainRenderer = (channel: string, payload?: unknown): void => {
+      const activeWin = windowLifecycle.getMainWindow();
+      if (!activeWin || activeWin.isDestroyed()) return;
+      if (payload === undefined) {
+        activeWin.webContents.send(channel);
+      } else {
+        activeWin.webContents.send(channel, payload);
+      }
+    };
+
+    catalogService = new CatalogService({
+      onStatusChange: (status) => sendToMainRenderer(IPC_CHANNELS.catalog.statusChanged, status),
+    });
+    await catalogService.initialize().catch((err) => {
+      console.error("[Bower] Failed to initialize catalog cache service:", err);
+    });
+    catalogService.scheduleStartupRefresh();
+
+    officialEffectsViewController = new OfficialEffectsViewController({
+      getUserDataDir: () => app.getPath("userData"),
+      getMainWindow: () =>
+        (windowLifecycle.getMainWindow() as unknown as OfficialHostWindowLike | null) ?? null,
+      getSession: (partition, options) =>
+        session.fromPartition(partition, {
+          cache: options?.cache ?? false,
+        }) as unknown as OfficialSessionLike,
+      createView: (options) =>
+        new WebContentsView(options as never) as unknown as OfficialWebContentsViewLike,
+      focusHost: () => {
+        const activeWin = windowLifecycle.getMainWindow();
+        if (activeWin && !activeWin.isDestroyed()) {
+          activeWin.webContents.focus();
+        }
+      },
+      emitState: (state) => sendToMainRenderer(IPC_CHANNELS.officialView.stateChanged, state),
+      emitPaletteRequested: () => sendToMainRenderer(IPC_CHANNELS.officialView.paletteRequested),
+      emitExternalLink: (url) =>
+        sendToMainRenderer(IPC_CHANNELS.officialView.externalLink, { url }),
+      openExternal: async (url) => {
+        await shell.openExternal(url);
+      },
+    });
+    await officialEffectsViewController.initialize().catch((err) => {
+      console.error("[Bower] Failed to initialize official effects view:", err);
+    });
+
     registerIpcHandlers({
       vaultManager,
       secretStore,
@@ -587,6 +656,8 @@ if (!singleInstanceLock) {
       authStorage,
       oauthManager: authOAuthManager,
       configuredSupabaseOrigin,
+      catalogService,
+      officialEffectsViewController,
       onThemeUpdated: (nextState) => {
         currentThemePreference = nextState.theme;
         currentThemeState = nextState;

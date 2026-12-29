@@ -1,4 +1,13 @@
 import type { AuthSessionRemovalMatch, AuthStorageRemovalResult } from "./auth-session-match.js";
+import type {
+  CatalogDetailRecord,
+  CatalogGetDetailInput,
+  CatalogGetMediaInput,
+  CatalogMediaResult,
+  CatalogRefreshInput,
+  CatalogStatus,
+  CatalogTouchInput,
+} from "./catalog.js";
 import type { ThumbSize } from "./constants.js";
 import type {
   AiJobRecord,
@@ -40,6 +49,13 @@ import type {
   InspirationMeta,
   ListAiJobsInput,
   ListInspirationsQuery,
+  OfficialViewBounds,
+  OfficialViewExternalLink,
+  OfficialViewLoadInput,
+  OfficialViewNavigateHashInput,
+  OfficialViewOpenExternalInput,
+  OfficialViewSetHostStateInput,
+  OfficialViewState,
   OpenVaultInput,
   PerfDiagnostics,
   RebuildIndexResult,
@@ -76,6 +92,7 @@ export interface BowerHostBridge {
     signalDeepLinkReady(): Promise<void>;
     getTheme(): Promise<AppThemeState>;
     setTheme(theme: AppThemePreference): Promise<AppThemeState>;
+    getZoomFactor(): Promise<number>;
     getPerfDiagnostics(): Promise<PerfDiagnostics>;
   };
   events: {
@@ -178,5 +195,27 @@ export interface BowerHostBridge {
   media: {
     getBlobUrl(sha256: string, sessionKey?: string): string;
     getThumbUrl(sha256: string, size?: ThumbSize, sessionKey?: string): string;
+  };
+  officialView: {
+    getStatus(): Promise<OfficialViewState>;
+    load(input: OfficialViewLoadInput): Promise<OfficialViewState>;
+    setBounds(bounds: OfficialViewBounds): Promise<void>;
+    setHostState(input: OfficialViewSetHostStateInput): Promise<void>;
+    navigateHash(input: OfficialViewNavigateHashInput): Promise<void>;
+    retry(): Promise<OfficialViewState>;
+    focus(): Promise<void>;
+    openExternal(input: OfficialViewOpenExternalInput): Promise<void>;
+    clearSession(): Promise<OfficialViewState>;
+    onStateChange(listener: (state: OfficialViewState) => void): () => void;
+    onPaletteRequested(listener: () => void): () => void;
+    onExternalLink(listener: (link: OfficialViewExternalLink) => void): () => void;
+  };
+  catalog: {
+    getStatus(): Promise<CatalogStatus>;
+    refresh(input?: CatalogRefreshInput): Promise<CatalogStatus>;
+    touch(input: CatalogTouchInput): Promise<CatalogStatus>;
+    getDetail(input: CatalogGetDetailInput): Promise<CatalogDetailRecord | null>;
+    getMedia(input: CatalogGetMediaInput): Promise<CatalogMediaResult | null>;
+    onStatusChange(listener: (status: CatalogStatus) => void): () => void;
   };
 }

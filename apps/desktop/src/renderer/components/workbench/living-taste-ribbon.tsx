@@ -54,9 +54,9 @@ const RADIUS_LABELS: Record<RadiusScale, string> = {
 };
 
 const ELEVATION_LABELS: Record<ElevationScale, string> = {
-  flat: "描边层级",
+  flat: "平面层级",
   glass: "轻玻璃层级",
-  elevated: "柔影层级",
+  elevated: "浮起层级",
 };
 
 const SPACING_LABELS: Record<SpacingScale, string> = {

@@ -1,5 +1,6 @@
 import * as React from "react";
 import { Button, Icon, IconButton } from "@/components/fable/fable-ui";
+import { useOverlayLayer } from "@/lib/overlay-stack";
 import {
   describeQuotaWallet,
   getQuotaBalanceCopy,
@@ -24,16 +25,8 @@ export function FableAccountPopover({
   onLogin,
   onOpenQuota,
 }: FableAccountPopoverProps): React.ReactElement {
-  React.useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  const overlayId = React.useId();
+  useOverlayLayer(true, `fable-account-popover-${overlayId}`, onClose);
 
   const wallet = describeQuotaWallet(quotaState);
   const name = quotaState.displayName ?? quotaState.email ?? "已登录账号";

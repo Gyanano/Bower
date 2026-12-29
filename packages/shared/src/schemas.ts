@@ -197,7 +197,6 @@ const LEGACY_SPACING_SCALE_MAP: Record<string, string> = {
 
 const LEGACY_RADIUS_SCALE_MAP: Record<string, string> = {
   subtle: "restrained",
-  rounded: "soft",
   pill: "rounded",
 };
 
@@ -206,16 +205,42 @@ const LEGACY_ELEVATION_SCALE_MAP: Record<string, string> = {
   layered: "elevated",
 };
 
+const CURRENT_RADIUS_SCALES: readonly string[] = RadiusScaleSchema.options;
+const CURRENT_ELEVATION_SCALES: readonly string[] = ElevationScaleSchema.options;
+const CURRENT_SPACING_SCALES: readonly string[] = SpacingScaleSchema.options;
+
+function normalizeLegacyScale(
+  value: unknown,
+  legacyMap: Record<string, string>,
+  currentValues: readonly string[],
+): unknown {
+  // A value already valid in the current enum must never be remapped as a legacy alias.
+  // GYA-32: `rounded` is a current RadiusScale and must stay `rounded`, not downgrade to `soft`.
+  if (typeof value !== "string") return value;
+  if (currentValues.includes(value)) return value;
+  return legacyMap[value] ?? value;
+}
+
 export function normalizeLegacyDesignTokens(raw: unknown): unknown {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return raw;
   }
   const input = raw as Record<string, unknown>;
-  const normalize = (value: unknown, map: Record<string, string>): unknown =>
-    typeof value === "string" && map[value] ? map[value] : value;
-  const spacingScale = normalize(input.spacingScale, LEGACY_SPACING_SCALE_MAP);
-  const radiusScale = normalize(input.radiusScale, LEGACY_RADIUS_SCALE_MAP);
-  const elevationScale = normalize(input.elevationScale, LEGACY_ELEVATION_SCALE_MAP);
+  const spacingScale = normalizeLegacyScale(
+    input.spacingScale,
+    LEGACY_SPACING_SCALE_MAP,
+    CURRENT_SPACING_SCALES,
+  );
+  const radiusScale = normalizeLegacyScale(
+    input.radiusScale,
+    LEGACY_RADIUS_SCALE_MAP,
+    CURRENT_RADIUS_SCALES,
+  );
+  const elevationScale = normalizeLegacyScale(
+    input.elevationScale,
+    LEGACY_ELEVATION_SCALE_MAP,
+    CURRENT_ELEVATION_SCALES,
+  );
   if (
     spacingScale === input.spacingScale &&
     radiusScale === input.radiusScale &&
