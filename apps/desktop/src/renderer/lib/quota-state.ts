@@ -29,6 +29,8 @@ export interface AccountProfile {
   tier: AccountTier;
   freeCopyQuota: number;
   bonusQuota: number;
+  purchasedQuota?: number;
+  proExpiresAt?: string | null;
 }
 
 export interface QuotaState {
@@ -41,6 +43,7 @@ export interface QuotaState {
   quota: number;
   freeQuota: number;
   bonusQuota: number;
+  purchasedQuota: number;
   offline: boolean;
   storageMode: AuthStorageMode;
   pending: PendingCopyAction | null;
@@ -268,11 +271,23 @@ export function createInitialQuotaState(overrides: Partial<QuotaState> = {}): Qu
     quota: 0,
     freeQuota: FREE_INITIAL_QUOTA,
     bonusQuota: 0,
+    purchasedQuota: 0,
     offline: false,
     storageMode: "encrypted",
     pending: null,
   };
   return { ...base, ...overrides };
+}
+
+export function isProEntitlementActive(
+  profile: Pick<AccountProfile, "tier" | "proExpiresAt">,
+  now: number = Date.now(),
+): boolean {
+  if (profile.tier !== "pro") return false;
+  if (!profile.proExpiresAt) return true;
+  const expiresAt = Date.parse(profile.proExpiresAt);
+  if (!Number.isFinite(expiresAt)) return false;
+  return expiresAt > now;
 }
 
 export function quotaStateFromProfile(
@@ -281,12 +296,17 @@ export function quotaStateFromProfile(
     pending?: PendingCopyAction | null;
     offline?: boolean;
     storageMode?: AuthStorageMode;
+    now?: number;
   },
 ): QuotaState {
-  const tier: AccountTier = profile.tier === "pro" ? "pro" : "free";
+  const now = options?.now ?? Date.now();
+  const tier: AccountTier = isProEntitlementActive(profile, now) ? "pro" : "free";
   // Paid Pro activates the one-time free quota reset: leftover free copies never carry over.
-  const freeQuota = tier === "pro" ? 0 : normalizeCount(profile.freeCopyQuota);
+  // An expired Pro entitlement also keeps free_copy_quota at 0 while bonus/purchased survive.
+  const freeQuota =
+    tier === "pro" || profile.tier === "pro" ? 0 : normalizeCount(profile.freeCopyQuota);
   const bonusQuota = normalizeCount(profile.bonusQuota);
+  const purchasedQuota = normalizeCount(profile.purchasedQuota);
   return {
     mode: tier === "pro" ? "Pro" : "Free",
     authenticated: true,
@@ -294,9 +314,10 @@ export function quotaStateFromProfile(
     email: profile.email,
     displayName: profile.displayName,
     tier,
-    quota: freeQuota + bonusQuota,
+    quota: freeQuota + bonusQuota + purchasedQuota,
     freeQuota,
     bonusQuota,
+    purchasedQuota,
     offline: options?.offline ?? false,
     storageMode: options?.storageMode ?? "encrypted",
     pending: options?.pending ?? null,

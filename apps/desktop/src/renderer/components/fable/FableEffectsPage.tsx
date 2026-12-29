@@ -1,39 +1,21 @@
+import {
+  type CatalogStatus,
+  getOfficialCopy,
+  type OfficialLocale,
+  type OfficialViewState,
+  resolveOfficialViewVisibility,
+} from "@bower/shared";
 import * as React from "react";
-import { FableEffectInstance } from "@/components/effects/fable/FableEffectInstance";
-import {
-  applyFableParamsToSource,
-  buildFableAiPrompt,
-  extractFableSignature,
-  fableParamLinePattern,
-} from "@/components/effects/fable/fable-effect-copy";
-import { FableQuotaDialog } from "@/components/fable/FableQuotaDialog";
 import { cx } from "@/components/fable/fable-color";
-import {
-  FABLE_EFFECT_CATEGORIES,
-  FABLE_EFFECTS,
-  type FableEffect,
-  type FableEffectCategory,
-  type FableEffectParams,
-  mergeFableParams,
-  resolveFableEffectHint,
-} from "@/components/fable/fable-effects";
-import { fuzzyMatchFields } from "@/components/fable/fable-fuzzy";
-import {
-  Button,
-  Icon,
-  IconButton,
-  ParamRow,
-  Scale,
-  Segmented,
-  useSize,
-} from "@/components/fable/fable-ui";
 import {
   type LoadMySubmissions,
   MySubmissions,
   useMySubmissions,
 } from "@/components/fable/MySubmissions";
-import type { CopyRequestInput, QuotaState } from "@/lib/quota-state";
-import { describeQuotaWallet } from "@/lib/quota-state";
+import { OfflineEffectsGallery } from "@/components/fable/OfflineEffectsGallery";
+import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
+import { useOverlayCount, useOverlayLayer } from "@/lib/overlay-stack";
+import type { QuotaState } from "@/lib/quota-state";
 
 export type FableEffectsTone = "success" | "error" | "info";
 
@@ -42,19 +24,49 @@ export interface FableEffectsPageProps {
   loadMySubmissions?: LoadMySubmissions;
   openEffectId: string | null;
   onOpenEffectChange: (id: string | null) => void;
-  onRequestCopy?: (input: CopyRequestInput) => void | Promise<void>;
+  onRequestCopy?: (input: unknown) => void | Promise<void>;
   onToast?: (tone: FableEffectsTone, title: string, subtitle?: string) => void;
   onUpgradePro?: () => void;
   onOpenPublish?: () => void;
   onOpenLogin?: () => void;
   className?: string;
+  catalogStatus?: CatalogStatus;
+  online?: boolean;
+  officialState?: OfficialViewState;
+  locale?: OfficialLocale;
+  onOpenPalette?: () => void;
+  onOpenLocalVault?: () => void;
+  onRefreshCatalog?: () => unknown;
 }
 
-const CATEGORY_LABEL = new Map(FABLE_EFFECT_CATEGORIES);
-export const GALLERY_BATCH_SIZE = 12;
+const EMPTY_CATALOG_STATUS: CatalogStatus = {
+  snapshot: null,
+  lastCheckedAt: null,
+  lastError: null,
+  refreshing: false,
+  revision: 0,
+};
 
-export function nextGalleryBatchCount(current: number, total: number): number {
-  return Math.min(total, current + GALLERY_BATCH_SIZE);
+function useOnlineStatus(initial?: boolean): [boolean, () => boolean] {
+  const [online, setOnline] = React.useState(() => {
+    if (typeof initial === "boolean") return initial;
+    return typeof navigator === "undefined" ? true : navigator.onLine !== false;
+  });
+  const onlineRef = React.useRef(online);
+  onlineRef.current = online;
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onOnline = () => setOnline(true);
+    const onOffline = () => setOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+  const read = React.useCallback(() => onlineRef.current, []);
+  return [online, read];
 }
 
 function SourceRow({
@@ -84,547 +96,306 @@ function SourceRow({
   );
 }
 
-function QuotaNote({
-  quotaState,
-  onOpenQuota,
-}: {
-  quotaState: QuotaState;
-  onOpenQuota: () => void;
-}): React.ReactElement {
-  const copy = describeQuotaWallet(quotaState);
-  if (quotaState.tier === "pro") {
-    const creator = quotaState.bonusQuota;
-    return (
-      <footer className="source__foot">
-        <p className="source__vault">
-          <b>早鸟 Pro</b>
-          <span>
-            {quotaState.mode === "Pro" ? "订阅期内复制不扣次" : ""}
-            {creator > 0 ? ` · 另有 ${creator} 次创作所得永久保留` : ""}
-          </span>
-        </p>
-      </footer>
-    );
-  }
-  return (
-    <footer className="source__foot">
-      <div className="quotanote">
-        <p>
-          <b>{copy.balance}</b>
-          <span>{copy.detail}</span>
-        </p>
-        <button type="button" className="textbtn" onClick={onOpenQuota}>
-          {copy.actionLabel ?? "怎么拿到更多次数"}
-        </button>
-      </div>
-    </footer>
-  );
-}
-
-function FableCode({
-  source,
-  mark,
-}: {
-  source: string;
-  mark?: (line: string) => boolean;
-}): React.ReactElement {
-  let offset = 0;
-  const lines = source.replace(/\n$/, "").split("\n");
-  return (
-    // biome-ignore lint/a11y/noNoninteractiveTabindex: scrollable code block is keyboard focusable for arrow scrolling
-    <pre className="code" tabIndex={0}>
-      {lines.map((line) => {
-        const key = `line-${offset}`;
-        offset += line.length + 1;
-        return (
-          <span key={key} className={cx("code__line", mark?.(line) && "is-marked")}>
-            {highlightLine(line)}
-            {"\n"}
-          </span>
-        );
-      })}
-    </pre>
-  );
-}
-
-const TOKEN =
-  /(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|(`(?:\\.|[^`\\])*`|'(?:\\.|[^'\\\n])*'|(?<==)"[^"]*"|"(?:\\.|[^"\\\n])*")|\b(import|from|export|default|function|const|let|return|if|else|for|of|in|new|null|true|false|async|await|typeof)\b|(\b\d+(?:\.\d+)?\b)/g;
-
-function highlightLine(line: string): React.ReactNode[] {
-  const out: React.ReactNode[] = [];
-  let last = 0;
-  for (const match of line.matchAll(TOKEN)) {
-    const at = match.index ?? 0;
-    if (at > last) out.push(line.slice(last, at));
-    const className = match[1] ? "k-note" : match[2] ? "k-str" : match[3] ? "k-key" : "k-num";
-    out.push(
-      <span key={`tok-${at}`} className={className}>
-        {match[0]}
-      </span>,
-    );
-    last = at + match[0].length;
-  }
-  if (last < line.length) out.push(line.slice(last));
-  return out;
-}
-
-const EffectCard = React.memo(function EffectCard({
-  effect,
-  params,
-  onOpen,
-}: {
-  effect: FableEffect;
-  params: FableEffectParams | undefined;
-  onOpen: (id: string) => void;
-}): React.ReactElement {
-  const stage = React.useRef<HTMLDivElement>(null);
-  const { w, h } = useSize(stage);
-  const [visible, setVisible] = React.useState(() => typeof IntersectionObserver === "undefined");
-
-  React.useEffect(() => {
-    const el = stage.current;
-    if (!el) return;
-    if (typeof IntersectionObserver === "undefined") {
-      setVisible(true);
-      return;
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const entry = entries[0];
-        if (entry) setVisible(entry.isIntersecting);
-      },
-      { threshold: 0.01 },
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-
-  return (
-    // biome-ignore lint/a11y/useSemanticElements: grid uses role=list and cards keep article semantics with role=listitem
-    <article className="fxcard" role="listitem" data-visible={visible ? "true" : "false"}>
-      <div className="fxcard__stage" ref={stage}>
-        {visible && w > 0 && h > 0 && (
-          <FableEffectInstance
-            effectId={effect.id}
-            params={params}
-            width={w}
-            height={h}
-            mode="gallery"
-            demo
-          />
-        )}
-      </div>
-      <button
-        type="button"
-        className="fxcard__hit"
-        aria-label={`打开 ${effect.name}`}
-        onClick={() => onOpen(effect.id)}
-      />
-      <div className="fxcard__cap">
-        <b>{effect.name}</b>
-        <span>{effect.by}</span>
-        <em>{effect.params.length > 0 ? `${effect.params.length} 个参数` : "无参数"}</em>
-      </div>
-    </article>
-  );
-});
-
-function Gallery({
-  list,
-  category,
-  query,
-  cardWidth,
-  leftOpen,
-  paramsByEffect,
-  onCategory,
-  onQuery,
-  onZoom,
-  onToggleLeft,
-  onOpen,
-}: {
-  list: readonly FableEffect[];
-  category: FableEffectCategory;
-  query: string;
-  cardWidth: number;
-  leftOpen: boolean;
-  paramsByEffect: Readonly<Record<string, FableEffectParams>>;
-  onCategory: (category: FableEffectCategory) => void;
-  onQuery: (query: string) => void;
-  onZoom: (value: number) => void;
-  onToggleLeft: () => void;
-  onOpen: (id: string) => void;
-}): React.ReactElement {
-  const mod =
-    typeof navigator !== "undefined" && /Mac/.test(navigator.platform || "") ? "⌘" : "Ctrl ";
-  const title =
-    category === "pick"
-      ? "编辑精选"
-      : category === "all"
-        ? "全部特效"
-        : (CATEGORY_LABEL.get(category) ?? "全部特效");
-  const galleryRef = React.useRef<HTMLDivElement>(null);
-  const filterKey = `${category}\u0000${query}`;
-  const [lastFilterKey, setLastFilterKey] = React.useState(filterKey);
-  const [visibleCount, setVisibleCount] = React.useState(GALLERY_BATCH_SIZE);
-  if (lastFilterKey !== filterKey) {
-    setLastFilterKey(filterKey);
-    setVisibleCount(GALLERY_BATCH_SIZE);
-  }
-  const shown = list.slice(0, visibleCount);
-  const remaining = Math.max(0, list.length - shown.length);
-
-  const loadMore = React.useCallback(() => {
-    setVisibleCount((current) =>
-      nextGalleryBatchCount(Math.min(current, list.length), list.length),
-    );
-  }, [list.length]);
-
-  React.useEffect(() => {
-    const el = galleryRef.current;
-    if (!el) return;
-    el.scrollTop = 0;
-    el.dataset.filterKey = filterKey;
-  }, [filterKey]);
-
-  const handleGalleryScroll = (event: React.UIEvent<HTMLDivElement>) => {
-    if (remaining <= 0) return;
-    const el = event.currentTarget;
-    if (el.scrollHeight - el.scrollTop - el.clientHeight <= 64) loadMore();
-  };
-
-  return (
-    <>
-      <div className="bar">
-        <IconButton
-          icon="paneLeft"
-          label={leftOpen ? "收起来源栏" : "展开来源栏"}
-          hint={`${mod}\\`}
-          onClick={onToggleLeft}
-        />
-        <h1 className="bar__title">{title}</h1>
-        <span className="bar__count">{list.length}</span>
-        <span className="bar__space" />
-        <div className="bar__zoom" data-tip="卡片大小">
-          <Scale
-            label="卡片大小"
-            min={220}
-            max={440}
-            step={4}
-            origin={268}
-            value={cardWidth}
-            onChange={onZoom}
-          />
-        </div>
-      </div>
-      <div
-        className="gallery"
-        ref={galleryRef}
-        onScroll={handleGalleryScroll}
-        data-testid="fable-gallery"
-      >
-        {list.length > 0 ? (
-          <>
-            {/* biome-ignore lint/a11y/useSemanticElements: grid uses role=list so cards remain role=listitem */}
-            <div
-              className="gallery__grid"
-              role="list"
-              data-testid="fable-gallery-grid"
-              data-total={list.length}
-              data-loaded={shown.length}
-              style={{ "--card": `${cardWidth}px` } as React.CSSProperties}
-            >
-              {shown.map((effect) => (
-                <EffectCard
-                  key={effect.id}
-                  effect={effect}
-                  params={paramsByEffect[effect.id]}
-                  onOpen={onOpen}
-                />
-              ))}
-            </div>
-            {remaining > 0 && (
-              <div className="gallery__more">
-                <Button size="s" data-testid="gallery-load-more" onClick={loadMore}>
-                  加载更多特效（还有 {remaining} 个）
-                </Button>
-              </div>
-            )}
-          </>
-        ) : (
-          <div className="empty">
-            <h2>没有找到「{query}」</h2>
-            <p>搜索名称、编号或分类；换个说法，或者回到全部特效。</p>
-            <Button
-              onClick={() => {
-                onQuery("");
-                onCategory("all");
-              }}
-            >
-              看全部特效
-            </Button>
-          </div>
-        )}
-      </div>
-    </>
-  );
-}
-
-function EffectStage({
-  effect,
-  list,
-  params,
-  onOpen,
-  onBack,
-}: {
-  effect: FableEffect;
-  list: readonly FableEffect[];
-  params: FableEffectParams | undefined;
-  onOpen: (id: string) => void;
-  onBack: () => void;
-}): React.ReactElement {
-  const stage = React.useRef<HTMLDivElement>(null);
-  const { w, h } = useSize(stage);
-  const index = list.findIndex((entry) => entry.id === effect.id);
-  const step = (delta: number) => {
-    if (list.length === 0) return;
-    const nextIndex = (index + delta + list.length) % list.length;
-    const next = list[nextIndex];
-    if (next) onOpen(next.id);
-  };
-  const scale = Math.max(1, Math.min(1.8, Math.min(w / 460, h / 320)));
-  return (
-    <>
-      <div className="bar bar--stage">
-        <Button icon="left" size="s" onClick={onBack}>
-          画廊
-        </Button>
-        <h1 className="bar__title">{effect.name}</h1>
-        <span className="bar__count">{effect.by}</span>
-        <span className="bar__space" />
-        {index >= 0 && list.length > 1 && (
-          <>
-            <span className="bar__count">
-              {index + 1} / {list.length}
-            </span>
-            <IconButton icon="left" label="上一个" onClick={() => step(-1)} />
-            <IconButton icon="right" label="下一个" onClick={() => step(1)} />
-          </>
-        )}
-      </div>
-      <div className="fxstage" ref={stage}>
-        {w > 0 && h > 0 && (
-          <FableEffectInstance
-            effectId={effect.id}
-            params={params}
-            width={w}
-            height={h}
-            scale={scale}
-            mode="interactive"
-            demo={false}
-          />
-        )}
-      </div>
-      <p className="fxstage__hint">{resolveFableEffectHint(effect) || "直接操作这个组件"}</p>
-    </>
-  );
-}
-
-function EffectTake({
-  effect,
-  params,
-  quotaState,
-  onChange,
-  onReset,
-  onRequestCopy,
-  onToast,
-}: {
-  effect: FableEffect;
-  params: FableEffectParams;
-  quotaState: QuotaState;
-  onChange: (key: string, value: number | boolean | string) => void;
-  onReset: () => void;
-  onRequestCopy?: (input: CopyRequestInput) => void | Promise<void>;
-  onToast?: (tone: FableEffectsTone, title: string, subtitle?: string) => void;
-}): React.ReactElement {
-  const [tab, setTab] = React.useState<"params" | "code">("params");
-  const [hot, setHot] = React.useState<string | null>(null);
-  const merged = React.useMemo(() => mergeFableParams(effect, params), [effect, params]);
-  const changed = effect.params.filter((param) => merged[param.key] !== param.value);
-  const code = React.useMemo(
-    () => applyFableParamsToSource(effect.id, effect, merged),
-    [effect, merged],
-  );
-  const signature = React.useMemo(() => extractFableSignature(code), [code]);
-  const touched = (line: string) =>
-    (hot ? [hot] : changed.map((param) => param.key)).some((key) =>
-      fableParamLinePattern(key).test(line),
-    );
-  const cost = describeQuotaWallet(quotaState).cost;
-
-  const handleCopy = (kind: "react" | "prompt") => {
-    const content = kind === "react" ? code : buildFableAiPrompt(effect, merged, code);
-    if (!onRequestCopy) {
-      onToast?.("error", "暂时无法复制", "请稍后重试");
-      return;
-    }
-    void Promise.resolve(
-      onRequestCopy({
-        effectSlug: effect.id,
-        copyKind: kind,
-        content,
-        paramsSnapshot: { ...merged },
-      }),
-    ).catch(() => {
-      onToast?.("error", "复制请求失败", "当前无法连接账号服务，请稍后重试");
-    });
-  };
-
-  return (
-    <aside className="take" aria-label="特效参数">
-      <header className="take__tabs">
-        <Segmented<"params" | "code">
-          label="查看"
-          value={tab}
-          onChange={setTab}
-          options={[
-            ["params", "参数"],
-            ["code", "代码"],
-          ]}
-        />
-        <span className="bar__space" />
-        {changed.length > 0 && (
-          <button type="button" className="textbtn" onClick={onReset}>
-            还原 {changed.length} 项
-          </button>
-        )}
-      </header>
-      <div className="take__scroll">
-        {tab === "params" ? (
-          effect.params.length > 0 ? (
-            <>
-              {effect.params.map((param) => (
-                <ParamRow
-                  key={param.key}
-                  label={param.label}
-                  unit={param.unit}
-                  min={param.min}
-                  max={param.max}
-                  step={param.step}
-                  origin={param.value}
-                  value={Number(merged[param.key] ?? param.value)}
-                  onHover={(on) => setHot(on ? param.key : null)}
-                  onChange={(value) => onChange(param.key, Math.round(value * 1000) / 1000)}
-                />
-              ))}
-              {signature && (
-                <section className="sect">
-                  <h2>写进代码的值</h2>
-                  <FableCode source={signature} mark={touched} />
-                </section>
-              )}
-            </>
-          ) : (
-            <p className="take__hint">这个组件没有暴露参数，直接改源码或引用也行。</p>
-          )
-        ) : (
-          <FableCode source={code} mark={touched} />
-        )}
-      </div>
-      <footer className="take__foot">
-        <Button kind="primary" size="l" icon="copy" onClick={() => handleCopy("react")}>
-          复制带参 React 代码
-        </Button>
-        <Button size="l" onClick={() => handleCopy("prompt")}>
-          复制 AI Prompt
-        </Button>
-        <p>{cost}</p>
-      </footer>
-    </aside>
-  );
-}
-
 export function FableEffectsPage({
   quotaState,
   loadMySubmissions,
   openEffectId,
   onOpenEffectChange,
-  onRequestCopy,
   onToast,
-  onUpgradePro,
   onOpenPublish,
   onOpenLogin,
   className,
+  catalogStatus = EMPTY_CATALOG_STATUS,
+  online: onlineProp,
+  officialState: officialStateProp,
+  locale = "zh",
+  onOpenPalette,
+  onOpenLocalVault,
+  onRefreshCatalog,
 }: FableEffectsPageProps): React.ReactElement {
-  const [category, setCategory] = React.useState<FableEffectCategory>("all");
+  const copy = getOfficialCopy(locale);
+  const [source, setSource] = React.useState<"all" | "mine">("all");
+  const [mineMounted, setMineMounted] = React.useState(false);
   const [query, setQuery] = React.useState("");
-  const [cardWidth, setCardWidth] = React.useState(268);
   const [leftOpen, setLeftOpen] = React.useState(true);
-  const [quotaOpen, setQuotaOpen] = React.useState(false);
-  const [paramsByEffect, setParamsByEffect] = React.useState<Record<string, FableEffectParams>>({});
-  const openEffect = FABLE_EFFECTS.find((effect) => effect.id === openEffectId) ?? null;
+  const [online, readOnline] = useOnlineStatus(onlineProp);
+  const [offlineMode, setOfflineMode] = React.useState(() => {
+    if (typeof onlineProp === "boolean") return !onlineProp;
+    return typeof navigator === "undefined" ? false : navigator.onLine === false;
+  });
+  const [reconnectBanner, setReconnectBanner] = React.useState(false);
+  const [status, setStatus] = React.useState<CatalogStatus>(catalogStatus);
+  const [officialState, setOfficialState] = React.useState<OfficialViewState>(
+    officialStateProp ?? { phase: "idle" },
+  );
+  const [externalLink, setExternalLink] = React.useState<string | null>(null);
+  const [containerRectValid, setContainerRectValid] = React.useState(false);
+  const containerRef = React.useRef<HTMLDivElement>(null);
+  const busyRef = React.useRef(false);
+  const overlayCount = useOverlayCount();
+  const bridge = hasHostBridge() ? getHostBridge() : null;
+  const loadStartedRef = React.useRef(false);
+  const lastReportedBoundsRef = React.useRef("");
+  const lastReportedHostRef = React.useRef("");
+
   const submissions = useMySubmissions(
     quotaState.authenticated ? quotaState.userId : null,
-    category === "mine",
+    source === "mine",
     loadMySubmissions,
   );
 
-  const list = React.useMemo(() => {
-    const base = FABLE_EFFECTS.filter((effect) => {
-      if (category === "all") return true;
-      if (category === "pick") return effect.pick;
-      return effect.cat === category;
-    });
-    if (!query.trim()) return base;
-    return base
-      .map((effect) => ({
-        effect,
-        score: fuzzyMatchFields(query, [effect.name, effect.id, effect.by, effect.cat]),
-      }))
-      .filter((entry) => Number.isFinite(entry.score))
-      .sort((a, b) => a.score - b.score)
-      .map((entry) => entry.effect);
-  }, [category, query]);
+  React.useEffect(() => {
+    if (catalogStatus) setStatus(catalogStatus);
+  }, [catalogStatus]);
 
-  const goCategory = (next: FableEffectCategory) => {
-    if (next === "mine" && !submissions.loading) submissions.refresh();
-    if (next !== category && (category === "mine" || next === "mine")) setQuery("");
-    setCategory(next);
+  React.useEffect(() => {
+    if (officialStateProp) setOfficialState(officialStateProp);
+  }, [officialStateProp]);
+
+  React.useEffect(() => {
+    if (!bridge?.catalog || !bridge?.officialView) return;
+    let active = true;
+    void bridge.catalog
+      .getStatus()
+      .then((next) => {
+        if (active) setStatus(next);
+      })
+      .catch(() => undefined);
+    const unsubscribeCatalog = bridge.catalog.onStatusChange((next) => {
+      if (active) setStatus(next);
+    });
+    void bridge.officialView
+      .getStatus()
+      .then((next) => {
+        if (active) setOfficialState(next);
+      })
+      .catch(() => undefined);
+    const unsubscribeState = bridge.officialView.onStateChange((next) => {
+      if (active) setOfficialState(next);
+    });
+    const unsubscribePalette = bridge.officialView.onPaletteRequested(() => {
+      if (active) onOpenPalette?.();
+    });
+    const unsubscribeExternal = bridge.officialView.onExternalLink((link) => {
+      if (active) setExternalLink(link.url);
+    });
+    void bridge.catalog.touch({ source: "enter-official" }).catch(() => undefined);
+    return () => {
+      active = false;
+      unsubscribeCatalog();
+      unsubscribeState();
+      unsubscribePalette();
+      unsubscribeExternal();
+    };
+  }, [bridge, onOpenPalette]);
+
+  React.useEffect(() => {
+    if (!bridge?.catalog) return;
+    const onOnline = () => {
+      if (!busyRef.current) {
+        setOfflineMode(false);
+        setReconnectBanner(false);
+      } else {
+        setReconnectBanner(true);
+      }
+      void bridge.catalog.touch({ source: "network-resumed" }).catch(() => undefined);
+    };
+    const onOffline = () => {
+      setOfflineMode(true);
+      setReconnectBanner(false);
+    };
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, [bridge]);
+
+  React.useEffect(() => {
+    if (!bridge?.officialView) return;
+    if (source !== "all") return;
+    if (!readOnline()) return;
+    if (loadStartedRef.current) return;
+    loadStartedRef.current = true;
+    if (officialState.phase === "unavailable" || officialState.phase === "crashed") return;
+    void bridge.officialView
+      .getStatus()
+      .then((current) => {
+        if (current.phase === "idle") {
+          return bridge.officialView.load({ locale, slug: openEffectId ?? "" });
+        }
+        setOfficialState(current);
+        return current;
+      })
+      .then((next) => {
+        if (next) setOfficialState(next);
+      })
+      .catch(() => undefined);
+  }, [bridge, locale, officialState.phase, openEffectId, readOnline, source]);
+
+  React.useEffect(() => {
+    if (!bridge?.officialView) return;
+    if (!openEffectId || source !== "all") return;
+    if (!readOnline() || offlineMode) return;
+    if (officialState.phase !== "ready" && officialState.phase !== "loading") return;
+    void bridge.officialView.navigateHash({ slug: openEffectId }).catch(() => undefined);
+  }, [bridge, offlineMode, officialState.phase, openEffectId, readOnline, source]);
+
+  const degraded = officialState.phase === "unavailable" || officialState.phase === "crashed";
+  const showOfficial = source === "all" && readOnline() && !offlineMode && !degraded;
+  const isOfficialEffectsRoute = showOfficial;
+
+  React.useEffect(() => {
+    if (!bridge?.officialView) return;
+    const hostKey = `${isOfficialEffectsRoute ? "1" : "0"}:${overlayCount}`;
+    if (lastReportedHostRef.current === hostKey) return;
+    lastReportedHostRef.current = hostKey;
+    void bridge.officialView
+      .setHostState({
+        isOfficialEffectsRoute,
+        openHostOverlayCount: overlayCount,
+      })
+      .catch(() => undefined);
+  }, [bridge, isOfficialEffectsRoute, overlayCount]);
+
+  React.useEffect(() => {
+    if (!bridge?.officialView) return;
+    if (!showOfficial) {
+      if (lastReportedBoundsRef.current !== "0") {
+        lastReportedBoundsRef.current = "0";
+        setContainerRectValid(false);
+        void bridge.officialView
+          .setBounds({ x: 0, y: 0, width: 0, height: 0 })
+          .catch(() => undefined);
+      }
+      return;
+    }
+    const el = containerRef.current;
+    if (!el) return;
+    let raf = 0;
+    const report = () => {
+      raf = 0;
+      const rect = el.getBoundingClientRect();
+      const bounds = {
+        x: Math.round(rect.left),
+        y: Math.round(rect.top),
+        width: Math.max(0, Math.round(rect.width)),
+        height: Math.max(0, Math.round(rect.height)),
+      };
+      const key = `${bounds.x}:${bounds.y}:${bounds.width}:${bounds.height}`;
+      const valid = bounds.width > 0 && bounds.height > 0;
+      setContainerRectValid((prev) => (prev === valid ? prev : valid));
+      if (lastReportedBoundsRef.current === key) return;
+      lastReportedBoundsRef.current = key;
+      void bridge.officialView.setBounds(bounds).catch(() => undefined);
+    };
+    const schedule = () => {
+      if (raf) return;
+      if (typeof requestAnimationFrame === "function") {
+        raf = requestAnimationFrame(report);
+      } else {
+        report();
+      }
+    };
+    schedule();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(schedule);
+      observer.observe(el);
+    }
+    window.addEventListener("resize", schedule);
+    window.addEventListener("scroll", schedule, true);
+    return () => {
+      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+      observer?.disconnect();
+      window.removeEventListener("resize", schedule);
+      window.removeEventListener("scroll", schedule, true);
+    };
+  }, [bridge, showOfficial]);
+
+  React.useEffect(() => {
+    if (!bridge?.officialView) return;
+    return () => {
+      void bridge.officialView
+        .setHostState({ isOfficialEffectsRoute: false, openHostOverlayCount: 0 })
+        .catch(() => undefined);
+      void bridge.officialView
+        .setBounds({ x: 0, y: 0, width: 0, height: 0 })
+        .catch(() => undefined);
+    };
+  }, [bridge]);
+
+  useOverlayLayer(Boolean(externalLink), "official-external-confirm", () => setExternalLink(null));
+
+  const goSource = (next: "all" | "mine") => {
+    if (next === "mine") {
+      setMineMounted(true);
+      if (!submissions.loading) submissions.refresh();
+    }
+    if (next !== source) setQuery("");
+    if (next === "all") {
+      void bridge?.catalog.touch({ source: "enter-official" }).catch(() => undefined);
+    }
+    setSource(next);
     onOpenEffectChange(null);
   };
 
-  const updateParam = (effectId: string, key: string, value: number | boolean | string) => {
-    setParamsByEffect((prev) => ({
-      ...prev,
-      [effectId]: { ...(prev[effectId] ?? {}), [key]: value },
-    }));
+  const currentOfficialSlug = React.useMemo(() => {
+    const url = officialState.url;
+    if (!url) return null;
+    const hash = url.includes("#") ? url.slice(url.indexOf("#") + 1) : "";
+    return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(hash) ? hash : null;
+  }, [officialState.url]);
+
+  const retryOfficial = () => {
+    if (bridge) {
+      void bridge.officialView.retry().catch(() => undefined);
+      void bridge.catalog.refresh({ manual: true }).catch(() => undefined);
+    }
+    void onRefreshCatalog?.();
   };
 
-  const resetEffect = (effectId: string) => {
-    setParamsByEffect((prev) => {
-      const next = { ...prev };
-      delete next[effectId];
-      return next;
-    });
+  const handleBackOnline = () => {
+    setOfflineMode(false);
+    setReconnectBanner(false);
   };
+
+  const visible = resolveOfficialViewVisibility({
+    isOfficialEffectsRoute,
+    openHostOverlayCount: overlayCount,
+    currentNavReady: officialState.phase === "ready",
+    containerRect: containerRectValid ? { width: 1, height: 1 } : null,
+  });
+
+  const forcedGalleryState: "offline" | "unavailable" | "first-run" =
+    status.snapshot === null
+      ? "first-run"
+      : online && degraded
+        ? "unavailable"
+        : online && reconnectBanner
+          ? "unavailable"
+          : "offline";
+
+  const searchPlaceholder = source === "mine" ? "搜投稿标题" : "搜名称或作者";
 
   return (
     <div
       className={cx("frame", "frame--fx", className)}
       data-left={leftOpen}
-      data-right={Boolean(openEffect)}
+      data-right="false"
       data-testid="fable-effects-page"
+      data-official-visible={visible ? "true" : "false"}
     >
       <aside className="source" aria-label="来源">
         <div className="source__search">
-          <Icon name="search" />
           <input
             type="search"
-            aria-label={category === "mine" ? "搜索投稿" : "搜索特效"}
-            placeholder={category === "mine" ? "搜投稿标题" : "搜名称或作者"}
+            aria-label={source === "mine" ? "搜索投稿" : "搜索特效"}
+            placeholder={searchPlaceholder}
             value={query}
             onChange={(event) => {
               setQuery(event.target.value);
-              if (event.target.value) onOpenEffectChange(null);
             }}
           />
         </div>
@@ -632,116 +403,114 @@ export function FableEffectsPage({
           <nav aria-label="特效筛选">
             <SourceRow
               label="全部特效"
-              count={FABLE_EFFECTS.length}
-              active={category === "all"}
-              onClick={() => goCategory("all")}
-            />
-            <SourceRow
-              label="编辑精选"
-              count={FABLE_EFFECTS.filter((effect) => effect.pick).length}
-              active={category === "pick"}
-              onClick={() => goCategory("pick")}
+              count={status.snapshot?.total ?? 0}
+              active={source === "all"}
+              onClick={() => goSource("all")}
             />
             <SourceRow
               label="我发布的"
               count={submissions.rows?.length}
               unread={submissions.unread}
-              active={category === "mine"}
-              onClick={() => goCategory("mine")}
+              active={source === "mine"}
+              onClick={() => goSource("mine")}
             />
           </nav>
-          <section>
-            <header className="source__head">
-              <h2>分类</h2>
-            </header>
-            {FABLE_EFFECT_CATEGORIES.slice(1).map(([id, name]) => (
-              <SourceRow
-                key={id}
-                label={name}
-                count={FABLE_EFFECTS.filter((effect) => effect.cat === id).length}
-                active={category === id}
-                onClick={() => goCategory(id)}
-              />
-            ))}
-          </section>
-          {openEffect && (
-            <section>
-              <header className="source__head">
-                <h2>当前列表</h2>
-              </header>
-              {list.map((effect) => (
-                <SourceRow
-                  key={effect.id}
-                  label={effect.name}
-                  active={effect.id === openEffect.id}
-                  onClick={() => onOpenEffectChange(effect.id)}
-                />
-              ))}
-            </section>
-          )}
         </div>
-        <QuotaNote quotaState={quotaState} onOpenQuota={() => setQuotaOpen(true)} />
       </aside>
 
-      <section className="well" aria-label={openEffect ? openEffect.name : "特效库"}>
-        {openEffect ? (
-          <EffectStage
-            effect={openEffect}
-            list={list}
-            params={paramsByEffect[openEffect.id]}
-            onOpen={onOpenEffectChange}
-            onBack={() => onOpenEffectChange(null)}
-          />
-        ) : category === "mine" ? (
-          <MySubmissions
-            data={submissions}
-            query={query}
-            onClear={() => setQuery("")}
-            leftOpen={leftOpen}
-            onToggleLeft={() => setLeftOpen((open) => !open)}
-            onLogin={onOpenLogin}
-            onGoStudio={onOpenPublish}
-          />
-        ) : (
-          <Gallery
-            list={list}
-            category={category}
-            query={query}
-            cardWidth={cardWidth}
-            leftOpen={leftOpen}
-            paramsByEffect={paramsByEffect}
-            onCategory={setCategory}
-            onQuery={setQuery}
-            onZoom={setCardWidth}
-            onToggleLeft={() => setLeftOpen((value) => !value)}
-            onOpen={onOpenEffectChange}
-          />
-        )}
+      <section
+        className="well"
+        aria-label={source === "mine" ? "我发布的" : copy.officialLibrary}
+        style={{ background: source === "mine" ? undefined : "#121315" }}
+      >
+        {mineMounted ? (
+          <div
+            style={{
+              display: source === "mine" ? "flex" : "none",
+              flexDirection: "column",
+              height: "100%",
+            }}
+            aria-hidden={source !== "mine" ? true : undefined}
+          >
+            <MySubmissions
+              data={submissions}
+              query={query}
+              onClear={() => setQuery("")}
+              leftOpen={leftOpen}
+              onToggleLeft={() => setLeftOpen((open) => !open)}
+              onLogin={onOpenLogin}
+              onGoStudio={onOpenPublish}
+            />
+          </div>
+        ) : null}
+        {source !== "mine" ? (
+          showOfficial ? (
+            <div
+              className="official-effects-host"
+              data-testid="official-effects-host"
+              ref={containerRef}
+              style={{ background: "#121315" }}
+            >
+              {officialState.phase !== "ready" ? (
+                <div className="official-effects-host__loading" role="status">
+                  <span>{copy.loading}</span>
+                </div>
+              ) : null}
+            </div>
+          ) : (
+            <OfflineEffectsGallery
+              status={status}
+              online={readOnline()}
+              forcedState={forcedGalleryState}
+              locale={locale}
+              initialSlug={openEffectId ?? currentOfficialSlug}
+              showReconnectedBanner={reconnectBanner && online}
+              suppressStateBanner={reconnectBanner && online}
+              onRetry={retryOfficial}
+              onOpenLocalVault={onOpenLocalVault}
+              onBackOnline={handleBackOnline}
+              onBusyChange={(busy) => {
+                busyRef.current = busy;
+              }}
+            />
+          )
+        ) : null}
       </section>
 
-      {openEffect && (
-        <EffectTake
-          key={openEffect.id}
-          effect={openEffect}
-          params={paramsByEffect[openEffect.id] ?? {}}
-          quotaState={quotaState}
-          onChange={(key, value) => updateParam(openEffect.id, key, value)}
-          onReset={() => resetEffect(openEffect.id)}
-          onRequestCopy={onRequestCopy}
-          onToast={onToast}
-        />
-      )}
-
-      <FableQuotaDialog
-        open={quotaOpen}
-        quotaState={quotaState}
-        onClose={() => setQuotaOpen(false)}
-        onUpgradePro={onUpgradePro}
-        onOpenPublish={onOpenPublish}
-        onOpenLogin={onOpenLogin}
-      />
+      {externalLink ? (
+        <div
+          className="bare-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label={copy.openExternalTitle}
+          data-testid="official-external-confirm"
+        >
+          <div className="bare-modal">
+            <h2>{copy.openExternalTitle}</h2>
+            <p>{copy.openExternalMessage}</p>
+            <code>{externalLink}</code>
+            <div className="bare-modal__actions">
+              <button type="button" className="homechip" onClick={() => setExternalLink(null)}>
+                {copy.openExternalCancel}
+              </button>
+              <button
+                type="button"
+                className="homechip homechip--primary"
+                onClick={() => {
+                  const target = externalLink;
+                  setExternalLink(null);
+                  if (!target || !bridge) return;
+                  void bridge.officialView.openExternal({ url: target }).catch(() => {
+                    onToast?.("error", "无法打开外部链接", target);
+                  });
+                }}
+              >
+                {copy.openExternalConfirm}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
-
-export type { FableEffectCategory };

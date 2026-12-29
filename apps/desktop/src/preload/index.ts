@@ -143,6 +143,59 @@ const bowerBridge: BowerHostBridge = {
     getThumbUrl: (sha256: string, size?: ThumbSize, sessionKey?: string) =>
       buildThumbUrl(sha256, size, sessionKey),
   },
+  officialView: {
+    getStatus: () => invokeIpc(IPC_CHANNELS.officialView.getStatus),
+    load: (input) => invokeIpc(IPC_CHANNELS.officialView.load, input),
+    setBounds: (bounds) => invokeIpc(IPC_CHANNELS.officialView.setBounds, bounds),
+    setHostState: (input) => invokeIpc(IPC_CHANNELS.officialView.setHostState, input),
+    navigateHash: (input) => invokeIpc(IPC_CHANNELS.officialView.navigateHash, input),
+    retry: () => invokeIpc(IPC_CHANNELS.officialView.retry),
+    openExternal: (input) => invokeIpc(IPC_CHANNELS.officialView.openExternal, input),
+    clearSession: () => invokeIpc(IPC_CHANNELS.officialView.clearSession),
+    onStateChange: (listener) => {
+      const handler = (_event: IpcRendererEvent, state: Parameters<typeof listener>[0]) => {
+        listener(state);
+      };
+      ipcRenderer.on(IPC_CHANNELS.officialView.stateChanged, handler);
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.officialView.stateChanged, handler);
+      };
+    },
+    onPaletteRequested: (listener) => {
+      const handler = () => {
+        listener();
+      };
+      ipcRenderer.on(IPC_CHANNELS.officialView.paletteRequested, handler);
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.officialView.paletteRequested, handler);
+      };
+    },
+    onExternalLink: (listener) => {
+      const handler = (_event: IpcRendererEvent, link: Parameters<typeof listener>[0]) => {
+        listener(link);
+      };
+      ipcRenderer.on(IPC_CHANNELS.officialView.externalLink, handler);
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.officialView.externalLink, handler);
+      };
+    },
+  },
+  catalog: {
+    getStatus: () => invokeIpc(IPC_CHANNELS.catalog.getStatus),
+    refresh: (input) => invokeIpc(IPC_CHANNELS.catalog.refresh, input ?? { manual: false }),
+    touch: (input) => invokeIpc(IPC_CHANNELS.catalog.touch, input),
+    getDetail: (input) => invokeIpc(IPC_CHANNELS.catalog.getDetail, input),
+    getMedia: (input) => invokeIpc(IPC_CHANNELS.catalog.getMedia, input),
+    onStatusChange: (listener) => {
+      const handler = (_event: IpcRendererEvent, status: Parameters<typeof listener>[0]) => {
+        listener(status);
+      };
+      ipcRenderer.on(IPC_CHANNELS.catalog.statusChanged, handler);
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.catalog.statusChanged, handler);
+      };
+    },
+  },
 };
 
 const bowerBridgeWithFilePaths = {

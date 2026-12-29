@@ -1,6 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
-import type * as React from "react";
+import * as React from "react";
+import { useOverlayLayer } from "@/lib/overlay-stack";
 import { cn } from "@/lib/utils";
 import { Button } from "./button";
 
@@ -53,6 +54,8 @@ export function Drawer({
   modal = true,
   children,
 }: DrawerProps) {
+  const overlayId = React.useId();
+  useOverlayLayer(open, `bower-drawer-${overlayId}`, () => onOpenChange(false));
   if (!open) {
     return null;
   }

@@ -33,9 +33,9 @@ const RADIUS_OPTIONS: ReadonlyArray<{ value: RadiusScale; label: string }> = [
 ];
 
 const ELEVATION_OPTIONS: ReadonlyArray<{ value: ElevationScale; label: string }> = [
-  { value: "flat", label: "描边" },
+  { value: "flat", label: "平面" },
   { value: "glass", label: "轻玻璃" },
-  { value: "elevated", label: "柔影" },
+  { value: "elevated", label: "浮起" },
 ];
 
 const WARMTH_OPTIONS: ReadonlyArray<{ value: NeutralWarmth; label: string }> = [

@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@source "../components/effects/fable/ported";
 
 @custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { CatalogDetailRecord, CatalogStatus } from "./catalog.js";
 import { paletteOklchToDisplayHex } from "./color-oklch.js";
 import {
   APP_THEME_BACKGROUND_COLORS,
@@ -8,6 +9,7 @@ import {
   SANDBOX_PREVIEW_ASSETS,
 } from "./constants.js";
 import type { BowerErrorCode } from "./errors.js";
+import { isKebabCaseSlug, OFFICIAL_LOCALES } from "./official-effects.js";
 import {
   AiProviderIdSchema,
   type BoardEntity,
@@ -1109,9 +1111,73 @@ export const AuthOpenExternalInputSchema = z.strictObject({
 });
 export type AuthOpenExternalInput = z.infer<typeof AuthOpenExternalInputSchema>;
 
+export const OfficialLocaleSchema = z.enum(OFFICIAL_LOCALES);
+
+export const OfficialViewBoundsSchema = z.strictObject({
+  x: z.number().finite().min(-100_000).max(100_000),
+  y: z.number().finite().min(-100_000).max(100_000),
+  width: z.number().finite().min(0).max(100_000),
+  height: z.number().finite().min(0).max(100_000),
+});
+export type OfficialViewBounds = z.infer<typeof OfficialViewBoundsSchema>;
+
+export const OfficialViewSetHostStateInputSchema = z.strictObject({
+  isOfficialEffectsRoute: z.boolean(),
+  openHostOverlayCount: z.number().int().min(0).max(64),
+});
+export type OfficialViewSetHostStateInput = z.infer<typeof OfficialViewSetHostStateInputSchema>;
+
+export const OfficialViewLoadInputSchema = z.strictObject({
+  locale: OfficialLocaleSchema,
+  slug: z
+    .string()
+    .max(64)
+    .refine((value) => value === "" || isKebabCaseSlug(value))
+    .optional()
+    .default(""),
+});
+export type OfficialViewLoadInput = z.infer<typeof OfficialViewLoadInputSchema>;
+
+export const OfficialViewNavigateHashInputSchema = z.strictObject({
+  slug: z
+    .string()
+    .max(64)
+    .refine((value) => isKebabCaseSlug(value)),
+});
+export type OfficialViewNavigateHashInput = z.infer<typeof OfficialViewNavigateHashInputSchema>;
+
+export const OfficialViewOpenExternalInputSchema = z.strictObject({
+  url: z.string().min(1).max(2048),
+});
+export type OfficialViewOpenExternalInput = z.infer<typeof OfficialViewOpenExternalInputSchema>;
+
+export const OfficialViewPhaseSchema = z.enum([
+  "idle",
+  "loading",
+  "ready",
+  "unavailable",
+  "crashed",
+]);
+export type OfficialViewPhase = z.infer<typeof OfficialViewPhaseSchema>;
+
+export const OfficialViewStateSchema = z.strictObject({
+  phase: OfficialViewPhaseSchema,
+  url: z.string().max(2048).optional(),
+  reason: z.string().max(200).optional(),
+  attempt: z.number().int().min(0).optional(),
+});
+export type OfficialViewState = z.infer<typeof OfficialViewStateSchema>;
+
+export const OfficialViewExternalLinkSchema = z.strictObject({
+  url: z.string().min(1).max(2048),
+});
+export type OfficialViewExternalLink = z.infer<typeof OfficialViewExternalLinkSchema>;
+
 export type {
   BoardEntity,
   BoardMeta,
+  CatalogDetailRecord,
+  CatalogStatus,
   ComponentDetail,
   ComponentMeta,
   InspirationMeta,

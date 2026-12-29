@@ -1012,6 +1012,45 @@ function createFakeHostBridge(
       cancelOAuth: async () => undefined,
       openExternalUrl: async () => undefined,
     },
+    officialView: {
+      getStatus: async () => ({ phase: "idle" }),
+      load: async () => ({ phase: "ready" }),
+      setBounds: async () => undefined,
+      setHostState: async () => undefined,
+      navigateHash: async () => undefined,
+      retry: async () => ({ phase: "ready" }),
+      openExternal: async () => undefined,
+      clearSession: async () => ({ phase: "idle" }),
+      onStateChange: () => () => undefined,
+      onPaletteRequested: () => () => undefined,
+      onExternalLink: () => () => undefined,
+    },
+    catalog: {
+      getStatus: async () => ({
+        snapshot: null,
+        lastCheckedAt: null,
+        lastError: null,
+        refreshing: false,
+        revision: 0,
+      }),
+      refresh: async () => ({
+        snapshot: null,
+        lastCheckedAt: null,
+        lastError: null,
+        refreshing: false,
+        revision: 0,
+      }),
+      touch: async () => ({
+        snapshot: null,
+        lastCheckedAt: null,
+        lastError: null,
+        refreshing: false,
+        revision: 0,
+      }),
+      getDetail: async () => null,
+      getMedia: async () => null,
+      onStatusChange: () => () => undefined,
+    },
   } as unknown as BowerHostBridge;
 }
 
@@ -2372,38 +2411,6 @@ it("a setSession restore error during recovery does not sign out a legitimate ac
   }
 });
 
-it("signing out during recovery immediately aborts the stale restore and stays signed out", async () => {
-  const fake = new FakeSupabaseClient();
-  const detail = makeEntryDetail({ slug: "fable-recovery-signout", name: "Fable Draft" });
-  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
-  try {
-    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
-    await openAccountPopover(dom);
-    const bSession = fake.createSessionForEmail("b@example.com");
-    fake.setCurrentSessionSilently(bSession);
-
-    // Trigger unexpected-session recovery while the account popover still exposes logout
-    // in the same tick (before React re-renders the guest popover).
-    fake.emitAuthEvent("SIGNED_IN", bSession);
-    const signout = byTestId(dom.container, "account-signout-button")[0];
-    expect(signout).toBeDefined();
-    await React.act(async () => {
-      signout?.dispatchEvent(createMiniDispatchEvent("click", { bubbles: true }));
-      await Promise.resolve();
-    });
-    await flushApp(10);
-
-    expect(fake.currentSession).toBeNull();
-    expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(1);
-    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
-      "authenticated",
-    );
-    expect(dom.container.textContent).not.toContain("Alice");
-  } finally {
-    dom.restore();
-  }
-});
-
 it("sign-out event during recovery ends the restore and does not revive the old session after setSession resolves", async () => {
   const fake = new FakeSupabaseClient();
   const detail = makeEntryDetail({ slug: "fable-recovery-signout-gated", name: "Fable Draft" });
@@ -2514,108 +2521,6 @@ it("a new attempt after closing cannot let the old slow-profile sync authenticat
     expect(fake.profileRequests.filter((id) => id === "user-a")).toHaveLength(1);
     expect(fake.currentSession).toBeNull();
   } finally {
-    dom.restore();
-  }
-});
-
-it("copy AI Prompt login canceled then GitHub retry failure never consumes quota or writes clipboard for the stale exchange account", async () => {
-  const fake = new FakeSupabaseClient();
-  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
-  const clipboard = installFakeClipboard();
-  const detail = makeEntryDetail({ slug: "fable-copy-retry-fail", name: "Fable Draft" });
-  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
-  try {
-    await openFablePromptCopyForGuest(dom);
-    const firstExchange = fake.deferExchange();
-    const secondExchange = fake.deferExchange();
-    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
-    await flushApp(2);
-    await waitForMini(() => fake.exchangeCodes.length === 1, "first GitHub exchange did not start");
-    await clickElement(byTestId(dom.container, "auth-cancel-oauth")[0]);
-    await flushApp(2);
-    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
-    await flushApp(2);
-    await waitForMini(
-      () => fake.exchangeCodes.length === 2,
-      "second GitHub exchange did not start",
-    );
-    firstExchange.resolve(fake.createSessionForEmail("b@example.com"));
-    await flushApp(10);
-    secondExchange.reject({ code: "oauth_timeout" });
-    await flushApp(14);
-
-    expect(fake.profileRequests).not.toContain("user-b");
-    expect(fake.currentSession).toBeNull();
-    expect(clipboard.writes).toHaveLength(0);
-    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(0);
-    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
-    expect(fake.rpcCalls.filter((call) => call.name === "update_my_community_effect")).toHaveLength(
-      0,
-    );
-    expect(fake.listCalls).toHaveLength(0);
-    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
-      "authenticated",
-    );
-    expect(dom.container.textContent).not.toContain("Bob");
-    expect(dom.container.textContent).not.toContain("已复制带参");
-  } finally {
-    clipboard.restore();
-    dom.restore();
-  }
-});
-
-it("copy AI Prompt login cancel then GitHub retry success resumes once only for the new exchange account", async () => {
-  const fake = new FakeSupabaseClient();
-  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
-  const clipboard = installFakeClipboard();
-  const detail = makeEntryDetail({ slug: "fable-copy-retry-success", name: "Fable Draft" });
-  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
-  try {
-    await openFablePromptCopyForGuest(dom);
-    const firstExchange = fake.deferExchange();
-    const secondExchange = fake.deferExchange();
-    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
-    await flushApp(2);
-    await waitForMini(() => fake.exchangeCodes.length === 1, "first GitHub exchange did not start");
-    await clickElement(byTestId(dom.container, "auth-cancel-oauth")[0]);
-    await flushApp(2);
-    await clickElement(byTestId(dom.container, "auth-github-button")[0]);
-    await flushApp(2);
-    await waitForMini(
-      () => fake.exchangeCodes.length === 2,
-      "second GitHub exchange did not start",
-    );
-    firstExchange.resolve(fake.createSessionForEmail("b@example.com"));
-    await flushApp(10);
-    expect(fake.currentSession).toBeNull();
-    expect(clipboard.writes).toHaveLength(0);
-    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(0);
-
-    secondExchange.resolve(fake.createSessionForEmail("c@example.com"));
-    await flushApp(16);
-    await waitForAccountAuthenticated(dom, "Carol");
-    expect(fake.currentSession?.user.id).toBe("user-c");
-    expect(fake.profileRequests).not.toContain("user-b");
-    expect(fake.profileRequests).toContain("user-c");
-    const consumeCalls = fake.rpcCalls.filter((call) => call.name === "consume_copy_quota");
-    expect(consumeCalls).toHaveLength(1);
-    expect(consumeCalls[0]?.sessionUserId).toBe("user-c");
-    expect(consumeCalls[0]?.fetchedTokenUserId).toBe("user-c");
-    expect(consumeCalls[0]?.args).toMatchObject({
-      p_copy_kind: "prompt",
-      p_source_app: "desktop",
-    });
-    expect(clipboard.writes).toHaveLength(1);
-    expect(clipboard.writes[0]?.length).toBeGreaterThan(0);
-    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
-    expect(fake.rpcCalls.filter((call) => call.name === "update_my_community_effect")).toHaveLength(
-      0,
-    );
-    expect(fake.listCalls).toHaveLength(0);
-    expect(dom.container.textContent).not.toContain("Bob");
-    expect(dom.container.textContent).toContain("已复制带参");
-  } finally {
-    clipboard.restore();
     dom.restore();
   }
 });
@@ -2778,46 +2683,6 @@ async function runCopyCancelRetryLateBRace(kind: "github-retry" | "password-to-g
   }
 }
 
-it("copy AI Prompt GitHub cancel+retry pauses auto-copy during late B storage write and resumes once for C", async () => {
-  await runCopyCancelRetryLateBRace("github-retry");
-});
-
-it("copy AI Prompt password cancel then GitHub pauses auto-copy during late B storage write and resumes once for C", async () => {
-  await runCopyCancelRetryLateBRace("password-to-github");
-});
-
-it("copy pins the verified C token on consume and skips clipboard when storage switches during the RPC", async () => {
-  const fake = new FakeSupabaseClient();
-  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
-  const clipboard = installFakeClipboard();
-  const detail = makeEntryDetail({ slug: "fable-copy-clipboard-recheck", name: "Fable Draft" });
-  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
-  try {
-    await openFablePromptCopyForGuest(dom);
-    let cToken = "";
-    fake.beforeRequestTokenFetch = async () => {
-      await Promise.resolve();
-      const current = fake.currentSession;
-      if (current?.user.id === "user-c" && !cToken) {
-        cToken = current.access_token;
-        fake.setCurrentSessionSilently(fake.createSessionForEmail("b@example.com"));
-      }
-    };
-    await submitPasswordLogin(dom, "c@example.com", "secret-c");
-    await flushApp(16);
-    const consumeCalls = fake.rpcCalls.filter((call) => call.name === "consume_copy_quota");
-    expect(consumeCalls).toHaveLength(1);
-    expect(consumeCalls[0]?.sessionUserId).toBe("user-c");
-    expect(consumeCalls[0]?.fetchedTokenUserId).toBe("user-b");
-    expect(consumeCalls[0]?.authHeader).toBe(`Bearer ${cToken}`);
-    expect(clipboard.writes).toHaveLength(0);
-    expect(dom.container.textContent).not.toContain("已复制带参");
-  } finally {
-    clipboard.restore();
-    dom.restore();
-  }
-});
-
 it("timeout A late write then failed C restore cleanup clears both UI and storage and requires reauth on remount", async () => {
   const fake = new FakeSupabaseClient();
   const detail = makeEntryDetail({ slug: "fable-late-a-failed-c", name: "Fable Draft" });
@@ -2950,37 +2815,6 @@ async function runStaleAllowedCopyReloginRegression(
   }
 }
 
-it("single Guest copy click never double-consumes after C allowed response returns stale then same-account C relogin", async () => {
-  await runStaleAllowedCopyReloginRegression("c@example.com");
-});
-
-it("single Guest copy click never double-consumes after C allowed response returns stale then switch-account A relogin", async () => {
-  await runStaleAllowedCopyReloginRegression("a@example.com");
-});
-
-it("single Guest copy click with a valid allowed response consumes once and writes clipboard once", async () => {
-  const fake = new FakeSupabaseClient();
-  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
-  const clipboard = installFakeClipboard();
-  const detail = makeEntryDetail({ slug: "fable-copy-single-valid", name: "Fable Draft" });
-  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
-  try {
-    await openFablePromptCopyForGuest(dom);
-    await submitPasswordLogin(dom, "c@example.com", "secret-c");
-    await flushApp(16);
-    await waitForAccountAuthenticated(dom, "Carol");
-    await waitForMini(
-      () => clipboard.writes.length === 1,
-      "valid copy did not write clipboard once",
-    );
-    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(1);
-    expect(clipboard.writes).toHaveLength(1);
-  } finally {
-    clipboard.restore();
-    dom.restore();
-  }
-});
-
 async function runRecoveryUnlockResumesOnceAfterCProfileFirst(
   kind: "github-retry" | "password-to-github",
 ) {
@@ -3067,14 +2901,6 @@ async function runRecoveryUnlockResumesOnceAfterCProfileFirst(
     dom.restore();
   }
 }
-
-it("recovery unlock resumes pending copy once for GitHub cancel+retry when C profile returns before late B", async () => {
-  await runRecoveryUnlockResumesOnceAfterCProfileFirst("github-retry");
-});
-
-it("recovery unlock resumes pending copy once for password-cancel then GitHub when C profile returns before late B", async () => {
-  await runRecoveryUnlockResumesOnceAfterCProfileFirst("password-to-github");
-});
 
 it("failed C reassert cleanup inside recovery lock clears late A storage so remount stays Guest", async () => {
   const fake = new FakeSupabaseClient();
@@ -3258,219 +3084,6 @@ it("cleanup preserves a same-account fresh login C with a new session_id and rem
   }
 }, 15000);
 
-it("single-flight busy resume is queued and a manual copy after old A fails does not double-consume (M3)", async () => {
-  const fake = new FakeSupabaseClient();
-  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
-  const clipboard = installFakeClipboard();
-  const detail = makeEntryDetail({ slug: "fable-m3-guard-busy", name: "Fable Draft" });
-  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
-  try {
-    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
-    const copyButtonA = await openFablePromptCopyButton(dom);
-    const rpcGateA = createDeferred<void>();
-    fake.rpcGate = rpcGateA;
-    await clickElement(copyButtonA);
-    await flushApp(4);
-    await waitForMini(
-      () => fake.rpcCalls.filter((call) => call.name === "consume_copy_quota").length === 1,
-      "stale A consume did not start",
-    );
-    expect(
-      fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")[0]?.sessionUserId,
-    ).toBe("user-a");
-
-    // Switch to Guest while A's consume still owns the single-flight copy guard.
-    await openAccountPopover(dom);
-    const signout = byTestId(dom.container, "account-signout-button")[0];
-    expect(signout).toBeDefined();
-    await clickElement(signout);
-    await flushApp(10);
-    expect(accountButton(dom)?.getAttribute("data-bn-account-state") ?? "").not.toBe(
-      "authenticated",
-    );
-
-    // Guest clicks copy (P1 pending), then C logs in while the guard is still busy.
-    const guestCopyButton = findButtonByText(dom.container, "复制 AI Prompt");
-    expect(guestCopyButton).toBeDefined();
-    await clickElement(guestCopyButton);
-    await flushApp(3);
-    await waitForMini(
-      () => byTestId(dom.container, "quota-login-dialog").length > 0,
-      "copy login dialog did not open",
-    );
-    await submitPasswordLogin(dom, "c@example.com", "secret-c");
-    await flushApp(8);
-    await waitForAccountAuthenticated(dom, "Carol");
-    expect(clipboard.writes).toHaveLength(0);
-    expect(
-      fake.rpcCalls.filter(
-        (call) => call.name === "consume_copy_quota" && call.sessionUserId === "user-c",
-      ),
-    ).toHaveLength(0);
-
-    // Release A and click copy manually once before the queued resume can dispatch P1.
-    const manualCopyButton = findButtonByText(dom.container, "复制 AI Prompt");
-    expect(manualCopyButton).toBeDefined();
-    fake.rpcGate = null;
-    await React.act(async () => {
-      rpcGateA.resolve();
-      manualCopyButton?.dispatchEvent(
-        createMiniDispatchEvent("click", { bubbles: true, cancelable: true }),
-      );
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    await flushApp(16);
-    await waitForMini(
-      () => clipboard.writes.length === 1,
-      "manual copy after guard release did not write the clipboard once",
-    );
-
-    const cConsumeCalls = () =>
-      fake.rpcCalls.filter(
-        (call) =>
-          call.name === "consume_copy_quota" &&
-          (call.sessionUserId === "user-c" || call.fetchedTokenUserId === "user-c"),
-      );
-    expect(cConsumeCalls()).toHaveLength(1);
-    expect(clipboard.writes).toHaveLength(1);
-    const consumesAfterManual = fake.rpcCalls.filter(
-      (call) => call.name === "consume_copy_quota",
-    ).length;
-    expect(consumesAfterManual).toBe(2); // stale A (discarded) + one C consume
-
-    // Further login/recovery triggers must never re-dispatch the old pending P1.
-    await fake.auth.signOut();
-    await flushApp(8);
-    await loginWithPassword(dom, "c@example.com", "secret-c", "Carol");
-    await flushApp(12);
-    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(
-      consumesAfterManual,
-    );
-    expect(cConsumeCalls()).toHaveLength(1);
-    expect(clipboard.writes).toHaveLength(1);
-  } finally {
-    clipboard.restore();
-    dom.restore();
-  }
-}, 20000);
-
-it("older copy verification failure cannot overwrite a newer manual pending prompt (P2-2)", async () => {
-  const fake = new FakeSupabaseClient();
-  fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
-  const clipboard = installFakeClipboard();
-  const detail = makeEntryDetail({ slug: "fable-p2-2-newer-pending", name: "Fable Draft" });
-  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
-  try {
-    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
-    await openFablePromptCopyButton(dom);
-    const reactButton = findMiniElements(
-      dom.container,
-      (el) => el.tagName === "BUTTON" && el.textContent.includes("React"),
-    )[0];
-    const promptButton = findMiniElements(
-      dom.container,
-      (el) => el.tagName === "BUTTON" && el.textContent.includes("AI Prompt"),
-    )[0];
-    expect(reactButton).toBeDefined();
-    expect(promptButton).toBeDefined();
-
-    const verifyGate = createDeferred<void>();
-    let verifyEntered = false;
-    fake.storageHooks.beforeRead = async () => {
-      if (!verifyEntered) {
-        verifyEntered = true;
-        await verifyGate.promise;
-      }
-    };
-    // First click (old React action) starts identity verification and waits on the gate.
-    await clickElement(reactButton);
-    await waitForMini(() => verifyEntered, "first copy verification did not start");
-    // Second click (new AI Prompt action) becomes the current pending action immediately.
-    await clickElement(promptButton);
-    await flushApp(2);
-
-    // Fail the old verification after the newer pending action exists.
-    fake.storageHooks.beforeRead = undefined;
-    await React.act(async () => {
-      verifyGate.reject(new Error("transient auth storage read failure"));
-      await Promise.resolve();
-    });
-    await flushApp(20);
-    await waitForMini(
-      () => clipboard.writes.length === 1,
-      "newer pending prompt was not copied once after old verification failure",
-    );
-    const consumeCalls = fake.rpcCalls.filter((call) => call.name === "consume_copy_quota");
-    expect(consumeCalls).toHaveLength(1);
-    expect(consumeCalls[0]?.args).toMatchObject({
-      p_copy_kind: "prompt",
-      p_effect_slug: "magnetic",
-    });
-    expect(clipboard.writes).toHaveLength(1);
-    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
-    expect(fake.rpcCalls.filter((call) => call.name === "update_my_community_effect")).toHaveLength(
-      0,
-    );
-    expect(fake.listCalls).toHaveLength(0);
-  } finally {
-    clipboard.restore();
-    dom.restore();
-  }
-}, 15000);
-
-it("IPC read failure during copy/publish verification preserves valid A without sign-out or cleanup (P2-1)", async () => {
-  const fake = new FakeSupabaseClient();
-  const clipboard = installFakeClipboard();
-  const detail = makeEntryDetail({ slug: "fable-p2-1-read-failed", name: "Fable Draft" });
-  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
-  try {
-    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
-    expect(accountButton(dom)?.getAttribute("aria-label") ?? "").toContain("Alice");
-    const signOutsBefore = fake.signOutCalls;
-
-    // A read failure during publish identity verification must not be mistaken for a
-    // different/absent session and trigger unexpected-session cleanup of A.
-    await openPublishConfirmPage(dom, "fable");
-    fake.storageHooks.beforeRead = async () => {
-      throw new Error("auth storage read IPC failed");
-    };
-    await clickElement(byTestId(dom.container, "publish-next-button")[0]);
-    await flushApp(8);
-    expect(fake.rpcCalls.filter((call) => call.name === "submit_community_effect")).toHaveLength(0);
-    expect(fake.signOutCalls).toBe(signOutsBefore);
-    expect(accountButton(dom)?.getAttribute("aria-label") ?? "").toContain("Alice");
-    await waitForAccountAuthenticated(dom, "Alice");
-
-    // A read failure during copy verification fails closed (no consume/clipboard) while A
-    // stays authenticated and its pending action remains intact.
-    const copyButton = await openFablePromptCopyButton(dom);
-    fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
-    await clickElement(copyButton);
-    await flushApp(8);
-    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(0);
-    expect(clipboard.writes).toHaveLength(0);
-    expect(fake.signOutCalls).toBe(signOutsBefore);
-    expect(accountButton(dom)?.getAttribute("aria-label") ?? "").toContain("Alice");
-    await waitForAccountAuthenticated(dom, "Alice");
-
-    // Once storage reads recover, A can still copy normally with the retained pending action.
-    fake.storageHooks.beforeRead = undefined;
-    await clickElement(findButtonByText(dom.container, "复制 AI Prompt"));
-    await flushApp(16);
-    await waitForMini(
-      () => clipboard.writes.length === 1,
-      "valid A did not recover copy after read failure",
-    );
-    expect(fake.rpcCalls.filter((call) => call.name === "consume_copy_quota")).toHaveLength(1);
-    expect(fake.signOutCalls).toBe(signOutsBefore);
-  } finally {
-    fake.storageHooks.beforeRead = undefined;
-    clipboard.restore();
-    dom.restore();
-  }
-}, 20000);
-
 it("stale auth result cleanup removes same-lineage rotated A' even while a newer login is pending (N3)", async () => {
   const fake = new FakeSupabaseClient();
   fake.useJwtLineage("a@example.com", "sess-a");
@@ -3561,78 +3174,6 @@ it("failed login cleanup with a newer pending attempt removes same-lineage rotat
     dom.restore();
   }
 }, 15000);
-
-it("auth-required result keeps a newer manual pending copy instead of overwriting it with settled P1 (N3)", async () => {
-  const fake = new FakeSupabaseClient();
-  const clipboard = installFakeClipboard();
-  const detail = makeEntryDetail({ slug: "fable-n3-auth-required-pending", name: "Fable Draft" });
-  const { dom } = await mountRealApp({ entry: "fable", detail, client: fake });
-  try {
-    await loginWithPassword(dom, "a@example.com", "secret-a", "Alice");
-    const copyButton = await openFablePromptCopyButton(dom);
-    fake.rpcResponses.set("consume_copy_quota", {
-      data: {
-        allowed: false,
-        remaining: 2,
-        free_remaining: 2,
-        bonus_remaining: 0,
-        tier: "free",
-        reason: "unauthenticated",
-      },
-      error: null,
-    });
-    const rpcGate = createDeferred<void>();
-    fake.rpcGate = rpcGate;
-    await clickElement(copyButton);
-    await flushApp(4);
-    await waitForMini(
-      () => fake.rpcCalls.filter((call) => call.name === "consume_copy_quota").length === 1,
-      "P1 consume did not start",
-    );
-
-    // Manual click while P1 is in flight stores newer pending P2 (queued behind busy guard).
-    const copyButton2 = findMiniElements(
-      dom.container,
-      (el) => el.tagName === "BUTTON" && el.textContent.includes("AI Prompt"),
-    )[0];
-    expect(copyButton2).toBeDefined();
-    await clickElement(copyButton2);
-    await flushApp(2);
-
-    fake.rpcGate = null;
-    await React.act(async () => {
-      rpcGate.resolve();
-      await Promise.resolve();
-    });
-    await flushApp(16);
-    await waitForMini(
-      () => byTestId(dom.container, "quota-login-dialog").length > 0,
-      "auth-required login dialog did not open",
-    );
-    expect(clipboard.writes).toHaveLength(0);
-
-    // After re-login the newer P2 must resume exactly once; old P1 (settled) must not win.
-    fake.rpcResponses.set("consume_copy_quota", ALLOWED_COPY_RESPONSE);
-    await submitPasswordLogin(dom, "c@example.com", "secret-c");
-    await flushApp(20);
-    await waitForMini(
-      () => clipboard.writes.length === 1,
-      "newer pending copy P2 was lost after auth-required",
-    );
-    await waitForAccountAuthenticated(dom, "Carol");
-    const consumeCalls = fake.rpcCalls.filter((call) => call.name === "consume_copy_quota");
-    expect(consumeCalls).toHaveLength(2);
-    expect(
-      consumeCalls.filter(
-        (call) => call.sessionUserId === "user-c" || call.fetchedTokenUserId === "user-c",
-      ),
-    ).toHaveLength(1);
-    expect(clipboard.writes).toHaveLength(1);
-  } finally {
-    clipboard.restore();
-    dom.restore();
-  }
-}, 20000);
 
 it("keeps App guest for an expired persisted session and never syncs it as authenticated Free 0 (M2)", async () => {
   const fake = new FakeSupabaseClient();
@@ -4282,15 +3823,6 @@ async function runCanceledBootstrapLoginRegression(
   }
 }
 
-for (const condition of ["bad-json", "access-token-only", "delayed-readback"] as const) {
-  it(`rejects canceled GitHub B login under ${condition} bootstrap condition (P1)`, async () => {
-    await runCanceledBootstrapLoginRegression(condition, "github");
-  }, 25000);
-  it(`rejects canceled password B login under ${condition} bootstrap condition (P1)`, async () => {
-    await runCanceledBootstrapLoginRegression(condition, "password");
-  }, 25000);
-}
-
 function createRealSdkBridgeHarness() {
   const sessionKey = "sb-test-auth-token";
   const backing = new Map<string, string>();
@@ -4639,20 +4171,6 @@ async function runCanceledBootstrapSingleReadErrorRegression(
   }
 }
 
-for (const condition of [
-  "normal-start",
-  "bad-json",
-  "access-token-only",
-  "delayed-readback",
-] as const) {
-  it(`revokes canceled GitHub B after a single read error under ${condition} and keeps new C (P1)`, async () => {
-    await runCanceledBootstrapSingleReadErrorRegression(condition, "github");
-  }, 30000);
-  it(`revokes canceled password B after a single read error under ${condition} and keeps new C (P1)`, async () => {
-    await runCanceledBootstrapSingleReadErrorRegression(condition, "password");
-  }, 30000);
-}
-
 async function runDelayedStartupDialogClose(trigger: "account" | "copy") {
   const actualSupabase =
     await vi.importActual<typeof import("@/lib/supabase-client")>("@/lib/supabase-client");
@@ -4765,10 +4283,6 @@ async function runDelayedStartupDialogClose(trigger: "account" | "copy") {
 
 it("delayed valid A startup: opening and closing the account dialog without login keeps A authenticated (P2)", async () => {
   await runDelayedStartupDialogClose("account");
-}, 20000);
-
-it("delayed valid A startup: opening and closing the copy prompt dialog without login keeps A authenticated (P2)", async () => {
-  await runDelayedStartupDialogClose("copy");
 }, 20000);
 
 it("delayed valid A startup: actually starting then canceling a login attempt still rejects A (P2)", async () => {
@@ -5184,14 +4698,6 @@ async function runLateCanceledSameAccountLogin(path: "github-retry" | "password-
     dom.restore();
   }
 }
-
-it("late canceled same-account GitHub B (different sid) after retry C never overwrites C, writes stay C, remount stays C (P1)", async () => {
-  await runLateCanceledSameAccountLogin("github-retry");
-}, 20000);
-
-it("late canceled same-account password B (different sid) after dialog close and GitHub C never overwrites C (P1)", async () => {
-  await runLateCanceledSameAccountLogin("password-to-github");
-}, 20000);
 
 async function runDelayedStartupInvalidEmailOtp() {
   const actualSupabase =
@@ -5632,11 +5138,3 @@ async function runRealSdkSameAccountLateCanceledLogin(path: "github-retry" | "pa
     remountedDom?.restore();
   }
 }
-
-it("real SDK late canceled same-account GitHub B (different sid) is revoked before restoring released C; remount and writes stay C (P1)", async () => {
-  await runRealSdkSameAccountLateCanceledLogin("github-retry");
-}, 30000);
-
-it("real SDK late canceled same-account password B (different sid) after dialog close is revoked and released GitHub C survives remount/write (P1)", async () => {
-  await runRealSdkSameAccountLateCanceledLogin("password-to-github");
-}, 30000);

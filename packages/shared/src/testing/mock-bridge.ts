@@ -1795,6 +1795,45 @@ export function createMockBowerHostBridge(options?: {
       getBlobUrl: (sha256, sessionKey) => buildBlobUrl(sha256, sessionKey),
       getThumbUrl: (sha256, size, sessionKey) => buildThumbUrl(sha256, size, sessionKey),
     },
+    officialView: {
+      getStatus: async () => ({ phase: "idle" }),
+      load: async () => ({ phase: "ready" }),
+      setBounds: async () => undefined,
+      setHostState: async () => undefined,
+      navigateHash: async () => undefined,
+      retry: async () => ({ phase: "ready" }),
+      openExternal: async () => undefined,
+      clearSession: async () => ({ phase: "idle" }),
+      onStateChange: () => () => undefined,
+      onPaletteRequested: () => () => undefined,
+      onExternalLink: () => () => undefined,
+    },
+    catalog: {
+      getStatus: async () => ({
+        snapshot: null,
+        lastCheckedAt: null,
+        lastError: null,
+        refreshing: false,
+        revision: 0,
+      }),
+      refresh: async () => ({
+        snapshot: null,
+        lastCheckedAt: null,
+        lastError: null,
+        refreshing: false,
+        revision: 0,
+      }),
+      touch: async () => ({
+        snapshot: null,
+        lastCheckedAt: null,
+        lastError: null,
+        refreshing: false,
+        revision: 0,
+      }),
+      getDetail: async () => null,
+      getMedia: async () => null,
+      onStatusChange: () => () => undefined,
+    },
   };
 
   return {

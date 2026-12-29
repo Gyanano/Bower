@@ -170,6 +170,27 @@ export const IPC_CHANNELS = {
     cancelOAuth: "bower:auth:cancelOAuth",
     openExternalUrl: "bower:auth:openExternalUrl",
   },
+  officialView: {
+    getStatus: "bower:officialView:getStatus",
+    load: "bower:officialView:load",
+    setBounds: "bower:officialView:setBounds",
+    setHostState: "bower:officialView:setHostState",
+    navigateHash: "bower:officialView:navigateHash",
+    retry: "bower:officialView:retry",
+    openExternal: "bower:officialView:openExternal",
+    clearSession: "bower:officialView:clearSession",
+    stateChanged: "bower:officialView:stateChanged",
+    paletteRequested: "bower:officialView:paletteRequested",
+    externalLink: "bower:officialView:externalLink",
+  },
+  catalog: {
+    getStatus: "bower:catalog:getStatus",
+    refresh: "bower:catalog:refresh",
+    touch: "bower:catalog:touch",
+    getDetail: "bower:catalog:getDetail",
+    getMedia: "bower:catalog:getMedia",
+    statusChanged: "bower:catalog:statusChanged",
+  },
 } as const;
 
 const MEDIA_SESSION_KEY_REGEX = /^[1-9][0-9]*-[0-9a-f]{12}$/;

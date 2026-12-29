@@ -24,6 +24,10 @@ import {
   BatchUpdateInspirationDimensionsInputSchema,
   BowerError,
   CancelAiJobInputSchema,
+  CatalogGetDetailInputSchema,
+  CatalogGetMediaInputSchema,
+  CatalogRefreshInputSchema,
+  CatalogTouchInputSchema,
   ClearDemoBoardInputSchema,
   CompileComponentPreviewInputSchema,
   CreateBoardInputSchema,
@@ -51,6 +55,11 @@ import {
   ListInspirationsQuerySchema,
   normalizeBowerPlatform,
   normalizeHttpOrigin,
+  OfficialViewBoundsSchema,
+  OfficialViewLoadInputSchema,
+  OfficialViewNavigateHashInputSchema,
+  OfficialViewOpenExternalInputSchema,
+  OfficialViewSetHostStateInputSchema,
   OpenExternalInputSchema,
   OpenVaultInputSchema,
   type PerfDiagnostics,
@@ -98,9 +107,11 @@ import {
 } from "./auth-storage.js";
 import type { DesktopStartupState } from "./bootstrap.js";
 import type { BridgeCredentialsStore } from "./bridge-credentials.js";
+import type { CatalogService } from "./catalog-service.js";
 import { exportComponentBundle } from "./component-export.js";
 import type { ExtensionBridgeServer } from "./extension-bridge.js";
 import { defaultVideoPosterExtractor } from "./media-probe.js";
+import type { OfficialEffectsViewController } from "./official-view.js";
 import type { MainPerfTracker } from "./perf-diagnostics.js";
 import { PreviewCompiler, resolveSandboxAssetsDir } from "./preview-compiler.js";
 import type { DeepLinkRouter } from "./protocol.js";
@@ -181,6 +192,8 @@ export function registerIpcHandlers(deps: {
   oauthManager?: OAuthLoopbackManager;
   configuredSupabaseOrigin?: string | null;
   onThemeUpdated?: (state: AppThemeState) => void;
+  catalogService?: CatalogService;
+  officialEffectsViewController?: OfficialEffectsViewController;
 }): void {
   const {
     vaultManager,
@@ -203,7 +216,23 @@ export function registerIpcHandlers(deps: {
     oauthManager,
     configuredSupabaseOrigin,
     onThemeUpdated,
+    catalogService,
+    officialEffectsViewController,
   } = deps;
+
+  const requireOfficialView = (): OfficialEffectsViewController => {
+    if (!officialEffectsViewController) {
+      throw new BowerError("OFFICIAL_VIEW_UNAVAILABLE", "Official effects view is not initialized");
+    }
+    return officialEffectsViewController;
+  };
+
+  const requireCatalogService = (): CatalogService => {
+    if (!catalogService) {
+      throw new BowerError("CATALOG_UNAVAILABLE", "Catalog cache service is not initialized");
+    }
+    return catalogService;
+  };
 
   let fallbackAiSettings: AiSettings = AiSettingsSchema.parse({});
   const fallbackAiConfigMutex = new AsyncMutex();
@@ -1221,5 +1250,64 @@ export function registerIpcHandlers(deps: {
       );
     }
     await shell.openExternal(safeUrl);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.officialView.getStatus, () => requireOfficialView().getStatus());
+
+  registerTrackedIpc(IPC_CHANNELS.officialView.load, async (_event, rawInput) => {
+    const input = OfficialViewLoadInputSchema.parse(rawInput);
+    return requireOfficialView().load(input);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.officialView.setBounds, async (_event, rawInput) => {
+    const bounds = OfficialViewBoundsSchema.parse(rawInput);
+    await requireOfficialView().setBounds(bounds);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.officialView.setHostState, async (_event, rawInput) => {
+    const input = OfficialViewSetHostStateInputSchema.parse(rawInput);
+    await requireOfficialView().setHostState(input);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.officialView.navigateHash, async (_event, rawInput) => {
+    const input = OfficialViewNavigateHashInputSchema.parse(rawInput);
+    await requireOfficialView().navigateHash(input.slug);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.officialView.retry, async () => requireOfficialView().retry());
+
+  registerTrackedIpc(IPC_CHANNELS.officialView.openExternal, async (_event, rawInput) => {
+    const input = OfficialViewOpenExternalInputSchema.parse(rawInput);
+    await requireOfficialView().openExternal(input.url);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.officialView.clearSession, async () =>
+    requireOfficialView().clearSession(),
+  );
+
+  registerTrackedIpc(IPC_CHANNELS.catalog.getStatus, async () => {
+    const catalog = requireCatalogService();
+    await catalog.initialize();
+    return catalog.getStatus();
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.catalog.refresh, async (_event, rawInput) => {
+    const input = CatalogRefreshInputSchema.parse(rawInput ?? {});
+    return requireCatalogService().refresh(input);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.catalog.touch, async (_event, rawInput) => {
+    const input = CatalogTouchInputSchema.parse(rawInput);
+    return requireCatalogService().touch(input.source);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.catalog.getDetail, async (_event, rawInput) => {
+    const input = CatalogGetDetailInputSchema.parse(rawInput);
+    return requireCatalogService().getDetail(input.slug);
+  });
+
+  registerTrackedIpc(IPC_CHANNELS.catalog.getMedia, async (_event, rawInput) => {
+    const input = CatalogGetMediaInputSchema.parse(rawInput);
+    return requireCatalogService().getMedia(input.slug, input.kind);
   });
 }

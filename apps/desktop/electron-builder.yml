@@ -28,6 +28,7 @@ compression: normal
 files:
   - dist/**/*
   - package.json
+  - UPGRADE-NOTES.md
   - "!**/*.map"
 
 extraResources:
