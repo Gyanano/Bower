@@ -26,7 +26,7 @@ const PATTERN_B64 = [
   "ZXhwb3J0IGRlZmF1bHQgZnVuY3Rpb24gRG90UGhhc2U=",
   "ZXhwb3J0IGRlZmF1bHQgZnVuY3Rpb24gU3RhY2tlZFRvYXN0cw==",
   "ZXhwb3J0IGRlZmF1bHQgZnVuY3Rpb24gRGVjb2RlVGV4dA==",
-  "ZXhwb3J0IGRlZmF1bHQgZnVuY3Rpb24gVW5kb1NlYWw=",
+  "ZXhwb3J0IGRlZmF1bHQgZnVuY3Rpb24gVW5kb1NlYW0=",
   "ZXhwb3J0IGRlZmF1bHQgZnVuY3Rpb24gU3Bhbk1lYXN1cmU=",
   "5puy57q/55qE5omL5oSf",
   "5oyJ5L2P5Lul5Yig6Zmk",
@@ -126,7 +126,7 @@ function scanBuffer(filePath, buf, hits) {
   scanDecodedBuffer(filePath, buf, hits);
 }
 
-function scanZipBuffer(filePath, buf, hits) {
+function scanZipBuffer(filePath, buf, hits, stats) {
   if (buf.length < 22) return;
   let eocd = -1;
   const minOffset = Math.max(0, buf.length - 22 - 0xffff);
@@ -163,11 +163,22 @@ function scanZipBuffer(filePath, buf, hits) {
     const compressed = buf.subarray(dataStart, dataEnd);
     let data;
     if (method === 0) {
+      if (compressed.byteLength > MAX_DECOMPRESSED_BYTES) {
+        stats.skippedLarge += 1;
+        continue;
+      }
       data = compressed;
     } else if (method === 8) {
       try {
         data = zlib.inflateRawSync(compressed, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
-      } catch {
+      } catch (err) {
+        if (err && err.code === "ERR_BUFFER_TOO_LARGE") {
+          stats.skippedLarge += 1;
+        }
+        continue;
+      }
+      if (data.byteLength > MAX_DECOMPRESSED_BYTES) {
+        stats.skippedLarge += 1;
         continue;
       }
     } else {
@@ -194,7 +205,7 @@ function scanArchiveBuffer(filePath, buf, hits, stats) {
   }
   if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b) {
     scanBuffer(filePath, buf, hits);
-    scanZipBuffer(filePath, buf, hits);
+    scanZipBuffer(filePath, buf, hits, stats);
     return;
   }
   scanBuffer(filePath, buf, hits);
