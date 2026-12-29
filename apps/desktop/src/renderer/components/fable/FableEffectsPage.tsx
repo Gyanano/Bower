@@ -13,8 +13,9 @@ import {
   useMySubmissions,
 } from "@/components/fable/MySubmissions";
 import { OfflineEffectsGallery } from "@/components/fable/OfflineEffectsGallery";
+import { cssRectToDipBounds, mergeCatalogStatus } from "@/lib/fable-effects-helpers";
 import { getHostBridge, hasHostBridge } from "@/lib/host-bridge";
-import { useOverlayCount, useOverlayLayer } from "@/lib/overlay-stack";
+import { overlayStack, useOverlayCount, useOverlayLayer } from "@/lib/overlay-stack";
 import type { QuotaState } from "@/lib/quota-state";
 
 export type FableEffectsTone = "success" | "error" | "info";
@@ -82,7 +83,7 @@ function SourceRow({
   onClick,
 }: {
   label: string;
-  count?: number;
+  count?: number | string;
   unread?: number;
   active: boolean;
   onClick: () => void;
@@ -150,7 +151,7 @@ export function FableEffectsPage({
   );
 
   React.useEffect(() => {
-    if (catalogStatus) setStatus(catalogStatus);
+    if (catalogStatus) setStatus((prev) => mergeCatalogStatus(prev, catalogStatus));
   }, [catalogStatus]);
 
   React.useEffect(() => {
@@ -163,11 +164,11 @@ export function FableEffectsPage({
     void bridge.catalog
       .getStatus()
       .then((next) => {
-        if (active) setStatus(next);
+        if (active) setStatus((prev) => mergeCatalogStatus(prev, next));
       })
       .catch(() => undefined);
     const unsubscribeCatalog = bridge.catalog.onStatusChange((next) => {
-      if (active) setStatus(next);
+      if (active) setStatus((prev) => mergeCatalogStatus(prev, next));
     });
     void bridge.officialView
       .getStatus()
@@ -273,6 +274,33 @@ export function FableEffectsPage({
   const isOfficialEffectsRoute = showOfficial;
 
   React.useEffect(() => {
+    if (!isOfficialEffectsRoute) {
+      overlayStack.setOfficialFocusContextProvider(null);
+      return;
+    }
+    const routeKey = officialState.url ?? officialState.phase;
+    const navSeq = officialState.navSeq ?? 0;
+    overlayStack.setOfficialFocusContextProvider(() => ({
+      routeKey,
+      navSeq,
+      focusOfficialView: () => {
+        if (bridge?.officialView) {
+          void bridge.officialView.focus().catch(() => undefined);
+        }
+      },
+    }));
+    return () => {
+      overlayStack.setOfficialFocusContextProvider(null);
+    };
+  }, [
+    bridge,
+    isOfficialEffectsRoute,
+    officialState.navSeq,
+    officialState.phase,
+    officialState.url,
+  ]);
+
+  React.useEffect(() => {
     if (!bridge?.officialView) return;
     const hostKey = `${isOfficialEffectsRoute ? "1" : "0"}:${overlayCount}`;
     if (lastReportedHostRef.current === hostKey) return;
@@ -299,16 +327,16 @@ export function FableEffectsPage({
     }
     const el = containerRef.current;
     if (!el) return;
+    let active = true;
     let raf = 0;
+    let zoomRequest = 0;
+    let zoomFactor = 1;
+    let mediaQuery: MediaQueryList | null = null;
     const report = () => {
       raf = 0;
+      if (!active) return;
       const rect = el.getBoundingClientRect();
-      const bounds = {
-        x: Math.round(rect.left),
-        y: Math.round(rect.top),
-        width: Math.max(0, Math.round(rect.width)),
-        height: Math.max(0, Math.round(rect.height)),
-      };
+      const bounds = cssRectToDipBounds(rect, zoomFactor);
       const key = `${bounds.x}:${bounds.y}:${bounds.width}:${bounds.height}`;
       const valid = bounds.width > 0 && bounds.height > 0;
       setContainerRectValid((prev) => (prev === valid ? prev : valid));
@@ -317,26 +345,73 @@ export function FableEffectsPage({
       void bridge.officialView.setBounds(bounds).catch(() => undefined);
     };
     const schedule = () => {
-      if (raf) return;
+      if (!active || raf) return;
       if (typeof requestAnimationFrame === "function") {
         raf = requestAnimationFrame(report);
       } else {
         report();
       }
     };
+    const refreshZoom = () => {
+      if (typeof bridge.app?.getZoomFactor !== "function") {
+        schedule();
+        return;
+      }
+      const token = ++zoomRequest;
+      void bridge.app
+        .getZoomFactor()
+        .then((factor) => {
+          if (!active || token !== zoomRequest) return;
+          const next = Number.isFinite(factor) && factor > 0 ? factor : 1;
+          if (next !== zoomFactor) {
+            zoomFactor = next;
+            lastReportedBoundsRef.current = "";
+          }
+          schedule();
+        })
+        .catch(() => {
+          if (active) schedule();
+        });
+    };
+    const armZoomWatch = () => {
+      if (!active || typeof window === "undefined" || typeof window.matchMedia !== "function") {
+        return;
+      }
+      try {
+        mediaQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+        mediaQuery.addEventListener?.("change", onZoomChange, { once: true });
+      } catch {
+        mediaQuery = null;
+      }
+    };
+    const onZoomChange = () => {
+      refreshZoom();
+      schedule();
+      armZoomWatch();
+    };
+    const onResize = () => {
+      refreshZoom();
+      schedule();
+    };
+    refreshZoom();
     schedule();
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
       observer = new ResizeObserver(schedule);
       observer.observe(el);
     }
-    window.addEventListener("resize", schedule);
+    window.addEventListener("resize", onResize);
     window.addEventListener("scroll", schedule, true);
+    window.visualViewport?.addEventListener("resize", onResize);
+    armZoomWatch();
     return () => {
+      active = false;
       if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
       observer?.disconnect();
-      window.removeEventListener("resize", schedule);
+      mediaQuery?.removeEventListener?.("change", onZoomChange);
+      window.removeEventListener("resize", onResize);
       window.removeEventListener("scroll", schedule, true);
+      window.visualViewport?.removeEventListener("resize", onResize);
     };
   }, [bridge, showOfficial]);
 
@@ -429,7 +504,7 @@ export function FableEffectsPage({
           <nav aria-label="特效筛选">
             <SourceRow
               label="全部特效"
-              count={status.snapshot?.total ?? 0}
+              count={status.snapshot ? status.snapshot.total : "—"}
               active={source === "all"}
               onClick={() => goSource("all")}
             />

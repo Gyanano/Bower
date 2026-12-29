@@ -1165,6 +1165,7 @@ export const OfficialViewStateSchema = z.strictObject({
   url: z.string().max(2048).optional(),
   reason: z.string().max(200).optional(),
   attempt: z.number().int().min(0).optional(),
+  navSeq: z.number().int().min(0).optional(),
 });
 export type OfficialViewState = z.infer<typeof OfficialViewStateSchema>;
 

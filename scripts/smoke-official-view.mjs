@@ -45,6 +45,7 @@ async function buildBundles() {
     entryPoints: {
       "official-view": path.join(desktopDir, "src/main/official-view.ts"),
       "catalog-service": path.join(desktopDir, "src/main/catalog-service.ts"),
+      "fable-effects-helpers": path.join(desktopDir, "src/renderer/lib/fable-effects-helpers.ts"),
     },
     outdir: bundleDir,
     outExtension: { ".js": ".cjs" },
@@ -75,6 +76,9 @@ function writeHostHtml() {
 <html><head><meta charset="utf-8"><title>smoke host</title></head>
 <body style="background:#121315;color:#f1f3f5">
 <div id="palette" data-open="false">palette</div>
+<button id="smoke-outer-trigger" type="button" style="position:fixed;left:0;top:0;z-index:1">outer</button>
+<input id="smoke-host-input" type="text" aria-label="smoke host input" style="position:fixed;left:0;top:28px;z-index:1" />
+<div id="official-slot" style="position:fixed;left:32px;top:44px;width:300px;height:200px;pointer-events:none"></div>
 <script src="./bundle/overlay-stack.js"></script>
 <script>
 window.__smoke = { hostKey: 0, paletteCount: 0, paletteOpen: false, paletteClosed: 0, escaped: [], nestedCount: 0 };
@@ -133,6 +137,7 @@ const { app, BrowserWindow, WebContentsView, session, shell } = require("electro
 const fs = require("node:fs");
 const path = require("node:path");
 const { OfficialEffectsViewController } = require(${JSON.stringify(path.join(bundleDir, "official-view.cjs"))});
+const { cssRectToDipBounds } = require(${JSON.stringify(path.join(bundleDir, "fable-effects-helpers.cjs"))});
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const step = (name, extra) => {
@@ -149,7 +154,7 @@ if (USER_DATA) {
   app.setPath("userData", USER_DATA);
 }
 
-function createHarness() {
+function createHarness(harnessOptions = {}) {
   const states = [];
   const externalLinks = [];
   let paletteRequests = 0;
@@ -167,6 +172,7 @@ function createHarness() {
     getSession: (partition, options) => session.fromPartition(partition, { cache: options ? options.cache === true : false }),
     createView: (options) => {
       capturedView = new WebContentsView(options);
+      if (typeof harnessOptions.onView === "function") harnessOptions.onView(capturedView);
       return capturedView;
     },
     focusHost: () => { win.webContents.focus(); },
@@ -221,6 +227,15 @@ async function inspectProduction(harness) {
       textSample: (document.body.innerText || '').slice(0, 400),
       embedData: document.querySelector('[data-embed]') ? document.querySelector('[data-embed]').getAttribute('data-embed') : null,
       cardCount: document.querySelectorAll('[data-effect]').length,
+      embeddedAccount: (() => {
+        const root = document.querySelector('[data-testid="embed-account"]');
+        const quota = document.querySelector('[data-testid="embed-quota"]');
+        return {
+          text: root ? root.innerText : null,
+          signedOutCount: root ? ((root.innerText || '').match(/未登录官网账号/g) || []).length : -1,
+          quotaDisplay: quota ? getComputedStyle(quota).display : null,
+        };
+      })(),
       sandboxedFramesInDom: [...document.querySelectorAll('iframe')].map((f) => f.getAttribute('sandbox')),
     };
   })()\`);
@@ -276,6 +291,46 @@ async function runJourney() {
     result.checks.darkBackground = initial.bodyBackground === "rgb(18, 19, 21)";
     result.checks.embedRoute = initial.href.startsWith("https://bower.gyanano.com/tools?embed=1&lang=zh");
     result.checks.renderedCards = initial.cardCount > 0;
+    result.checks.signedOutLabelMerged =
+      initial.embeddedAccount &&
+      initial.embeddedAccount.signedOutCount === 1 &&
+      initial.embeddedAccount.quotaDisplay === "none";
+    try {
+      result.checks.overlayFocus = await harness.win.webContents.executeJavaScript(\`(() => {
+        const stack = new BowerOverlaySmoke.OverlayStack({ isDocumentFocused: () => true });
+        const outer = document.getElementById('smoke-outer-trigger');
+        outer.focus();
+        stack.push({ id: 'smoke-settings', onEscape: function() {} });
+        const inner = document.createElement('button');
+        inner.id = 'smoke-quick-trigger';
+        inner.textContent = 'quick';
+        document.body.appendChild(inner);
+        inner.focus();
+        stack.push({ id: 'smoke-quick', onEscape: function() {} });
+        stack.handleEscapeForTest();
+        stack.remove('smoke-quick');
+        const nestedActive = document.activeElement && document.activeElement.id;
+        stack.remove('smoke-settings');
+        inner.remove();
+        let officialCallbacks = 0;
+        const officialStack = new BowerOverlaySmoke.OverlayStack({ isDocumentFocused: () => false });
+        officialStack.setOfficialFocusContextProvider(() => ({
+          routeKey: '/tools?embed=1',
+          navSeq: 7,
+          focusOfficialView: () => { officialCallbacks += 1; },
+        }));
+        officialStack.push({ id: 'official-palette', onEscape: function() {} });
+        officialStack.handleEscapeForTest();
+        officialStack.remove('official-palette');
+        return { nestedActive: nestedActive, nestedRestored: nestedActive === 'smoke-quick-trigger', officialCallbacks: officialCallbacks };
+      })()\`);
+      result.checks.overlayFocusPassed =
+        result.checks.overlayFocus.nestedRestored === true &&
+        result.checks.overlayFocus.officialCallbacks === 1;
+    } catch (err) {
+      result.checks.overlayFocusError = String(err);
+      result.checks.overlayFocusPassed = false;
+    }
 
     // Host focus Ctrl+K opens exactly one palette; nested Escape closes one layer at a time.
     await harness.win.webContents.sendInputEvent({ type: "keyDown", keyCode: "K", modifiers: ["control"] });
@@ -394,6 +449,142 @@ async function runJourney() {
     }
 
     step("journey:palettes", { main: result.checks.mainFramePaletteDelta, sandbox: result.checks.sandboxFramePaletteDelta });
+
+    // P1-4 focus restoration: slider / sandbox focused before Ctrl+K-like overlay hide must be focused again.
+    try {
+      await harness.win.show();
+      await harness.win.focus();
+      await sleep(250);
+      const sliderInfo = await harness.view.webContents.executeJavaScript(\`(() => {
+        const el = document.querySelector('input[type="range"]');
+        if (!el) return null;
+        el.focus();
+        return { value: el.value, active: document.activeElement === el };
+      })()\`);
+      await harness.win.webContents.executeJavaScript("document.getElementById('smoke-host-input').focus()");
+      await harness.controller.setHostState({ isOfficialEffectsRoute: true, openHostOverlayCount: 1 });
+      await harness.controller.focus();
+      await harness.controller.setHostState({ isOfficialEffectsRoute: true, openHostOverlayCount: 0 });
+      await sleep(250);
+      const restoredSlider = await harness.view.webContents.executeJavaScript(\`(() => {
+        const a = document.activeElement;
+        return { tag: a && a.tagName, type: a && a.type, value: a && a.value, hasFocus: document.hasFocus() };
+      })()\`);
+      const beforeKeyValue = restoredSlider.value;
+      let arrowError = null;
+      try {
+        const dbg = harness.view.webContents.debugger;
+        if (!dbg.isAttached()) dbg.attach("1.3");
+        await dbg.sendCommand("Input.dispatchKeyEvent", {
+          type: "rawKeyDown",
+          key: "ArrowRight",
+          code: "ArrowRight",
+          windowsVirtualKeyCode: 39,
+          nativeVirtualKeyCode: 39,
+        });
+        await dbg.sendCommand("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: "ArrowRight",
+          code: "ArrowRight",
+          windowsVirtualKeyCode: 39,
+          nativeVirtualKeyCode: 39,
+        });
+        await sleep(200);
+        dbg.detach();
+      } catch (err) {
+        arrowError = String(err);
+        harness.view.webContents.sendInputEvent({ type: "keyDown", keyCode: "Right" });
+        harness.view.webContents.sendInputEvent({ type: "keyUp", keyCode: "Right" });
+        await sleep(200);
+      }
+      const afterKeyValue = await harness.view.webContents.executeJavaScript("document.activeElement && document.activeElement.value");
+      result.checks.sliderFocusRestore = {
+        sliderFound: Boolean(sliderInfo),
+        initialActive: Boolean(sliderInfo && sliderInfo.active),
+        restored: restoredSlider,
+        webFocused: harness.view.webContents.isFocused(),
+        hostFocused: harness.win.webContents.isFocused(),
+        viewVisible: harness.view.getVisible(),
+        beforeKeyValue: beforeKeyValue,
+        afterKeyValue: afterKeyValue,
+        arrowError: arrowError,
+      };
+      result.checks.sliderFocusRestorePassed = Boolean(
+        sliderInfo && sliderInfo.active &&
+        restoredSlider.hasFocus === true &&
+        restoredSlider.type === "range" &&
+        afterKeyValue !== beforeKeyValue &&
+        harness.view.webContents.isFocused() === true
+      );
+      const mainFrame = harness.view.webContents.mainFrame;
+      const frames = typeof mainFrame.framesInSubtree === "function" ? mainFrame.framesInSubtree : mainFrame.frames;
+      const sandboxFrame = [...frames].find((f) => String(f.url).startsWith("https://bower-sandbox.vercel.app/e/")) || null;
+      let sandboxFocus = { frameFound: Boolean(sandboxFrame) };
+      if (sandboxFrame && iframe) {
+        const target = await sandboxFrame.executeJavaScript(\`(() => {
+          const el = document.querySelector('button, a[href], [tabindex="0"]');
+          if (!el) return null;
+          el.focus();
+          const r = el.getBoundingClientRect();
+          return {
+            x: r.x + r.width / 2,
+            y: r.y + r.height / 2,
+            tag: el.tagName,
+            activeTag: document.activeElement && document.activeElement.tagName,
+            hasFocus: document.hasFocus(),
+          };
+        })()\`);
+        if (target) {
+          let before = target;
+          if (!target.hasFocus) {
+            const freshIframeRect = await harness.view.webContents.executeJavaScript(
+              "(() => { const r = document.querySelector('iframe').getBoundingClientRect(); return { x: r.x, y: r.y }; })()",
+            );
+            const sx = Math.round(freshIframeRect.x + target.x);
+            const sy = Math.round(freshIframeRect.y + target.y);
+            harness.view.webContents.sendInputEvent({ type: "mouseDown", x: sx, y: sy, button: "left", clickCount: 1 });
+            harness.view.webContents.sendInputEvent({ type: "mouseUp", x: sx, y: sy, button: "left", clickCount: 1 });
+            await sleep(300);
+            before = await sandboxFrame.executeJavaScript(
+              "({ activeTag: document.activeElement && document.activeElement.tagName, hasFocus: document.hasFocus() })",
+            );
+          }
+          await harness.win.webContents.executeJavaScript("document.getElementById('smoke-host-input').focus()");
+          await harness.controller.setHostState({ isOfficialEffectsRoute: true, openHostOverlayCount: 1 });
+          await harness.controller.focus();
+          await harness.controller.setHostState({ isOfficialEffectsRoute: true, openHostOverlayCount: 0 });
+          await sleep(300);
+          const after = await sandboxFrame.executeJavaScript(
+            "({ activeTag: document.activeElement && document.activeElement.tagName, hasFocus: document.hasFocus() })",
+          );
+          sandboxFocus = {
+            frameFound: true,
+            target: { tag: target.tag, x: target.x, y: target.y },
+            before: before,
+            after: after,
+            webFocused: harness.view.webContents.isFocused(),
+            hostFocused: harness.win.webContents.isFocused(),
+            viewVisible: harness.view.getVisible(),
+          };
+        }
+      }
+      result.checks.sandboxFocusRestore = sandboxFocus;
+      result.checks.sandboxFocusRestorePassed = Boolean(
+        sandboxFocus.target &&
+        sandboxFocus.before &&
+        sandboxFocus.before.activeTag === sandboxFocus.target.tag &&
+        sandboxFocus.before.hasFocus === true &&
+        sandboxFocus.after &&
+        sandboxFocus.after.activeTag === sandboxFocus.target.tag &&
+        sandboxFocus.after.hasFocus === true &&
+        sandboxFocus.webFocused === true
+      );
+    } catch (err) {
+      result.checks.focusRestoreError = String(err);
+      result.checks.sliderFocusRestorePassed = false;
+      result.checks.sandboxFocusRestorePassed = false;
+    }
+
     // Exercise the copy flow path on the production page (logged out -> login prompt only, no charge).
     try {
       result.checks.copyClick = await harness.view.webContents.executeJavaScript(\`(() => {
@@ -443,6 +634,49 @@ async function runJourney() {
       }
     }
 
+    // Host zoomFactor DIP boundary conversion and live WebContentsView bounds sync.
+    try {
+      const previousBounds = harness.view.getBounds();
+      const zoomChecks = [];
+      for (const factor of [1.25, 0.8]) {
+        harness.win.webContents.setZoomFactor(factor);
+        await sleep(250);
+        const rect = await harness.win.webContents.executeJavaScript("(() => { const r = document.getElementById('official-slot').getBoundingClientRect(); return { left: r.left, top: r.top, width: r.width, height: r.height }; })()");
+        const zoomFactor = harness.win.webContents.getZoomFactor();
+        const bounds = cssRectToDipBounds(rect, zoomFactor);
+        await harness.controller.setBounds(bounds);
+        await sleep(100);
+        const viewBounds = harness.view.getBounds();
+        zoomChecks.push({
+          factor: factor,
+          zoomFactor: zoomFactor,
+          rect: rect,
+          bounds: bounds,
+          viewBounds: viewBounds,
+          matches:
+            viewBounds.x === bounds.x &&
+            viewBounds.y === bounds.y &&
+            viewBounds.width === bounds.width &&
+            viewBounds.height === bounds.height,
+        });
+      }
+      harness.win.webContents.setZoomFactor(1);
+      await sleep(150);
+      await harness.controller.setBounds(previousBounds);
+      await sleep(80);
+      result.checks.zoomDIPBounds = zoomChecks;
+      result.checks.zoomDIPBoundsPassed = zoomChecks.every(
+        (entry) =>
+          entry.matches &&
+          entry.zoomFactor === entry.factor &&
+          entry.bounds.width === Math.round(entry.rect.width * entry.factor) &&
+          entry.bounds.height === Math.round(entry.rect.height * entry.factor),
+      );
+    } catch (err) {
+      result.checks.zoomDIPBoundsError = String(err);
+      result.checks.zoomDIPBoundsPassed = false;
+    }
+
     await harness.controller.dispose();
     step("journey:disposed");
     result.checks.sentinelRemovedAfterGraceful = !fs.existsSync(path.join(USER_DATA, "official-view.crash-sentinel.json"));
@@ -473,7 +707,13 @@ async function runJourney() {
 
     result.checks.partitionDir = path.join(USER_DATA, "Partitions", "bower-web");
     result.checks.partitionExists = fs.existsSync(result.checks.partitionDir);
-    result.ok = true;
+    result.checks.p1FocusAndPolishPassed =
+      result.checks.signedOutLabelMerged === true &&
+      result.checks.overlayFocusPassed === true &&
+      result.checks.sliderFocusRestorePassed === true &&
+      result.checks.sandboxFocusRestorePassed === true &&
+      result.checks.zoomDIPBoundsPassed === true;
+    result.ok = result.checks.p1FocusAndPolishPassed === true;
   } catch (err) {
     result.error = String(err && err.stack ? err.stack : err);
   }
@@ -524,9 +764,245 @@ async function runVisitOrRestart() {
   return result;
 }
 
+function createFaultControl() {
+  return { mode: "real", pending: [], dbgs: [], enablers: [] };
+}
+
+function attachFaultInjector(control) {
+  return function attach(view) {
+    const dbg = view.webContents.debugger;
+    try {
+      if (!dbg.isAttached()) dbg.attach("1.3");
+    } catch {}
+    control.dbgs.push(dbg);
+    dbg.on("message", async (_event, method, params) => {
+      if (method !== "Fetch.requestPaused") return;
+      if (control.mode === "hold") {
+        control.pending.push({ dbg: dbg, requestId: params.requestId });
+        return;
+      }
+      try {
+        if (control.mode === "503") {
+          await dbg.sendCommand("Fetch.fulfillRequest", {
+            requestId: params.requestId,
+            responseCode: 503,
+            responsePhrase: "Service Unavailable",
+            responseHeaders: [
+              { name: "Content-Type", value: "text/html; charset=utf-8" },
+              { name: "Cache-Control", value: "no-store" },
+            ],
+            body: Buffer.from(
+              "<!doctype html><html><body><h1>503 Service Unavailable</h1></body></html>",
+              "utf8",
+            ).toString("base64"),
+          });
+        } else if (control.mode === "fail") {
+          await dbg.sendCommand("Fetch.failRequest", {
+            requestId: params.requestId,
+            errorReason: "ConnectionFailed",
+          });
+        } else {
+          await dbg.sendCommand("Fetch.continueRequest", { requestId: params.requestId });
+        }
+      } catch {}
+    });
+    const enable = dbg
+      .sendCommand("Fetch.enable", {
+        patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }],
+      })
+      .catch(() => undefined);
+    control.enablers.push(enable);
+  };
+}
+
+async function waitForCondition(condition, timeoutMs = 15000, stepMs = 50) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (await condition()) return true;
+    await sleep(stepMs);
+  }
+  return false;
+}
+
+async function runHttpFailureCase(label, control, attempt) {
+  const harness = createHarness({ onView: attachFaultInjector(control) });
+  const out = { label: label };
+  try {
+    await harness.win.loadFile(HOST_HTML);
+    await harness.controller.initialize();
+    await Promise.all(control.enablers.map((promise) => promise));
+    await harness.controller.setHostState({ isOfficialEffectsRoute: true, openHostOverlayCount: 0 });
+    await harness.controller.setBounds({ x: 0, y: 0, width: 900, height: 600 });
+    control.mode = attempt;
+    await harness.controller.load({ locale: "zh", slug: "" });
+    const unavailable = await waitForPhase(harness.states, ["unavailable"], 12000);
+    out.firstPhase = unavailable && unavailable.phase;
+    out.reason = unavailable && unavailable.reason;
+    await sleep(600);
+    const statusAfterLateFinish = harness.controller.getStatus();
+    out.stayedUnavailable = statusAfterLateFinish.phase === "unavailable";
+    out.hiddenAfterFailure = harness.view.getVisible() === false;
+    out.lateFinishNavSeq = statusAfterLateFinish.navSeq;
+    control.mode = "real";
+    await harness.controller.retry();
+    const ready = await waitForPhase(harness.states, ["ready"], 30000);
+    out.recoveredPhase = ready && ready.phase;
+    out.recoveredNewNav = Boolean(
+      ready && unavailable && (ready.navSeq || 0) > (unavailable.navSeq || 0),
+    );
+    out.ok = Boolean(
+      out.firstPhase === "unavailable" &&
+      out.stayedUnavailable &&
+      out.hiddenAfterFailure &&
+      out.recoveredPhase === "ready" &&
+      out.recoveredNewNav,
+    );
+  } catch (err) {
+    out.error = String(err && err.stack ? err.stack : err);
+    out.ok = false;
+  }
+  return { result: out, harness: harness };
+}
+
+async function runHeldLateNavigationCase() {
+  const control = createFaultControl();
+  const harness = createHarness({ onView: attachFaultInjector(control) });
+  const out = {};
+  try {
+    await harness.win.loadFile(HOST_HTML);
+    await harness.win.show();
+    await harness.win.focus();
+    await sleep(250);
+    await harness.controller.initialize();
+    await Promise.all(control.enablers.map((promise) => promise));
+    await harness.controller.setHostState({ isOfficialEffectsRoute: true, openHostOverlayCount: 0 });
+    await harness.controller.setBounds({ x: 0, y: 0, width: 900, height: 600 });
+    control.mode = "hold";
+    const loadPromise = harness.controller.load({ locale: "zh", slug: "" }).catch(() => undefined);
+    out.paused = await waitForCondition(() => control.pending.length > 0, 10000);
+    await harness.win.webContents.focus();
+    await harness.win.webContents.executeJavaScript(
+      "window.openPalette(); document.getElementById('smoke-host-input').focus();",
+    );
+    await sleep(200);
+    await harness.controller.setHostState({ isOfficialEffectsRoute: true, openHostOverlayCount: 1 });
+    const request = control.pending.shift();
+    if (request) {
+      await request.dbg.sendCommand("Fetch.fulfillRequest", {
+        requestId: request.requestId,
+        responseCode: 200,
+        responsePhrase: "OK",
+        responseHeaders: [
+          { name: "Content-Type", value: "text/html; charset=utf-8" },
+          { name: "Cache-Control", value: "no-store" },
+        ],
+        body: Buffer.from(
+          "<!doctype html><html><body>late-200-hidden</body></html>",
+          "utf8",
+        ).toString("base64"),
+      });
+    }
+    await Promise.race([loadPromise, sleep(5000)]);
+    await sleep(700);
+    const focusTriple = [
+      harness.win.webContents.isFocused(),
+      harness.view.webContents.isFocused(),
+      harness.view.getVisible(),
+    ];
+    out.focusTriple = focusTriple;
+    out.controllerStatus = harness.controller.getStatus();
+    out.hostActiveId = await harness.win.webContents.executeJavaScript(
+      "document.activeElement && document.activeElement.id",
+    );
+    out.paletteOpenBeforeEsc = await harness.win.webContents.executeJavaScript(
+      "Boolean(window.__smoke.paletteOpen)",
+    );
+    await harness.win.webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
+    await harness.win.webContents.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
+    await sleep(200);
+    out.paletteOpenAfterEsc = await harness.win.webContents.executeJavaScript(
+      "Boolean(window.__smoke.paletteOpen)",
+    );
+    out.ok = Boolean(
+      out.paused &&
+        focusTriple[0] === true &&
+        focusTriple[1] === false &&
+        focusTriple[2] === false &&
+        out.hostActiveId === "smoke-host-input" &&
+        out.paletteOpenBeforeEsc === true &&
+        out.paletteOpenAfterEsc === false &&
+        out.controllerStatus &&
+        out.controllerStatus.phase === "ready",
+    );
+    await harness.controller.setHostState({ isOfficialEffectsRoute: true, openHostOverlayCount: 0 });
+    await sleep(120);
+    out.visibleAfterOverlayClose = harness.view.getVisible();
+  } catch (err) {
+    out.error = String(err && err.stack ? err.stack : err);
+    out.ok = false;
+  }
+  return { result: out, harness: harness };
+}
+
+async function runFaults() {
+  const result = { ok: false, mode: MODE, checks: {} };
+  const harnesses = [];
+  try {
+    const catalogCacheDir = process.env.SMOKE_CATALOG_CACHE_DIR || "";
+    const emptyCacheDir = process.env.SMOKE_EMPTY_CACHE_DIR || "";
+    const cacheWarmed = Boolean(
+      catalogCacheDir && fs.existsSync(path.join(catalogCacheDir, "catalog", "active.json")),
+    );
+    const emptyCacheAbsent = Boolean(
+      emptyCacheDir && !fs.existsSync(path.join(emptyCacheDir, "catalog", "active.json")),
+    );
+    const withCacheRun = await runHttpFailureCase("with-cache-503", createFaultControl(), "503");
+    harnesses.push(withCacheRun.harness);
+    withCacheRun.result.cacheWarmed = cacheWarmed;
+    result.checks.http503WithCache = withCacheRun.result;
+    const withoutCacheRun = await runHttpFailureCase("without-cache-503", createFaultControl(), "503");
+    harnesses.push(withoutCacheRun.harness);
+    withoutCacheRun.result.cacheAbsent = emptyCacheAbsent;
+    result.checks.http503WithoutCache = withoutCacheRun.result;
+    const networkRun = await runHttpFailureCase("network-failure", createFaultControl(), "fail");
+    harnesses.push(networkRun.harness);
+    result.checks.networkFailureLateFinish = networkRun.result;
+    const heldRun = await runHeldLateNavigationCase();
+    harnesses.push(heldRun.harness);
+    result.checks.late200HiddenFocus = heldRun.result;
+    result.checks.cacheState = { cacheWarmed: cacheWarmed, emptyCacheAbsent: emptyCacheAbsent };
+    result.ok = Boolean(
+      cacheWarmed &&
+        emptyCacheAbsent &&
+        withCacheRun.result.ok &&
+        withoutCacheRun.result.ok &&
+        networkRun.result.ok &&
+        heldRun.result.ok,
+    );
+    result.ok = Boolean(
+      result.ok &&
+        withCacheRun.result.cacheWarmed === true &&
+        withoutCacheRun.result.cacheAbsent === true,
+    );
+  } catch (err) {
+    result.error = String(err && err.stack ? err.stack : err);
+    result.ok = false;
+  }
+  for (const harness of harnesses) {
+    await harness.controller.dispose().catch(() => undefined);
+    try {
+      harness.win.hide();
+      harness.win.destroy();
+    } catch {}
+  }
+  return result;
+}
+
 app.whenReady().then(async () => {
   let result;
-  if (MODE === "visit" || MODE === "restart") {
+  if (MODE === "faults") {
+    result = await runFaults();
+  } else if (MODE === "visit" || MODE === "restart") {
     result = await runVisitOrRestart();
   } else {
     result = await runJourney();
@@ -544,7 +1020,7 @@ function runElectron(
   mainPath,
   mode,
   userDataDir,
-  { killOnMarker = false, timeoutMs = 180000 } = {},
+  { killOnMarker = false, timeoutMs = 180000, extraEnv = {} } = {},
 ) {
   fs.mkdirSync(userDataDir, { recursive: true });
   return new Promise((resolve) => {
@@ -552,6 +1028,7 @@ function runElectron(
       cwd: desktopDir,
       env: {
         ...process.env,
+        ...extraEnv,
         SMOKE_MODE: mode,
         SMOKE_USER_DATA_DIR: userDataDir,
         ELECTRON_ENABLE_LOGGING: "0",
@@ -698,6 +1175,25 @@ summary.journeyExit = {
 const catalogRun = runCatalogSmoke(catalogCache);
 summary.catalog = catalogRun;
 
+// 2b. Fault injection: 503 with/without warmed catalog cache, network failure late finish,
+// retry recovery to 200, and hidden late-200 focus/Esc protection.
+const emptyCacheDir = path.join(workDir, "cache-empty");
+fs.mkdirSync(emptyCacheDir, { recursive: true });
+const faultsUserData = path.join(workDir, "userdata-faults");
+const faultsRun = await runElectron(mainPath, "faults", faultsUserData, {
+  timeoutMs: 180000,
+  extraEnv: {
+    SMOKE_CATALOG_CACHE_DIR: catalogCache,
+    SMOKE_EMPTY_CACHE_DIR: emptyCacheDir,
+  },
+});
+summary.faults = faultsRun.result;
+summary.faultsExit = {
+  code: faultsRun.code,
+  signal: faultsRun.signal,
+  stderrTail: faultsRun.stderrTail.slice(-1000),
+};
+
 // 3. Strong-kill (visit then kill) + restart cleanup on the same partition.
 const killUserData = path.join(workDir, "userdata-kill");
 const visitRun = await runElectron(mainPath, "visit", killUserData, {
@@ -764,6 +1260,7 @@ const ok =
   normalRun.result?.ok === true &&
   catalogRun.result?.error === null &&
   catalogRun.result?.total === 28 &&
+  faultsRun.result?.ok === true &&
   restartRun.result?.ok === true &&
   restartRun.result?.checks?.hadCrashSentinel === true &&
   restartRun.result?.checks?.cleanedBeforeFirstLoad === true &&
@@ -775,6 +1272,7 @@ console.log(
       summaryPath,
       journey: normalRun.result?.checks,
       catalog: catalogRun.result,
+      faults: faultsRun.result?.checks,
       restart: restartRun.result?.checks,
       scans: Object.fromEntries(
         Object.entries(summary.scans).map(([key, value]) => [key, value.summary]),

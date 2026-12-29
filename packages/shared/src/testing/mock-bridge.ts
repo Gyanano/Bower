@@ -473,6 +473,7 @@ export function createMockBowerHostBridge(options?: {
         themePreference = parsed.theme;
         return resolveAppThemeState(themePreference, false);
       },
+      getZoomFactor: async () => 1,
       getPerfDiagnostics: async (): Promise<PerfDiagnostics> => ({
         whenReadyMs: 1,
         windowCreatedMs: 2,
@@ -1802,6 +1803,7 @@ export function createMockBowerHostBridge(options?: {
       setHostState: async () => undefined,
       navigateHash: async () => undefined,
       retry: async () => ({ phase: "ready" }),
+      focus: async () => undefined,
       openExternal: async () => undefined,
       clearSession: async () => ({ phase: "idle" }),
       onStateChange: () => () => undefined,

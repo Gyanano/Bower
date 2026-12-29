@@ -83,6 +83,26 @@ export function nextOfflineBatchCount(current: number, total: number): number {
   return Math.min(total, current + OFFLINE_GALLERY_BATCH_SIZE);
 }
 
+export interface OfflineGalleryBusyInput {
+  category: string;
+  style: string;
+  query: string;
+  openSlug: string | null;
+  searchFocused: boolean;
+  searchComposing: boolean;
+}
+
+export function computeOfflineGalleryBusy(input: OfflineGalleryBusyInput): boolean {
+  return (
+    input.category !== "all" ||
+    input.style !== "" ||
+    input.query.trim() !== "" ||
+    input.openSlug !== null ||
+    input.searchFocused ||
+    input.searchComposing
+  );
+}
+
 function defaultMediaLoader(
   slug: string,
   kind: "cover" | "video",
@@ -354,7 +374,23 @@ export function OfflineEffectsGallery({
   const [detailError, setDetailError] = React.useState(false);
   const [styleNotice, setStyleNotice] = React.useState(false);
   const [videoFailed, setVideoFailed] = React.useState(false);
-  const [videoAttempt, setVideoAttempt] = React.useState(0);
+  const [retryNonce, setRetryNonce] = React.useState(0);
+  const [searchFocused, setSearchFocused] = React.useState(false);
+  const [searchComposing, setSearchComposing] = React.useState(false);
+
+  const detailLoaderRef = React.useRef(detailLoader);
+  detailLoaderRef.current = detailLoader;
+  const onBusyChangeRef = React.useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
+
+  const catalogHash = snapshot?.catalogHash ?? "";
+  const selectedSlug = openSlug ?? "";
+  const itemPresent = selectedSlug
+    ? Boolean(snapshot?.items.some((item) => item.id === selectedSlug))
+    : false;
+  const initialSlugPresent = initialSlug
+    ? Boolean(snapshot?.items.some((item) => item.id === initialSlug))
+    : false;
 
   const styles = snapshot?.styles ?? [];
   const styleOptions = styleEntries(styles, locale);
@@ -368,11 +404,9 @@ export function OfflineEffectsGallery({
   }, [style, styleOptions]);
 
   React.useEffect(() => {
-    if (!initialSlug) return;
-    if (snapshot?.items.some((item) => item.id === initialSlug)) {
-      setOpenSlug(initialSlug);
-    }
-  }, [initialSlug, snapshot]);
+    if (!initialSlug || !initialSlugPresent) return;
+    setOpenSlug(initialSlug);
+  }, [initialSlug, initialSlugPresent]);
 
   const filtered = React.useMemo(
     () => filterCatalogItems(snapshot?.items ?? [], { category, style, query }, locale),
@@ -387,39 +421,65 @@ export function OfflineEffectsGallery({
     setVisibleCount(OFFLINE_GALLERY_BATCH_SIZE);
   }
 
-  const openItem = openSlug ? (snapshot?.items.find((item) => item.id === openSlug) ?? null) : null;
+  const openItem = selectedSlug
+    ? (snapshot?.items.find((item) => item.id === selectedSlug) ?? null)
+    : null;
 
   React.useEffect(() => {
-    const busy = category !== "all" || style !== "" || query.trim() !== "" || openSlug !== null;
-    onBusyChange?.(busy);
-  }, [category, onBusyChange, openSlug, query, style]);
+    const busy = computeOfflineGalleryBusy({
+      category,
+      style,
+      query,
+      openSlug,
+      searchFocused,
+      searchComposing,
+    });
+    onBusyChangeRef.current?.(busy);
+  }, [category, openSlug, query, searchComposing, searchFocused, style]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset only on catalog-version or selected-slug change, never on status snapshot object identity changes
   React.useEffect(() => {
-    if (!openSlug) {
-      setDetailRecord(null);
-      setDetailError(false);
-      setVideoFailed(false);
-      setVideoAttempt(0);
-      return;
-    }
-    if (snapshot && !snapshot.items.some((item) => item.id === openSlug)) {
+    setDetailRecord(null);
+    setDetailError(false);
+    setVideoFailed(false);
+  }, [catalogHash, selectedSlug]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reload detail only on stable catalog-version/slug/presence or explicit retry nonce changes
+  React.useEffect(() => {
+    if (!selectedSlug || !catalogHash) return;
+    if (!itemPresent) {
       setOpenSlug(null);
       return;
     }
     let active = true;
-    setDetailRecord(null);
     setDetailError(false);
-    setVideoFailed(false);
-    setVideoAttempt(0);
-    void detailLoader(openSlug).then((record) => {
-      if (!active) return;
-      if (record) setDetailRecord(record);
-      else setDetailError(true);
-    });
+    void detailLoaderRef
+      .current(selectedSlug)
+      .then((record) => {
+        if (!active) return;
+        if (record) {
+          setDetailRecord(record);
+          setDetailError(false);
+        } else {
+          setDetailRecord(null);
+          setDetailError(true);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setDetailRecord(null);
+        setDetailError(true);
+      });
     return () => {
       active = false;
     };
-  }, [detailLoader, openSlug, snapshot]);
+  }, [catalogHash, itemPresent, retryNonce, selectedSlug]);
+
+  const retryDetailAndMedia = () => {
+    setDetailError(false);
+    setVideoFailed(false);
+    setRetryNonce((value) => value + 1);
+  };
 
   if (galleryState === "first-run" || !snapshot) {
     return (
@@ -542,6 +602,12 @@ export function OfflineEffectsGallery({
           aria-label="搜索离线特效"
           placeholder="搜索已缓存的特效"
           value={query}
+          onFocus={() => setSearchFocused(true)}
+          onBlur={() => {
+            setSearchFocused(false);
+          }}
+          onCompositionStart={() => setSearchComposing(true)}
+          onCompositionEnd={() => setSearchComposing(false)}
           onChange={(event) => {
             setQuery(event.target.value);
             setOpenSlug(null);
@@ -571,24 +637,24 @@ export function OfflineEffectsGallery({
           <div className="official-offline__media">
             {openItem.hasDemo && !videoFailed ? (
               <MediaView
-                key={`${openItem.id}:video:${videoAttempt}`}
+                key={`${openItem.id}:video:${retryNonce}`}
                 slug={openItem.id}
                 kind="video"
                 loader={mediaLoader}
                 label={coverOnlyNote}
-                retryToken={videoAttempt}
+                retryToken={retryNonce}
                 onFailed={() => setVideoFailed(true)}
               />
             ) : null}
             {!openItem.hasDemo || videoFailed ? (
               <div className="official-offline__cover-only" data-testid="offline-cover-only">
                 <MediaView
-                  key={`${openItem.id}:cover:${videoAttempt}`}
+                  key={`${openItem.id}:cover:${retryNonce}`}
                   slug={openItem.id}
                   kind="cover"
                   loader={mediaLoader}
                   label={copy.cardLoadFailed}
-                  retryToken={videoAttempt}
+                  retryToken={retryNonce}
                 />
                 <p>{coverOnlyNote}</p>
                 {openItem.hasDemo && videoFailed ? (
@@ -596,10 +662,7 @@ export function OfflineEffectsGallery({
                     type="button"
                     className="homechip"
                     data-testid="offline-retry-video"
-                    onClick={() => {
-                      setVideoFailed(false);
-                      setVideoAttempt((value) => value + 1);
-                    }}
+                    onClick={retryDetailAndMedia}
                   >
                     {copy.retry}
                   </button>
@@ -618,7 +681,17 @@ export function OfflineEffectsGallery({
               {detailRecord?.detail.access?.[locale] ?? detailRecord?.detail.access?.zh ?? ""}
             </p>
             {detailError ? (
-              <p className="official-offline__hint">{copy.offlineDisabledHint}</p>
+              <p className="official-offline__hint">
+                {copy.offlineDisabledHint}{" "}
+                <button
+                  type="button"
+                  className="homechip"
+                  data-testid="offline-retry-detail"
+                  onClick={retryDetailAndMedia}
+                >
+                  {copy.retry}
+                </button>
+              </p>
             ) : null}
             {detailRecord && Object.keys(detailRecord.detail.controls ?? {}).length > 0 ? (
               <ul className="official-offline__controls">

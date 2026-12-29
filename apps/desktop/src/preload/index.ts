@@ -36,6 +36,7 @@ const bowerBridge: BowerHostBridge = {
     signalDeepLinkReady: () => invokeIpc(IPC_CHANNELS.app.signalDeepLinkReady),
     getTheme: () => invokeIpc(IPC_CHANNELS.app.getTheme),
     setTheme: (theme) => invokeIpc(IPC_CHANNELS.app.setTheme, { theme }),
+    getZoomFactor: () => invokeIpc(IPC_CHANNELS.app.getZoomFactor),
     getPerfDiagnostics: () => invokeIpc(IPC_CHANNELS.app.getPerfDiagnostics),
   },
   events: {
@@ -150,6 +151,7 @@ const bowerBridge: BowerHostBridge = {
     setHostState: (input) => invokeIpc(IPC_CHANNELS.officialView.setHostState, input),
     navigateHash: (input) => invokeIpc(IPC_CHANNELS.officialView.navigateHash, input),
     retry: () => invokeIpc(IPC_CHANNELS.officialView.retry),
+    focus: () => invokeIpc(IPC_CHANNELS.officialView.focus),
     openExternal: (input) => invokeIpc(IPC_CHANNELS.officialView.openExternal, input),
     clearSession: () => invokeIpc(IPC_CHANNELS.officialView.clearSession),
     onStateChange: (listener) => {

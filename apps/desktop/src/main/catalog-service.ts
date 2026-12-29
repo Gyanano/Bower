@@ -390,6 +390,9 @@ export class CatalogService {
   private refreshPromise: Promise<CatalogStatus> | null = null;
   private readonly mediaMutex = new AsyncMutex();
   private initializePromise: Promise<void> | null = null;
+  private readonly detailInFlight = new Map<string, Promise<CatalogDetailRecord | null>>();
+  private readonly mediaInFlight = new Map<string, Promise<CatalogMediaResult | null>>();
+  private lastEmittedStatusKey: string | null = null;
 
   constructor(options: CatalogServiceOptions = {}) {
     const cacheRoot =
@@ -415,7 +418,20 @@ export class CatalogService {
     return assertCanonicalPathInside(this.catalogRoot, resolved);
   }
 
+  private statusEmissionKey(): string {
+    return JSON.stringify({
+      snapshotHash: this.activeSnapshot?.catalogHash ?? null,
+      lastCheckedAt: this.lastCheckedAt,
+      lastError: this.lastError,
+      refreshing: this.refreshing,
+      revision: this.revision,
+    });
+  }
+
   private emitStatus(): void {
+    const key = this.statusEmissionKey();
+    if (key === this.lastEmittedStatusKey) return;
+    this.lastEmittedStatusKey = key;
     this.onStatusChange?.(this.getStatus());
   }
 
@@ -910,15 +926,19 @@ export class CatalogService {
     );
   }
 
-  private async readCachedDetail(slug: string): Promise<CatalogDetailRecord | null> {
-    if (!this.activeSnapshot) return null;
+  private async readCachedDetail(
+    slug: string,
+    catalogHash?: string,
+  ): Promise<CatalogDetailRecord | null> {
+    const expectedHash = catalogHash ?? this.activeSnapshot?.catalogHash;
+    if (!expectedHash) return null;
     try {
-      const target = this.detailCachePath(this.activeSnapshot.catalogHash, slug);
+      const target = this.detailCachePath(expectedHash, slug);
       const raw = await fsp.readFile(target, "utf8");
       const record = JSON.parse(raw) as CatalogDetailRecord;
       if (
         record.slug !== slug ||
-        record.catalogHash !== this.activeSnapshot.catalogHash ||
+        record.catalogHash !== expectedHash ||
         !CatalogDetailSchema.safeParse(record.detail).success
       ) {
         return null;
@@ -937,35 +957,61 @@ export class CatalogService {
   async getDetail(slug: string): Promise<CatalogDetailRecord | null> {
     if (!isKebabCaseSlug(slug)) return null;
     await this.initialize();
-    if (!this.activeSnapshot) return null;
-    if (!this.activeSnapshot.items.some((item) => item.id === slug)) return null;
-    const cached = await this.readCachedDetail(slug);
+    const snapshot = this.activeSnapshot;
+    if (!snapshot) return null;
+    if (!snapshot.items.some((item) => item.id === slug)) return null;
+    const catalogHash = snapshot.catalogHash;
+    const key = `${catalogHash}:${slug}`;
+    const existing = this.detailInFlight.get(key);
+    if (existing) return existing;
+    const run = this.fetchDetailForSnapshot(slug, catalogHash);
+    this.detailInFlight.set(key, run);
+    run.then(
+      () => {
+        if (this.detailInFlight.get(key) === run) this.detailInFlight.delete(key);
+      },
+      () => {
+        if (this.detailInFlight.get(key) === run) this.detailInFlight.delete(key);
+      },
+    );
+    return run;
+  }
+
+  private async fetchDetailForSnapshot(
+    slug: string,
+    catalogHash: string,
+  ): Promise<CatalogDetailRecord | null> {
+    const cached = await this.readCachedDetail(slug, catalogHash);
     if (cached) return cached;
     try {
       const url = `${BOWER_OFFICIAL_API_ORIGIN}/api/effects/${encodeURIComponent(slug)}`;
       const response = await this.fetchJson(url);
       if (!response.json) return null;
       const detail = sanitizeDetail(CatalogDetailSchema.parse(response.json));
-      if (detail.id !== slug || detail.catalogHash !== this.activeSnapshot.catalogHash) {
-        if (detail.catalogHash !== this.activeSnapshot.catalogHash) {
+      if (detail.id !== slug || detail.catalogHash !== catalogHash) {
+        if (
+          detail.catalogHash !== catalogHash &&
+          this.activeSnapshot?.catalogHash === catalogHash
+        ) {
           void this.refresh({ manual: false });
         }
         return null;
       }
+      if (this.activeSnapshot?.catalogHash !== catalogHash) return null;
       const record: CatalogDetailRecord = {
         slug,
         catalogHash: detail.catalogHash,
         detail,
         fetchedAt: new Date(this.now()).toISOString(),
       };
-      const target = this.detailCachePath(this.activeSnapshot.catalogHash, slug);
+      const target = this.detailCachePath(catalogHash, slug);
       await fsp.mkdir(path.dirname(target), { recursive: true });
       await writeJsonAtomic(target, record, { rootDir: this.catalogRoot });
       return record;
-    } catch (err) {
-      this.lastError = formatError(err);
-      this.emitStatus();
-      return this.readCachedDetail(slug);
+    } catch {
+      // Read-only detail misses are best-effort offline; return any cached fallback without
+      // mutating catalog status or emitting cascading notifications.
+      return this.readCachedDetail(slug, catalogHash);
     }
   }
 
@@ -1162,6 +1208,28 @@ export class CatalogService {
     const sourceUrl = this.resolveItemMediaSourceUrl(item, slug, kind);
     if (!sourceUrl) return null;
     const snapshotHash = snapshot.catalogHash;
+    const key = `${snapshotHash}:${slug}:${kind}`;
+    const existing = this.mediaInFlight.get(key);
+    if (existing) return existing;
+    const run = this.loadMediaForSnapshot(snapshotHash, slug, kind, sourceUrl);
+    this.mediaInFlight.set(key, run);
+    run.then(
+      () => {
+        if (this.mediaInFlight.get(key) === run) this.mediaInFlight.delete(key);
+      },
+      () => {
+        if (this.mediaInFlight.get(key) === run) this.mediaInFlight.delete(key);
+      },
+    );
+    return run;
+  }
+
+  private async loadMediaForSnapshot(
+    snapshotHash: string,
+    slug: string,
+    kind: CatalogMediaKind,
+    sourceUrl: string,
+  ): Promise<CatalogMediaResult | null> {
     const fileName = kind === "cover" ? "cover.webp" : "preview.mp4";
     const contentType = kind === "cover" ? "image/webp" : "video/mp4";
 
@@ -1216,9 +1284,9 @@ export class CatalogService {
     let fetched: { bytes: Uint8Array; contentType: "image/webp" | "video/mp4" };
     try {
       fetched = await this.fetchMediaBytes(sourceUrl, kind);
-    } catch (err) {
-      this.lastError = formatError(err);
-      this.emitStatus();
+    } catch {
+      // Offline/cache misses are read-only fallbacks; do not mutate catalog status or emit
+      // notifications that could trigger renderer retry loops.
       return null;
     }
     if (fetched.bytes.byteLength > this.limits.maxTotalBytes) return null;

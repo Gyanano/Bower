@@ -92,6 +92,7 @@ export interface BowerHostBridge {
     signalDeepLinkReady(): Promise<void>;
     getTheme(): Promise<AppThemeState>;
     setTheme(theme: AppThemePreference): Promise<AppThemeState>;
+    getZoomFactor(): Promise<number>;
     getPerfDiagnostics(): Promise<PerfDiagnostics>;
   };
   events: {
@@ -202,6 +203,7 @@ export interface BowerHostBridge {
     setHostState(input: OfficialViewSetHostStateInput): Promise<void>;
     navigateHash(input: OfficialViewNavigateHashInput): Promise<void>;
     retry(): Promise<OfficialViewState>;
+    focus(): Promise<void>;
     openExternal(input: OfficialViewOpenExternalInput): Promise<void>;
     clearSession(): Promise<OfficialViewState>;
     onStateChange(listener: (state: OfficialViewState) => void): () => void;

@@ -88,6 +88,7 @@ class FakeWebContents extends FakeEmitter implements OfficialWebContentsLike {
   destroyed = false;
   loadUrls: string[] = [];
   executeJavaScriptCalls: string[] = [];
+  insertCssCalls: string[] = [];
   windowOpenHandler: ((details: { url: string }) => { action: "deny" }) | null = null;
   constructor(readonly view?: FakeView) {
     super();
@@ -105,6 +106,10 @@ class FakeWebContents extends FakeEmitter implements OfficialWebContentsLike {
   executeJavaScript = vi.fn(async (code: string) => {
     this.executeJavaScriptCalls.push(code);
     return undefined;
+  });
+  insertCSS = vi.fn((css: string) => {
+    this.insertCssCalls.push(css);
+    return Promise.resolve("");
   });
   setAudioMuted(muted: boolean): void {
     this.muted = muted;
@@ -150,6 +155,7 @@ class FakeView implements OfficialWebContentsViewLike {
 
 class FakeWindow implements OfficialHostWindowLike {
   destroyed = false;
+  focused = true;
   readonly added: unknown[] = [];
   readonly removed: unknown[] = [];
   readonly contentView = {
@@ -162,6 +168,9 @@ class FakeWindow implements OfficialHostWindowLike {
   };
   isDestroyed(): boolean {
     return this.destroyed;
+  }
+  isFocused(): boolean {
+    return this.focused;
   }
 }
 
@@ -199,6 +208,7 @@ function createHarness() {
       return view;
     },
     focusHost: () => {
+      for (const existingView of views) existingView.webContents.focused = false;
       window.contentView.addChildView("focus-host-marker");
     },
     emitState: (state) => {
@@ -664,5 +674,123 @@ describe("isolated persist:bower-web WebContentsView security", () => {
     expect(view.webContents.loadUrls.at(-1)).toBe(
       "https://bower.gyanano.com/tools?embed=1&lang=zh",
     );
+  });
+
+  it("keeps main-frame HTTP error responses unavailable across did-finish-load and recovers only with a fresh 2xx retry", async () => {
+    const { controller, views, states } = await setup();
+    const view = views[0] as FakeView;
+    const toolsUrl = "https://bower.gyanano.com/tools?embed=1&lang=zh";
+    await controller.setHostState({ isOfficialEffectsRoute: true, openHostOverlayCount: 0 });
+    await controller.setBounds({ x: 0, y: 0, width: 800, height: 600 });
+    await controller.load({ locale: "zh", slug: "" });
+    view.webContents.emit("did-navigate", makeEvent(), toolsUrl, 503, "Service Unavailable");
+    expect(controller.getStatus().phase).toBe("unavailable");
+    expect(controller.getStatus().reason).toContain("503");
+    expect(view.visible).toBe(false);
+    view.webContents.url = toolsUrl;
+    view.webContents.emit("dom-ready");
+    view.webContents.emit("did-finish-load");
+    expect(controller.getStatus().phase).toBe("unavailable");
+    expect(view.visible).toBe(false);
+    const failedSeq = controller.getStatus().navSeq ?? 0;
+    await controller.retry();
+    const retryView = views.at(-1) as FakeView;
+    expect(retryView).not.toBe(view);
+    expect(controller.getStatus().phase).toBe("loading");
+    expect(controller.getStatus().navSeq ?? 0).toBeGreaterThan(failedSeq);
+    retryView.webContents.emit("did-navigate", makeEvent(), toolsUrl, 200, "OK");
+    finishLoad(retryView, toolsUrl);
+    expect(controller.getStatus().phase).toBe("ready");
+    expect(retryView.visible).toBe(true);
+    expect(
+      states.some((state) => state.phase === "unavailable" && state.reason?.includes("503")),
+    ).toBe(true);
+  });
+
+  it("keeps network failures terminal across late error-page did-finish-load", async () => {
+    const { controller, views } = await setup();
+    const view = views[0] as FakeView;
+    await controller.load({ locale: "zh", slug: "" });
+    view.webContents.emit(
+      "did-fail-load",
+      makeEvent(),
+      -106,
+      "ERR_CONNECTION_FAILED",
+      "https://bower.gyanano.com/tools?embed=1&lang=zh",
+      true,
+    );
+    expect(controller.getStatus().phase).toBe("unavailable");
+    expect(controller.getStatus().reason).toContain("ERR_CONNECTION_FAILED");
+    view.webContents.url = "chrome-error://chromewebdata/";
+    view.webContents.emit("dom-ready");
+    view.webContents.emit("did-finish-load");
+    expect(controller.getStatus().phase).toBe("unavailable");
+    expect(controller.getStatus().reason).toContain("ERR_CONNECTION_FAILED");
+    view.webContents.url = "about:blank";
+    view.webContents.emit("did-finish-load");
+    expect(controller.getStatus().reason).toContain("ERR_CONNECTION_FAILED");
+  });
+
+  it("enforces hidden host focus on late 200 navigation/focus without activating an unfocused window", async () => {
+    const { controller, views, window } = await setup();
+    const view = views[0] as FakeView;
+    const toolsUrl = "https://bower.gyanano.com/tools?embed=1&lang=zh";
+    const markerCount = () => window.added.filter((entry) => entry === "focus-host-marker").length;
+    await controller.setHostState({ isOfficialEffectsRoute: false, openHostOverlayCount: 0 });
+    await controller.setBounds({ x: 0, y: 0, width: 800, height: 600 });
+    await controller.load({ locale: "zh", slug: "" });
+    const beforeFocus = markerCount();
+    view.webContents.focused = true;
+    view.webContents.emit("focus");
+    expect(view.visible).toBe(false);
+    expect(view.webContents.focused).toBe(false);
+    expect(markerCount()).toBeGreaterThan(beforeFocus);
+
+    const beforeLateNav = markerCount();
+    view.webContents.focused = true;
+    view.webContents.emit("did-navigate", makeEvent(), toolsUrl, 200, "OK");
+    expect(view.visible).toBe(false);
+    expect(view.webContents.focused).toBe(false);
+    expect(markerCount()).toBeGreaterThan(beforeLateNav);
+    finishLoad(view, toolsUrl);
+    expect(view.visible).toBe(false);
+    expect(controller.getStatus().phase).toBe("ready");
+
+    window.focused = false;
+    const beforeUnfocused = markerCount();
+    view.webContents.focused = true;
+    view.webContents.emit("focus");
+    expect(markerCount()).toBe(beforeUnfocused);
+  });
+
+  it("queues explicit official-view focus until the overlay closes and the view is visible", async () => {
+    const { controller, views } = await setup();
+    const view = views[0] as FakeView;
+    await controller.setHostState({ isOfficialEffectsRoute: true, openHostOverlayCount: 0 });
+    await controller.setBounds({ x: 0, y: 0, width: 800, height: 600 });
+    await controller.load({ locale: "zh", slug: "" });
+    finishLoad(view);
+    expect(view.visible).toBe(true);
+    await controller.setHostState({ isOfficialEffectsRoute: true, openHostOverlayCount: 1 });
+    expect(view.visible).toBe(false);
+    expect(view.webContents.focused).toBe(false);
+    await controller.focus();
+    expect(view.webContents.focused).toBe(false);
+    await controller.setHostState({ isOfficialEffectsRoute: true, openHostOverlayCount: 0 });
+    expect(view.visible).toBe(true);
+    expect(view.webContents.focused).toBe(true);
+  });
+
+  it("injects the embed polish CSS that collapses the duplicate signed-out quota label", async () => {
+    const { controller, views } = await setup();
+    const view = views[0] as FakeView;
+    await controller.load({ locale: "zh", slug: "" });
+    view.webContents.url = "https://bower.gyanano.com/tools?embed=1&lang=zh";
+    view.webContents.emit("dom-ready");
+    expect(
+      view.webContents.insertCssCalls.some((css) =>
+        css.includes('[data-testid="embed-quota"][data-state="signed-out"]'),
+      ),
+    ).toBe(true);
   });
 });

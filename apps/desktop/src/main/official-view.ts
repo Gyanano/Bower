@@ -52,6 +52,7 @@ export interface OfficialWebContentsLike {
   loadURL(url: string): Promise<void>;
   getURL(): string;
   executeJavaScript(code: string): Promise<unknown>;
+  insertCSS?(css: string): Promise<string> | string;
   setAudioMuted(muted: boolean): void;
   isFocused(): boolean;
   focus(): void;
@@ -68,6 +69,7 @@ export interface OfficialWebContentsViewLike {
 
 export interface OfficialHostWindowLike {
   isDestroyed(): boolean;
+  isFocused?(): boolean;
   contentView: {
     addChildView(view: unknown): void;
     removeChildView(view: unknown): void;
@@ -127,13 +129,19 @@ export class OfficialEffectsViewController {
   private hadCrashSentinel = false;
   private partitionCleanedBeforeFirstLoad = false;
 
-  private state: OfficialViewState = { phase: "idle" };
+  private state: OfficialViewState = { phase: "idle", navSeq: 0 };
   private bounds: OfficialViewBounds = { x: 0, y: 0, width: 0, height: 0 };
   private routeActive = false;
   private openHostOverlayCount = 0;
   private navReady = false;
   private visible = false;
   private loadTimedOut = false;
+  private navSeq = 0;
+  private navHttpStatus = 0;
+  private navFailed = false;
+  private pendingFocusRestore = false;
+  private deferredFocusTimer: ReturnType<typeof setTimeout> | null = null;
+  private embedCssNavSeq = -1;
   private lastAllowedMainUrl: string | null = null;
   private lastUserGestureAt = 0;
   private loadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -194,12 +202,21 @@ export class OfficialEffectsViewController {
   }
 
   private setState(next: OfficialViewState): void {
-    this.state = next;
+    this.state = { ...next, navSeq: this.navSeq };
     try {
       this.deps.emitState(this.getStatus());
     } catch {
       // Renderer event delivery is best-effort.
     }
+  }
+
+  private beginMainFrameNavigation(): void {
+    this.navSeq += 1;
+    this.navFailed = false;
+    this.navHttpStatus = 0;
+    this.loadTimedOut = false;
+    this.pendingFocusRestore = false;
+    this.clearLoadTimer();
   }
 
   async initialize(): Promise<void> {
@@ -483,16 +500,71 @@ export class OfficialEffectsViewController {
           return;
         }
         this.lastAllowedMainUrl = url;
-        if (this.navReady) {
+        if (this.navReady && !this.navFailed) {
           this.setState({ phase: "ready", url });
         }
+        this.applyVisibility();
       },
     );
+    wc.on("focus", () => {
+      if (!this.computeVisible()) {
+        this.applyVisibility();
+      }
+    });
     wc.on("did-start-loading", () => {
       if (!this.lastAllowedMainUrl || wc.getURL() !== this.lastAllowedMainUrl) {
         this.navReady = false;
         this.applyVisibility();
       }
+    });
+    wc.on("did-navigate", (_event: unknown, urlRaw?: unknown, httpResponseCodeRaw?: unknown) => {
+      const url = typeof urlRaw === "string" ? urlRaw : wc.getURL();
+      const httpResponseCode = typeof httpResponseCodeRaw === "number" ? httpResponseCodeRaw : 0;
+      if (url.startsWith("chrome-error://") || url === "about:blank") {
+        this.applyVisibility();
+        return;
+      }
+      if (!isAllowedOfficialMainUrl(url)) {
+        this.applyVisibility();
+        return;
+      }
+      this.navHttpStatus = httpResponseCode;
+      if (httpResponseCode >= 400) {
+        this.navFailed = true;
+        this.navReady = false;
+        this.clearLoadTimer();
+        this.applyVisibility();
+        this.setState({
+          phase: "unavailable",
+          reason: `HTTP_${httpResponseCode}`.slice(0, 200),
+          url,
+        });
+        return;
+      }
+      this.applyVisibility();
+    });
+    wc.on("dom-ready", () => {
+      if (
+        this.navFailed ||
+        this.navHttpStatus >= 400 ||
+        this.state.phase === "unavailable" ||
+        this.state.phase === "crashed"
+      ) {
+        this.navReady = false;
+      }
+      try {
+        if (this.embedCssNavSeq !== this.navSeq && typeof wc.insertCSS === "function") {
+          this.embedCssNavSeq = this.navSeq;
+          void Promise.resolve(
+            wc.insertCSS(
+              '[data-testid="embed-quota"][data-state="signed-out"]{display:none!important;}',
+            ),
+          ).catch(() => undefined);
+        }
+      } catch {
+        // Embed polish CSS is optional.
+      }
+      this.applyVisibility();
     });
     wc.on("did-finish-load", () => {
       this.clearLoadTimer();
@@ -501,9 +573,20 @@ export class OfficialEffectsViewController {
         this.applyVisibility();
         return;
       }
+      if (
+        this.navFailed ||
+        this.navHttpStatus >= 400 ||
+        this.state.phase === "unavailable" ||
+        this.state.phase === "crashed"
+      ) {
+        this.navReady = false;
+        this.applyVisibility();
+        return;
+      }
       const url = wc.getURL();
       if (!isAllowedOfficialMainUrl(url)) {
         this.navReady = false;
+        this.navFailed = true;
         this.applyVisibility();
         this.setState({ phase: "unavailable", reason: "MAIN_URL_BLOCKED", url });
         return;
@@ -522,6 +605,7 @@ export class OfficialEffectsViewController {
       const isMainFrame = args[4] !== false;
       if (!isMainFrame || errorCode === -3) return;
       this.clearLoadTimer();
+      this.navFailed = true;
       this.navReady = false;
       this.applyVisibility();
       this.setState({
@@ -534,6 +618,7 @@ export class OfficialEffectsViewController {
       const details = asRecord(detailsRaw);
       this.clearLoadTimer();
       this.navReady = false;
+      this.pendingFocusRestore = false;
       this.applyVisibility();
       this.setState({
         phase: "crashed",
@@ -554,6 +639,11 @@ export class OfficialEffectsViewController {
     if (!decision.allowed) {
       eventPreventDefault(event);
       if (decision.kind === "external") this.deps.emitExternalLink(url);
+      return;
+    }
+    const currentUrl = this.view?.webContents.getURL() ?? "";
+    if (url !== currentUrl) {
+      this.beginMainFrameNavigation();
     }
   }
 
@@ -599,7 +689,34 @@ export class OfficialEffectsViewController {
   async setHostState(input: OfficialViewSetHostStateInput): Promise<void> {
     this.routeActive = input.isOfficialEffectsRoute === true;
     this.openHostOverlayCount = Math.max(0, Math.trunc(input.openHostOverlayCount || 0));
+    if (!this.routeActive) {
+      this.pendingFocusRestore = false;
+    }
     this.applyVisibility();
+  }
+
+  async focus(): Promise<void> {
+    if (this.disposed) return;
+    const view = this.view;
+    if (!view || view.webContents.isDestroyed?.()) return;
+    if (this.computeVisible()) {
+      this.pendingFocusRestore = false;
+      try {
+        view.webContents.focus();
+      } catch {
+        // Focus can race with window teardown.
+      }
+      return;
+    }
+    if (
+      this.routeActive &&
+      this.navReady &&
+      this.state.phase === "ready" &&
+      this.bounds.width > 0 &&
+      this.bounds.height > 0
+    ) {
+      this.pendingFocusRestore = true;
+    }
   }
 
   private computeVisible(): boolean {
@@ -616,16 +733,6 @@ export class OfficialEffectsViewController {
 
   private applyVisibility(): void {
     const shouldShow = this.computeVisible();
-    if (this.visible === shouldShow) {
-      if (this.view && shouldShow) {
-        try {
-          this.view.setBounds(this.bounds);
-        } catch {
-          // ignore
-        }
-      }
-      return;
-    }
     const wasVisible = this.visible;
     this.visible = shouldShow;
     if (!this.view) return;
@@ -636,21 +743,50 @@ export class OfficialEffectsViewController {
       // ignore
     }
     if (shouldShow) {
-      this.clearMediaPauseTimer();
-      try {
-        this.view.webContents.setAudioMuted(false);
-      } catch {
-        // ignore
-      }
-    } else {
-      this.pauseMedia();
-      if (wasVisible) {
+      if (!wasVisible) {
+        this.clearMediaPauseTimer();
         try {
-          this.deps.focusHost();
+          this.view.webContents.setAudioMuted(false);
         } catch {
           // ignore
         }
       }
+      if (this.pendingFocusRestore) {
+        this.pendingFocusRestore = false;
+        const focusedView = this.view;
+        try {
+          focusedView.webContents.focus();
+        } catch {
+          // ignore
+        }
+        if (this.deferredFocusTimer) clearTimeout(this.deferredFocusTimer);
+        this.deferredFocusTimer = setTimeout(() => {
+          this.deferredFocusTimer = null;
+          if (this.disposed || this.view !== focusedView || !this.computeVisible()) return;
+          try {
+            focusedView.webContents.focus();
+          } catch {
+            // ignore
+          }
+        }, 0);
+        this.deferredFocusTimer.unref?.();
+      }
+      return;
+    }
+    if (wasVisible) {
+      this.pauseMedia();
+    }
+    this.ensureHostFocusWhenHidden();
+  }
+
+  private ensureHostFocusWhenHidden(): void {
+    const win = this.deps.getMainWindow();
+    if (!win || win.isDestroyed()) return;
+    if (typeof win.isFocused === "function" && !win.isFocused()) return;
+    try {
+      this.deps.focusHost();
+    } catch {
+      // ignore
     }
   }
 
@@ -692,13 +828,12 @@ export class OfficialEffectsViewController {
       return this.getStatus();
     }
     const view = this.ensureView();
-    this.loadTimedOut = false;
+    this.beginMainFrameNavigation();
     this.navReady = false;
     this.lastAllowedMainUrl = url;
     this.applyVisibility();
     this.setState({ phase: "loading", url });
     await this.writeCrashSentinel(url);
-    this.clearLoadTimer();
     this.loadTimer = this.schedule(() => {
       this.loadTimer = null;
       if (this.state.phase !== "loading" || this.disposed) return;
@@ -742,6 +877,7 @@ export class OfficialEffectsViewController {
       }
       return;
     }
+    this.beginMainFrameNavigation();
     this.navReady = false;
     this.lastAllowedMainUrl = url;
     this.applyVisibility();
@@ -800,6 +936,7 @@ export class OfficialEffectsViewController {
       await ses.clearCodeCaches({}).catch(() => undefined);
     }
     this.navReady = false;
+    this.pendingFocusRestore = false;
     this.applyVisibility();
     return this.loadCurrentTarget();
   }
@@ -818,8 +955,13 @@ export class OfficialEffectsViewController {
     this.disposed = true;
     this.clearLoadTimer();
     this.clearMediaPauseTimer();
+    if (this.deferredFocusTimer) {
+      clearTimeout(this.deferredFocusTimer);
+      this.deferredFocusTimer = null;
+    }
     this.navReady = false;
     this.visible = false;
+    this.pendingFocusRestore = false;
     try {
       this.view?.setVisible?.(false);
     } catch {

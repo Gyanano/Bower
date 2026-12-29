@@ -332,6 +332,13 @@ export function registerIpcHandlers(deps: {
     await shell.openExternal(parsed.url);
   });
 
+  registerTrackedIpc(IPC_CHANNELS.app.getZoomFactor, () => {
+    const win = getMainWindow();
+    if (!win || win.isDestroyed()) return 1;
+    const factor = win.webContents.getZoomFactor();
+    return Number.isFinite(factor) && factor > 0 ? factor : 1;
+  });
+
   registerTrackedIpc(IPC_CHANNELS.app.signalDeepLinkReady, (event) => {
     deepLinkRouter?.markHandshakeReady(event.sender);
   });
@@ -1275,6 +1282,10 @@ export function registerIpcHandlers(deps: {
   });
 
   registerTrackedIpc(IPC_CHANNELS.officialView.retry, async () => requireOfficialView().retry());
+
+  registerTrackedIpc(IPC_CHANNELS.officialView.focus, async () => {
+    await requireOfficialView().focus();
+  });
 
   registerTrackedIpc(IPC_CHANNELS.officialView.openExternal, async (_event, rawInput) => {
     const input = OfficialViewOpenExternalInputSchema.parse(rawInput);

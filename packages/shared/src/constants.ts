@@ -83,6 +83,7 @@ export const IPC_CHANNELS = {
     signalDeepLinkReady: "bower:app:signalDeepLinkReady",
     getTheme: "bower:app:get-theme",
     setTheme: "bower:app:set-theme",
+    getZoomFactor: "bower:app:get-zoom-factor",
     getPerfDiagnostics: "bower:app:get-perf-diagnostics",
   },
   events: {
@@ -177,6 +178,7 @@ export const IPC_CHANNELS = {
     setHostState: "bower:officialView:setHostState",
     navigateHash: "bower:officialView:navigateHash",
     retry: "bower:officialView:retry",
+    focus: "bower:officialView:focus",
     openExternal: "bower:officialView:openExternal",
     clearSession: "bower:officialView:clearSession",
     stateChanged: "bower:officialView:stateChanged",

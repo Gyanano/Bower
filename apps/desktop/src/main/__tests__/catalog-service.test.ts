@@ -899,4 +899,80 @@ describe("CatalogService media cache, validation and LRU bounds", () => {
     expect(await mediaService.getMedia("alpha", "cover")).toBeNull();
     expect(mediaCancelled).toBe(true);
   }, 10_000);
+
+  it("deduplicates in-flight detail/media reads and keeps offline read-only failures free of status churn", async () => {
+    const root = await makeRoot();
+    let detailCalls = 0;
+    let coverCalls = 0;
+    let videoCalls = 0;
+    let releaseDetail!: () => void;
+    const detailGate = new Promise<void>((resolve) => {
+      releaseDetail = resolve;
+    });
+    const statusEvents = vi.fn();
+    const fetcher = makeFetcher(async (url) => {
+      if (url.includes("/api/effects?")) {
+        return jsonResponse(page([item("alpha")], { hash: HASH_A }));
+      }
+      if (url.includes("/api/effects/alpha")) {
+        detailCalls += 1;
+        await detailGate;
+        return new Response("", { status: 503 });
+      }
+      if (url.includes("alpha/cover.webp")) {
+        coverCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return new Response(webpBytes(24), {
+          status: 200,
+          headers: { "content-type": "image/webp" },
+        });
+      }
+      if (url.includes("alpha/preview.mp4")) {
+        videoCalls += 1;
+        return new Response("", { status: 503 });
+      }
+      return new Response("", { status: 404 });
+    });
+    const service = new CatalogService({
+      cacheRoot: root,
+      fetchImpl: fetcher.fetchImpl,
+      now: () => 1000,
+      onStatusChange: statusEvents,
+    });
+    await service.refresh();
+    statusEvents.mockClear();
+
+    const detailA = service.getDetail("alpha");
+    const detailB = service.getDetail("alpha");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(detailCalls).toBe(1);
+    releaseDetail();
+    const [resolvedA, resolvedB] = await Promise.all([detailA, detailB]);
+    expect(resolvedA).toBeNull();
+    expect(resolvedB).toBeNull();
+    expect(statusEvents).not.toHaveBeenCalled();
+    expect(service.getStatus().lastError).toBeNull();
+
+    const [coverA, coverB] = await Promise.all([
+      service.getMedia("alpha", "cover"),
+      service.getMedia("alpha", "cover"),
+    ]);
+    expect(coverA?.bytes.byteLength).toBe(24);
+    expect(coverB?.bytes.byteLength).toBe(24);
+    expect(coverCalls).toBe(1);
+    expect(statusEvents).not.toHaveBeenCalled();
+
+    // Sequential offline misses also stay read-only: no catalog status mutation or emit loop.
+    expect(await service.getDetail("alpha")).toBeNull();
+    expect(await service.getMedia("alpha", "video")).toBeNull();
+    expect(detailCalls).toBe(2);
+    expect(videoCalls).toBe(1);
+    expect(statusEvents).not.toHaveBeenCalled();
+    expect(service.getStatus().lastError).toBeNull();
+
+    // Cached cover remains a read-only hit with no network refetch.
+    const cachedCover = await service.getMedia("alpha", "cover");
+    expect(cachedCover?.bytes.byteLength).toBe(24);
+    expect(coverCalls).toBe(1);
+  });
 });

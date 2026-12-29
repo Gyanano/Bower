@@ -22,6 +22,15 @@
 .seek { display: flex; align-items: center; gap: 8px; width: 100%; height: 28px; padding: 0 10px; border-radius: 7px; background: var(--ctl); color: var(--ink-3); transition: background var(--t-quick); }
 .seek:hover { background: var(--press); }
 .seek span { flex: 1; }
+@media (max-width: 1080px) {
+  .titlebar { grid-template-columns: minmax(0, 1fr) minmax(150px, 240px) minmax(0, 1fr); gap: 8px; }
+  .titlebar__start { overflow: hidden; }
+  .brand { margin: 0 4px 0 8px; }
+  .nav button { padding: 0 6px; }
+  .nav__gap { margin: 0 4px; }
+  .seek { padding: 0 8px; }
+  .collectbtn { padding: 0 7px; }
+}
 .collectbtn { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: var(--r-control); font: var(--text-strong); color: var(--ink-2); }
 .collectbtn:hover { color: var(--ink); background: var(--hover); }
 .account { height: 28px; padding: 0 10px; border-radius: var(--r-control); font: var(--text-strong); color: var(--ink-2); }
