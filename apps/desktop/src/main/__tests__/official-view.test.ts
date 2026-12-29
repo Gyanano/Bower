@@ -599,6 +599,15 @@ describe("isolated persist:bower-web WebContentsView security", () => {
     const clearCallsBeforeRetry = session.clearCache.mock.calls.length;
     await controller.retry();
     expect(session.clearCache.mock.calls.length).toBeGreaterThan(clearCallsBeforeRetry);
+    // Repeated retries against the same partition session must not accumulate download guards.
+    const downloadGuardCount = session.listeners.get("will-download")?.length ?? 0;
+    await controller.retry();
+    await controller.retry();
+    expect(session.listeners.get("will-download")?.length ?? 0).toBe(downloadGuardCount);
+    expect(downloadGuardCount).toBe(1);
+    const guardedDownload = makeEvent();
+    session.emit("will-download", guardedDownload);
+    expect(guardedDownload.preventDefault).toHaveBeenCalledTimes(1);
 
     // Renderer crash degrades, writes the sentinel and cleans caches.
     view.webContents.emit("render-process-gone", makeEvent(), { reason: "crashed" });

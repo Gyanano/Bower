@@ -33,6 +33,24 @@ describe("Scheme C official view URL whitelist", () => {
       isAllowedOfficialMainUrl("https://bower.gyanano.com/auth/callback?code=abc&state=xyz"),
     ).toBe(true);
     expect(isAllowedOfficialMainUrl("https://bower.gyanano.com/login?next=%2Ftools")).toBe(true);
+    expect(
+      isAllowedOfficialMainUrl(
+        "https://bower.gyanano.com/auth/callback?redirect_to=%2Ftools%3Fembed%3D1",
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedOfficialMainUrl(
+        "https://bower.gyanano.com/auth/callback?redirect_to=javascript%3Aalert(1)",
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedOfficialMainUrl(
+        "https://bower.gyanano.com/auth/callback?next=https%3A%2F%2Fevil.example",
+      ),
+    ).toBe(false);
+    expect(isAllowedOfficialMainUrl("https://bower.gyanano.com/auth/anything")).toBe(false);
+    expect(isAllowedOfficialMainUrl("https://bower.gyanano.com/auth/callback/extra")).toBe(false);
+    expect(isAllowedOfficialMainUrl("https://bower.gyanano.com/auth/../pricing")).toBe(false);
 
     // Scheme, host, path, port, credentials, unknown query keys and invalid slugs are rejected.
     for (const blocked of [

@@ -570,7 +570,7 @@ function runElectron(
       stdout += text;
       if (process.env.SMOKE_DEBUG) {
         for (const line of text.split(/\r?\n/)) {
-          if (line.includes("SMOKE_")) process.stderr.write("[smoke] " + line + "\n");
+          if (line.includes("SMOKE_")) process.stderr.write(`[smoke] ${line}\n`);
         }
       }
       if (killOnMarker && !killed && stdout.includes("SMOKE_READY_FOR_KILL")) {

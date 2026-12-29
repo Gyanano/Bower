@@ -122,6 +122,7 @@ export interface QuotaWalletView {
   proUnlimited: boolean;
   freeOneTime: number;
   creatorCredits: number;
+  purchasedCredits: number;
   total: number;
   hasCopiesAvailable: boolean;
 }
@@ -130,11 +131,13 @@ export function quotaWallet(state: QuotaState): QuotaWalletView {
   const proUnlimited = state.tier === "pro";
   const freeOneTime = proUnlimited ? 0 : normalizeCount(state.freeQuota);
   const creatorCredits = normalizeCount(state.bonusQuota);
-  const total = freeOneTime + creatorCredits;
+  const purchasedCredits = normalizeCount(state.purchasedQuota);
+  const total = freeOneTime + creatorCredits + purchasedCredits;
   return {
     proUnlimited,
     freeOneTime,
     creatorCredits,
+    purchasedCredits,
     total,
     hasCopiesAvailable: proUnlimited || total > 0,
   };
@@ -166,18 +169,24 @@ export function describeQuotaWallet(state: QuotaState): {
   if (wallet.proUnlimited) {
     return {
       balance: "早鸟 Pro · 无限次数",
-      detail: "订阅期内复制不扣次；此前创作者组件所得的次数也永久保留。",
+      detail:
+        wallet.purchasedCredits > 0
+          ? `订阅期内复制不扣次；此前创作者组件所得与 ${wallet.purchasedCredits} 次购买次数也永久保留。`
+          : "订阅期内复制不扣次；此前创作者组件所得的次数也永久保留。",
       cost: "已是早鸟 Pro，复制不再扣次",
       actionLabel: "查看权益",
     };
   }
-  if (wallet.freeOneTime > 0 || wallet.creatorCredits > 0) {
+  if (wallet.freeOneTime > 0 || wallet.creatorCredits > 0 || wallet.purchasedCredits > 0) {
     const detailParts: string[] = [];
     if (wallet.freeOneTime > 0) {
       detailParts.push(`${wallet.freeOneTime} 次一次性免费（订阅或充值后剩余不结转）`);
     }
     if (wallet.creatorCredits > 0) {
       detailParts.push(`${wallet.creatorCredits} 次创作者所得（永久有效）`);
+    }
+    if (wallet.purchasedCredits > 0) {
+      detailParts.push(`${wallet.purchasedCredits} 次购买次数（永久有效）`);
     }
     return {
       balance: `还剩 ${wallet.total} 次`,
@@ -200,6 +209,7 @@ export function applyLocalPaidEntitlement(
   kind: "pro" | "credits",
   credits = 0,
 ): QuotaState {
+  const purchasedQuota = normalizeCount(state.purchasedQuota);
   const bonus =
     normalizeCount(state.bonusQuota) + (kind === "credits" ? normalizeCount(credits) : 0);
   if (kind === "pro") {
@@ -210,14 +220,16 @@ export function applyLocalPaidEntitlement(
       mode: "Pro",
       freeQuota: 0,
       bonusQuota: normalizeCount(state.bonusQuota),
-      quota: normalizeCount(state.bonusQuota),
+      purchasedQuota,
+      quota: normalizeCount(state.bonusQuota) + purchasedQuota,
     };
   }
   return {
     ...state,
     freeQuota: 0,
     bonusQuota: bonus,
-    quota: bonus,
+    purchasedQuota,
+    quota: bonus + purchasedQuota,
   };
 }
 
@@ -553,6 +565,7 @@ export interface ConsumeCopyQuotaData {
   remaining: number;
   free_remaining: number;
   bonus_remaining: number;
+  purchased_remaining?: number;
   tier: "free" | "pro" | "anonymous";
   reason: string;
 }
@@ -582,6 +595,10 @@ function parseQuotaRpcData(raw: unknown): ConsumeCopyQuotaData | null {
     remaining: record.remaining,
     free_remaining: record.free_remaining,
     bonus_remaining: record.bonus_remaining,
+    ...(typeof record.purchased_remaining === "number" &&
+    Number.isFinite(record.purchased_remaining)
+      ? { purchased_remaining: record.purchased_remaining }
+      : {}),
     tier,
     reason: record.reason,
   };
@@ -631,7 +648,16 @@ function updateStateFromAllowedRpc(current: QuotaState, data: ConsumeCopyQuotaDa
   // zero for Pro (if a legacy RPC still reports free_remaining, it is ignored).
   const freeQuota = proUnlimited ? 0 : normalizeCount(data.free_remaining);
   const bonusQuota = normalizeCount(data.bonus_remaining);
-  const remaining = data.remaining >= 0 ? normalizeCount(data.remaining) : freeQuota + bonusQuota;
+  const hasServerPurchased = typeof data.purchased_remaining === "number";
+  const purchasedQuota = hasServerPurchased
+    ? normalizeCount(data.purchased_remaining)
+    : normalizeCount(current.purchasedQuota);
+  const computedTotal = freeQuota + bonusQuota + purchasedQuota;
+  const serverRemaining = data.remaining >= 0 ? normalizeCount(data.remaining) : computedTotal;
+  const remaining =
+    hasServerPurchased || purchasedQuota === 0
+      ? serverRemaining
+      : Math.max(serverRemaining, computedTotal);
   return {
     ...current,
     authenticated: true,
@@ -639,6 +665,7 @@ function updateStateFromAllowedRpc(current: QuotaState, data: ConsumeCopyQuotaDa
     mode: tier === "pro" ? "Pro" : "Free",
     freeQuota,
     bonusQuota,
+    purchasedQuota,
     quota: remaining,
     offline: false,
     pending: null,
@@ -647,13 +674,18 @@ function updateStateFromAllowedRpc(current: QuotaState, data: ConsumeCopyQuotaDa
 
 function updateStateFromExhaustedRpc(current: QuotaState, data: ConsumeCopyQuotaData): QuotaState {
   const tier: AccountTier = data.tier === "pro" ? "pro" : current.tier;
+  const purchasedQuota =
+    typeof data.purchased_remaining === "number"
+      ? normalizeCount(data.purchased_remaining)
+      : normalizeCount(current.purchasedQuota);
   return {
     ...current,
     tier,
     mode: tier === "pro" ? "Pro" : "Free",
     freeQuota: 0,
     bonusQuota: 0,
-    quota: 0,
+    purchasedQuota,
+    quota: purchasedQuota,
     offline: false,
     pending: null,
   };

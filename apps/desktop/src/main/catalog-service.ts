@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import {
+  AsyncMutex,
   assertCanonicalPathInside,
   removeFileIfExists,
   resolveBowerCacheRoot,
@@ -33,6 +34,7 @@ export const CATALOG_NETWORK_RESUME_DEBOUNCE_MS = 1_500;
 export const CATALOG_MANUAL_COOLDOWN_MS = 5_000;
 export const CATALOG_MAX_DRIFT_RETRIES = 2;
 export const CATALOG_REQUEST_TIMEOUT_MS = 15_000;
+export const CATALOG_JSON_MAX_BYTES = 4 * 1024 * 1024;
 
 export const CATALOG_MEDIA_LIMITS = {
   maxMediaFiles: 120,
@@ -69,6 +71,8 @@ interface MediaIndexEntry {
   bytes: number;
   contentType: "image/webp" | "video/mp4";
   lastUsedAt: number;
+  catalogHash: string;
+  sourceUrl: string;
 }
 
 interface MediaIndex {
@@ -255,6 +259,103 @@ function formatError(err: unknown): string {
   return String(err).slice(0, 400);
 }
 
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new Error("CATALOG_REQUEST_TIMEOUT"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error("CATALOG_REQUEST_TIMEOUT"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function readResponseBytesLimited(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal | undefined,
+  label: string,
+): Promise<Uint8Array> {
+  const declaredHeader = response.headers.get("content-length");
+  if (declaredHeader !== null && declaredHeader.trim() !== "") {
+    const declared = Number(declaredHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try {
+        await response.body?.cancel?.();
+      } catch {
+        // Ignore body cancellation failures.
+      }
+      throw new Error(`${label} content-length exceeds limit`);
+    }
+  }
+  const body = response.body;
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const result = await raceWithAbort(reader.read(), signal);
+        if (result.done) break;
+        const value = result.value;
+        const chunk =
+          value instanceof Uint8Array
+            ? value
+            : value
+              ? new Uint8Array(value as ArrayBufferLike)
+              : new Uint8Array(0);
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore reader cancellation failures.
+          }
+          throw new Error(`${label} response exceeds limit`);
+        }
+        if (chunk.byteLength > 0) chunks.push(chunk);
+      }
+    } catch (err) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore reader cancellation failures.
+      }
+      throw err;
+    }
+    const combined = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return combined;
+  }
+  if (typeof response.arrayBuffer === "function") {
+    const buffer = await raceWithAbort(response.arrayBuffer(), signal);
+    const bytes = new Uint8Array(buffer);
+    if (bytes.byteLength > maxBytes) throw new Error(`${label} response exceeds limit`);
+    return bytes;
+  }
+  if (typeof response.text === "function") {
+    const text = await raceWithAbort(response.text(), signal);
+    const bytes = new TextEncoder().encode(text);
+    if (bytes.byteLength > maxBytes) throw new Error(`${label} response exceeds limit`);
+    return bytes;
+  }
+  throw new Error(`${label} response body is not readable`);
+}
+
 function assertSafeSegment(segment: string): string {
   if (
     !segment ||
@@ -287,6 +388,8 @@ export class CatalogService {
   private lastManualRefreshAt = 0;
   private networkResumeTimer: ReturnType<typeof setTimeout> | null = null;
   private refreshPromise: Promise<CatalogStatus> | null = null;
+  private readonly mediaMutex = new AsyncMutex();
+  private initializePromise: Promise<void> | null = null;
 
   constructor(options: CatalogServiceOptions = {}) {
     const cacheRoot =
@@ -328,12 +431,19 @@ export class CatalogService {
 
   async initialize(): Promise<void> {
     if (this.loadedFromDisk) return;
-    this.loadedFromDisk = true;
-    await fsp.mkdir(this.catalogRoot, { recursive: true });
-    await this.loadActiveFromDisk();
-    const mediaIndex = await this.readMediaIndex();
-    if (mediaIndex.entries.length > 0) {
-      await this.applyMediaLimits(mediaIndex);
+    if (this.initializePromise) return this.initializePromise;
+    this.initializePromise = (async () => {
+      await fsp.mkdir(this.catalogRoot, { recursive: true });
+      await this.loadActiveFromDisk();
+      await this.mediaMutex.runExclusive(async () => {
+        await this.reconcileMediaIndexLocked();
+      });
+      this.loadedFromDisk = true;
+    })();
+    try {
+      await this.initializePromise;
+    } finally {
+      this.initializePromise = null;
     }
   }
 
@@ -391,17 +501,32 @@ export class CatalogService {
     }
   }
 
-  private async fetchWithTimeout(url: string, init?: RequestInit): Promise<Response> {
+  private async fetchWithTimeout<T>(
+    url: string,
+    init: RequestInit | undefined,
+    consume: (response: Response, signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.requestTimeoutMs);
     timer.unref?.();
     try {
-      return await this.fetchImpl(url, {
+      const response = await this.fetchImpl(url, {
         ...init,
         redirect: "manual",
         credentials: "omit",
         signal: controller.signal,
       });
+      this.assertSameOriginRedirect(response, url);
+      return await consume(response, controller.signal);
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(`CATALOG_REQUEST_TIMEOUT: ${url}`);
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
     }
@@ -440,30 +565,34 @@ export class CatalogService {
   }> {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (options?.ifNoneMatch) headers["If-None-Match"] = options.ifNoneMatch;
-    const response = await this.fetchWithTimeout(url, { headers });
-    this.assertSameOriginRedirect(response, url);
-    const etag = response.headers.get("etag");
-    if (response.status === 304) {
-      return { status: 304, etag };
-    }
-    if (!response.ok) {
-      throw new Error(`Catalog request failed with HTTP ${response.status}`);
-    }
-    const contentLength = Number(response.headers.get("content-length") ?? "");
-    if (Number.isFinite(contentLength) && contentLength > 4 * 1024 * 1024) {
-      throw new Error("Catalog JSON response exceeds limit");
-    }
-    const text = await response.text();
-    if (text.length > 4 * 1024 * 1024) {
-      throw new Error("Catalog JSON response exceeds limit");
-    }
-    let json: unknown;
-    try {
-      json = JSON.parse(text);
-    } catch {
-      throw new Error("Catalog response is not valid JSON");
-    }
-    return { status: response.status, json, etag };
+    return this.fetchWithTimeout(url, { headers }, async (response, signal) => {
+      const etag = response.headers.get("etag");
+      if (response.status === 304) {
+        return { status: 304, etag };
+      }
+      if (!response.ok) {
+        throw new Error(`Catalog request failed with HTTP ${response.status}`);
+      }
+      const bytes = await readResponseBytesLimited(
+        response,
+        CATALOG_JSON_MAX_BYTES,
+        signal,
+        "Catalog JSON",
+      );
+      let text: string;
+      try {
+        text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch {
+        throw new Error("Catalog response is not valid UTF-8 JSON");
+      }
+      let json: unknown;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw new Error("Catalog response is not valid JSON");
+      }
+      return { status: response.status, json, etag };
+    });
   }
 
   private async fetchPage(
@@ -536,6 +665,11 @@ export class CatalogService {
     this.lastCheckedAt = Date.parse(snapshot.fetchedAt);
     this.lastError = null;
     this.revision += 1;
+    await this.mediaMutex
+      .runExclusive(async () => {
+        await this.reconcileMediaIndexLocked();
+      })
+      .catch(() => undefined);
     void this.cleanupOldSnapshots(snapshot.catalogHash).catch(() => undefined);
   }
 
@@ -582,6 +716,7 @@ export class CatalogService {
     reusedNotModified: boolean;
   }> {
     let lastDriftReason = "Catalog drift retry exhausted";
+    let unconditionalRetryUsed = false;
     for (let attempt = 0; attempt <= CATALOG_MAX_DRIFT_RETRIES; attempt += 1) {
       let firstPageEtag: string | null = null;
       const canReuseNotModified =
@@ -590,19 +725,28 @@ export class CatalogService {
         this.activePointer !== null &&
         this.activeSnapshot.items.length === this.activeSnapshot.total &&
         Boolean(this.activePointer.firstPageEtag);
-      const firstResponse = await this.fetchPage(null, {
+      let firstResponse = await this.fetchPage(null, {
         ifNoneMatch: canReuseNotModified ? this.activePointer?.firstPageEtag : null,
       });
       if (firstResponse.status === 304) {
-        if (!canReuseNotModified || !this.activeSnapshot) {
-          // Never reuse a 304 without a complete matching local snapshot: refetch without ETag.
-          return this.fetchCompleteSnapshotWithoutNotModified();
+        if (canReuseNotModified && this.activeSnapshot && this.activePointer) {
+          return {
+            snapshot: this.activeSnapshot,
+            firstPageEtag: this.activePointer.firstPageEtag ?? null,
+            reusedNotModified: true,
+          };
         }
-        return {
-          snapshot: this.activeSnapshot,
-          firstPageEtag: this.activePointer?.firstPageEtag ?? null,
-          reusedNotModified: true,
-        };
+        // A 304 without a complete matching local snapshot is never reusable. Retry once
+        // without conditional headers; a second unexpected 304 fails without recursion.
+        if (unconditionalRetryUsed) {
+          throw new Error("CATALOG_UNEXPECTED_304");
+        }
+        unconditionalRetryUsed = true;
+        const retry = await this.fetchPage(null, { ifNoneMatch: null });
+        if (retry.status === 304 || !retry.page) {
+          throw new Error("CATALOG_UNEXPECTED_304");
+        }
+        firstResponse = retry;
       }
       const firstPage = firstResponse.page;
       if (!firstPage) throw new Error("Catalog first page missing");
@@ -680,25 +824,6 @@ export class CatalogService {
     throw new Error(lastDriftReason);
   }
 
-  private async fetchCompleteSnapshotWithoutNotModified(): Promise<{
-    snapshot: CatalogSnapshot;
-    firstPageEtag: string | null;
-    reusedNotModified: boolean;
-  }> {
-    const savedPointer = this.activePointer;
-    const savedSnapshot = this.activeSnapshot;
-    this.activePointer = null;
-    this.activeSnapshot = null;
-    try {
-      return await this.fetchCompleteSnapshot();
-    } finally {
-      if (!this.activeSnapshot) {
-        this.activePointer = savedPointer;
-        this.activeSnapshot = savedSnapshot;
-      }
-    }
-  }
-
   async refresh(options?: { manual?: boolean }): Promise<CatalogStatus> {
     await this.initialize();
     const manual = options?.manual === true;
@@ -723,14 +848,13 @@ export class CatalogService {
         } else {
           await this.writeSnapshotAndActivate(result.snapshot, result.firstPageEtag);
         }
-        return this.getStatus();
       } catch (err) {
         this.lastError = formatError(err);
-        return this.getStatus();
       } finally {
         this.refreshing = false;
         this.emitStatus();
       }
+      return this.getStatus();
     })();
     this.refreshPromise = run;
     try {
@@ -865,9 +989,15 @@ export class CatalogService {
           isKebabCaseSlug(entry.slug) &&
           (entry.kind === "cover" || entry.kind === "video") &&
           typeof entry.fileName === "string" &&
-          /^[a-z0-9.-]+$/.test(entry.fileName) &&
+          (entry.fileName === "cover.webp" || entry.fileName === "preview.mp4") &&
           typeof entry.bytes === "number" &&
-          (entry.contentType === "image/webp" || entry.contentType === "video/mp4"),
+          (entry.contentType === "image/webp" || entry.contentType === "video/mp4") &&
+          typeof entry.lastUsedAt === "number" &&
+          Number.isFinite(entry.lastUsedAt) &&
+          typeof entry.catalogHash === "string" &&
+          /^[0-9a-f]{64}$/.test(entry.catalogHash) &&
+          typeof entry.sourceUrl === "string" &&
+          entry.sourceUrl.length > 0,
       );
       return { version: 1, entries: valid };
     } catch {
@@ -881,103 +1011,208 @@ export class CatalogService {
     });
   }
 
-  private async applyMediaLimits(index: MediaIndex): Promise<void> {
+  private mediaFilePath(slug: string, fileName: string): string {
+    if (fileName !== "cover.webp" && fileName !== "preview.mp4") {
+      throw new Error(`Unsupported media cache file name: ${fileName}`);
+    }
+    return assertCanonicalPathInside(this.catalogRoot, path.resolve(this.mediaDir(slug), fileName));
+  }
+
+  private resolveItemMediaSourceUrl(
+    item: CatalogItem,
+    slug: string,
+    kind: CatalogMediaKind,
+  ): string | null {
+    return kind === "cover"
+      ? isValidMediaUrl(item.media?.cover, slug, "cover")
+      : isValidVideoUrl(item.media?.mp4, slug);
+  }
+
+  private async readHeaderBytes(filePath: string): Promise<Uint8Array> {
+    const handle = await fsp.open(filePath, "r");
+    try {
+      const buffer = Buffer.alloc(12);
+      const { bytesRead } = await handle.read(buffer, 0, 12, 0);
+      return new Uint8Array(buffer.subarray(0, bytesRead));
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async applyMediaLimitsLocked(index: MediaIndex): Promise<void> {
     index.entries.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
     let totalBytes = index.entries.reduce((sum, entry) => sum + entry.bytes, 0);
-    let removed = false;
     while (
       index.entries.length > this.limits.maxMediaFiles ||
       totalBytes > this.limits.maxTotalBytes
     ) {
       const evicted = index.entries.shift();
       if (!evicted) break;
-      removed = true;
       totalBytes -= evicted.bytes;
       try {
-        const filePath = assertCanonicalPathInside(
-          this.catalogRoot,
-          path.resolve(this.mediaDir(evicted.slug), evicted.fileName),
-        );
-        await removeFileIfExists(filePath);
+        await removeFileIfExists(this.mediaFilePath(evicted.slug, evicted.fileName));
       } catch {
         // Ignore stale eviction entries.
       }
     }
     await this.writeMediaIndex(index).catch(() => undefined);
-    void removed;
+  }
+
+  private async pruneOrphanMediaFilesLocked(index: MediaIndex): Promise<void> {
+    const mediaRoot = this.safePath("media");
+    await fsp.mkdir(mediaRoot, { recursive: true });
+    const expected = new Set(index.entries.map((entry) => `${entry.slug}/${entry.fileName}`));
+    const entries = await fsp.readdir(mediaRoot, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const slugDir = path.join(mediaRoot, entry.name);
+      if (entry.isSymbolicLink() || !entry.isDirectory() || !isKebabCaseSlug(entry.name)) {
+        await fsp.rm(slugDir, { recursive: true, force: true }).catch(() => undefined);
+        continue;
+      }
+      const files = await fsp.readdir(slugDir, { withFileTypes: true }).catch(() => []);
+      for (const file of files) {
+        const fullPath = path.join(slugDir, file.name);
+        const rel = `${entry.name}/${file.name}`;
+        if (file.isSymbolicLink() || !file.isFile() || !expected.has(rel)) {
+          await fsp.rm(fullPath, { recursive: true, force: true }).catch(() => undefined);
+        }
+      }
+      const remaining = await fsp.readdir(slugDir).catch(() => []);
+      if (remaining.length === 0) {
+        await fsp.rmdir(slugDir).catch(() => undefined);
+      }
+    }
+  }
+
+  private async reconcileMediaIndexLocked(): Promise<void> {
+    const index = await this.readMediaIndex();
+    const snapshot = this.activeSnapshot;
+    const kept: MediaIndexEntry[] = [];
+    for (const entry of index.entries) {
+      const item = snapshot?.items.find((candidate) => candidate.id === entry.slug);
+      const currentUrl = item ? this.resolveItemMediaSourceUrl(item, entry.slug, entry.kind) : null;
+      const filePath = this.mediaFilePath(entry.slug, entry.fileName);
+      if (
+        !snapshot ||
+        !item ||
+        !currentUrl ||
+        entry.catalogHash !== snapshot.catalogHash ||
+        entry.sourceUrl !== currentUrl ||
+        entry.fileName !== (entry.kind === "cover" ? "cover.webp" : "preview.mp4")
+      ) {
+        await removeFileIfExists(filePath).catch(() => undefined);
+        continue;
+      }
+      try {
+        const stat = await fsp.stat(filePath);
+        const maxBytes =
+          entry.kind === "cover" ? this.limits.maxCoverBytes : this.limits.maxVideoBytes;
+        if (!stat.isFile() || stat.size <= 0 || stat.size > maxBytes) {
+          throw new Error("Invalid cached media size");
+        }
+        const header = await this.readHeaderBytes(filePath);
+        const magicOk = entry.kind === "cover" ? hasWebpMagic(header) : hasMp4Magic(header);
+        if (!magicOk) throw new Error("Invalid cached media magic");
+        entry.bytes = stat.size;
+        kept.push(entry);
+      } catch {
+        await removeFileIfExists(filePath).catch(() => undefined);
+      }
+    }
+    index.entries = kept;
+    await this.pruneOrphanMediaFilesLocked(index);
+    await this.applyMediaLimitsLocked(index);
   }
 
   private async fetchMediaBytes(
     url: string,
     kind: CatalogMediaKind,
   ): Promise<{ bytes: Uint8Array; contentType: "image/webp" | "video/mp4" }> {
-    const response = await this.fetchWithTimeout(url, {
-      headers: { Accept: kind === "cover" ? "image/webp" : "video/mp4" },
-    });
-    this.assertSameOriginRedirect(response, url);
-    if (!response.ok) throw new Error(`Media request failed with HTTP ${response.status}`);
-    const contentType = contentTypeBase(response.headers.get("content-type"));
     const expected = kind === "cover" ? "image/webp" : "video/mp4";
-    if (contentType !== expected) {
-      throw new Error(`Unexpected media content-type: ${contentType || "(missing)"}`);
-    }
     const maxBytes = kind === "cover" ? this.limits.maxCoverBytes : this.limits.maxVideoBytes;
-    const declared = Number(response.headers.get("content-length") ?? "");
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      throw new Error("Media content-length exceeds limit");
-    }
-    const buffer = new Uint8Array(await response.arrayBuffer());
-    if (buffer.byteLength === 0 || buffer.byteLength > maxBytes) {
-      throw new Error("Media bytes are empty or exceed limit");
-    }
-    const magicOk = kind === "cover" ? hasWebpMagic(buffer) : hasMp4Magic(buffer);
-    if (!magicOk) {
-      throw new Error("Media file magic does not match its content-type");
-    }
-    return { bytes: buffer, contentType: expected };
+    return this.fetchWithTimeout(
+      url,
+      { headers: { Accept: expected } },
+      async (response, signal) => {
+        if (!response.ok) throw new Error(`Media request failed with HTTP ${response.status}`);
+        const contentType = contentTypeBase(response.headers.get("content-type"));
+        if (contentType !== expected) {
+          throw new Error(`Unexpected media content-type: ${contentType || "(missing)"}`);
+        }
+        const bytes = await readResponseBytesLimited(response, maxBytes, signal, "Media");
+        if (bytes.byteLength === 0) {
+          throw new Error("Media bytes are empty or exceed limit");
+        }
+        const magicOk = kind === "cover" ? hasWebpMagic(bytes) : hasMp4Magic(bytes);
+        if (!magicOk) {
+          throw new Error("Media file magic does not match its content-type");
+        }
+        return { bytes, contentType: expected as "image/webp" | "video/mp4" };
+      },
+    );
   }
 
   async getMedia(slug: string, kind: CatalogMediaKind): Promise<CatalogMediaResult | null> {
     if (!isKebabCaseSlug(slug)) return null;
     await this.initialize();
-    const item = this.activeSnapshot?.items.find((entry) => entry.id === slug);
+    const snapshot = this.activeSnapshot;
+    if (!snapshot) return null;
+    const item = snapshot.items.find((entry) => entry.id === slug);
     if (!item) return null;
+    const sourceUrl = this.resolveItemMediaSourceUrl(item, slug, kind);
+    if (!sourceUrl) return null;
+    const snapshotHash = snapshot.catalogHash;
     const fileName = kind === "cover" ? "cover.webp" : "preview.mp4";
-    const index = await this.readMediaIndex();
-    const existing = index.entries.find((entry) => entry.slug === slug && entry.kind === kind);
-    if (existing) {
-      try {
-        const filePath = assertCanonicalPathInside(
-          this.catalogRoot,
-          path.resolve(this.mediaDir(slug), existing.fileName),
-        );
-        const bytes = new Uint8Array(await fsp.readFile(filePath));
-        const magicOk = kind === "cover" ? hasWebpMagic(bytes) : hasMp4Magic(bytes);
-        if (magicOk && bytes.byteLength > 0) {
-          existing.lastUsedAt = this.now();
-          existing.bytes = bytes.byteLength;
-          await this.writeMediaIndex(index).catch(() => undefined);
-          return {
-            slug,
-            kind,
-            contentType: kind === "cover" ? "image/webp" : "video/mp4",
-            bytes,
-          };
-        }
-      } catch {
-        // Drop corrupt cache entries and refetch below.
+    const contentType = kind === "cover" ? "image/webp" : "video/mp4";
+
+    const cached = await this.mediaMutex.runExclusive(async () => {
+      if (!this.activeSnapshot || this.activeSnapshot.catalogHash !== snapshotHash) {
+        return { state: "stale" as const };
       }
-      const remaining = index.entries.filter(
-        (entry) => !(entry.slug === slug && entry.kind === kind),
+      const index = await this.readMediaIndex();
+      const existingIndex = index.entries.findIndex(
+        (entry) => entry.slug === slug && entry.kind === kind,
       );
-      await this.applyMediaLimits({ version: 1, entries: remaining });
+      if (existingIndex >= 0) {
+        const existing = index.entries[existingIndex];
+        if (!existing) return { state: "miss" as const };
+        const filePath = this.mediaFilePath(slug, existing.fileName);
+        const matches =
+          existing.catalogHash === snapshotHash &&
+          existing.sourceUrl === sourceUrl &&
+          existing.fileName === fileName;
+        if (matches) {
+          try {
+            const bytes = new Uint8Array(await fsp.readFile(filePath));
+            const magicOk = kind === "cover" ? hasWebpMagic(bytes) : hasMp4Magic(bytes);
+            const maxBytes =
+              kind === "cover" ? this.limits.maxCoverBytes : this.limits.maxVideoBytes;
+            if (magicOk && bytes.byteLength > 0 && bytes.byteLength <= maxBytes) {
+              existing.lastUsedAt = this.now();
+              existing.bytes = bytes.byteLength;
+              await this.writeMediaIndex(index).catch(() => undefined);
+              return { state: "hit" as const, bytes };
+            }
+          } catch {
+            // Drop corrupt/stale cache entries and refetch below.
+          }
+        }
+        await removeFileIfExists(filePath).catch(() => undefined);
+        index.entries.splice(existingIndex, 1);
+        await this.applyMediaLimitsLocked(index).catch(() => undefined);
+      }
+      return { state: "miss" as const };
+    });
+    if (cached.state === "stale") return null;
+    if (cached.state === "hit") {
+      return {
+        slug,
+        kind,
+        contentType,
+        bytes: cached.bytes as Uint8Array<ArrayBuffer>,
+      };
     }
 
-    const sourceUrl =
-      kind === "cover"
-        ? isValidMediaUrl(item.media?.cover, slug, "cover")
-        : isValidVideoUrl(item.media?.mp4, slug);
-    if (!sourceUrl) return null;
     let fetched: { bytes: Uint8Array; contentType: "image/webp" | "video/mp4" };
     try {
       fetched = await this.fetchMediaBytes(sourceUrl, kind);
@@ -987,29 +1222,40 @@ export class CatalogService {
       return null;
     }
     if (fetched.bytes.byteLength > this.limits.maxTotalBytes) return null;
-    const dir = this.mediaDir(slug);
-    await fsp.mkdir(dir, { recursive: true });
-    const targetPath = assertCanonicalPathInside(this.catalogRoot, path.resolve(dir, fileName));
-    await writeFileAtomic(targetPath, fetched.bytes, { rootDir: this.catalogRoot });
-    const latestIndex = await this.readMediaIndex();
-    const filtered = latestIndex.entries.filter(
-      (entry) => !(entry.slug === slug && entry.kind === kind),
-    );
-    filtered.push({
-      slug,
-      kind,
-      fileName,
-      bytes: fetched.bytes.byteLength,
-      contentType: fetched.contentType,
-      lastUsedAt: this.now(),
+    return this.mediaMutex.runExclusive(async () => {
+      const currentSnapshot = this.activeSnapshot;
+      if (!currentSnapshot || currentSnapshot.catalogHash !== snapshotHash) return null;
+      const currentItem = currentSnapshot.items.find((entry) => entry.id === slug);
+      const currentUrl = currentItem
+        ? this.resolveItemMediaSourceUrl(currentItem, slug, kind)
+        : null;
+      if (currentUrl !== sourceUrl) return null;
+      const dir = this.mediaDir(slug);
+      await fsp.mkdir(dir, { recursive: true });
+      const targetPath = this.mediaFilePath(slug, fileName);
+      await writeFileAtomic(targetPath, fetched.bytes, { rootDir: this.catalogRoot });
+      const latestIndex = await this.readMediaIndex();
+      const filtered = latestIndex.entries.filter(
+        (entry) => !(entry.slug === slug && entry.kind === kind),
+      );
+      filtered.push({
+        slug,
+        kind,
+        fileName,
+        bytes: fetched.bytes.byteLength,
+        contentType: fetched.contentType,
+        lastUsedAt: this.now(),
+        catalogHash: snapshotHash,
+        sourceUrl,
+      });
+      await this.applyMediaLimitsLocked({ version: 1, entries: filtered });
+      return {
+        slug,
+        kind,
+        contentType: fetched.contentType,
+        bytes: fetched.bytes as Uint8Array<ArrayBuffer>,
+      };
     });
-    await this.applyMediaLimits({ version: 1, entries: filtered });
-    return {
-      slug,
-      kind,
-      contentType: fetched.contentType,
-      bytes: fetched.bytes as Uint8Array<ArrayBuffer>,
-    };
   }
 }
 

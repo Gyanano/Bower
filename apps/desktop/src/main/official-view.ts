@@ -117,6 +117,7 @@ export class OfficialEffectsViewController {
   private readonly gestureWindowMs: number;
   private readonly schedule: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly cancelSchedule: (timer: ReturnType<typeof setTimeout>) => void;
+  private readonly downloadGuardSessions = new WeakSet<OfficialSessionLike>();
 
   private view: OfficialWebContentsViewLike | null = null;
   private session: OfficialSessionLike | null = null;
@@ -301,9 +302,12 @@ export class OfficialEffectsViewController {
       const granted = this.decidePermission(args, "request");
       callback?.(granted);
     });
-    ses.on("will-download", (event: unknown) => {
-      eventPreventDefault(event);
-    });
+    if (!this.downloadGuardSessions.has(ses)) {
+      this.downloadGuardSessions.add(ses);
+      ses.on("will-download", (event: unknown) => {
+        eventPreventDefault(event);
+      });
+    }
   }
 
   private decidePermission(args: unknown[], mode: "check" | "request"): boolean {

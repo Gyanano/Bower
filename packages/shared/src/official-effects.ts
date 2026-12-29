@@ -147,10 +147,22 @@ function isValidToolsHash(parsed: URL): boolean {
 }
 
 function isAuthPathname(pathname: string): boolean {
-  return (
-    (OFFICIAL_AUTH_PATHS as readonly string[]).includes(pathname) ||
-    (pathname.startsWith("/auth/") && pathname.length > "/auth/".length)
-  );
+  return (OFFICIAL_AUTH_PATHS as readonly string[]).includes(pathname);
+}
+
+function isSafeOfficialRelativePath(value: string): boolean {
+  if (!value?.startsWith("/") || value.startsWith("//")) return false;
+  if (value.includes("\\")) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  try {
+    const resolved = new URL(value, BOWER_OFFICIAL_ORIGIN);
+    return resolved.origin === BOWER_OFFICIAL_ORIGIN;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -173,6 +185,9 @@ export function isAllowedOfficialMainUrl(rawUrl: string | undefined | null): boo
     for (const [key, value] of pairs) {
       if (key === "lang" && !isOfficialLocale(value)) return false;
       if (key === "embed" && value !== "0" && value !== "1") return false;
+      if ((key === "next" || key === "redirect_to") && !isSafeOfficialRelativePath(value)) {
+        return false;
+      }
       if (value.length > 2048) return false;
     }
     return true;

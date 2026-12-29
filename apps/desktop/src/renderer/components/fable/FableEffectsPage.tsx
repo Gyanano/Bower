@@ -65,6 +65,11 @@ function useOnlineStatus(initial?: boolean): [boolean, () => boolean] {
       window.removeEventListener("offline", onOffline);
     };
   }, []);
+  React.useEffect(() => {
+    if (typeof initial !== "boolean") return;
+    onlineRef.current = initial;
+    setOnline(initial);
+  }, [initial]);
   const read = React.useCallback(() => onlineRef.current, []);
   return [online, read];
 }
@@ -190,6 +195,21 @@ export function FableEffectsPage({
   }, [bridge, onOpenPalette]);
 
   React.useEffect(() => {
+    if (typeof onlineProp !== "boolean") return;
+    if (onlineProp) {
+      if (!busyRef.current) {
+        setOfflineMode(false);
+        setReconnectBanner(false);
+      } else {
+        setReconnectBanner(true);
+      }
+    } else {
+      setOfflineMode(true);
+      setReconnectBanner(false);
+    }
+  }, [onlineProp]);
+
+  React.useEffect(() => {
     if (!bridge?.catalog) return;
     const onOnline = () => {
       if (!busyRef.current) {
@@ -212,13 +232,13 @@ export function FableEffectsPage({
     };
   }, [bridge]);
 
-  React.useEffect(() => {
+  const ensureOfficialLoaded = React.useCallback(() => {
     if (!bridge?.officialView) return;
     if (source !== "all") return;
-    if (!readOnline()) return;
+    if (!online || !readOnline() || offlineMode) return;
     if (loadStartedRef.current) return;
-    loadStartedRef.current = true;
     if (officialState.phase === "unavailable" || officialState.phase === "crashed") return;
+    loadStartedRef.current = true;
     void bridge.officialView
       .getStatus()
       .then((current) => {
@@ -231,8 +251,14 @@ export function FableEffectsPage({
       .then((next) => {
         if (next) setOfficialState(next);
       })
-      .catch(() => undefined);
-  }, [bridge, locale, officialState.phase, openEffectId, readOnline, source]);
+      .catch(() => {
+        loadStartedRef.current = false;
+      });
+  }, [bridge, locale, offlineMode, online, officialState.phase, openEffectId, readOnline, source]);
+
+  React.useEffect(() => {
+    ensureOfficialLoaded();
+  }, [ensureOfficialLoaded]);
 
   React.useEffect(() => {
     if (!bridge?.officialView) return;
@@ -377,8 +403,6 @@ export function FableEffectsPage({
           ? "unavailable"
           : "offline";
 
-  const searchPlaceholder = source === "mine" ? "搜投稿标题" : "搜名称或作者";
-
   return (
     <div
       className={cx("frame", "frame--fx", className)}
@@ -388,17 +412,19 @@ export function FableEffectsPage({
       data-official-visible={visible ? "true" : "false"}
     >
       <aside className="source" aria-label="来源">
-        <div className="source__search">
-          <input
-            type="search"
-            aria-label={source === "mine" ? "搜索投稿" : "搜索特效"}
-            placeholder={searchPlaceholder}
-            value={query}
-            onChange={(event) => {
-              setQuery(event.target.value);
-            }}
-          />
-        </div>
+        {source === "mine" ? (
+          <div className="source__search">
+            <input
+              type="search"
+              aria-label="搜索投稿"
+              placeholder="搜投稿标题"
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value);
+              }}
+            />
+          </div>
+        ) : null}
         <div className="source__scroll">
           <nav aria-label="特效筛选">
             <SourceRow

@@ -29,6 +29,7 @@ export interface OfflineEffectsGalleryProps {
 }
 
 export const OFFLINE_GALLERY_BATCH_SIZE = 12;
+export const OFFLINE_MEDIA_URL_CACHE_LIMIT = 48;
 
 export interface CatalogFilterState {
   category: string;
@@ -106,39 +107,101 @@ function bytesToBlobUrl(result: CatalogMediaResult): string | null {
   return URL.createObjectURL(blob);
 }
 
-const mediaUrlCache = new BoundedLruCache<string, string>({
-  maxEntries: 48,
-  onEvict: (url) => {
-    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
-      URL.revokeObjectURL(url);
-    }
+function revokeObjectUrl(url: string): void {
+  if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    URL.revokeObjectURL(url);
+  }
+}
+
+interface CachedMediaEntry {
+  key: string;
+  url: string;
+  refs: number;
+  evicted: boolean;
+}
+
+export interface OfflineMediaUrlLease {
+  url: string;
+  release: () => void;
+}
+
+const mediaUrlCache = new BoundedLruCache<string, CachedMediaEntry>({
+  maxEntries: OFFLINE_MEDIA_URL_CACHE_LIMIT,
+  onEvict: (entry) => {
+    entry.evicted = true;
+    if (entry.refs <= 0) revokeObjectUrl(entry.url);
   },
 });
 
 const pendingMedia = new Map<string, Promise<string | null>>();
 
-async function resolveMediaUrl(
+function makeMediaLease(entry: CachedMediaEntry): OfflineMediaUrlLease {
+  let released = false;
+  return {
+    url: entry.url,
+    release() {
+      if (released) return;
+      released = true;
+      entry.refs = Math.max(0, entry.refs - 1);
+      if (entry.refs > 0) return;
+      if (entry.evicted) {
+        revokeObjectUrl(entry.url);
+        return;
+      }
+      // Drop the unreferenced entry and revoke immediately; a later mount re-resolves it.
+      if (!mediaUrlCache.delete(entry.key)) revokeObjectUrl(entry.url);
+    },
+  };
+}
+
+/**
+ * Resolve and retain a Blob URL for a cached media entry. The returned lease must be released
+ * when the consuming component unmounts or switches media; mounted leases are never revoked by
+ * LRU eviction (only unreferenced entries are revoked immediately, referenced ones on release).
+ */
+export async function acquireOfflineMediaUrl(
   loader: (slug: string, kind: "cover" | "video") => Promise<CatalogMediaResult | null>,
   slug: string,
   kind: "cover" | "video",
-  bust: number,
-): Promise<string | null> {
+  bust = "0",
+): Promise<OfflineMediaUrlLease | null> {
   const key = `${bust}:${slug}:${kind}`;
   const cached = mediaUrlCache.get(key);
-  if (cached) return cached;
-  const pending = pendingMedia.get(key);
-  if (pending) return pending;
-  const promise = (async () => {
-    const result = await loader(slug, kind).catch(() => null);
-    if (!result) return null;
-    const url = bytesToBlobUrl(result);
-    if (url) mediaUrlCache.set(key, url);
-    return url;
-  })().finally(() => {
-    pendingMedia.delete(key);
-  });
-  pendingMedia.set(key, promise);
-  return promise;
+  if (cached) {
+    cached.refs += 1;
+    return makeMediaLease(cached);
+  }
+  let pending = pendingMedia.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const result = await loader(slug, kind).catch(() => null);
+      if (!result) return null;
+      return bytesToBlobUrl(result);
+    })().finally(() => {
+      pendingMedia.delete(key);
+    });
+    pendingMedia.set(key, pending);
+  }
+  const url = await pending;
+  if (!url) return null;
+  let entry = mediaUrlCache.get(key);
+  if (!entry) {
+    entry = { key, url, refs: 0, evicted: false };
+    mediaUrlCache.set(key, entry);
+  } else if (entry.url !== url) {
+    revokeObjectUrl(url);
+  }
+  entry.refs += 1;
+  return makeMediaLease(entry);
+}
+
+export function resetOfflineMediaUrlCacheForTest(): void {
+  mediaUrlCache.clear();
+  pendingMedia.clear();
+}
+
+export function offlineMediaUrlCacheSizeForTest(): number {
+  return mediaUrlCache.size;
 }
 
 function MediaView({
@@ -146,29 +209,53 @@ function MediaView({
   kind,
   loader,
   label,
+  retryToken = 0,
+  onFailed,
 }: {
   slug: string;
   kind: "cover" | "video";
   loader: (slug: string, kind: "cover" | "video") => Promise<CatalogMediaResult | null>;
   label: string;
-}): React.ReactElement {
+  retryToken?: number;
+  onFailed?: () => void;
+}): React.ReactElement | null {
   const [url, setUrl] = React.useState<string | null>(null);
   const [failed, setFailed] = React.useState(false);
   const [bust, setBust] = React.useState(0);
+  const onFailedRef = React.useRef(onFailed);
+  onFailedRef.current = onFailed;
   React.useEffect(() => {
     let active = true;
+    let lease: OfflineMediaUrlLease | null = null;
     setFailed(false);
     setUrl(null);
-    void resolveMediaUrl(loader, slug, kind, bust).then((resolved) => {
-      if (!active) return;
-      if (resolved) setUrl(resolved);
-      else setFailed(true);
+    void acquireOfflineMediaUrl(loader, slug, kind, `${retryToken}:${bust}`).then((resolved) => {
+      if (!active) {
+        resolved?.release();
+        return;
+      }
+      if (resolved) {
+        lease = resolved;
+        setUrl(resolved.url);
+      } else {
+        setFailed(true);
+        onFailedRef.current?.();
+      }
     });
     return () => {
       active = false;
+      lease?.release();
     };
-  }, [bust, kind, loader, slug]);
+  }, [bust, kind, loader, retryToken, slug]);
+  const handleError = () => {
+    if (onFailedRef.current) {
+      onFailedRef.current();
+    } else {
+      setFailed(true);
+    }
+  };
   if (failed) {
+    if (onFailed) return null;
     return (
       <button
         type="button"
@@ -195,10 +282,13 @@ function MediaView({
         controls
         playsInline
         preload="metadata"
+        onError={handleError}
       />
     );
   }
-  return <img className="offline-card__cover" src={url} alt="" draggable={false} />;
+  return (
+    <img className="offline-card__cover" src={url} alt="" draggable={false} onError={handleError} />
+  );
 }
 
 function categoryEntries(
@@ -264,6 +354,7 @@ export function OfflineEffectsGallery({
   const [detailError, setDetailError] = React.useState(false);
   const [styleNotice, setStyleNotice] = React.useState(false);
   const [videoFailed, setVideoFailed] = React.useState(false);
+  const [videoAttempt, setVideoAttempt] = React.useState(0);
 
   const styles = snapshot?.styles ?? [];
   const styleOptions = styleEntries(styles, locale);
@@ -308,6 +399,7 @@ export function OfflineEffectsGallery({
       setDetailRecord(null);
       setDetailError(false);
       setVideoFailed(false);
+      setVideoAttempt(0);
       return;
     }
     if (snapshot && !snapshot.items.some((item) => item.id === openSlug)) {
@@ -318,6 +410,7 @@ export function OfflineEffectsGallery({
     setDetailRecord(null);
     setDetailError(false);
     setVideoFailed(false);
+    setVideoAttempt(0);
     void detailLoader(openSlug).then((record) => {
       if (!active) return;
       if (record) setDetailRecord(record);
@@ -478,23 +571,39 @@ export function OfflineEffectsGallery({
           <div className="official-offline__media">
             {openItem.hasDemo && !videoFailed ? (
               <MediaView
-                key={`${openItem.id}:video`}
+                key={`${openItem.id}:video:${videoAttempt}`}
                 slug={openItem.id}
                 kind="video"
                 loader={mediaLoader}
                 label={coverOnlyNote}
+                retryToken={videoAttempt}
+                onFailed={() => setVideoFailed(true)}
               />
             ) : null}
             {!openItem.hasDemo || videoFailed ? (
-              <div className="official-offline__cover-only">
+              <div className="official-offline__cover-only" data-testid="offline-cover-only">
                 <MediaView
-                  key={`${openItem.id}:cover`}
+                  key={`${openItem.id}:cover:${videoAttempt}`}
                   slug={openItem.id}
                   kind="cover"
                   loader={mediaLoader}
                   label={copy.cardLoadFailed}
+                  retryToken={videoAttempt}
                 />
                 <p>{coverOnlyNote}</p>
+                {openItem.hasDemo && videoFailed ? (
+                  <button
+                    type="button"
+                    className="homechip"
+                    data-testid="offline-retry-video"
+                    onClick={() => {
+                      setVideoFailed(false);
+                      setVideoAttempt((value) => value + 1);
+                    }}
+                  >
+                    {copy.retry}
+                  </button>
+                ) : null}
               </div>
             ) : null}
           </div>
