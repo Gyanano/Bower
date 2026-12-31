@@ -1,4 +1,4 @@
-# Bower desktop v3.2.0-rc upgrade notes
+# Bower desktop v3.2.0 upgrade notes
 
 升级后，特效调参与复制需联网，本地 Vault 仍可离线使用
 
